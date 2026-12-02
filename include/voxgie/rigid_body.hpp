@@ -23,6 +23,12 @@ StructureComponent find_structure(Vec3 seed,const StructureQuery& query,std::siz
 // Prototype separate voxel object, with body-local coordinates and translation.
 // The scene supplies body/body collisions and network views.
 struct BodyCell { Vec3 position; Voxel material; };
+// Conservative grid cells touched by the entire 90-degree turn, in world
+// coordinates. Axis is 0 for X/Y or 2 for Z/Y; sign is the horizontal fall
+// direction. Pivot uses body-local coordinates on the selected plane. This is
+// only a set of checked cells: callers must manage reservation and lifetime.
+// No sweep is returned for a partially blocked turn.
+struct RotationSweep {int axis=0,sign=0;Vec3 pivot{};std::vector<Vec3> cells;};
 class VoxelBody {
 public:
     static constexpr std::size_t max_voxels=65536;
@@ -47,9 +53,11 @@ public:
     // If the mass centre lies beyond the support footprint, conservatively
     // sweep a 90-degree lattice rotation about a support edge. This is a
     // discrete approximation, not continuous angular-velocity dynamics.
-    // Returns false without modifying the body if stable, blocked or over budget.
+    // Returns false without modifying the body or sweep if stable, blocked or
+    // over budget. On success, optional sweep receives the checked cells.
+    // To plan without changing the original body, call this on a copy.
     bool topple(const Blocked& blocked,const std::function<std::uint64_t(Voxel)>& mass,
-                std::size_t max_checks=1000000);
+                std::size_t max_checks=1000000,RotationSweep* sweep=nullptr);
 private:
     Vec3 origin_{};
     double offset_y_=0,velocity_y_=0;

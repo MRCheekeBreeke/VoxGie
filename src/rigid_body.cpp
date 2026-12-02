@@ -82,7 +82,7 @@ std::optional<std::vector<VoxelBody>> VoxelBody::edited(const std::vector<BodyCe
     for(auto& part:parts) {VoxelBody body;body.origin_=origin_;body.offset_y_=offset_y_;body.velocity_y_=velocity_y_;body.cells_=std::move(part);result.push_back(std::move(body));}
     return result;
 }
-bool VoxelBody::topple(const Blocked& blocked,const std::function<std::uint64_t(Voxel)>& mass,std::size_t max_checks) {
+bool VoxelBody::topple(const Blocked& blocked,const std::function<std::uint64_t(Voxel)>& mass,std::size_t max_checks,RotationSweep* output) {
     if(offset_y_!=0 || velocity_y_!=0 || cells_.empty() || cells_.size()>4096 || max_checks==0)return false;
     long double sum_x=0,sum_z=0,total=0;
     std::vector<Vec3> supports;supports.reserve(cells_.size());
@@ -116,7 +116,7 @@ bool VoxelBody::topple(const Blocked& blocked,const std::function<std::uint64_t(
     // rotation) but cannot pass through a solid voxel between sampled angles.
     constexpr int steps=24;constexpr double pi=3.14159265358979323846;
     const double target=sign>0?-pi/2:pi/2;
-    std::size_t checks=0;
+    std::size_t checks=0;std::unordered_set<Vec3,Vec3Hash> reserved;
     for(int step=0;step<steps;++step) {
         double t0=target*double(step)/steps,t1=target*double(step+1)/steps;
         double lo=std::min(t0,t1),hi=std::max(t0,t1);
@@ -142,6 +142,7 @@ bool VoxelBody::topple(const Blocked& blocked,const std::function<std::uint64_t(
                 Vec3 q=axis==0?Vec3{origin_.x+edge+hh,origin_.y+pivot_y+yy,origin_.z+p.z}
                               :Vec3{origin_.x+p.x,origin_.y+pivot_y+yy,origin_.z+edge+hh};
                 if(!valid_voxel_position(q) || blocked(q))return false;
+                if(output)reserved.insert(q);
             }
         }
     }
@@ -152,6 +153,12 @@ bool VoxelBody::topple(const Blocked& blocked,const std::function<std::uint64_t(
         auto next_y=sign>0?pivot_y-(h-edge+1):pivot_y+(h-edge);
         Vec3 q=axis==0?Vec3{next_h,next_y,p.z}:Vec3{p.x,next_y,next_h};
         if(!fits(origin_,q) || !rotated.emplace(q,v).second)return false;
+    }
+    if(output) {
+        RotationSweep sweep;sweep.axis=axis;sweep.sign=sign;
+        sweep.pivot=axis==0?Vec3{edge,pivot_y,0}:Vec3{0,pivot_y,edge};
+        sweep.cells.assign(reserved.begin(),reserved.end());
+        std::sort(sweep.cells.begin(),sweep.cells.end(),less);*output=std::move(sweep);
     }
     cells_=std::move(rotated);return true;
 }
