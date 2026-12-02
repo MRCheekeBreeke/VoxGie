@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory() as directory:
         with a, socket.create_connection(('127.0.0.1', pn), timeout=2) as b:
             b.settimeout(3); af = a.makefile('rb'); bf = b.makefile('rb')
             a.sendall(b'HELLO\nSET -17 100 32 3\n')
-            assert af.readline() == b'OK VOXGIE 5\n'
+            assert af.readline() == b'OK VOXGIE 7\n'
             assert af.readline() == b'OK\n'
             b.sendall(b'GET -17 100 32\nCHUNK -2 6 2\n')
             assert bf.readline() == b'OK 3\n'
@@ -45,14 +45,20 @@ with tempfile.TemporaryDirectory() as directory:
             a.sendall(b'SET -17 100 32 0\n'); assert af.readline()==b'OK\n'
             b.sendall(b'CHUNK_IF -2 6 2 1\nCHANGES 1\n'); assert bf.readline().startswith(b'OK 2 '); assert bf.readline()==b'OK 2 1 -2 6 2\n'
             a.sendall(b'SET -17 100 32 3\n'); assert af.readline()==b'OK\n'
-            b.sendall(b'GET 512 0 0\nGET -513 0 0\nCHUNK 32 0 0\nSET 0 0 0 300\n')
+            a.sendall(b'SET 8388592 100 -8388608 3\n'); assert af.readline()==b'OK\n'
+            b.sendall(b'GET 8388592 100 -8388608\n'); assert bf.readline()==b'OK 3\n'
+            b.sendall(b'GET 8388608 0 0\nGET -8388609 0 0\nCHUNK 524288 0 0\nSET 0 0 0 300\n')
             assert bf.readline() == b'ERR range\n'
             assert bf.readline() == b'ERR range\n'
             assert bf.readline() == b'ERR range\n'
             assert bf.readline() == b'ERR material\n'
+        with socket.create_connection(('127.0.0.1', pn), timeout=2) as lamp:
+            lamp.settimeout(3); f=lamp.makefile('rb')
+            lamp.sendall(b'PLACE 15 1000000 16 22\nPLACE 15 1000000 16 23\nPLACE 16 1000000 16 24\nPLACE 17 1000000 16 3\nGET 15 1000000 16\nGET 16 1000000 16\n')
+            assert [f.readline() for _ in range(6)] == [b'OK\n', b'ERR occupied\n', b'OK\n', b'ERR material\n', b'OK 22\n', b'OK 24\n']
         with socket.create_connection(('127.0.0.1', pn), timeout=2) as palette:
             palette.settimeout(3); f=palette.makefile('rb')
-            for material in range(4,9):
+            for material in range(4,25):
                 palette.sendall(f'SET {material} 1000000 0 {material}\n'.encode()); assert f.readline()==b'OK\n'
             palette.sendall(b'SET 0 -1000000 0 0\n'); assert f.readline()==b'OK\n'
         with socket.create_connection(('127.0.0.1', pn), timeout=2) as editor:
@@ -66,7 +72,7 @@ with tempfile.TemporaryDirectory() as directory:
             one.settimeout(3); two.settimeout(3); first=one.makefile('rb'); second=two.makefile('rb')
             one.sendall(b'STATE 0 40 0\nJOIN\n'); assert first.readline()==b'ERR join\n'; assert first.readline().startswith(b'OK 0 ')
             two.sendall(b'JOIN\nSTATE 18 40 20\n'); assert second.readline().startswith(b'OK 1 '); assert second.readline().startswith(b'OK 1 0 ')
-            one.sendall(b'STATE 8 40 8\nSTATE nan 0 0\nSTATE 512 0 0\n'); assert first.readline().startswith(b'OK 1 1 18.'); assert first.readline()==b'ERR arguments\n'; assert first.readline()==b'ERR range\n'
+            one.sendall(b'STATE 8 40 8\nSTATE nan 0 0\nSTATE 8388608 0 0\n'); assert first.readline().startswith(b'OK 1 1 18.'); assert first.readline()==b'ERR arguments\n'; assert first.readline()==b'ERR range\n'
             two.close()
             # Closing a file object closes its underlying socket reference too.
             second.close()
@@ -74,19 +80,20 @@ with tempfile.TemporaryDirectory() as directory:
             one.sendall(b'STATE 8 40 8\n'); assert first.readline()==b'OK 0\n'
         with socket.create_connection(('127.0.0.1', pn), timeout=2) as half:
             half.settimeout(3); half.sendall(b'HELLO\n'); half.shutdown(socket.SHUT_WR)
-            assert half.makefile('rb').readline() == b'OK VOXGIE 5\n'
+            assert half.makefile('rb').readline() == b'OK VOXGIE 7\n'
         if len(sys.argv) > 2:
             client = subprocess.run([sys.argv[2], '127.0.0.1', str(pn)], input=b'HELLO\nGET -17 100 32\n', stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5, check=True)
-            assert client.stdout.replace(b'\r\n', b'\n') == b'OK VOXGIE 5\nOK 3\n'
+            assert client.stdout.replace(b'\r\n', b'\n') == b'OK VOXGIE 7\nOK 3\n'
     finally: stop(p)
     assert list(Path(directory).glob('*.vgc'))
-    assert (Path(directory)/'generator.txt').read_text().strip()=='leafy-3'
+    assert (Path(directory)/'generator.txt').read_text().strip()=='biomes-7'
     p, c = start(directory, pn)
     try:
         with c:
-            c.sendall(b'GET -17 100 32\nGET 17 -100 15\n'); f=c.makefile('rb')
-            assert f.readline() == b'OK 3\n'; assert f.readline()==b'OK 0\n'
-            for material in range(4,9):
+            c.sendall(b'GET -17 100 32\nGET 17 -100 15\nGET 15 1000000 16\nGET 16 1000000 16\n'); f=c.makefile('rb')
+            assert f.readline() == b'OK 3\n'; assert f.readline()==b'OK 0\n'; assert f.readline()==b'OK 22\n'; assert f.readline()==b'OK 24\n'
+            c.sendall(b'GET 8388592 100 -8388608\n'); assert f.readline()==b'OK 3\n'
+            for material in range(4,25):
                 c.sendall(f'GET {material} 1000000 0\n'.encode()); assert f.readline()==f'OK {material}\n'.encode()
             c.sendall(b'GET 0 -1000000 0\n'); assert f.readline()==b'OK 0\n'
     finally: stop(p)
@@ -139,3 +146,45 @@ with tempfile.TemporaryDirectory() as directory:
     bad=subprocess.run([sys.argv[1],str(pn),directory],capture_output=True,timeout=5)
     assert bad.returncode!=0 and b'generator' in bad.stderr.lower()
 print('Generator version migration and rejection passed')
+
+# Previously saved worlds keep their natural-2 or leafy-3 generators.
+with tempfile.TemporaryDirectory() as directory:
+    metadata=Path(directory)/'generator.txt'
+    metadata.write_text('natural-2\n')
+    pn=port(); p,c=start(directory,pn)
+    with c:
+        c.sendall(b'GET 96 51 207\n'); assert c.makefile('rb').readline()==b'OK 8\n'
+    stop(p)
+    assert metadata.read_text().strip()=='natural-2'
+with tempfile.TemporaryDirectory() as directory:
+    (Path(directory)/'generator.txt').write_text('leafy-3\n')
+    pn=port(); p,c=start(directory,pn)
+    with c:
+        c.sendall(b'GET 96 51 207\n'); assert c.makefile('rb').readline()==b'OK 0\n'
+    stop(p)
+    assert (Path(directory)/'generator.txt').read_text().strip()=='leafy-3'
+print('Existing natural-2 and leafy-3 generators remain distinct')
+
+with tempfile.TemporaryDirectory() as directory:
+    metadata=Path(directory)/'generator.txt'; metadata.write_text('organic-4\n')
+    pn=port(); p,c=start(directory,pn)
+    with c:
+        c.sendall(b'GET 1 100 1\n'); assert c.makefile('rb').readline().startswith(b'OK ')
+    stop(p); assert metadata.read_text().strip()=='organic-4'
+print('Organic-4 world version remains pinned')
+
+with tempfile.TemporaryDirectory() as directory:
+    metadata=Path(directory)/'generator.txt'; metadata.write_text('expanded-5\n')
+    pn=port(); p,c=start(directory,pn)
+    with c:
+        c.sendall(b'GET 1 100 1\n'); assert c.makefile('rb').readline().startswith(b'OK ')
+    stop(p); assert metadata.read_text().strip()=='expanded-5'
+print('Expanded-5 world version remains pinned')
+
+with tempfile.TemporaryDirectory() as directory:
+    metadata=Path(directory)/'generator.txt'; metadata.write_text('canopy-6\n')
+    pn=port(); p,c=start(directory,pn)
+    with c:
+        c.sendall(b'GET 1 100 1\n'); assert c.makefile('rb').readline().startswith(b'OK ')
+    stop(p); assert metadata.read_text().strip()=='canopy-6'
+print('Canopy-6 world version remains pinned')

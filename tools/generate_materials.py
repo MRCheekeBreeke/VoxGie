@@ -1,36 +1,40 @@
 #!/usr/bin/env python3
-"""Generate compact, deterministic pixel art material tiles; one texel per 10 cm voxel."""
+"""Generate deterministic, deliberately pixelated 64x64 voxel material maps.
+
+A map texel is the complete color of one voxel face, not a texture within it.
+Coordinates and clusters wrap at tile boundaries.
+"""
 import math, random, struct, zlib
 from pathlib import Path
 root = Path(__file__).resolve().parents[1]
 out = root/'assets'/'materials'; out.mkdir(parents=True, exist_ok=True)
 size=64
-materials=[('grass',(91,133,69)),('dirt',(130,94,65)),('stone',(137,140,140)),('sand',(202,186,139)),('gravel',(119,116,109)),('bark',(91,68,47)),('wood',(174,139,91)),('leaves',(68,130,52))]
+materials=[('grass',(91,133,69)),('dirt',(130,94,65)),('stone',(137,140,140)),('sand',(202,186,139)),('gravel',(119,116,109)),('bark',(91,68,47)),('wood',(174,139,91)),('leaves',(68,130,52)),('spruce_bark',(83,64,50)),('spruce_wood',(170,140,100)),('spruce_leaves',(44,96,65)),('pine_bark',(115,75,48)),('pine_wood',(196,157,106)),('pine_leaves',(76,118,59)),('birch_bark',(210,207,189)),('birch_wood',(220,203,166)),('birch_leaves',(118,151,67)),('maple_bark',(98,80,68)),('maple_wood',(191,158,120)),('maple_leaves',(160,112,47)),('snow',(224,233,237)),('red_lamp',(218,74,67)),('green_lamp',(76,206,93)),('blue_lamp',(75,125,222))]
 def png(path, pixels):
     def chunk(kind,data): return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data)&0xffffffff)
     scan=b''.join(b'\0'+bytes(c for p in pixels[y*size:(y+1)*size] for c in p) for y in range(size))
     path.write_bytes(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',size,size,8,6,0,0,0))+chunk(b'IDAT',zlib.compress(scan,9))+chunk(b'IEND',b''))
-allpixels=[]
 for m,(name,base) in enumerate(materials):
     rng=random.Random(1201+m)
-    grid=[[rng.uniform(-1,1) for x in range(8)] for y in range(8)]
+    # A small, discrete palette and coarse pixel clusters with sparse flecks.
+    patches=[[rng.randrange(-2,3) for x in range(16)] for y in range(16)]
+    speckle=[[rng.randrange(16) for x in range(size)] for y in range(size)]
     pixels=[]
     for y in range(size):
         for x in range(size):
-            # Periodic interpolated patches avoid bright single-pixel speckle.
-            gx,gy=x//8,y//8; fx=(x%8)/8; fy=(y%8)/8
-            fx=fx*fx*(3-2*fx); fy=fy*fy*(3-2*fy)
-            a=grid[gy][gx]*(1-fx)+grid[gy][(gx+1)%8]*fx
-            b=grid[(gy+1)%8][gx]*(1-fx)+grid[(gy+1)%8][(gx+1)%8]*fx
-            variation=(a*(1-fy)+b*fy)*13
-            if name=='bark': variation+=((x//2)%5-2)*4 + math.sin(y*.15+x*.7)*2
-            if name=='wood': variation+=math.sin(math.sqrt((x-32)**2+(y-32)**2)*.8)*6
-            if name=='gravel': variation+=((x//3+y//3)%3-1)*4
-            if name=='leaves': variation+=math.sin((x+y)*.18)*3
-            rgb=[max(0,min(255,round(c+variation*factor))) for c,factor in zip(base,(1,.95,.8))]
+            value=patches[y//4][x//4]
+            if speckle[y][x]==0: value-=1
+            if speckle[y][x]==1: value+=1
+            if name.endswith('bark'):
+                value+=(-1 if (x+(y//12)%2)%7 in (0,1) else 0)
+                if name=='birch_bark' and y%11 in (1,2) and x%13<5: value=-3
+            elif name.endswith('wood'):
+                radius=math.hypot(x-32,y-32)
+                value+=(-1 if int(radius)%7 in (0,1) else 0)
+            elif name=='gravel':
+                value+=(1 if (x%5==0 or y%5==0) else 0)
+            value=max(-3,min(3,value))
+            variation=value*9
+            rgb=[max(0,min(255,c+round(variation*f))) for c,f in zip(base,(1,.95,.8))]
             pixels.append((*rgb,255))
-    png(out/(name+'.png'),pixels);allpixels.extend(pixels)
-with (root/'src'/'material_pixels.inc').open('w',newline='\n') as f:
-    f.write('// Generated pixel-art atlas; see tools/generate_materials.py.\n')
-    for n in range(0,len(allpixels),8):
-        f.write(','.join('0x%02x%02x%02x%02xu'%(a,b,g,r) for r,g,b,a in allpixels[n:n+8])+',\n')
+    png(out/(name+'.png'),pixels)

@@ -16,7 +16,7 @@ std::string handle_request(World& w, std::string_view line, Storage* storage) {
     std::istringstream in{std::string(line)};
     std::vector<std::string> t;
     for (std::string s; in >> s;) t.push_back(s);
-    if (t.size() == 1 && t[0] == "HELLO") return "OK VOXGIE 5\n";
+    if (t.size() == 1 && t[0] == "HELLO") return "OK VOXGIE 7\n";
     if (t.size() == 1 && t[0] == "REVISION") return "OK " + std::to_string(w.sequence()) + "\n";
     if (!t.empty() && t[0] == "CHANGES") {
         std::int64_t since=0;
@@ -29,11 +29,11 @@ std::string handle_request(World& w, std::string_view line, Storage* storage) {
         return out + "\n";
     }
     if (t.size() == 1 && t[0] == "STATS") return "OK " + std::to_string(w.modified_chunks()) + "\n";
-    if (t.empty() || (t[0] != "GET" && t[0] != "SET" && t[0] != "CHUNK" && t[0] != "CHUNK_IF" && t[0] != "CHUNK_PACK" && t[0] != "BREAK")) return "ERR command\n";
-    if (t.size() != ((t[0] == "SET" || t[0] == "CHUNK_IF" || t[0] == "CHUNK_PACK" || t[0] == "BREAK") ? 5u : 4u)) return "ERR arguments\n";
+    if (t.empty() || (t[0] != "GET" && t[0] != "SET" && t[0] != "CHUNK" && t[0] != "CHUNK_IF" && t[0] != "CHUNK_PACK" && t[0] != "BREAK" && t[0] != "PLACE")) return "ERR command\n";
+    if (t.size() != ((t[0] == "SET" || t[0] == "CHUNK_IF" || t[0] == "CHUNK_PACK" || t[0] == "BREAK" || t[0] == "PLACE") ? 5u : 4u)) return "ERR arguments\n";
     Vec3 p; std::int64_t material = 0;
     if (!number(t[1], p.x) || !number(t[2], p.y) || !number(t[3], p.z) ||
-        ((t[0] == "SET" || t[0] == "CHUNK_IF" || t[0] == "CHUNK_PACK" || t[0] == "BREAK") && !number(t[4], material))) return "ERR arguments\n";
+        ((t[0] == "SET" || t[0] == "CHUNK_IF" || t[0] == "CHUNK_PACK" || t[0] == "BREAK" || t[0] == "PLACE") && !number(t[4], material))) return "ERR arguments\n";
     if (t[0] == "CHUNK" || t[0] == "CHUNK_IF" || t[0] == "CHUNK_PACK") {
         if (!valid_chunk_position(p)) return "ERR range\n";
         if (t[0] != "CHUNK" && material < -1) return "ERR arguments\n";
@@ -64,12 +64,18 @@ std::string handle_request(World& w, std::string_view line, Storage* storage) {
         }
         std::size_t new_chunks=0; for(const auto& [c,chunk]:changed) { (void)chunk; if(!w.has_chunk(c)) ++new_chunks; }
         if(new_chunks>w.remaining_chunks()) return "ERR capacity\n";
-        for(const auto& [c,chunk]:changed) {
-            std::string error;
-            if(storage ? !storage->set_chunk(w,c,chunk,error) : !w.load_chunk(c,chunk))
-                return "ERR " + (error.empty() ? std::string("capacity") : error) + "\n";
-        }
+        if(storage) {
+            std::vector<std::pair<Vec3,Chunk>> updates;updates.reserve(changed.size());
+            for(const auto& item:changed)updates.push_back(item);
+            std::string error;if(!storage->set_chunks(w,updates,error))return "ERR " + (error.empty()?std::string("capacity"):error) + "\n";
+        } else for(const auto& [c,chunk]:changed) if(!w.load_chunk(c,chunk)) return "ERR capacity\n";
         return "OK " + std::to_string(count) + "\n";
+    }
+    if (t[0] == "PLACE") {
+        if(material < red_lamp || material > blue_lamp) return "ERR material\n";
+        if(w.get(p)!=air) return "ERR occupied\n";
+        if(storage) { std::string error; return storage->set(w,p,static_cast<Voxel>(material),error) ? "OK\n" : "ERR " + error + "\n"; }
+        return w.set(p,static_cast<Voxel>(material)) ? "OK\n" : "ERR capacity\n";
     }
     if (t[0] == "GET") return "OK " + std::to_string(w.get(p)) + "\n";
     if (material < 0 || material > max_material) return "ERR material\n";

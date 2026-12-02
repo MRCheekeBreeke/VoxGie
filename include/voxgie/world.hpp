@@ -10,17 +10,22 @@ namespace voxgie {
 // Positions are measured in voxels; conversions use mathematical floor, including negatives.
 inline constexpr int chunk_edge = 16;
 inline constexpr double voxel_meters = 0.10;
-// Horizontal test world: 64 chunks per axis. Y is practically unbounded;
+// Horizontal world: 2^20 chunks per axis. Y has no gameplay ceiling;
 // the distant numerical guard keeps arithmetic and double precision safe.
-inline constexpr int world_chunks = 64;
+inline constexpr int world_chunks = 1 << 20;
 inline constexpr std::size_t change_history_limit = 1024;
 inline constexpr std::int64_t coordinate_limit = world_chunks * chunk_edge / 2;
 inline constexpr std::int64_t vertical_coordinate_limit = std::int64_t{1} << 42;
 inline constexpr std::int64_t vertical_chunk_limit = vertical_coordinate_limit / chunk_edge;
 inline constexpr std::size_t chunk_volume = chunk_edge * chunk_edge * chunk_edge;
 using Voxel = std::uint8_t;
-enum : Voxel { air = 0, grass = 1, dirt = 2, stone = 3, sand = 4, gravel = 5, oak_bark = 6, oak_wood = 7, oak_leaves = 8 };
-inline constexpr Voxel max_material = oak_leaves;
+enum : Voxel { air = 0, grass = 1, dirt = 2, stone = 3, sand = 4, gravel = 5, oak_bark = 6, oak_wood = 7, oak_leaves = 8,
+    spruce_bark = 9, spruce_wood = 10, spruce_leaves = 11,
+    pine_bark = 12, pine_wood = 13, pine_leaves = 14,
+    birch_bark = 15, birch_wood = 16, birch_leaves = 17,
+    maple_bark = 18, maple_wood = 19, maple_leaves = 20, snow = 21,
+    red_lamp = 22, green_lamp = 23, blue_lamp = 24 };
+inline constexpr Voxel max_material = blue_lamp;
 struct Vec3 {
     std::int64_t x{}, y{}, z{};
     bool operator==(const Vec3&) const = default;
@@ -33,7 +38,17 @@ bool valid_chunk_position(Vec3 p) noexcept;
 using Chunk = std::array<Voxel, chunk_volume>;
 std::size_t index(int x, int y, int z) noexcept;
 Voxel generated_voxel(Vec3 p) noexcept;
-enum class TerrainVersion { legacy = 1, natural = 2, leafy = 3 };
+enum class TerrainVersion { legacy = 1, natural = 2, leafy = 3, organic = 4, expanded = 5, canopy = 6, biomes = 7 };
+enum class Biome { temperate, forest, taiga, tundra, desert };
+Biome biome_at(std::int64_t x,std::int64_t z) noexcept;
+// Deterministic, unedited geometry of a tree in one 80-voxel world grid cell.
+struct OrganicTree {
+    std::unordered_map<Vec3,Voxel,Vec3Hash> blocks;
+    std::unordered_map<Vec3,std::vector<std::pair<std::size_t,Voxel>>,Vec3Hash> by_chunk;
+    int trunks=0, hollows=0, branch_levels=0;
+};
+OrganicTree generate_organic_tree(std::int64_t grid_x,std::int64_t grid_z, bool expanded = false, bool fuller = false);
+OrganicTree generate_biome_tree(std::int64_t grid_x,std::int64_t grid_z);
 class World {
 public:
     explicit World(std::size_t max_modified_chunks = 4096) : max_modified_chunks_(max_modified_chunks) {}

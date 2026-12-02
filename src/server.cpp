@@ -40,7 +40,7 @@ std::string player_request(Client& client, const std::vector<Client>& clients, c
     double x,y,z;
     if (!(in>>x>>y>>z) || (in>>extra) || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return "ERR arguments\n";
     if (!client.joined) return "ERR join\n";
-    if (x < -512 || x >= 512 || z < -512 || z >= 512 || y < -double(voxgie::vertical_coordinate_limit) || y >= double(voxgie::vertical_coordinate_limit)) return "ERR range\n";
+    if (x < -double(voxgie::coordinate_limit) || x >= double(voxgie::coordinate_limit) || z < -double(voxgie::coordinate_limit) || z >= double(voxgie::coordinate_limit) || y < -double(voxgie::vertical_coordinate_limit) || y >= double(voxgie::vertical_coordinate_limit)) return "ERR range\n";
     client.x=x; client.y=y; client.z=z;
     std::string body; unsigned count=0;
     for (const auto& other:clients) if (other.joined && other.alive && !other.read_closed && other.id!=client.id) {
@@ -125,6 +125,10 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                             auto response=player_request(c, clients, c.input, next_id, world);
                             c.output += response.empty() ? voxgie::handle_request(world, c.input, storage.get()) : response;
                             c.input.clear();
+                            // A published transaction can be partially applied only
+                            // after an I/O failure. Stop before any other request can
+                            // observe it; startup recovery finishes the transaction.
+                            if(storage->poisoned()) { result=1; c.alive=false; break; }
                             if (c.output.size() > max_output) c.alive = false;
                         } else {
                             c.input += buf[j];
@@ -140,15 +144,16 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             }
             if (c.read_closed && c.output.empty()) c.alive = false;
         }
+        if(storage->poisoned()) {std::cerr<<"Stopping server; transaction recovery required"<<std::endl;break;}
         for (auto it = clients.begin(); it != clients.end();) {
             if (!it->alive) { net_close(it->fd); it = clients.erase(it); } else ++it;
         }
         if(lan_listener!=invalid_socket && (fds[2].revents & POLLIN)) {
             char query[64];sockaddr_in peer{};NetSockLen size=sizeof(peer);
             auto n=recvfrom(discovery,query,sizeof(query),0,reinterpret_cast<sockaddr*>(&peer),&size);
-            const std::string expected="VOXGIE_DISCOVER_5";
+            const std::string expected="VOXGIE_DISCOVER_7";
             if(n==static_cast<decltype(n)>(expected.size()) && std::memcmp(query,expected.data(),expected.size())==0) {
-                const std::string response="VOXGIE_SERVER_5 "+std::to_string(lan->tcp_port);
+                const std::string response="VOXGIE_SERVER_7 "+std::to_string(lan->tcp_port);
                 sendto(discovery,response.data(),static_cast<int>(response.size()),0,reinterpret_cast<sockaddr*>(&peer),size);
             }
         }

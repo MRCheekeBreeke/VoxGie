@@ -1,5 +1,9 @@
 #include "voxgie/storage.hpp"
 #include <algorithm>
+#include <bit>
+#include <unordered_set>
+#include <vector>
+#include <limits>
 #include <cerrno>
 #include <charconv>
 #include <cstring>
@@ -43,6 +47,93 @@ void write_all(int fd, const void* data, std::size_t n) {
 }
 #endif
 }
+namespace {
+constexpr char transaction_name[] = ".transaction.vgj";
+constexpr std::size_t max_transaction_chunks = 4096;
+using ChunkUpdates = std::vector<std::pair<Vec3,Chunk>>;
+std::uint32_t transaction_checksum(const std::vector<std::uint8_t>& bytes, std::size_t size) {
+    std::uint32_t h=2166136261u; for(std::size_t i=0;i<size;++i) h=(h^bytes[i])*16777619u; return h;
+}
+void append_integer(std::vector<std::uint8_t>& out, std::uint64_t value, int size) {
+    for(int i=size-1;i>=0;--i) out.push_back(static_cast<std::uint8_t>(value>>(i*8)));
+}
+std::uint64_t read_integer(const std::vector<std::uint8_t>& data, std::size_t& cursor, int size) {
+    std::uint64_t value=0;for(int i=0;i<size;++i)value=(value<<8)|data[cursor++];return value;
+}
+std::vector<std::uint8_t> encode_transaction(const ChunkUpdates& updates) {
+    std::vector<std::uint8_t> bytes;bytes.reserve(5+4+updates.size()*(24+chunk_volume)+4);
+    for(char c:std::string("VGJ01"))bytes.push_back(static_cast<std::uint8_t>(c));
+    append_integer(bytes,updates.size(),4);
+    for(const auto& [c,chunk]:updates) {
+        append_integer(bytes,std::bit_cast<std::uint64_t>(c.x),8);
+        append_integer(bytes,std::bit_cast<std::uint64_t>(c.y),8);
+        append_integer(bytes,std::bit_cast<std::uint64_t>(c.z),8);
+        bytes.insert(bytes.end(),chunk.begin(),chunk.end());
+    }
+    append_integer(bytes,transaction_checksum(bytes,bytes.size()),4);return bytes;
+}
+ChunkUpdates decode_transaction(const std::filesystem::path& path) {
+    const auto size=std::filesystem::file_size(path);
+    constexpr std::size_t max_size=5+4+max_transaction_chunks*(24+chunk_volume)+4;
+    if(size<13 || size>max_size)throw std::runtime_error("Invalid transaction journal size");
+    std::vector<std::uint8_t> data(static_cast<std::size_t>(size));
+    std::ifstream in(path,std::ios::binary);in.read(reinterpret_cast<char*>(data.data()),static_cast<std::streamsize>(data.size()));
+    if(!in || in.peek()!=std::char_traits<char>::eof() || std::string(data.begin(),data.begin()+5)!="VGJ01")throw std::runtime_error("Invalid transaction journal header");
+    std::size_t pos=5;auto count=read_integer(data,pos,4);
+    if(count==0 || count>max_transaction_chunks || size!=5+4+count*(24+chunk_volume)+4)throw std::runtime_error("Invalid transaction journal count");
+    std::size_t sum_pos=data.size()-4;auto stored=read_integer(data,sum_pos,4);
+    if(stored!=transaction_checksum(data,data.size()-4))throw std::runtime_error("Transaction journal checksum mismatch");
+    ChunkUpdates updates;updates.reserve(static_cast<std::size_t>(count));std::unordered_set<Vec3,Vec3Hash> seen;
+    for(std::size_t i=0;i<count;++i) {
+        Vec3 c{std::bit_cast<std::int64_t>(read_integer(data,pos,8)),std::bit_cast<std::int64_t>(read_integer(data,pos,8)),std::bit_cast<std::int64_t>(read_integer(data,pos,8))};
+        if(!valid_chunk_position(c) || !seen.insert(c).second)throw std::runtime_error("Invalid transaction journal coordinate");
+        Chunk chunk;std::copy_n(data.begin()+static_cast<std::ptrdiff_t>(pos),chunk_volume,chunk.begin());pos+=chunk_volume;
+        if(std::any_of(chunk.begin(),chunk.end(),[](Voxel v){return v>max_material;}))throw std::runtime_error("Invalid transaction journal material");
+        updates.emplace_back(c,std::move(chunk));
+    }
+    return updates;
+}
+#ifndef _WIN32
+void sync_directory(const std::filesystem::path& dir) {
+    int fd=open(dir.c_str(),O_RDONLY);if(fd<0)throw std::runtime_error(std::strerror(errno));
+    int result=fsync(fd),saved=errno;close(fd);if(result!=0)throw std::runtime_error(std::strerror(saved));
+}
+#endif
+// Publish the journal before touching any chunk. published remains true when
+// rename succeeded but durability is uncertain, so the caller must stop.
+void publish_journal(const std::filesystem::path& dir,const std::vector<std::uint8_t>& bytes,bool& published) {
+#ifdef _WIN32
+    static std::atomic<unsigned long> serial{0};
+    auto temp=dir/(L".journal-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(serial++)+L".tmp");
+    HANDLE fd=CreateFileW(temp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(fd==INVALID_HANDLE_VALUE)throw std::runtime_error("Cannot create transaction journal");
+    try {
+        DWORD wrote=0;
+        if(!WriteFile(fd,bytes.data(),static_cast<DWORD>(bytes.size()),&wrote,nullptr) || wrote!=bytes.size())throw std::runtime_error("Cannot write transaction journal");
+        if(!FlushFileBuffers(fd))throw std::runtime_error("Cannot flush transaction journal");
+        if(!CloseHandle(fd)) {fd=INVALID_HANDLE_VALUE;throw std::runtime_error("Cannot close transaction journal");}
+        fd=INVALID_HANDLE_VALUE;
+        if(!MoveFileExW(temp.c_str(),(dir/transaction_name).c_str(),MOVEFILE_WRITE_THROUGH))throw std::runtime_error("Cannot publish transaction journal");
+        published=true;
+    } catch(...) {if(fd!=INVALID_HANDLE_VALUE)CloseHandle(fd);if(!published)DeleteFileW(temp.c_str());throw;}
+#else
+    std::string temp=(dir/".journal-XXXXXX").string();int fd=mkstemp(temp.data());
+    if(fd<0)throw std::runtime_error(std::strerror(errno));
+    try {
+        write_all(fd,bytes.data(),bytes.size());if(fsync(fd)!=0)throw std::runtime_error(std::strerror(errno));
+        if(close(fd)!=0){fd=-1;throw std::runtime_error(std::strerror(errno));}fd=-1;
+        if(rename(temp.c_str(),(dir/transaction_name).c_str())!=0)throw std::runtime_error(std::strerror(errno));
+        published=true;sync_directory(dir);
+    } catch(...) {if(fd>=0)close(fd);if(!published)unlink(temp.c_str());throw;}
+#endif
+}
+void remove_journal(const std::filesystem::path& dir) {
+    if(!std::filesystem::remove(dir/transaction_name))throw std::runtime_error("Cannot remove transaction journal");
+#ifndef _WIN32
+    sync_directory(dir);
+#endif
+}
+}
 std::filesystem::path executable_directory(const char* argv0) {
 #ifdef _WIN32
     std::wstring path(32768, L'\0');
@@ -82,7 +173,7 @@ Storage::~Storage() {
     if (lock_fd_ >= 0) close(lock_fd_);
 #endif
 }
-void Storage::load(World& world) const {
+void Storage::load(World& world) {
     // Pin generator before reading chunks. Worlds predating metadata keep legacy terrain.
     auto metadata=directory_/"generator.txt";
     if(std::filesystem::exists(metadata)) {
@@ -91,13 +182,17 @@ void Storage::load(World& world) const {
         if(version=="legacy-1") world.set_terrain_version(TerrainVersion::legacy);
         else if(version=="natural-2") world.set_terrain_version(TerrainVersion::natural);
         else if(version=="leafy-3") world.set_terrain_version(TerrainVersion::leafy);
+        else if(version=="organic-4") world.set_terrain_version(TerrainVersion::organic);
+        else if(version=="expanded-5") world.set_terrain_version(TerrainVersion::expanded);
+        else if(version=="canopy-6") world.set_terrain_version(TerrainVersion::canopy);
+        else if(version=="biomes-7") world.set_terrain_version(TerrainVersion::biomes);
         else throw std::runtime_error("Unknown generator version: "+version);
     } else {
         bool old=preexisting_world_;
         for(const auto& entry:std::filesystem::directory_iterator(directory_)) if(entry.path().extension()==".vgc") old=true;
-        world.set_terrain_version(old?TerrainVersion::legacy:TerrainVersion::leafy);
+        world.set_terrain_version(old?TerrainVersion::legacy:TerrainVersion::biomes);
         std::ofstream output(metadata,std::ios::binary|std::ios::trunc);
-        output<<(old?"legacy-1\n":"leafy-3\n"); output.flush();
+        output<<(old?"legacy-1\n":"biomes-7\n"); output.flush();
         if(!output) throw std::runtime_error("Cannot write generator metadata");
     }
     for (const auto& entry : std::filesystem::directory_iterator(directory_)) {
@@ -110,8 +205,52 @@ void Storage::load(World& world) const {
         std::uint32_t stored = (std::uint32_t(sum[0])<<24)|(std::uint32_t(sum[1])<<16)|(std::uint32_t(sum[2])<<8)|sum[3];
         if (stored != checksum(data) || !world.load_chunk(c,data)) throw std::runtime_error("Invalid chunk content or world capacity exceeded: " + entry.path().string());
     }
+    recover(world);
+}
+void Storage::recover(World& world) {
+    auto path=directory_/transaction_name;
+    if(!std::filesystem::exists(path))return;
+    poisoned_=true;
+    auto updates=decode_transaction(path);
+    std::size_t new_chunks=0;for(const auto& [c,chunk]:updates) {(void)chunk;if(!world.has_chunk(c))++new_chunks;}
+    if(new_chunks>world.remaining_chunks())throw std::runtime_error("Transaction journal exceeds world capacity");
+    for(const auto& [c,chunk]:updates) {
+        std::string error;if(!write_chunk(world,c,chunk,error))throw std::runtime_error("Transaction journal recovery failed: "+error);
+    }
+    remove_journal(directory_);poisoned_=false;
+}
+bool Storage::set_chunks(World& world,const std::vector<std::pair<Vec3,Chunk>>& input,std::string& error) {
+    if(poisoned_){error="storage";return false;}
+    if(input.size()>max_transaction_chunks){error="capacity";return false;}
+    ChunkUpdates updates;updates.reserve(input.size());std::unordered_set<Vec3,Vec3Hash> seen;
+    std::size_t new_chunks=0;
+    for(const auto& [c,chunk]:input) {
+        if(!valid_chunk_position(c) || !seen.insert(c).second || std::any_of(chunk.begin(),chunk.end(),[](Voxel v){return v>max_material;})) {error="range";return false;}
+        if(world.chunk(c)==chunk)continue;
+        if(!world.has_chunk(c))++new_chunks;
+        updates.emplace_back(c,chunk);
+    }
+    if(new_chunks>world.remaining_chunks()){error="capacity";return false;}
+    if(updates.empty())return true;
+    if(updates.size()==1)return set_chunk(world,updates[0].first,updates[0].second,error);
+    std::sort(updates.begin(),updates.end(),[](const auto& a,const auto& b) {
+        if(a.first.y!=b.first.y)return a.first.y<b.first.y;
+        if(a.first.z!=b.first.z)return a.first.z<b.first.z;
+        return a.first.x<b.first.x;
+    });
+    bool published=false;
+    try {
+        if(std::filesystem::exists(directory_/transaction_name)) {poisoned_=true;throw std::runtime_error("Pending transaction journal");}
+        auto journal=encode_transaction(updates);publish_journal(directory_,journal,published);poisoned_=true;
+        for(const auto& [c,chunk]:updates) if(!write_chunk(world,c,chunk,error))throw std::runtime_error("Chunk write failed: "+error);
+        remove_journal(directory_);poisoned_=false;return true;
+    } catch(const std::exception& e) {
+        if(published)poisoned_=true;
+        std::cerr<<"Transaction failed: "<<e.what()<<'\n';error="storage";return false;
+    }
 }
 bool Storage::set(World& world, Vec3 p, Voxel value, std::string& error) {
+    if(poisoned_) {error="storage"; return false;}
     if (!valid_voxel_position(p) || value > max_material) { error="range"; return false; }
     if (world.get(p) == value) return true;
     auto a = address_of(p);
@@ -120,6 +259,10 @@ bool Storage::set(World& world, Vec3 p, Voxel value, std::string& error) {
     return set_chunk(world,a.chunk,chunk,error);
 }
 bool Storage::set_chunk(World& world, Vec3 c, const Chunk& chunk, std::string& error) {
+    if(poisoned_) {error="storage"; return false;}
+    return write_chunk(world,c,chunk,error);
+}
+bool Storage::write_chunk(World& world, Vec3 c, const Chunk& chunk, std::string& error) {
     if (!valid_chunk_position(c) || std::any_of(chunk.begin(),chunk.end(),[](Voxel v){return v>max_material;})) { error="range"; return false; }
     if (world.chunk(c)==chunk) return true;
     if (!world.can_modify(c)) { error="capacity"; return false; }

@@ -1,0 +1,50 @@
+#pragma once
+#include "voxgie/world.hpp"
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <unordered_map>
+#include <vector>
+
+namespace voxgie {
+// The caller decides which static cells are rigid, loose, anchored or unknown.
+// Unknown must include any area whose state is not available; it never detaches.
+enum class StructureCell { empty, rigid, anchor, unknown };
+enum class StructureStatus { detached, supported, unknown, limit };
+struct StructureComponent {
+    StructureStatus status=StructureStatus::unknown;
+    // Complete positions only for detached components. No partial extraction.
+    std::vector<Vec3> cells;
+};
+using StructureQuery=std::function<StructureCell(Vec3)>;
+StructureComponent find_structure(Vec3 seed,const StructureQuery& query,std::size_t max_cells);
+
+// Prototype separate voxel object, with body-local coordinates and translation.
+// It does not yet implement rotation, body-body contact, networking or storage.
+struct BodyCell { Vec3 position; Voxel material; };
+class VoxelBody {
+public:
+    static constexpr std::size_t max_voxels=65536;
+    using Cells=std::unordered_map<Vec3,Voxel,Vec3Hash>;
+    using Blocked=std::function<bool(Vec3)>;
+    // Input must form one face-connected component, without duplicate or air cells.
+    static std::optional<VoxelBody> create(Vec3 origin,const std::vector<BodyCell>& cells);
+    const Cells& cells() const noexcept {return cells_;}
+    Vec3 origin() const noexcept {return origin_;}
+    double offset_y() const noexcept {return offset_y_;}
+    double velocity_y() const noexcept {return velocity_y_;}
+    // All edits are applied to a copy. An invalid batch leaves the original
+    // untouched. New disconnected components inherit the motion of the parent.
+    // Air removes a voxel; other valid materials insert or replace one.
+    std::optional<std::vector<VoxelBody>> edited(const std::vector<BodyCell>& edits) const;
+    // Gravity and collision against a stable external grid snapshot. The body
+    // must initially be disjoint from it. Unknown cells must be reported blocked.
+    // Returns true when the body is supported by a blocker. Axis-aligned only.
+    bool fall(double dt,const Blocked& blocked);
+private:
+    Vec3 origin_{};
+    double offset_y_=0,velocity_y_=0;
+    Cells cells_;
+};
+}

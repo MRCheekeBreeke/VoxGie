@@ -43,24 +43,27 @@ class VulkanScene {
     std::string error_;
     static constexpr int width=960, height=540;
     static constexpr std::size_t max_mesh_bytes=128u*1024u*1024u;
-    struct Vertex { float x,y,z,r,g,b,nx,ny,nz; };
-    struct Mesh { std::array<std::uint64_t,7> signature{}; std::vector<Vertex> vertices; };
+    struct Vertex { float x,y,z,r,g,b,nx,ny,nz,lr,lg,lb; };
+    struct Mesh { std::array<std::uint64_t,27> signature{}; std::vector<Vertex> vertices; };
     std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
     std::shared_ptr<const std::vector<Vec3>> order_;
     std::shared_ptr<const Cache> previous_cache_;
     std::size_t cursor_=0, mesh_bytes_=0;
     std::uint64_t mesh_generation_=0, cached_generation_=~std::uint64_t{0}, geometry_uploads_=0, upload_bytes_=0;
-    std::int64_t cached_y_origin_=std::numeric_limits<std::int64_t>::min();
+    Vec3 cached_origin_{std::numeric_limits<std::int64_t>::min(),0,0};
     std::vector<Vec3> cached_visible_;
     std::vector<Point> cached_players_;
     std::vector<Vertex> geometry_cache_, avatar_cache_;
     bool budget_hit_=false;
     static constexpr std::array<Vec3,6> neighbors={Vec3{-1,0,0},Vec3{1,0,0},Vec3{0,-1,0},Vec3{0,1,0},Vec3{0,0,-1},Vec3{0,0,1}};
     static Vec3 add(Vec3 a,Vec3 b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
-    static std::array<std::uint64_t,7> signature(const Cache& cache,Vec3 c) {
-        std::array<std::uint64_t,7> s{};
-        if(auto p=cache.get(c)) s[0]=p->identity;
-        for(int i=0;i<6;++i) if(auto p=cache.get(add(c,neighbors[i]))) s[i+1]=p->identity;
+    static std::array<std::uint64_t,27> signature(const Cache& cache,Vec3 c) {
+        std::array<std::uint64_t,27> s{};
+        int i=0;
+        for(int y=-1;y<=1;++y) for(int z=-1;z<=1;++z) for(int x=-1;x<=1;++x) {
+            if(auto p=cache.get(add(c,Vec3{x,y,z}))) s[i]=p->identity;
+            ++i;
+        }
         return s;
     }
     void erase(typename std::unordered_map<Vec3,Mesh,Vec3Hash>::iterator it) { mesh_bytes_-=it->second.vertices.size()*sizeof(Vertex); meshes_.erase(it);++mesh_generation_; }
@@ -74,12 +77,16 @@ class VulkanScene {
             bool enclosed=true; for(auto d:neighbors) { auto p=cache.get(add(c,d)); if(!p || p->uniform<=0) { enclosed=false;break; } }
             if(enclosed) { meshes_.emplace(c,Mesh{sig,{}}); ++mesh_generation_; return false; }
         }
-        auto faces=mesh_chunk(current->blocks,[&](Vec3 p){ return sample(cache,{c.x*16+p.x,c.y*16+p.y,c.z*16+p.z},false); });
+        auto lights=cache.light_chunk(c);
+        auto faces=mesh_chunk(current->blocks,[&](Vec3 p){ return sample(cache,{c.x*16+p.x,c.y*16+p.y,c.z*16+p.z},false); },lights->empty());
         std::size_t bytes=faces.size()*6*sizeof(Vertex);
         if(bytes>max_mesh_bytes-mesh_bytes_) { budget_hit_=true; return true; }
         std::vector<Vertex> out; out.reserve(faces.size()*6);
         for(auto& q:faces) {
-            for(int i : {0,1,2,0,2,3}) { auto p=q.corners[i]; out.push_back({float(c.x*16+p.x),float(p.y),float(c.z*16+p.z),float(q.material),0,0,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0)}); }
+            auto light=face_light(*lights,q,c);
+            constexpr std::array<int,6> standard={0,1,2,0,2,3}, flipped={1,2,3,1,3,0};
+            const auto& triangles=q.ambient[0]+q.ambient[2]>q.ambient[1]+q.ambient[3] ? flipped : standard;
+            for(int i : triangles) { auto p=q.corners[i]; out.push_back({float(p.x),float(p.y),float(p.z),float(q.material),ambient_factor(q.ambient[i]),0,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0),light.r/15.0f,light.g/15.0f,light.b/15.0f}); }
         }
         mesh_bytes_+=bytes; meshes_.emplace(c,Mesh{sig,std::move(out)}); ++mesh_generation_; return true;
     }
@@ -151,8 +158,8 @@ class VulkanScene {
             for(auto& s:stages) { s.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;s.pName="main"; }
             stages[0].stage=VK_SHADER_STAGE_VERTEX_BIT;stages[0].module=vert;stages[1].stage=VK_SHADER_STAGE_FRAGMENT_BIT;stages[1].module=frag;
             VkVertexInputBindingDescription binding{0,sizeof(Vertex),VK_VERTEX_INPUT_RATE_VERTEX};
-            VkVertexInputAttributeDescription attrs[]={{0,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,x)},{1,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,r)},{2,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,nx)}};
-            VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};vi.vertexBindingDescriptionCount=1;vi.pVertexBindingDescriptions=&binding;vi.vertexAttributeDescriptionCount=3;vi.pVertexAttributeDescriptions=attrs;
+            VkVertexInputAttributeDescription attrs[]={{0,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,x)},{1,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,r)},{2,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,nx)},{3,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,lr)}};
+            VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};vi.vertexBindingDescriptionCount=1;vi.pVertexBindingDescriptions=&binding;vi.vertexAttributeDescriptionCount=4;vi.pVertexAttributeDescriptions=attrs;
             VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};ia.topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
             VkViewport viewport{0,0,float(width),float(height),0,1};VkRect2D scissor{{0,0},{width,height}};
             VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};vp.viewportCount=1;vp.pViewports=&viewport;vp.scissorCount=1;vp.pScissors=&scissor;
@@ -280,7 +287,7 @@ public:
             Vector up{-std::sin(yaw)*std::sin(pitch),std::cos(pitch),-std::cos(yaw)*std::sin(pitch)};
             auto dot=[](Vector a,Vector b){return a.x*b.x+a.y*b.y+a.z*b.z;};
             const double aspect=double(width)/height;
-            const double y_origin=std::floor(eye.y/16.0)*16.0;
+            const double x_origin=std::floor(eye.x/16.0)*16.0, y_origin=std::floor(eye.y/16.0)*16.0, z_origin=std::floor(eye.z/16.0)*16.0;
             std::vector<Vec3> visible;
             for(auto& [c,m]:meshes_) {
                 if(m.vertices.empty()) continue;
@@ -289,16 +296,16 @@ public:
                 if(z < -bound || z>maxdist+bound || std::abs(x)>std::max(0.0,z)*aspect*.65+bound*2 || std::abs(y)>std::max(0.0,z)*.65+bound*2) continue;
                 visible.push_back(c);
             }
-            auto origin=static_cast<std::int64_t>(y_origin);
-            bool origin_changed=origin!=cached_y_origin_;
+            Vec3 origin{static_cast<std::int64_t>(x_origin),static_cast<std::int64_t>(y_origin),static_cast<std::int64_t>(z_origin)};
+            bool origin_changed=!(origin==cached_origin_);
             bool geometry_changed=origin_changed || mesh_generation_!=cached_generation_ || visible!=cached_visible_;
             if(geometry_changed) {
                 geometry_cache_.clear();
                 for(auto c:visible) {
                     const auto& mesh=meshes_.at(c);
                     auto first=geometry_cache_.size();geometry_cache_.insert(geometry_cache_.end(),mesh.vertices.begin(),mesh.vertices.end());
-                    float y_offset=float(double(c.y*16)-y_origin);
-                    for(std::size_t i=first;i<geometry_cache_.size();++i) geometry_cache_[i].y+=y_offset;
+                    float x_offset=float(double(c.x*16)-x_origin),y_offset=float(double(c.y*16)-y_origin),z_offset=float(double(c.z*16)-z_origin);
+                    for(std::size_t i=first;i<geometry_cache_.size();++i) {geometry_cache_[i].x+=x_offset;geometry_cache_[i].y+=y_offset;geometry_cache_[i].z+=z_offset;}
                 }
                 cached_visible_=std::move(visible);cached_generation_=mesh_generation_;
             }
@@ -308,13 +315,13 @@ public:
             if(players_changed) {
                 avatar_cache_.clear();
                 for(auto p:players) {
-                    float x0=float(p.x-3),x1=float(p.x+3),y0=float(p.y-y_origin),y1=float(p.y-y_origin+18),z0=float(p.z-3),z1=float(p.z+3);
+                    float x0=float(p.x-x_origin-3),x1=float(p.x-x_origin+3),y0=float(p.y-y_origin),y1=float(p.y-y_origin+18),z0=float(p.z-z_origin-3),z1=float(p.z-z_origin+3);
                     const float points[8][3]={{x0,y0,z0},{x1,y0,z0},{x1,y1,z0},{x0,y1,z0},{x0,y0,z1},{x1,y0,z1},{x1,y1,z1},{x0,y1,z1}};
                     for(int i : {0,1,2,0,2,3,4,6,5,4,7,6,0,4,5,0,5,1,3,2,6,3,6,7,0,3,7,0,7,4,1,5,6,1,6,2}) avatar_cache_.push_back({points[i][0],points[i][1],points[i][2],.88f,.47f,.33f,0,0,0});
                 }
                 cached_players_=players;
             }
-            cached_y_origin_=origin;
+            cached_origin_=origin;
             require(vkWaitForFences_(device_,1,&fence_,VK_TRUE,UINT64_MAX),"wait for frame");
             const std::size_t geometry_size=geometry_cache_.size()*sizeof(Vertex), avatar_size=avatar_cache_.size()*sizeof(Vertex);
             VkDeviceSize size=geometry_size+avatar_size; bool reallocated=false;
@@ -336,13 +343,15 @@ public:
             const auto vertex_count=geometry_cache_.size()+avatar_cache_.size();
             struct Push { float matrix[16],eye_distance[4];int32_t selection[4],origin[4]; } push{};
             static_assert(sizeof(Push)==112);
-            push.origin[1]=static_cast<int32_t>(static_cast<std::uint64_t>(static_cast<std::int64_t>(y_origin))&63u);
+            push.origin[0]=static_cast<int32_t>(static_cast<std::uint64_t>(origin.x)&63u);
+            push.origin[1]=static_cast<int32_t>(static_cast<std::uint64_t>(origin.y)&63u);
+            push.origin[2]=static_cast<int32_t>(static_cast<std::uint64_t>(origin.z)&63u);
             double near_plane=.2,far_plane=std::max(maxdist+32,256.0),k=far_plane/(far_plane-near_plane),sx=1/(aspect*.65),sy=1/.65;
-            Vector rebased_eye=eye; rebased_eye.y-=y_origin;
+            Vector rebased_eye{eye.x-x_origin,eye.y-y_origin,eye.z-z_origin};
             double m[]={sx*right.x,-sy*up.x,k*f.x,f.x,sx*right.y,-sy*up.y,k*f.y,f.y,sx*right.z,-sy*up.z,k*f.z,f.z,-sx*dot(right,rebased_eye),sy*dot(up,rebased_eye),-k*dot(f,rebased_eye)-near_plane*k,-dot(f,rebased_eye)};
             for(int i=0;i<16;++i) push.matrix[i]=float(m[i]);
-            push.eye_distance[0]=float(eye.x);push.eye_distance[1]=float(eye.y-y_origin);push.eye_distance[2]=float(eye.z);push.eye_distance[3]=float(maxdist);
-            push.selection[0]=static_cast<int32_t>(selected.cell.x);push.selection[1]=static_cast<int32_t>(selected.voxel ? double(selected.cell.y)-y_origin : 0);push.selection[2]=static_cast<int32_t>(selected.cell.z);push.selection[3]=selected.voxel?brush:-1;
+            push.eye_distance[0]=float(rebased_eye.x);push.eye_distance[1]=float(rebased_eye.y);push.eye_distance[2]=float(rebased_eye.z);push.eye_distance[3]=float(maxdist);
+            push.selection[0]=static_cast<int32_t>(selected.voxel ? selected.cell.x-origin.x : 0);push.selection[1]=static_cast<int32_t>(selected.voxel ? selected.cell.y-origin.y : 0);push.selection[2]=static_cast<int32_t>(selected.voxel ? selected.cell.z-origin.z : 0);push.selection[3]=selected.voxel?brush:-1;
             require(vkResetCommandBuffer_(command_,0),"reset command buffer");
             VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             require(vkBeginCommandBuffer_(command_,&begin),"begin command buffer");

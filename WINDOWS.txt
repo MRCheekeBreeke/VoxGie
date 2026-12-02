@@ -1,4 +1,4 @@
-VoxGie 0.0.3a prerelease (prototype, Windows x64)
+VoxGie development build (prototype, Windows x64)
 
 1. Extract the ENTIRE archive to a folder you can write to (not Program Files).
 2. Run PLAY.bat and choose Singleplayer, Servers, Settings or Quit.
@@ -13,22 +13,27 @@ VoxGie 0.0.3a prerelease (prototype, Windows x64)
 4. To run a separate local server use SERVER.bat, then PLAY.bat --port 27020.
    Do not open the same save simultaneously in singleplayer and a server.
 
-Controls: WASD move, mouse look, left click remove, Space jump, F flight, Space up,
+Controls: WASD move, mouse look, left click remove, 1/2/3 select red/green/blue lamp, right click place lamp, Space jump, F flight, Space up,
 Shift down while flying, Shift + mouse wheel changes the break radius (0-5),
 Ctrl sprint, Esc pause, F3 debug, Q quit while paused.
 Graphics settings are in the pause menu. The distance slider requests up to 1024
 chunks. X/Z are bounded; height streams around the player with a temporary
-63-chunk vertical loading radius. Large distances can be slow. RayCast, OpenGL
+63-chunk loading radius per axis. Large distances can be slow. RayCast, OpenGL
 and experimental Vulkan scene rendering are selectable. Vulkan renders offscreen
 at 960x540 and reads back through CPU for SDL presentation; it is not a swapchain.
 It is tested with software Vulkan, not yet validated on real Windows GPUs.
 
-New worlds contain rolling terrain, sand, gravel and oak trees with separate
-voxel-built leaves. Existing 0.0.3 worlds keep their old dense foliage generator.
+New worlds contain procedural biomes and oak, birch, maple, spruce and pine
+with voxel-built foliage. Existing worlds keep their pinned generator.
 World-aligned pixel art materials use one color pixel per voxel face.
 Existing worlds retain their generator; create a new world directory for
 new terrain and leaves, for example: PLAY.bat --world worlds\new Keep generator.txt with the saved world and make backups. Multi-chunk breaks are not atomic on disk errors.
 World saves: worlds\default beside the game executable. Copy this folder to back up
-world changes. The X/Z boundary is 1024 x 1024 blocks; Y has a distant numeric
+world changes. The X/Z boundary is 1048576 x 1048576 chunks; Y has a distant numeric
 guard. Player positions are not saved. The local server only exposes LAN after
 explicit confirmation. All renderers are prototypes, not a final performance target.
+
+This development build uses protocol v7. Clients and servers must match.
+Finite water and RGB light solvers are experimental code only: they are not
+connected to gameplay, rendering, networking or saving. Falling trees/soil and
+rigid-body destruction are not implemented. Back up worlds before upgrading.

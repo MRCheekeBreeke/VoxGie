@@ -1,4 +1,5 @@
 #include "voxgie/mesh.hpp"
+#include "voxgie/ambient.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <iostream>
@@ -11,7 +12,24 @@ int main() {
     Chunk c{}; CHECK(mesh_chunk(c,air_outside).empty());
     c.fill(stone); auto solid=mesh_chunk(c,air_outside); CHECK(solid.size()==6);
     auto neighbor=[](Vec3 p) { return p.x==16 ? Voxel(stone) : Voxel(air); };
-    CHECK(mesh_chunk(c,neighbor).size()==5);
+    auto adjacent=mesh_chunk(c,neighbor); int area=0;
+    for(auto q:adjacent) {
+        CHECK(!(q.axis==0 && q.direction==1));
+        int u=(q.axis+1)%3,v=(q.axis+2)%3;
+        area+=std::abs((component(q.corners[1],u)-component(q.corners[0],u))*(component(q.corners[2],v)-component(q.corners[0],v))-(component(q.corners[1],v)-component(q.corners[0],v))*(component(q.corners[2],u)-component(q.corners[0],u)));
+    }
+    CHECK(area==5*16*16);
+    auto blocked=[](Vec3 p) {return (p==Vec3{-1,1,0} || p==Vec3{0,1,-1}) ? Voxel(stone) : Voxel(air);};
+    auto ao=ambient_corners(Vec3{0,0,0},1,1,blocked);
+    CHECK(ao[0]==0 && ao[1]==2 && ao[2]==3 && ao[3]==2);
+    // Diagonal outside queries are needed when a face touches a chunk corner.
+    c.fill(air);c[index(15,15,15)]=stone;
+    auto diagonal=[](Vec3 p){return p==Vec3{16,16,16}?Voxel(stone):Voxel(air);};
+    auto corner_faces=mesh_chunk(c,diagonal);bool saw=false;
+    for(auto q:corner_faces) if(q.axis==1 && q.direction==1) {
+        saw=true;CHECK(std::count(q.ambient.begin(),q.ambient.end(),2)==1);
+    }
+    CHECK(saw);
     c.fill(air); c[index(0,0,0)]=grass;c[index(1,0,0)]=dirt;
     CHECK(mesh_chunk(c,air_outside).size()==10);
     std::mt19937 random(1451);
