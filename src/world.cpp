@@ -115,17 +115,17 @@ std::vector<Tree> nearby_trees(std::int64_t x,std::int64_t z) {
     }
     return trees;
 }
-// Lobed leaves made of actual 10 cm voxels. Each 6x6x6 cell contains at
+// Lobed leaves made of actual 10 cm voxels. Each 5x5x5 cell contains at
 // most one flat, variably oriented leaf with a five-voxel long axis.
 bool leaf_shape(Vec3 p) noexcept {
-    constexpr std::int64_t spacing=6;
+    constexpr std::int64_t spacing=5;
     auto gx=floor_div(p.x,spacing),gy=floor_div(p.y,spacing),gz=floor_div(p.z,spacing);
     auto hash=mix(std::uint64_t(gx)^mix(std::uint64_t(gy)+81)^mix(std::uint64_t(gz)+741));
     if(hash%9==0) return false;
     int coords[]={int(p.x-gx*spacing),int(p.y-gy*spacing),int(p.z-gz*spacing)};
     int plane=int((hash>>8)%3), a=(plane+1)%3,b=(plane+2)%3;
     if((hash>>12)&1) std::swap(a,b);
-    int normal=2+int((hash>>13)&1), centre_a=2+int((hash>>14)&1),centre_b=2+int((hash>>15)&1);
+    int normal=1+int((hash>>13)%3), centre_a=2,centre_b=2;
     int length=std::abs(coords[a]-centre_a),width=std::abs(coords[b]-centre_b);
     return coords[plane]==normal && length<=2 && width<=(length==2 ? 0 : 1);
 }
