@@ -131,25 +131,25 @@ bool leaf_shape(Vec3 p) noexcept {
     int length=std::abs(coords[a]-centre_a),width=std::abs(coords[b]-centre_b);
     return coords[plane]==normal && length<=2 && width<=(length==2 ? 0 : 1);
 }
-std::shared_ptr<const OrganicTree> cached_organic(std::int64_t x,std::int64_t z) {
+std::shared_ptr<const OrganicTree> cached_organic(std::int64_t x,std::int64_t z,bool expanded) {
     static std::mutex mutex;
     static std::unordered_map<Vec3,std::shared_ptr<const OrganicTree>,Vec3Hash> cache;
     static std::deque<Vec3> insertion_order;
     // Bound retained geometry even if callers inspect many grid cells. Active
     // shared_ptrs remain valid when an entry is evicted.
     constexpr std::size_t cache_limit=96;
-    Vec3 key{x,0,z};
+    Vec3 key{x,expanded ? 1 : 0,z};
     std::lock_guard lock(mutex);
     auto it=cache.find(key); if(it!=cache.end()) return it->second;
-    auto result=std::make_shared<const OrganicTree>(generate_organic_tree(x,z));
+    auto result=std::make_shared<const OrganicTree>(generate_organic_tree(x,z,expanded));
     if(cache.size()>=cache_limit) {cache.erase(insertion_order.front());insertion_order.pop_front();}
     cache.emplace(key,result);insertion_order.push_back(key);return result;
 }
-std::vector<std::shared_ptr<const OrganicTree>> organic_near(std::int64_t x,std::int64_t z) {
+std::vector<std::shared_ptr<const OrganicTree>> organic_near(std::int64_t x,std::int64_t z,bool expanded) {
     std::vector<std::shared_ptr<const OrganicTree>> trees;
     auto gx=floor_div(x,80),gz=floor_div(z,80);
     for(int dz=-1;dz<=1;++dz) for(int dx=-1;dx<=1;++dx) {
-        auto tree=cached_organic(gx+dx,gz+dz); if(!tree->blocks.empty()) trees.push_back(std::move(tree));
+        auto tree=cached_organic(gx+dx,gz+dz,expanded); if(!tree->blocks.empty()) trees.push_back(std::move(tree));
     }
     return trees;
 }
@@ -172,12 +172,12 @@ Voxel natural_voxel(Vec3 p,const std::vector<Tree>& trees,int h,TerrainVersion v
 }
 
 }
-OrganicTree generate_organic_tree(std::int64_t gx,std::int64_t gz) {
+OrganicTree generate_organic_tree(std::int64_t gx,std::int64_t gz,bool expanded) {
     OrganicTree tree;
     auto seed=mix(std::uint64_t(gx)^mix(std::uint64_t(gz)+781));
     auto rnd=[&] {seed=mix(seed);return double(seed%1000000)/1000000.0;};
     double xx=double(gx*80)+12+rnd()*56,zz=double(gz*80)+12+rnd()*56;
-    if((std::abs(xx)<105 && std::abs(zz)<105) || xx<-470 || xx>470 || zz<-470 || zz>470 || rnd()<0.2) return tree;
+    if((std::abs(xx)<105 && std::abs(zz)<105) || (!expanded && (xx<-470 || xx>470 || zz<-470 || zz>470)) || rnd()<0.2) return tree;
     const auto x=std::int64_t(std::floor(xx)),z=std::int64_t(std::floor(zz));
     int ground_y=natural_height(x,z);if(ground_y < -11 || ground_y >= 22) return tree;
     const int base=ground_y+1;
@@ -309,12 +309,12 @@ Chunk World::generate_chunk(Vec3 c) const {
     if(terrain_!=TerrainVersion::legacy) {
         if(base_y>160) { out.fill(air); return out; }
         if(base_y+chunk_edge-1 < -64) { out.fill(stone); return out; }
-        if(terrain_==TerrainVersion::organic) {
+        if(terrain_==TerrainVersion::organic || terrain_==TerrainVersion::expanded) {
             for(int z=0;z<chunk_edge;++z) for(int x=0;x<chunk_edge;++x) {
                 auto wx=c.x*chunk_edge+x,wz=c.z*chunk_edge+z;int h=natural_height(wx,wz);
                 for(int y=0;y<chunk_edge;++y) out[index(x,y,z)]=ground(base_y+y,h);
             }
-            for(const auto& tree:organic_near(c.x*chunk_edge+8,c.z*chunk_edge+8)) {
+            for(const auto& tree:organic_near(c.x*chunk_edge+8,c.z*chunk_edge+8,terrain_==TerrainVersion::expanded)) {
                 auto it=tree->by_chunk.find(c);if(it==tree->by_chunk.end())continue;
                 for(auto [i,v]:it->second) out[i]=overlay_tree(out[i],v);
             }
@@ -346,9 +346,9 @@ Voxel World::get(Vec3 p) const {
     if(terrain_==TerrainVersion::legacy) return generated_voxel(p);
     if(p.y>160) return air;
     if(p.y<-64) return stone;
-    if(terrain_==TerrainVersion::organic) {
+    if(terrain_==TerrainVersion::organic || terrain_==TerrainVersion::expanded) {
         Voxel v=ground(p.y,natural_height(p.x,p.z));
-        for(const auto& tree:organic_near(p.x,p.z)) {auto it=tree->blocks.find(p);if(it!=tree->blocks.end()) v=overlay_tree(v,it->second);}
+        for(const auto& tree:organic_near(p.x,p.z,terrain_==TerrainVersion::expanded)) {auto it=tree->blocks.find(p);if(it!=tree->blocks.end()) v=overlay_tree(v,it->second);}
         return v;
     }
     return natural_voxel(p,nearby_trees(p.x,p.z),natural_height(p.x,p.z),terrain_);

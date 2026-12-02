@@ -10,9 +10,9 @@ namespace voxgie {
 // Positions are measured in voxels; conversions use mathematical floor, including negatives.
 inline constexpr int chunk_edge = 16;
 inline constexpr double voxel_meters = 0.10;
-// Horizontal test world: 64 chunks per axis. Y is practically unbounded;
+// Horizontal world: 2^20 chunks per axis. Y has no gameplay ceiling;
 // the distant numerical guard keeps arithmetic and double precision safe.
-inline constexpr int world_chunks = 64;
+inline constexpr int world_chunks = 1 << 20;
 inline constexpr std::size_t change_history_limit = 1024;
 inline constexpr std::int64_t coordinate_limit = world_chunks * chunk_edge / 2;
 inline constexpr std::int64_t vertical_coordinate_limit = std::int64_t{1} << 42;
@@ -33,14 +33,14 @@ bool valid_chunk_position(Vec3 p) noexcept;
 using Chunk = std::array<Voxel, chunk_volume>;
 std::size_t index(int x, int y, int z) noexcept;
 Voxel generated_voxel(Vec3 p) noexcept;
-enum class TerrainVersion { legacy = 1, natural = 2, leafy = 3, organic = 4 };
+enum class TerrainVersion { legacy = 1, natural = 2, leafy = 3, organic = 4, expanded = 5 };
 // Deterministic, unedited geometry of a tree in one 80-voxel world grid cell.
 struct OrganicTree {
     std::unordered_map<Vec3,Voxel,Vec3Hash> blocks;
     std::unordered_map<Vec3,std::vector<std::pair<std::size_t,Voxel>>,Vec3Hash> by_chunk;
     int trunks=0, hollows=0, branch_levels=0;
 };
-OrganicTree generate_organic_tree(std::int64_t grid_x,std::int64_t grid_z);
+OrganicTree generate_organic_tree(std::int64_t grid_x,std::int64_t grid_z, bool expanded = false);
 class World {
 public:
     explicit World(std::size_t max_modified_chunks = 4096) : max_modified_chunks_(max_modified_chunks) {}

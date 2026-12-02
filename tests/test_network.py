@@ -45,7 +45,9 @@ with tempfile.TemporaryDirectory() as directory:
             a.sendall(b'SET -17 100 32 0\n'); assert af.readline()==b'OK\n'
             b.sendall(b'CHUNK_IF -2 6 2 1\nCHANGES 1\n'); assert bf.readline().startswith(b'OK 2 '); assert bf.readline()==b'OK 2 1 -2 6 2\n'
             a.sendall(b'SET -17 100 32 3\n'); assert af.readline()==b'OK\n'
-            b.sendall(b'GET 512 0 0\nGET -513 0 0\nCHUNK 32 0 0\nSET 0 0 0 300\n')
+            a.sendall(b'SET 8388592 100 -8388608 3\n'); assert af.readline()==b'OK\n'
+            b.sendall(b'GET 8388592 100 -8388608\n'); assert bf.readline()==b'OK 3\n'
+            b.sendall(b'GET 8388608 0 0\nGET -8388609 0 0\nCHUNK 524288 0 0\nSET 0 0 0 300\n')
             assert bf.readline() == b'ERR range\n'
             assert bf.readline() == b'ERR range\n'
             assert bf.readline() == b'ERR range\n'
@@ -66,7 +68,7 @@ with tempfile.TemporaryDirectory() as directory:
             one.settimeout(3); two.settimeout(3); first=one.makefile('rb'); second=two.makefile('rb')
             one.sendall(b'STATE 0 40 0\nJOIN\n'); assert first.readline()==b'ERR join\n'; assert first.readline().startswith(b'OK 0 ')
             two.sendall(b'JOIN\nSTATE 18 40 20\n'); assert second.readline().startswith(b'OK 1 '); assert second.readline().startswith(b'OK 1 0 ')
-            one.sendall(b'STATE 8 40 8\nSTATE nan 0 0\nSTATE 512 0 0\n'); assert first.readline().startswith(b'OK 1 1 18.'); assert first.readline()==b'ERR arguments\n'; assert first.readline()==b'ERR range\n'
+            one.sendall(b'STATE 8 40 8\nSTATE nan 0 0\nSTATE 8388608 0 0\n'); assert first.readline().startswith(b'OK 1 1 18.'); assert first.readline()==b'ERR arguments\n'; assert first.readline()==b'ERR range\n'
             two.close()
             # Closing a file object closes its underlying socket reference too.
             second.close()
@@ -80,12 +82,13 @@ with tempfile.TemporaryDirectory() as directory:
             assert client.stdout.replace(b'\r\n', b'\n') == b'OK VOXGIE 5\nOK 3\n'
     finally: stop(p)
     assert list(Path(directory).glob('*.vgc'))
-    assert (Path(directory)/'generator.txt').read_text().strip()=='organic-4'
+    assert (Path(directory)/'generator.txt').read_text().strip()=='expanded-5'
     p, c = start(directory, pn)
     try:
         with c:
             c.sendall(b'GET -17 100 32\nGET 17 -100 15\n'); f=c.makefile('rb')
             assert f.readline() == b'OK 3\n'; assert f.readline()==b'OK 0\n'
+            c.sendall(b'GET 8388592 100 -8388608\n'); assert f.readline()==b'OK 3\n'
             for material in range(4,9):
                 c.sendall(f'GET {material} 1000000 0\n'.encode()); assert f.readline()==f'OK {material}\n'.encode()
             c.sendall(b'GET 0 -1000000 0\n'); assert f.readline()==b'OK 0\n'
@@ -157,3 +160,11 @@ with tempfile.TemporaryDirectory() as directory:
     stop(p)
     assert (Path(directory)/'generator.txt').read_text().strip()=='leafy-3'
 print('Existing natural-2 and leafy-3 generators remain distinct')
+
+with tempfile.TemporaryDirectory() as directory:
+    metadata=Path(directory)/'generator.txt'; metadata.write_text('organic-4\n')
+    pn=port(); p,c=start(directory,pn)
+    with c:
+        c.sendall(b'GET 1 100 1\n'); assert c.makefile('rb').readline().startswith(b'OK ')
+    stop(p); assert metadata.read_text().strip()=='organic-4'
+print('Organic-4 world version remains pinned')

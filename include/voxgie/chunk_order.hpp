@@ -6,7 +6,8 @@ namespace voxgie {
 // Clamp to the finite test world's bounds, enumerate once in near-first order.
 inline std::vector<Vec3> chunk_order(Vec3 centre, int radius) {
     const int half=world_chunks/2;
-    radius=std::clamp(radius,0,world_chunks-1);
+    // Bound allocation: the world size must not become the streaming radius.
+    radius=std::clamp(radius,0,63);
     auto low=[&](std::int64_t c) { return std::max<std::int64_t>(-half,c-radius); };
     auto high=[&](std::int64_t c) { return std::min<std::int64_t>(half-1,c+radius); };
     std::vector<Vec3> out;

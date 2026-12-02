@@ -38,18 +38,20 @@ int main(int argc, char** argv) {
         SDL_RenderSetLogicalSize(renderer,960,540);
         {
             GLScene gpu(win); if(!gpu.init()) {std::cerr<<"OpenGL init failed\n";return 1;}
-            for(int run=0;run<3;++run) {
-                std::int64_t base=run==0 ? 0 : run==1 ? 1000000016 : -1000000016;
+            for(int run=0;run<5;++run) {
+                std::int64_t base=run==1 ? 1000000016 : run==2 ? -1000000016 : 0;
+                std::int64_t bx=run==3 ? coordinate_limit-32 : run==4 ? -coordinate_limit : 0;
+                std::int64_t bz=run==3 ? -coordinate_limit : run==4 ? coordinate_limit-32 : 0;
                 base=(base/16)*16;
                 auto chunk=std::make_shared<CachedChunk>();chunk->empty=false;
                 for(int y=6;y<=10;++y) for(int x=7;x<=10;++x) chunk->blocks[index(x,y,12)]=stone;
-                auto scene=std::make_shared<Cache>();scene->set({0,base/16,0},chunk);
-                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,base/16,0}});
+                auto scene=std::make_shared<Cache>();scene->set({bx/16,base/16,bz/16},chunk);
+                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{bx/16,base/16,bz/16}});
                 SDL_SetRenderDrawColor(renderer,0,0,0,255);SDL_RenderClear(renderer);SDL_RenderFlush(renderer);
-                gpu.render(scene,{},Vector{8.0,double(base)+8.2,8.0},0,0,64,Hit{},0,order);
+                gpu.render(scene,{},Vector{double(bx)+8.0,double(base)+8.2,double(bz)+8.0},0,0,64,Hit{},0,order);
                 SDL_Rect rect{520,300,1,1};std::uint32_t pixel=0;
                 if(SDL_RenderReadPixels(renderer,&rect,SDL_PIXELFORMAT_ARGB8888,&pixel,4)!=0) {std::cerr<<SDL_GetError()<<"\n";return 1;}
-                auto expected_color=material_pixel(stone,{8,base+7,12},2,-1);
+                auto expected_color=material_pixel(stone,{bx+8,base+7,bz+12},2,-1);
                 for(int i=0;i<3;++i) if(std::abs(int((pixel>>(16-8*i))&255)-int(((expected_color>>(8*i))&255)*0.84))>4) {std::cerr<<"OpenGL large-Y world texture mismatch\n";return 1;}
             }
         }
@@ -59,21 +61,23 @@ int main(int argc, char** argv) {
         if(SDL_Init(SDL_INIT_VIDEO)!=0) return 1;
         {
             VulkanScene gpu; if(!gpu.init()) {std::cerr<<gpu.error()<<"\n";return 1;}
-            for(int run=0;run<3;++run) {
-                std::int64_t base=run==0 ? 0 : run==1 ? 1000000016 : -1000000016;
+            for(int run=0;run<5;++run) {
+                std::int64_t base=run==1 ? 1000000016 : run==2 ? -1000000016 : 0;
+                std::int64_t bx=run==3 ? coordinate_limit-32 : run==4 ? -coordinate_limit : 0;
+                std::int64_t bz=run==3 ? -coordinate_limit : run==4 ? coordinate_limit-32 : 0;
                 base=(base/16)*16;
                 auto chunk=std::make_shared<CachedChunk>(); chunk->empty=false;
                 for(int y=6;y<=10;++y) for(int x=7;x<=10;++x) chunk->blocks[index(x,y,12)]=stone;
-                auto scene=std::make_shared<Cache>();scene->set({0,base/16,0},chunk);
-                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,base/16,0}});
-                auto frame=static_cast<const unsigned char*>(gpu.render(scene,{},Vector{8.0,double(base)+8.2,8.0},0,0,64,Hit{},0,order));
+                auto scene=std::make_shared<Cache>();scene->set({bx/16,base/16,bz/16},chunk);
+                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{bx/16,base/16,bz/16}});
+                auto frame=static_cast<const unsigned char*>(gpu.render(scene,{},Vector{double(bx)+8.0,double(base)+8.2,double(bz)+8.0},0,0,64,Hit{},0,order));
                 if(!frame) {std::cerr<<gpu.error()<<"\n";return 1;}
                 auto pixel=frame+(300*960+520)*4;
-                auto expected_color=material_pixel(stone,{8,base+7,12},2,-1);
+                auto expected_color=material_pixel(stone,{bx+8,base+7,bz+12},2,-1);
                 for(int i=0;i<3;++i) if(std::abs(int(pixel[i])-int(((expected_color>>(8*i))&255)*0.84))>4) {std::cerr<<"Vulkan large-Y world texture mismatch\n";return 1;}
                 if(run==0) {
                     auto uploads=gpu.geometry_uploads();
-                    if(!uploads || !gpu.render(scene,{},Vector{8.0,double(base)+8.2,8.0},0,0,64,Hit{},0,order) || gpu.geometry_uploads()!=uploads) {std::cerr<<"Static Vulkan geometry uploaded twice\n";return 1;}
+                    if(!uploads || !gpu.render(scene,{},Vector{double(bx)+8.0,double(base)+8.2,double(bz)+8.0},0,0,64,Hit{},0,order) || gpu.geometry_uploads()!=uploads) {std::cerr<<"Static Vulkan geometry uploaded twice\n";return 1;}
                 }
             }
         }
@@ -128,6 +132,12 @@ int main(int argc, char** argv) {
         }
     }
     // Sparse cache snapshots remain independent, including distant Y slices.
+    Cache sparse;
+    auto far_chunk=std::make_shared<CachedChunk>();far_chunk->empty=false;far_chunk->blocks[index(1,1,1)]=stone;
+    sparse.set({world_chunks/2-1,0,-world_chunks/2},far_chunk);
+    auto sparse_snapshot=sparse;
+    sparse.set({world_chunks/2-1,0,-world_chunks/2},{});
+    if(sparse.get({world_chunks/2-1,0,-world_chunks/2}) || !sparse_snapshot.get({world_chunks/2-1,0,-world_chunks/2})) return 1;
     Cache tall; auto first=std::make_shared<CachedChunk>();first->empty=false; first->blocks[index(8,0,8)]=oak_leaves;
     tall.set({0,62500,0},first); Cache before=tall;
     auto second=std::make_shared<CachedChunk>();second->empty=false;second->blocks[index(8,0,8)]=sand;

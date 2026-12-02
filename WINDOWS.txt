@@ -18,7 +18,7 @@ Shift down while flying, Shift + mouse wheel changes the break radius (0-5),
 Ctrl sprint, Esc pause, F3 debug, Q quit while paused.
 Graphics settings are in the pause menu. The distance slider requests up to 1024
 chunks. X/Z are bounded; height streams around the player with a temporary
-63-chunk vertical loading radius. Large distances can be slow. RayCast, OpenGL
+63-chunk loading radius per axis. Large distances can be slow. RayCast, OpenGL
 and experimental Vulkan scene rendering are selectable. Vulkan renders offscreen
 at 960x540 and reads back through CPU for SDL presentation; it is not a swapchain.
 It is tested with software Vulkan, not yet validated on real Windows GPUs.
@@ -29,6 +29,6 @@ World-aligned pixel art materials use one color pixel per voxel face.
 Existing worlds retain their generator; create a new world directory for
 new terrain and leaves, for example: PLAY.bat --world worlds\new Keep generator.txt with the saved world and make backups. Multi-chunk breaks are not atomic on disk errors.
 World saves: worlds\default beside the game executable. Copy this folder to back up
-world changes. The X/Z boundary is 1024 x 1024 blocks; Y has a distant numeric
+world changes. The X/Z boundary is 1048576 x 1048576 chunks; Y has a distant numeric
 guard. Player positions are not saved. The local server only exposes LAN after
 explicit confirmation. All renderers are prototypes, not a final performance target.

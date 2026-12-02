@@ -1,7 +1,9 @@
 #pragma once
 static constexpr const char* gl_scene_vert=R"GLSL(
 #version 120
+uniform float x_phase;
 uniform float y_phase;
+uniform float z_phase;
 varying vec3 position;
 varying vec3 normal;
 varying float material;
@@ -9,7 +11,7 @@ varying float distance_to_eye;
 varying float ambient;
 void main() {
     gl_Position=ftransform();
-    position=vec3(gl_Vertex.x,gl_Vertex.y+y_phase,gl_Vertex.z);
+    position=gl_Vertex.xyz+vec3(x_phase,y_phase,z_phase);
     normal=gl_Normal;
     ambient=gl_Color.r;
     material=gl_Color.a*16.0;

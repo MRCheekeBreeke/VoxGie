@@ -35,7 +35,7 @@ class GLScene {
     PFNGLUNIFORM1FPROC uniform1f_=nullptr;
     PFNGLACTIVETEXTUREPROC active_texture_=nullptr;
     GLuint program_=0, material_texture_=0;
-    GLint y_phase_=-1, max_distance_=-1;
+    GLint x_phase_=-1, y_phase_=-1, z_phase_=-1, max_distance_=-1;
     SDL_Window* window_;
     std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
     std::shared_ptr<const std::vector<Vec3>> order_;
@@ -58,11 +58,11 @@ class GLScene {
         if(it->second.buffer) { del_(1,&it->second.buffer); gpu_bytes_-=std::size_t(it->second.count)*sizeof(Vertex); }
         meshes_.erase(it);
     }
-    static void quad(std::vector<Vertex>& vertices,const MeshQuad& q, Vec3 c) {
+    static void quad(std::vector<Vertex>& vertices,const MeshQuad& q) {
         constexpr std::array<int,6> standard={0,1,2,0,2,3}, flipped={1,2,3,1,3,0};
         const auto& triangles=q.ambient[0]+q.ambient[2]>q.ambient[1]+q.ambient[3] ? flipped : standard;
         for(int i : triangles) {
-            auto p=q.corners[i]; vertices.push_back({float(c.x*16+p.x),float(p.y),float(c.z*16+p.z),ambient_factor(q.ambient[i]),1,1,float(q.material)/16.0f,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0)});
+            auto p=q.corners[i]; vertices.push_back({float(p.x),float(p.y),float(p.z),ambient_factor(q.ambient[i]),1,1,float(q.material)/16.0f,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0)});
         }
     }
     // Returns true if the relatively expensive mesher ran.
@@ -85,7 +85,7 @@ class GLScene {
         auto faces=mesh_chunk(current->blocks,outside);
         if(faces.empty()) { meshes_.emplace(c,Mesh{0,0,sig}); return true; }
         std::vector<Vertex> vertices; vertices.reserve(faces.size()*6);
-        for(auto& face:faces) quad(vertices,face,c);
+        for(auto& face:faces) quad(vertices,face);
         std::size_t bytes=vertices.size()*sizeof(Vertex);
         if(bytes>budget-gpu_bytes_) { budget_hit_=true; return true; }
         for(int i=0;i<16 && glGetError_()!=GL_NO_ERROR;++i) {} // Discard pre-existing SDL errors.
@@ -141,7 +141,7 @@ public:
         delete_shader_(vs);delete_shader_(fs);
         GLint linked=0;if(program_) get_program_(program_,GL_LINK_STATUS,&linked);
         if(!linked) {char log[2048]{};if(program_)program_log_(program_,sizeof(log),nullptr,log);std::cerr<<"OpenGL shader link: "<<log<<'\n';return false;}
-        y_phase_=uniform_location_(program_,"y_phase");max_distance_=uniform_location_(program_,"max_distance");
+        x_phase_=uniform_location_(program_,"x_phase"); y_phase_=uniform_location_(program_,"y_phase");z_phase_=uniform_location_(program_,"z_phase");max_distance_=uniform_location_(program_,"max_distance");
         glGenTextures_(1,&material_texture_);if(!material_texture_) return false;
         active_texture_(GL_TEXTURE0);glBindTexture_(GL_TEXTURE_2D,material_texture_);
         glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
@@ -168,8 +168,8 @@ public:
         Vector forward=look(yaw,pitch),right{std::cos(yaw),0,-std::sin(yaw)};
         Vector up{-std::sin(yaw)*std::sin(pitch),std::cos(pitch),-std::cos(yaw)*std::sin(pitch)};
         auto dot=[](Vector a,Vector b){return a.x*b.x+a.y*b.y+a.z*b.z;};
-        const double y_origin=std::floor(eye.y/16.0)*16.0;
-        Vector rebased_eye=eye; rebased_eye.y-=y_origin;
+        const double x_origin=std::floor(eye.x/16.0)*16.0, y_origin=std::floor(eye.y/16.0)*16.0, z_origin=std::floor(eye.z/16.0)*16.0;
+        Vector rebased_eye{eye.x-x_origin,eye.y-y_origin,eye.z-z_origin};
         GLdouble view[]={right.x,up.x,-forward.x,0,right.y,up.y,-forward.y,0,right.z,up.z,-forward.z,0,-dot(right,rebased_eye),-dot(up,rebased_eye),dot(forward,rebased_eye),1};
         glMatrixMode_(GL_MODELVIEW); glPushMatrix_(); glLoadMatrixd_(view);
         int w=0,h=0; SDL_GL_GetDrawableSize(window_,&w,&h);
@@ -215,8 +215,10 @@ public:
             Vector offset{c.x*16.0+8-eye.x,c.y*16.0+8-eye.y,c.z*16.0+8-eye.z};
             double z=dot(offset,forward),x=dot(offset,right),y=dot(offset,up),bound=14;
             if(z < -bound || z > maxdist+bound || std::abs(x)>std::max(0.0,z)*aspect*.65+bound*2 || std::abs(y)>std::max(0.0,z)*.65+bound*2) continue;
+            uniform1f_(x_phase_,float(static_cast<std::uint64_t>(c.x*16)&63u));
             uniform1f_(y_phase_,float(static_cast<std::uint64_t>(c.y*16)&63u));
-            glPushMatrix_(); glTranslated_(0,double(c.y*16)-y_origin,0); draw_vertices(m.buffer,m.count); glPopMatrix_();
+            uniform1f_(z_phase_,float(static_cast<std::uint64_t>(c.z*16)&63u));
+            glPushMatrix_(); glTranslated_(double(c.x*16)-x_origin,double(c.y*16)-y_origin,double(c.z*16)-z_origin); draw_vertices(m.buffer,m.count); glPopMatrix_();
         }
         // Player boxes and brush overlay use the compatibility path.
         use_(0);glDisableClientState_(GL_NORMAL_ARRAY);
@@ -225,14 +227,14 @@ public:
             const float p[8][3]={{float(x0),float(y0),float(z0)},{float(x1),float(y0),float(z0)},{float(x1),float(y1),float(z0)},{float(x0),float(y1),float(z0)},{float(x0),float(y0),float(z1)},{float(x1),float(y0),float(z1)},{float(x1),float(y1),float(z1)},{float(x0),float(y1),float(z1)}};
             for(int i : {0,1,2,0,2,3,4,6,5,4,7,6,0,4,5,0,5,1,3,2,6,3,6,7,0,3,7,0,7,4,1,5,6,1,6,2}) extra.push_back({p[i][0],p[i][1],p[i][2],r,g,b,a,0,0,0});
         };
-        for(auto p:players) box(p.x-3,p.y-y_origin,p.z-3,p.x+3,p.y-y_origin+18,p.z+3,.88f,.47f,.33f,1);
+        for(auto p:players) box(p.x-x_origin-3,p.y-y_origin,p.z-z_origin-3,p.x-x_origin+3,p.y-y_origin+18,p.z-z_origin+3,.88f,.47f,.33f,1);
         temp_draw(extra); extra.clear();
         if(selected.voxel) {
             for(int y=-brush;y<=brush;++y) for(int z=-brush;z<=brush;++z) for(int x=-brush;x<=brush;++x) {
                 if(x*x+y*y+z*z>brush*brush) continue;
                 Vec3 p{selected.cell.x+x,selected.cell.y+y,selected.cell.z+z};
                 if(sample(cache,p,false)==air) continue;
-                box(p.x,p.y-y_origin,p.z,p.x+1,p.y-y_origin+1,p.z+1,1,.88f,.59f,.4f);
+                box(p.x-x_origin,p.y-y_origin,p.z-z_origin,p.x-x_origin+1,p.y-y_origin+1,p.z-z_origin+1,1,.88f,.59f,.4f);
             }
             glEnable_(GL_BLEND); glBlendFunc_(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA); glDepthMask_(GL_FALSE);
             glEnable_(GL_POLYGON_OFFSET_FILL); glPolygonOffset_(-1,-1); temp_draw(extra);

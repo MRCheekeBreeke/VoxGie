@@ -45,69 +45,48 @@ struct CachedChunk {
 };
 struct NetworkStats { std::uint64_t revision_checks=0, full_chunks=0, unchanged_chunks=0; };
 class Cache {
-    // Sparse Y slices; snapshots share unchanged slices, copying only on writes.
-    struct Slice { std::array<std::shared_ptr<const CachedChunk>,world_chunks*world_chunks> chunks{}; std::size_t used=0; };
+    static constexpr int page_edge=8;
+    struct Page { std::array<std::shared_ptr<const CachedChunk>,page_edge*page_edge> chunks{}; std::size_t used=0; };
+    struct Slice { std::unordered_map<Vec3,std::shared_ptr<Page>,Vec3Hash> pages; };
     std::unordered_map<std::int64_t,std::shared_ptr<Slice>> slices_;
     std::unordered_map<Vec3,unsigned short,Vec3Hash> empty_counts_;
     std::size_t count_=0;
-    std::int64_t indexed_y_=0, indexed_group_y_=0;
-    std::vector<const Slice*> slice_index_;
-    std::vector<unsigned char> group_index_;
-    static std::size_t slot(Vec3 c) { return std::size_t(c.x+world_chunks/2)+world_chunks*std::size_t(c.z+world_chunks/2); }
-    static std::int64_t divide8(std::int64_t v) { auto q=v/8,r=v%8; return q-(r<0); }
-    static Vec3 group(Vec3 c) { return {(c.x+world_chunks/2)/8,divide8(c.y),(c.z+world_chunks/2)/8}; }
+    static std::int64_t divide8(std::int64_t v) {auto q=v/8,r=v%8;return q-(r<0);}
+    static Vec3 page_key(Vec3 c) {return {divide8(c.x),0,divide8(c.z)};}
+    static std::size_t slot(Vec3 c) {return std::size_t(c.x-divide8(c.x)*8)+8*std::size_t(c.z-divide8(c.z)*8);}
+    static Vec3 group(Vec3 c) {return {divide8(c.x),divide8(c.y),divide8(c.z)};}
 public:
     Cache()=default;
-    Cache(const Cache& other):slices_(other.slices_),empty_counts_(other.empty_counts_),count_(other.count_) {
-        if(slices_.empty()) return;
-        auto lo=slices_.begin()->first,hi=lo;
-        for(auto& [y,_]:slices_) {lo=std::min(lo,y);hi=std::max(hi,y);}
-        // Far-apart test edits must not allocate the entire gap.
-        if(hi-lo>512) return;
-        indexed_y_=lo; slice_index_.resize(static_cast<std::size_t>(hi-lo+1),nullptr);
-        for(auto& [y,page]:slices_) slice_index_[static_cast<std::size_t>(y-lo)]=page.get();
-        indexed_group_y_=divide8(lo);
-        auto group_count=divide8(hi)-indexed_group_y_+1;
-        group_index_.resize(static_cast<std::size_t>(group_count)*64,0);
-        for(auto& [g,n]:empty_counts_) {
-            auto gy=g.y-indexed_group_y_;
-            if(gy>=0 && gy<group_count && n==512) group_index_[static_cast<std::size_t>(gy)*64+std::size_t(g.x+8*g.z)]=1;
-        }
-    }
     const CachedChunk* get(Vec3 c) const {
         if(!valid_chunk_position(c)) return nullptr;
-        if(!slice_index_.empty()) {
-            auto n=c.y-indexed_y_; if(n<0 || n>=static_cast<std::int64_t>(slice_index_.size())) return nullptr;
-            auto page=slice_index_[static_cast<std::size_t>(n)]; return page?page->chunks[slot(c)].get():nullptr;
-        }
-        auto it=slices_.find(c.y); return it==slices_.end()?nullptr:it->second->chunks[slot(c)].get();
+        auto y=slices_.find(c.y);if(y==slices_.end()) return nullptr;
+        auto page=y->second->pages.find(page_key(c));if(page==y->second->pages.end()) return nullptr;
+        return page->second->chunks[slot(c)].get();
     }
     bool empty_group(Vec3 c) const {
         if(!valid_chunk_position(c)) return false;
-        auto g=group(c);
-        if(!group_index_.empty()) {
-            auto y=g.y-indexed_group_y_; if(y<0 || y>=static_cast<std::int64_t>(group_index_.size()/64)) return false;
-            return group_index_[static_cast<std::size_t>(y)*64+std::size_t(g.x+8*g.z)]!=0;
-        }
-        auto it=empty_counts_.find(g);return it!=empty_counts_.end() && it->second==512;
+        auto it=empty_counts_.find(group(c));return it!=empty_counts_.end() && it->second==512;
     }
     void set(Vec3 c,std::shared_ptr<const CachedChunk> p) {
         if(!valid_chunk_position(c)) return;
-        slice_index_.clear();group_index_.clear();
-        auto it=slices_.find(c.y);
-        if(it==slices_.end()) { if(!p) return; it=slices_.emplace(c.y,std::make_shared<Slice>()).first; }
-        else if(it->second.use_count()!=1) it->second=std::make_shared<Slice>(*it->second);
-        auto& entry=it->second->chunks[slot(c)];
-        if(!entry && p) {++count_;++it->second->used;} else if(entry && !p) {--count_;--it->second->used;}
+        auto y=slices_.find(c.y);
+        if(y==slices_.end()) {if(!p)return;y=slices_.emplace(c.y,std::make_shared<Slice>()).first;}
+        else if(y->second.use_count()!=1) y->second=std::make_shared<Slice>(*y->second);
+        auto key=page_key(c); auto page=y->second->pages.find(key);
+        if(page==y->second->pages.end()) {if(!p)return;page=y->second->pages.emplace(key,std::make_shared<Page>()).first;}
+        else if(page->second.use_count()!=1) page->second=std::make_shared<Page>(*page->second);
+        auto& entry=page->second->chunks[slot(c)];
+        if(!entry && p) {++count_;++page->second->used;} else if(entry && !p) {--count_;--page->second->used;}
         auto g=group(c);
-        if(entry && entry->empty) { auto n=empty_counts_.find(g); if(--n->second==0) empty_counts_.erase(n); }
+        if(entry && entry->empty) {auto n=empty_counts_.find(g);if(--n->second==0)empty_counts_.erase(n);}
         if(p && p->empty) ++empty_counts_[g];
         entry=std::move(p);
-        if(!it->second->used) slices_.erase(it);
+        if(!page->second->used) {y->second->pages.erase(page);if(y->second->pages.empty())slices_.erase(y);}
     }
     std::size_t size() const {return count_;}
     bool empty() const {return count_==0;}
 };
+
 namespace {
 struct Vector { double x,y,z; };
 Vector operator+(Vector a, Vector b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }

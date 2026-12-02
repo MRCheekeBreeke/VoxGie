@@ -44,7 +44,7 @@ int main() {
     CHECK(handle_request(journal, "CHANGES 1025").starts_with("OK 1026 1 "));
     CHECK(handle_request(w, "CHUNK_IF -2 6 2 -2") == "ERR arguments\n");
     CHECK(valid_voxel_position({-coordinate_limit,0,0})); CHECK(!valid_voxel_position({coordinate_limit,0,0}));
-    CHECK(valid_chunk_position({-32,0,0})); CHECK(!valid_chunk_position({32,0,0}));
+    CHECK(valid_chunk_position({-world_chunks/2,0,0})); CHECK(!valid_chunk_position({world_chunks/2,0,0}));
     World w2; CHECK(w2.get({123, 4, -99}) == generated_voxel({123, 4, -99}));
     for (std::int64_t cy = -5; cy <= 5; ++cy) for (std::int64_t cx : {-32, -2, 0, 1, 31}) {
         Vec3 pos{cx, cy, -2}; auto data = w2.chunk(pos);
@@ -62,8 +62,10 @@ int main() {
     CHECK(handle_request(w2,"CHUNK_PACK 0 -10 0 0")=="SAME\n");
     CHECK(handle_request(w2,"CHUNK_PACK 0 0 0 -1").size()==5+chunk_volume*2+1);
     auto order=chunk_order({31,31,31},1024);
-    CHECK(order.size()==64u*64u*127u && (order.front()==Vec3{31,31,31}));
-    CHECK((order.back()==Vec3{-32,94,-32}));
+    CHECK(order.size()==127u*127u*127u && (order.front()==Vec3{31,31,31}));
+    CHECK((order.back()==Vec3{94,94,94}));
+    auto edge_order=chunk_order({-world_chunks/2,0,world_chunks/2-1},3);
+    CHECK(edge_order.size()==4u*7u*4u);
     auto small=chunk_order({0,0,0},3); CHECK(small.size()==343 && (small.front()==Vec3{0,0,0}));
     CHECK(valid_voxel_position({0,1000000,0})); CHECK(valid_voxel_position({0,-1000000,0}));
     CHECK(!valid_voxel_position({0,vertical_coordinate_limit,0}));
@@ -149,6 +151,17 @@ int main() {
         auto chunk=organic.chunk({cx,cy,cz});
         for(int i=0;i<12;++i) {int x=(i*5)%16,y=(i*7)%16,z=(i*11)%16;CHECK(chunk[index(x,y,z)]==organic.get({cx*16+x,cy*16+y,cz*16+z}));}
     }
+    World expanded;expanded.set_terrain_version(TerrainVersion::expanded);
+    int far_trees=0;
+    for(int gx=20;gx<25;++gx) for(int gz=20;gz<25;++gz) {
+        auto tree=generate_organic_tree(gx,gz,true);
+        if(tree.blocks.empty())continue;
+        ++far_trees;auto position=tree.blocks.begin()->first;auto addr=address_of(position);
+        CHECK(expanded.get(position)==expanded.chunk(addr.chunk)[index(addr.x,addr.y,addr.z)]);
+        CHECK(expanded.get(position)!=air);
+        CHECK(generate_organic_tree(gx,gz,false).blocks.empty());
+    }
+    CHECK(far_trees>0);
     World brush; CHECK(handle_request(brush, "BREAK 15 -100 15 2") == "OK 33\n");
     CHECK(brush.get({15,-100,15})==air); CHECK(brush.get({17,-100,15})==air);
     CHECK(brush.get({18,-100,15})==stone); CHECK(handle_request(brush, "BREAK 0 0 0 6") == "ERR radius\n");
