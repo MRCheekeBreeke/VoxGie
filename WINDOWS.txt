@@ -1,4 +1,4 @@
-VoxGie development build (prototype, Windows x64)
+VoxGie 0.0.2 prerelease (prototype, Windows x64)
 
 1. Extract the ENTIRE archive to a folder you can write to (not Program Files).
 2. Run PLAY.bat for single-player. The server runs inside the game process.

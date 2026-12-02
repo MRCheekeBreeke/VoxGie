@@ -1,0 +1,39 @@
+name: Publish prerelease Windows package
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing prerelease tag to build and attach to
+        required: true
+        type: string
+permissions:
+  contents: write
+jobs:
+  windows-package:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Configure
+        run: cmake -S . -B build -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+      - name: Build
+        run: cmake --build build --config Release --parallel 4
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Package and attach to existing prerelease
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^0\.0\.2$') { throw 'Unexpected release tag' }
+          $release = gh release view $env:RELEASE_TAG --json isPrerelease | ConvertFrom-Json
+          if (-not $release.isPrerelease) { throw 'Expected an existing prerelease' }
+          New-Item -ItemType Directory -Path package | Out-Null
+          Copy-Item build/Release/voxgie_game.exe,build/Release/voxgie_server.exe,build/Release/voxgie_client.exe,build/Release/voxgie_viewer.exe -Destination package/
+          Copy-Item PLAY.bat,SERVER.bat,WINDOWS.txt -Destination package/
+          Compress-Archive -Path package/* -DestinationPath VoxGie-0.0.2-windows-x64.zip
+          gh release upload $env:RELEASE_TAG VoxGie-0.0.2-windows-x64.zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
