@@ -29,10 +29,10 @@ int main() {
     CHECK(valid_voxel_position({-coordinate_limit,0,0})); CHECK(!valid_voxel_position({coordinate_limit,0,0}));
     CHECK(valid_chunk_position({-32,0,0})); CHECK(!valid_chunk_position({32,0,0}));
     World w2; CHECK(w2.get({123, 4, -99}) == generated_voxel({123, 4, -99}));
-    for (std::int64_t cy = -2; cy <= 2; ++cy) {
-        Vec3 pos{-2, cy, 1}; auto data = w2.chunk(pos);
+    for (std::int64_t cy = -5; cy <= 5; ++cy) for (std::int64_t cx : {-32, -2, 0, 1, 31}) {
+        Vec3 pos{cx, cy, -2}; auto data = w2.chunk(pos);
         for (int y = 0; y < chunk_edge; ++y) for (int z = 0; z < chunk_edge; ++z) for (int x = 0; x < chunk_edge; ++x)
-            CHECK(data[index(x,y,z)] == w2.get({pos.x * chunk_edge + x, pos.y * chunk_edge + y, pos.z * chunk_edge + z}));
+            CHECK(data[index(x,y,z)] == generated_voxel({pos.x * chunk_edge + x, pos.y * chunk_edge + y, pos.z * chunk_edge + z}));
     }
     std::cout << "Core tests passed\n";
 }

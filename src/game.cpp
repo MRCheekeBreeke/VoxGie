@@ -6,6 +6,8 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <functional>
 #include <cstdio>
 #include <deque>
 #include <fstream>
@@ -149,7 +151,8 @@ Hit trace(const Cache& cache, Vector pos, Vector dir, double maxdist) {
     Vec3 previous{1000,1000,1000}; const Chunk* current=nullptr;
     auto divide=[](std::int64_t v) { return v>=0 ? v/16 : (v-15)/16; };
     while(distance<maxdist) {
-        Vec3 cell{x,y,z}; if(!valid_voxel_position(cell)) break;
+        Vec3 cell{x,y,z};
+        if(x < -coordinate_limit || x >= coordinate_limit || y < -coordinate_limit || y >= coordinate_limit || z < -coordinate_limit || z >= coordinate_limit) break;
         Vec3 c{divide(x),divide(y),divide(z)};
         if (!(c==previous)) {
             auto it=cache.find(c);
@@ -180,6 +183,39 @@ bool avatar_hit(Vector origin, Vector dir, Point feet, double limit, double& dis
         !slab(origin.z,dir.z,feet.z-3,feet.z+3,{0,0,-1},{0,0,1})) return false;
     distance=near; normal=n; return near<=limit;
 }
+// Reuse three workers between frames instead of creating OS threads every frame.
+class RenderWorkers {
+    std::mutex mutex_;
+    std::condition_variable work_, done_;
+    std::thread threads_[3];
+    std::function<void(int,int)> job_;
+    int height_=0, generation_=0, finished_=0;
+    bool stop_=false;
+public:
+    RenderWorkers() {
+        for(int i=0;i<3;++i) threads_[i]=std::thread([this,i] {
+            int observed=0;
+            std::unique_lock lock(mutex_);
+            for (;;) {
+                work_.wait(lock,[&]{ return stop_ || generation_!=observed; });
+                if(stop_) break;
+                observed=generation_; auto task=job_; int h=height_;
+                lock.unlock(); task(i*h/4,(i+1)*h/4); lock.lock();
+                if(++finished_==3) done_.notify_one();
+            }
+        });
+    }
+    ~RenderWorkers() {
+        { std::lock_guard lock(mutex_); stop_=true; }
+        work_.notify_all();
+        for(auto& thread:threads_) thread.join();
+    }
+    void run(int height, const std::function<void(int,int)>& task) {
+        { std::lock_guard lock(mutex_); job_=task; height_=height; finished_=0; ++generation_; }
+        work_.notify_all(); task(3*height/4,height);
+        std::unique_lock lock(mutex_); done_.wait(lock,[&]{ return finished_==3; });
+    }
+};
 void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& cache,const std::vector<Point>& players,Vector eye,double yaw,double pitch) {
     Vector f=look(yaw,pitch),right{std::cos(yaw),0,-std::sin(yaw)};
     Vector up{-std::sin(yaw)*std::sin(pitch),std::cos(pitch),-std::cos(yaw)*std::sin(pitch)};
@@ -205,10 +241,8 @@ void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& ca
         pixels[static_cast<std::size_t>(x+w*y)]=rgb(int(br),int(bg),int(bb));
     }
     };
-    // The software prototype divides rows across a small fixed number of CPU workers.
-    std::thread t1(stripe,0,h/4), t2(stripe,h/4,h/2), t3(stripe,h/2,3*h/4);
-    stripe(3*h/4,h);
-    t1.join(); t2.join(); t3.join();
+    static RenderWorkers workers;
+    workers.run(h,stripe);
 }
 // Compact 5x7 font: keeps the prototype free of external fonts and asset paths.
 const char* glyph(char c) {
