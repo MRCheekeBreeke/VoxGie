@@ -27,6 +27,56 @@ static Hit reference(const Cache& cache, Vector p, Vector d, double limit) {
     return {air,{},{},std::min(distance,limit)};
 }
 int main(int argc, char** argv) {
+    if(argc==2 && std::string(argv[1])=="--gl-height") {
+        if(SDL_Init(SDL_INIT_VIDEO)!=0) return 1;
+        SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE,24);
+        auto win=SDL_CreateWindow("height test",0,0,960,540,SDL_WINDOW_OPENGL|SDL_WINDOW_HIDDEN);
+        if(!win) {std::cerr<<SDL_GetError()<<"\n";return 1;}
+        int driver=-1;for(int i=0;i<SDL_GetNumRenderDrivers();++i) {SDL_RendererInfo info{};SDL_GetRenderDriverInfo(i,&info);if(info.name && std::string(info.name)=="opengl") driver=i;}
+        auto renderer=driver<0?nullptr:SDL_CreateRenderer(win,driver,0);
+        if(!renderer) {std::cerr<<SDL_GetError()<<"\n";return 1;}
+        SDL_RenderSetLogicalSize(renderer,960,540);
+        {
+            GLScene gpu(win); if(!gpu.init()) {std::cerr<<"OpenGL init failed\n";return 1;}
+            std::uint32_t expected=0;
+            for(int run=0;run<3;++run) {
+                std::int64_t base=run==0 ? 0 : run==1 ? 1000000000 : -1000000000;
+                base=(base/16)*16;
+                auto chunk=std::make_shared<CachedChunk>();chunk->empty=false;
+                for(int y=6;y<=10;++y) for(int x=7;x<=10;++x) chunk->blocks[index(x,y,12)]=stone;
+                auto scene=std::make_shared<Cache>();scene->set({0,base/16,0},chunk);
+                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,base/16,0}});
+                SDL_SetRenderDrawColor(renderer,0,0,0,255);SDL_RenderClear(renderer);SDL_RenderFlush(renderer);
+                gpu.render(scene,{},Vector{8.0,double(base)+8.2,8.0},0,0,64,Hit{},0,order);
+                SDL_Rect rect{520,300,1,1};std::uint32_t pixel=0;
+                if(SDL_RenderReadPixels(renderer,&rect,SDL_PIXELFORMAT_ARGB8888,&pixel,4)!=0) {std::cerr<<SDL_GetError()<<"\n";return 1;}
+                if(run==0) {expected=pixel; if(int(pixel&255)>int((pixel>>16)&255)+40) {std::cerr<<"OpenGL wall not rendered\n";return 1;} }
+                else for(int shift : {0,8,16}) if(std::abs(int((pixel>>shift)&255)-int((expected>>shift)&255))>2) {std::cerr<<"OpenGL large-Y rendering differs\n";return 1;}
+            }
+        }
+        SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();std::cout<<"OpenGL large positive/negative height rendering matches origin\n";return 0;
+    }
+    if(argc==2 && std::string(argv[1])=="--vulkan-height") {
+        if(SDL_Init(SDL_INIT_VIDEO)!=0) return 1;
+        {
+            VulkanScene gpu; if(!gpu.init()) {std::cerr<<gpu.error()<<"\n";return 1;}
+            std::array<unsigned char,4> expected{};
+            for(int run=0;run<3;++run) {
+                std::int64_t base=run==0 ? 0 : run==1 ? 1000000000 : -1000000000;
+                base=(base/16)*16;
+                auto chunk=std::make_shared<CachedChunk>(); chunk->empty=false;
+                for(int y=6;y<=10;++y) for(int x=7;x<=10;++x) chunk->blocks[index(x,y,12)]=stone;
+                auto scene=std::make_shared<Cache>();scene->set({0,base/16,0},chunk);
+                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,base/16,0}});
+                auto frame=static_cast<const unsigned char*>(gpu.render(scene,{},Vector{8.0,double(base)+8.2,8.0},0,0,64,Hit{},0,order));
+                if(!frame) {std::cerr<<gpu.error()<<"\n";return 1;}
+                auto pixel=frame+(300*960+520)*4;
+                if(run==0) {std::copy(pixel,pixel+4,expected.begin()); if(pixel[2]>pixel[0]+40) {std::cerr<<"Wall not rendered\n";return 1;} }
+                else for(int i=0;i<4;++i) if(std::abs(int(pixel[i])-int(expected[i]))>2) {std::cerr<<"Vulkan large-Y rendering differs\n";return 1;}
+            }
+        }
+        SDL_Quit(); std::cout<<"Vulkan large positive/negative height rendering matches origin\n";return 0;
+    }
     if(argc==2) {
         NetRuntime net; if(!net.ok) return 1;
         unsigned port=static_cast<unsigned>(std::stoul(argv[1]));
@@ -69,6 +119,20 @@ int main(int argc, char** argv) {
             std::cerr<<"Ray mismatch "<<i<<" at "<<p.x<<","<<p.y<<","<<p.z<<"\n";return 1;
         }
     }
+    // Sparse cache snapshots remain independent, including distant Y slices.
+    Cache tall; auto first=std::make_shared<CachedChunk>();first->empty=false; first->blocks[index(8,0,8)]=oak_leaves;
+    tall.set({0,62500,0},first); Cache before=tall;
+    auto second=std::make_shared<CachedChunk>();second->empty=false;second->blocks[index(8,0,8)]=sand;
+    tall.set({0,62500,0},second);
+    if(before.get({0,62500,0})->blocks[index(8,0,8)]!=oak_leaves || tall.get({0,62500,0})->blocks[index(8,0,8)]!=sand) return 1;
+    auto tall_hit=trace(tall,{8.5,1000000.5,7.5},{0,0,1},5);
+    if(tall_hit.voxel!=sand || !(tall_hit.cell==Vec3{8,1000000,8})) return 1;
+    tall.set({0,62500,0},{}); if(tall.get({0,62500,0}) || !before.get({0,62500,0})) return 1;
+    Cache high_group; auto blank=std::make_shared<CachedChunk>();
+    for(int y=62496;y<62504;++y) for(int z=0;z<8;++z) for(int x=0;x<8;++x) high_group.set({x,y,z},blank);
+    Cache old_group=high_group; if(!high_group.empty_group({0,62500,0})) return 1;
+    high_group.set({0,62500,0},{});
+    if(high_group.empty_group({0,62500,0}) || !old_group.empty_group({0,62500,0})) return 1;
     // A tie at a chunk corner must still inspect the side touched first by the reference DDA.
     Cache corner;
     for (int cy=0;cy<2;++cy) for(int cx=0;cx<2;++cx) corner.set(Vec3{cx,cy,0},std::make_shared<CachedChunk>());

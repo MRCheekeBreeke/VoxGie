@@ -36,13 +36,13 @@ Address address_of(Vec3 p) noexcept {
 }
 bool valid_voxel_position(Vec3 p) noexcept {
     auto ok = [](std::int64_t n) { return n >= -coordinate_limit && n < coordinate_limit; };
-    return ok(p.x) && ok(p.y) && ok(p.z);
+    return ok(p.x) && p.y >= -vertical_coordinate_limit && p.y < vertical_coordinate_limit && ok(p.z);
 }
 bool valid_chunk_position(Vec3 p) noexcept {
     // Only complete chunks inside the supported voxel domain are exposed.
     constexpr auto lo = -(coordinate_limit / chunk_edge);
     constexpr auto hi = coordinate_limit / chunk_edge - 1;
-    return p.x >= lo && p.x <= hi && p.y >= lo && p.y <= hi && p.z >= lo && p.z <= hi;
+    return p.x >= lo && p.x <= hi && p.y >= -vertical_chunk_limit && p.y < vertical_chunk_limit && p.z >= lo && p.z <= hi;
 }
 std::size_t index(int x, int y, int z) noexcept {
     assert(x >= 0 && x < chunk_edge && y >= 0 && y < chunk_edge && z >= 0 && z < chunk_edge);
@@ -79,7 +79,7 @@ Voxel World::get(Vec3 p) const {
     return it == chunks_.end() ? generated_voxel(p) : it->second[index(a.x,a.y,a.z)];
 }
 bool World::set(Vec3 p, Voxel value) {
-    if (!valid_voxel_position(p) || value > stone) return false;
+    if (!valid_voxel_position(p) || value > max_material) return false;
     auto a = address_of(p);
     auto it = chunks_.find(a.chunk);
     if (it != chunks_.end() && it->second[index(a.x,a.y,a.z)] == value) return true;
@@ -94,7 +94,7 @@ bool World::set(Vec3 p, Voxel value) {
 }
 bool World::load_chunk(Vec3 c, const Chunk& data) {
     if (!valid_chunk_position(c) || !can_modify(c) ||
-        std::any_of(data.begin(), data.end(), [](Voxel v) { return v > stone; })) return false;
+        std::any_of(data.begin(), data.end(), [](Voxel v) { return v > max_material; })) return false;
     chunks_[c] = data;
     ++revisions_[c]; record_change(c);
     return true;

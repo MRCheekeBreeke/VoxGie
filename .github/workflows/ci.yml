@@ -13,7 +13,9 @@ jobs:
       - run: cmake --build build --parallel
       - run: ctest --test-dir build --output-on-failure
       - name: OpenGL scene on Mesa software rasterizer
-        run: xvfb-run -a -s '-screen 0 1024x768x24' python3 tests/test_opengl.py build/voxgie_server build/voxgie_game
+        run: |
+          xvfb-run -a -s '-screen 0 1024x768x24' python3 tests/test_opengl.py build/voxgie_server build/voxgie_game
+          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1024x768x24' build/voxgie_ray_tests --gl-height
       - name: Vulkan scene on Mesa lavapipe with validation
         shell: bash
         run: |
@@ -22,6 +24,9 @@ jobs:
           export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
           xvfb-run -a -s '-screen 0 1024x768x24' python3 tests/test_vulkan.py build/voxgie_server build/voxgie_game >vk-test-log.txt 2>&1 || { cat vk-test-log.txt; while IFS= read -r line; do echo "::error::$line"; done < vk-test-log.txt; exit 1; }
           cat vk-test-log.txt
+          SDL_VIDEODRIVER=dummy build/voxgie_ray_tests --vulkan-height >vk-height-log.txt 2>&1 || { cat vk-height-log.txt; while IFS= read -r line; do echo "::error::$line"; done < vk-height-log.txt; exit 1; }
+          cat vk-height-log.txt
+          if grep -E 'Validation Error|VUID-' vk-height-log.txt; then echo '::error::Vulkan validation reported an error'; exit 1; fi
   windows:
     needs: linux
     runs-on: windows-latest

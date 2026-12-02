@@ -5,7 +5,7 @@ class GLScene {
     struct Mesh { GLuint buffer=0; int count=0; std::array<std::uint64_t,7> signature{}; };
 #define GL_BASE_LIST(X) \
     X(glGetIntegerv) X(glGetError) X(glPushAttrib) X(glPopAttrib) X(glPushClientAttrib) X(glPopClientAttrib) \
-    X(glMatrixMode) X(glPushMatrix) X(glPopMatrix) X(glLoadIdentity) X(glLoadMatrixd) X(glFrustum) X(glViewport) \
+    X(glMatrixMode) X(glPushMatrix) X(glPopMatrix) X(glLoadIdentity) X(glLoadMatrixd) X(glTranslated) X(glFrustum) X(glViewport) \
     X(glClear) X(glClearColor) X(glEnable) X(glDisable) X(glDepthFunc) X(glDepthMask) X(glBlendFunc) \
     X(glFogf) X(glFogi) X(glFogfv) X(glPolygonOffset) X(glEnableClientState) X(glDisableClientState) X(glVertexPointer) X(glColorPointer) X(glDrawArrays)
 #define DECLARE_GL(name) decltype(&::name) name##_ = nullptr;
@@ -36,13 +36,11 @@ class GLScene {
         meshes_.erase(it);
     }
     static void quad(std::vector<Vertex>& vertices,const MeshQuad& q, Vec3 c) {
-        float r=q.material==grass?103:q.material==dirt?144:130;
-        float g=q.material==grass?160:q.material==dirt?112:138;
-        float b=q.material==grass?103:q.material==dirt?83:143;
-        if(q.material==grass && !(q.axis==1 && q.direction==1)) { r=124;g=139;b=94; }
+        auto color=material_color(q.material,q.axis==1 && q.direction==1);
+        float r=float(color.r),g=float(color.g),b=float(color.b);
         float shade=q.axis==1 && q.direction==1?1.0f:q.axis==0?0.72f:0.84f;
         for(int i : {0,1,2,0,2,3}) {
-            auto p=q.corners[i]; vertices.push_back({float(c.x*16+p.x),float(c.y*16+p.y),float(c.z*16+p.z),r*shade/255,g*shade/255,b*shade/255,1});
+            auto p=q.corners[i]; vertices.push_back({float(c.x*16+p.x),float(p.y),float(c.z*16+p.z),r*shade/255,g*shade/255,b*shade/255,1});
         }
     }
     // Returns true if the relatively expensive mesher ran.
@@ -117,7 +115,9 @@ public:
         Vector forward=look(yaw,pitch),right{std::cos(yaw),0,-std::sin(yaw)};
         Vector up{-std::sin(yaw)*std::sin(pitch),std::cos(pitch),-std::cos(yaw)*std::sin(pitch)};
         auto dot=[](Vector a,Vector b){return a.x*b.x+a.y*b.y+a.z*b.z;};
-        GLdouble view[]={right.x,up.x,-forward.x,0,right.y,up.y,-forward.y,0,right.z,up.z,-forward.z,0,-dot(right,eye),-dot(up,eye),dot(forward,eye),1};
+        const double y_origin=std::floor(eye.y/16.0)*16.0;
+        Vector rebased_eye=eye; rebased_eye.y-=y_origin;
+        GLdouble view[]={right.x,up.x,-forward.x,0,right.y,up.y,-forward.y,0,right.z,up.z,-forward.z,0,-dot(right,rebased_eye),-dot(up,rebased_eye),dot(forward,rebased_eye),1};
         glMatrixMode_(GL_MODELVIEW); glPushMatrix_(); glLoadMatrixd_(view);
         int w=0,h=0; SDL_GL_GetDrawableSize(window_,&w,&h);
         int vw=std::min(w,int(h*aspect)), vh=std::min(h,int(w/aspect));
@@ -160,7 +160,7 @@ public:
             Vector offset{c.x*16.0+8-eye.x,c.y*16.0+8-eye.y,c.z*16.0+8-eye.z};
             double z=dot(offset,forward),x=dot(offset,right),y=dot(offset,up),bound=14;
             if(z < -bound || z > maxdist+bound || std::abs(x)>std::max(0.0,z)*aspect*.65+bound*2 || std::abs(y)>std::max(0.0,z)*.65+bound*2) continue;
-            draw_vertices(m.buffer,m.count);
+            glPushMatrix_(); glTranslated_(0,double(c.y*16)-y_origin,0); draw_vertices(m.buffer,m.count); glPopMatrix_();
         }
         // Player boxes and brush overlay share the same GPU depth buffer.
         std::vector<Vertex> extra;
@@ -168,14 +168,14 @@ public:
             const float p[8][3]={{float(x0),float(y0),float(z0)},{float(x1),float(y0),float(z0)},{float(x1),float(y1),float(z0)},{float(x0),float(y1),float(z0)},{float(x0),float(y0),float(z1)},{float(x1),float(y0),float(z1)},{float(x1),float(y1),float(z1)},{float(x0),float(y1),float(z1)}};
             for(int i : {0,1,2,0,2,3,4,6,5,4,7,6,0,4,5,0,5,1,3,2,6,3,6,7,0,3,7,0,7,4,1,5,6,1,6,2}) extra.push_back({p[i][0],p[i][1],p[i][2],r,g,b,a});
         };
-        for(auto p:players) box(p.x-3,p.y,p.z-3,p.x+3,p.y+18,p.z+3,.88f,.47f,.33f,1);
+        for(auto p:players) box(p.x-3,p.y-y_origin,p.z-3,p.x+3,p.y-y_origin+18,p.z+3,.88f,.47f,.33f,1);
         temp_draw(extra); extra.clear();
         if(selected.voxel) {
             for(int y=-brush;y<=brush;++y) for(int z=-brush;z<=brush;++z) for(int x=-brush;x<=brush;++x) {
                 if(x*x+y*y+z*z>brush*brush) continue;
                 Vec3 p{selected.cell.x+x,selected.cell.y+y,selected.cell.z+z};
                 if(sample(cache,p,false)==air) continue;
-                box(p.x,p.y,p.z,p.x+1,p.y+1,p.z+1,1,.88f,.59f,.4f);
+                box(p.x,p.y-y_origin,p.z,p.x+1,p.y-y_origin+1,p.z+1,1,.88f,.59f,.4f);
             }
             glEnable_(GL_BLEND); glBlendFunc_(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA); glDepthMask_(GL_FALSE);
             glEnable_(GL_POLYGON_OFFSET_FILL); glPolygonOffset_(-1,-1); temp_draw(extra);

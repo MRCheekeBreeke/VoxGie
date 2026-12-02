@@ -94,7 +94,7 @@ void Storage::load(World& world) const {
     }
 }
 bool Storage::set(World& world, Vec3 p, Voxel value, std::string& error) {
-    if (!valid_voxel_position(p) || value > stone) { error="range"; return false; }
+    if (!valid_voxel_position(p) || value > max_material) { error="range"; return false; }
     if (world.get(p) == value) return true;
     auto a = address_of(p);
     if (!world.can_modify(a.chunk)) { error="capacity"; return false; }
@@ -102,7 +102,7 @@ bool Storage::set(World& world, Vec3 p, Voxel value, std::string& error) {
     return set_chunk(world,a.chunk,chunk,error);
 }
 bool Storage::set_chunk(World& world, Vec3 c, const Chunk& chunk, std::string& error) {
-    if (!valid_chunk_position(c) || std::any_of(chunk.begin(),chunk.end(),[](Voxel v){return v>stone;})) { error="range"; return false; }
+    if (!valid_chunk_position(c) || std::any_of(chunk.begin(),chunk.end(),[](Voxel v){return v>max_material;})) { error="range"; return false; }
     if (world.chunk(c)==chunk) return true;
     if (!world.can_modify(c)) { error="capacity"; return false; }
     auto sum=checksum(chunk);

@@ -16,7 +16,7 @@ std::string handle_request(World& w, std::string_view line, Storage* storage) {
     std::istringstream in{std::string(line)};
     std::vector<std::string> t;
     for (std::string s; in >> s;) t.push_back(s);
-    if (t.size() == 1 && t[0] == "HELLO") return "OK VOXGIE 4\n";
+    if (t.size() == 1 && t[0] == "HELLO") return "OK VOXGIE 5\n";
     if (t.size() == 1 && t[0] == "REVISION") return "OK " + std::to_string(w.sequence()) + "\n";
     if (!t.empty() && t[0] == "CHANGES") {
         std::int64_t since=0;
@@ -72,7 +72,7 @@ std::string handle_request(World& w, std::string_view line, Storage* storage) {
         return "OK " + std::to_string(count) + "\n";
     }
     if (t[0] == "GET") return "OK " + std::to_string(w.get(p)) + "\n";
-    if (material < 0 || material > stone) return "ERR material\n";
+    if (material < 0 || material > max_material) return "ERR material\n";
     if (storage) {
         std::string error;
         return storage->set(w, p, static_cast<Voxel>(material), error) ? "OK\n" : "ERR " + error + "\n";

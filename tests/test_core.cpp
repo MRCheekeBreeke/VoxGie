@@ -18,9 +18,9 @@ int main() {
     World w(1); Vec3 p{-17, 100, 32};
     CHECK(w.get(p) == air); CHECK(w.set(p, stone)); CHECK(w.get(p) == stone);
     auto c = w.chunk(address_of(p).chunk); a = address_of(p); CHECK(c[index(a.x,a.y,a.z)] == stone);
-    CHECK(!w.set({100, 100, 100}, stone)); CHECK(!w.set(p, 4));
+    CHECK(!w.set({100, 100, 100}, stone)); CHECK(!w.set(p, max_material+1));
     CHECK(!w.set({coordinate_limit + 1, 0, 0}, stone));
-    CHECK(handle_request(w, "HELLO") == "OK VOXGIE 4\n");
+    CHECK(handle_request(w, "HELLO") == "OK VOXGIE 5\n");
     CHECK(handle_request(w, "GET -17 100 32") == "OK 3\n");
     CHECK(handle_request(w, "SET 0 0 0 -1") == "ERR material\n");
     CHECK(handle_request(w, "GET 1x 2 3") == "ERR arguments\n");
@@ -60,9 +60,24 @@ int main() {
     CHECK(handle_request(w2,"CHUNK_PACK 0 -10 0 0")=="SAME\n");
     CHECK(handle_request(w2,"CHUNK_PACK 0 0 0 -1").size()==5+chunk_volume*2+1);
     auto order=chunk_order({31,31,31},1024);
-    CHECK(order.size()==64u*64u*64u && (order.front()==Vec3{31,31,31}));
-    CHECK((order.back()==Vec3{-32,-32,-32}));
+    CHECK(order.size()==64u*64u*127u && (order.front()==Vec3{31,31,31}));
+    CHECK((order.back()==Vec3{-32,94,-32}));
     auto small=chunk_order({0,0,0},3); CHECK(small.size()==343 && (small.front()==Vec3{0,0,0}));
+    CHECK(valid_voxel_position({0,1000000,0})); CHECK(valid_voxel_position({0,-1000000,0}));
+    CHECK(!valid_voxel_position({0,vertical_coordinate_limit,0}));
+    CHECK(valid_chunk_position({0,1000000,0}) && valid_chunk_position({0,-1000000,0}));
+    World tall;
+    CHECK(tall.get({0,1000000,0})==air && tall.get({0,-1000000,0})==stone);
+    CHECK(tall.set({0,1000000,0},oak_leaves)); CHECK(tall.set({0,-1000000,0},air));
+    CHECK(tall.get({0,1000000,0})==oak_leaves && tall.get({0,-1000000,0})==air);
+    auto high_order=chunk_order({0,1000000,0},3); CHECK(high_order.size()==343 && (high_order.front()==Vec3{0,1000000,0}));
+    for(int id=1;id<=max_material;++id) {
+        World palette; auto set="SET 1 100 1 "+std::to_string(id);
+        CHECK(handle_request(palette,set)=="OK\n");
+        CHECK(handle_request(palette,"GET 1 100 1")=="OK "+std::to_string(id)+"\n");
+        auto packet=handle_request(palette,"CHUNK_PACK 0 6 0 -1");
+        CHECK(packet.starts_with("OK 1 ") && packet.size()==5+chunk_volume*2+1);
+    }
     World brush; CHECK(handle_request(brush, "BREAK 15 -100 15 2") == "OK 33\n");
     CHECK(brush.get({15,-100,15})==air); CHECK(brush.get({17,-100,15})==air);
     CHECK(brush.get({18,-100,15})==stone); CHECK(handle_request(brush, "BREAK 0 0 0 6") == "ERR radius\n");

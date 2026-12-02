@@ -42,32 +42,68 @@ struct CachedChunk {
 };
 struct NetworkStats { std::uint64_t revision_checks=0, full_chunks=0, unchanged_chunks=0; };
 class Cache {
-    // Direct-addressed snapshot of the bounded 64^3 test world.
-    std::vector<std::shared_ptr<const CachedChunk>> chunks_ = std::vector<std::shared_ptr<const CachedChunk>>(world_chunks*world_chunks*world_chunks);
+    // Sparse Y slices; snapshots share unchanged slices, copying only on writes.
+    struct Slice { std::array<std::shared_ptr<const CachedChunk>,world_chunks*world_chunks> chunks{}; std::size_t used=0; };
+    std::unordered_map<std::int64_t,std::shared_ptr<Slice>> slices_;
+    std::unordered_map<Vec3,unsigned short,Vec3Hash> empty_counts_;
     std::size_t count_=0;
-    static constexpr int group_edge=8, groups=world_chunks/group_edge;
-    std::array<unsigned short,groups*groups*groups> empty_counts_{};
-    static std::size_t group_slot(Vec3 c) {
-        auto x=(c.x+world_chunks/2)/group_edge, y=(c.y+world_chunks/2)/group_edge, z=(c.z+world_chunks/2)/group_edge;
-        return static_cast<std::size_t>(x+groups*(z+groups*y));
-    }
-    static std::size_t slot(Vec3 c) {
-        return static_cast<std::size_t>(c.x+world_chunks/2) + world_chunks*(static_cast<std::size_t>(c.z+world_chunks/2) + world_chunks*static_cast<std::size_t>(c.y+world_chunks/2));
-    }
+    std::int64_t indexed_y_=0, indexed_group_y_=0;
+    std::vector<const Slice*> slice_index_;
+    std::vector<unsigned char> group_index_;
+    static std::size_t slot(Vec3 c) { return std::size_t(c.x+world_chunks/2)+world_chunks*std::size_t(c.z+world_chunks/2); }
+    static std::int64_t divide8(std::int64_t v) { auto q=v/8,r=v%8; return q-(r<0); }
+    static Vec3 group(Vec3 c) { return {(c.x+world_chunks/2)/8,divide8(c.y),(c.z+world_chunks/2)/8}; }
 public:
-    const CachedChunk* get(Vec3 c) const { return valid_chunk_position(c) ? chunks_[slot(c)].get() : nullptr; }
-    bool empty_group(Vec3 c) const { return valid_chunk_position(c) && empty_counts_[group_slot(c)]==group_edge*group_edge*group_edge; }
-    void set(Vec3 c, std::shared_ptr<const CachedChunk> p) {
-        if(!valid_chunk_position(c)) return;
-        auto& entry=chunks_[slot(c)];
-        if(!entry && p) ++count_; else if(entry && !p) --count_;
-        auto& empty=empty_counts_[group_slot(c)];
-        if(entry && entry->empty) --empty;
-        if(p && p->empty) ++empty;
-        entry=std::move(p);
+    Cache()=default;
+    Cache(const Cache& other):slices_(other.slices_),empty_counts_(other.empty_counts_),count_(other.count_) {
+        if(slices_.empty()) return;
+        auto lo=slices_.begin()->first,hi=lo;
+        for(auto& [y,_]:slices_) {lo=std::min(lo,y);hi=std::max(hi,y);}
+        // Far-apart test edits must not allocate the entire gap.
+        if(hi-lo>512) return;
+        indexed_y_=lo; slice_index_.resize(static_cast<std::size_t>(hi-lo+1),nullptr);
+        for(auto& [y,page]:slices_) slice_index_[static_cast<std::size_t>(y-lo)]=page.get();
+        indexed_group_y_=divide8(lo);
+        auto group_count=divide8(hi)-indexed_group_y_+1;
+        group_index_.resize(static_cast<std::size_t>(group_count)*64,0);
+        for(auto& [g,n]:empty_counts_) {
+            auto gy=g.y-indexed_group_y_;
+            if(gy>=0 && gy<group_count && n==512) group_index_[static_cast<std::size_t>(gy)*64+std::size_t(g.x+8*g.z)]=1;
+        }
     }
-    std::size_t size() const { return count_; }
-    bool empty() const { return count_==0; }
+    const CachedChunk* get(Vec3 c) const {
+        if(!valid_chunk_position(c)) return nullptr;
+        if(!slice_index_.empty()) {
+            auto n=c.y-indexed_y_; if(n<0 || n>=static_cast<std::int64_t>(slice_index_.size())) return nullptr;
+            auto page=slice_index_[static_cast<std::size_t>(n)]; return page?page->chunks[slot(c)].get():nullptr;
+        }
+        auto it=slices_.find(c.y); return it==slices_.end()?nullptr:it->second->chunks[slot(c)].get();
+    }
+    bool empty_group(Vec3 c) const {
+        if(!valid_chunk_position(c)) return false;
+        auto g=group(c);
+        if(!group_index_.empty()) {
+            auto y=g.y-indexed_group_y_; if(y<0 || y>=static_cast<std::int64_t>(group_index_.size()/64)) return false;
+            return group_index_[static_cast<std::size_t>(y)*64+std::size_t(g.x+8*g.z)]!=0;
+        }
+        auto it=empty_counts_.find(g);return it!=empty_counts_.end() && it->second==512;
+    }
+    void set(Vec3 c,std::shared_ptr<const CachedChunk> p) {
+        if(!valid_chunk_position(c)) return;
+        slice_index_.clear();group_index_.clear();
+        auto it=slices_.find(c.y);
+        if(it==slices_.end()) { if(!p) return; it=slices_.emplace(c.y,std::make_shared<Slice>()).first; }
+        else if(!it->second.unique()) it->second=std::make_shared<Slice>(*it->second);
+        auto& entry=it->second->chunks[slot(c)];
+        if(!entry && p) {++count_;++it->second->used;} else if(entry && !p) {--count_;--it->second->used;}
+        auto g=group(c);
+        if(entry && entry->empty) { auto n=empty_counts_.find(g); if(--n->second==0) empty_counts_.erase(n); }
+        if(p && p->empty) ++empty_counts_[g];
+        entry=std::move(p);
+        if(!it->second->used) slices_.erase(it);
+    }
+    std::size_t size() const {return count_;}
+    bool empty() const {return count_==0;}
 };
 namespace {
 struct Vector { double x,y,z; };
@@ -75,6 +111,17 @@ Vector operator+(Vector a, Vector b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
 Vector operator*(Vector a, double k) { return {a.x*k,a.y*k,a.z*k}; }
 Vector normalize(Vector a) { auto l=std::sqrt(a.x*a.x+a.y*a.y+a.z*a.z); return a*(1.0/l); }
 Vector look(double yaw, double pitch) { return {std::sin(yaw)*std::cos(pitch),std::sin(pitch),std::cos(yaw)*std::cos(pitch)}; }
+struct Color3 { double r,g,b; };
+Color3 material_color(Voxel material,bool top) {
+    switch(material) {
+        case grass: return top ? Color3{103,160,103} : Color3{124,139,94};
+        case dirt: return {144,112,83}; case stone: return {130,138,143};
+        case sand: return {205,192,142}; case gravel: return {124,121,116};
+        case oak_bark: return {89,65,44}; case oak_wood: return {171,135,83};
+        case oak_leaves: return {64,126,57};
+        default: return {224,120,85}; // player avatar, not a world material
+    }
+}
 
 class Network {
     struct Entry { std::shared_ptr<const CachedChunk> chunk; Clock::time_point updated; std::int64_t revision; };
@@ -115,7 +162,7 @@ class Network {
             auto end=pending.find('\n'); response=pending.substr(0,end); pending.erase(0,end+1); return true;
         };
         std::string response;
-        if (!request("HELLO",response) || response!="OK VOXGIE 4") { net_close(fd); fail("PROTOCOL ERROR"); return; }
+        if (!request("HELLO",response) || response!="OK VOXGIE 5") { net_close(fd); fail("PROTOCOL ERROR"); return; }
         if (!request("JOIN",response)) { net_close(fd); fail("JOIN FAILED"); return; }
         std::istringstream join(response); std::string ok; std::uint64_t id; Point spawn;
         if (!(join>>ok>>id>>spawn.x>>spawn.y>>spawn.z) || ok!="OK") { net_close(fd); fail("JOIN FAILED"); return; }
@@ -124,8 +171,8 @@ class Network {
         std::uint64_t world_revision=0; bool revision_seen=false;
         Vec3 scan_centre{10000,10000,10000}; int scan_radius=-1; std::shared_ptr<const std::vector<Vec3>> order;
         std::size_t cursor=0; std::deque<Vec3> refresh;
-        std::array<std::shared_ptr<const CachedChunk>,4> uniform;
-        for (int i=0;i<4;++i) { auto c=std::make_shared<CachedChunk>(); c->blocks.fill(static_cast<Voxel>(i)); c->empty=(i==0); c->uniform=i; uniform[i]=c; }
+        std::array<std::shared_ptr<const CachedChunk>,max_material+1> uniform;
+        for (int i=0;i<=max_material;++i) { auto c=std::make_shared<CachedChunk>(); c->blocks.fill(static_cast<Voxel>(i)); c->empty=(i==0); c->uniform=i; uniform[i]=c; }
         while (running_) {
             if (Clock::now()-last_revision_check >= std::chrono::milliseconds(500)) {
                 if (!revision_seen) {
@@ -217,14 +264,14 @@ class Network {
             if(ec!=std::errc{} || end!=response.data()+sep || revision<0) { fail("CHUNK ERROR"); break; }
             std::shared_ptr<const CachedChunk> chunk;
             auto payload=response.substr(sep+1);
-            if(payload.size()==3 && payload[0]=='U' && payload[1]==' ' && payload[2]>='0' && payload[2]<='3') {
+            if(payload.size()==3 && payload[0]=='U' && payload[1]==' ' && payload[2]>='0' && payload[2]<='0'+max_material) {
                 chunk=uniform[payload[2]-'0'];
             } else {
                 if(payload.size()!=chunk_volume*2) { fail("CHUNK ERROR"); break; }
                 auto dense=std::make_shared<CachedChunk>(); bool valid=true;
                 for (std::size_t i=0;i<chunk_volume;++i) {
                     char h=payload[i*2], l=payload[i*2+1];
-                    if (h!='0' || l<'0' || l>'3') { valid=false; break; }
+                    if (h!='0' || l<'0' || l>'0'+max_material) { valid=false; break; }
                     dense->blocks[i]=static_cast<Voxel>(l-'0');
                     if (l!='0') dense->empty=false;
                 }
@@ -270,7 +317,7 @@ Hit trace(const Cache& cache, Vector pos, Vector dir, double maxdist) {
     auto divide=[](std::int64_t v) { return v>=0 ? v/16 : (v-15)/16; };
     while(distance<maxdist) {
         Vec3 cell{x,y,z};
-        if(x < -coordinate_limit || x >= coordinate_limit || y < -coordinate_limit || y >= coordinate_limit || z < -coordinate_limit || z >= coordinate_limit) break;
+        if(!valid_voxel_position(cell)) break;
         Vec3 c{divide(x),divide(y),divide(z)};
         if (!(c==previous)) {
             // An unloaded chunk is fog, not procedural data that might contradict the server.
@@ -280,7 +327,7 @@ Hit trace(const Cache& cache, Vector pos, Vector dir, double maxdist) {
         if (current->empty) {
             // Skip a fully known empty 8^3 group, otherwise only the current chunk.
             int width=cache.empty_group(c)?8:1;
-            auto base=[&](std::int64_t v) { return ((v+world_chunks/2)/width)*width-world_chunks/2; };
+            auto base=[&](std::int64_t v) { auto q=v/width,r=v%width; return (q-(r<0))*width; };
             Vec3 start{base(c.x),base(c.y),base(c.z)};
             auto boundary=[&](double origin,double d,std::int64_t chunk) {
                 if (d==0) return 1e30;
@@ -373,19 +420,17 @@ void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& ca
         Vector d=normalize(f+right*px+up*py); auto hit=trace(cache,eye,d,maxdist);
         for (const auto& p:players) {
             double distance; Vector normal;
-            if (avatar_hit(eye,d,p,hit.dist,distance,normal)) { hit.voxel=4;hit.dist=distance;hit.normal=normal; }
+            if (avatar_hit(eye,d,p,hit.dist,distance,normal)) { hit.voxel=255;hit.dist=distance;hit.normal=normal; }
         }
         double sky=std::clamp(d.y*0.5+0.5,0.0,1.0);
         double br=175-48*sky,bg=205-40*sky,bb=220-25*sky;
         if(hit.voxel) {
-            double r=hit.voxel==4?224:hit.voxel==grass?103:hit.voxel==dirt?144:130;
-            double g=hit.voxel==4?120:hit.voxel==grass?160:hit.voxel==dirt?112:138;
-            double b=hit.voxel==4?85:hit.voxel==grass?103:hit.voxel==dirt?83:143;
-            if(hit.voxel==grass && hit.normal.y<0.5) { r=124;g=139;b=94; }
+            auto material=material_color(hit.voxel,hit.normal.y>0.5);
+            double r=material.r,g=material.g,b=material.b;
             double shade=hit.normal.y>0.5?1.0:hit.normal.x!=0?0.72:0.84;
             double fog=std::clamp((hit.dist-maxdist*0.5)/(maxdist*0.5),0.0,1.0)*0.8;
             br=r*shade*(1-fog)+br*fog; bg=g*shade*(1-fog)+bg*fog; bb=b*shade*(1-fog)+bb*fog;
-            if (selected.voxel && hit.voxel<=stone) {
+            if (selected.voxel && hit.voxel!=255) {
                 auto dx=hit.cell.x-selected.cell.x,dy=hit.cell.y-selected.cell.y,dz=hit.cell.z-selected.cell.z;
                 if (dx*dx+dy*dy+dz*dz<=brush_radius*brush_radius) {
                     // Highlight the actual block faces under the spherical brush.
@@ -771,7 +816,7 @@ int main(int argc,char** argv) {
             text(renderer,18,102,"XYZ VOXELS " + fmt(player.feet.x) + " / " + fmt(player.feet.y) + " / " + fmt(player.feet.z),1,{235,244,236,255});
             auto cp=address_of(pos).chunk;
             text(renderer,18,120,"CHUNK " + std::to_string(cp.x) + " / " + std::to_string(cp.y) + " / " + std::to_string(cp.z),1,{235,244,236,255});
-            text(renderer,18,138,"DISTANCE " + std::to_string(settings.distance) + " CHUNKS  LOADED " + std::to_string(cache.size()),1,{235,244,236,255});
+            text(renderer,18,138,"DIST " + std::to_string(settings.distance) + " / Y LOAD " + std::to_string(effective_distance(settings.distance)) + " / LOADED " + std::to_string(cache.size()),1,{235,244,236,255});
             text(renderer,18,156,"PLAYERS " + std::to_string(others.size()+1),1,{235,244,236,255});
             text(renderer,18,174,(gl_scene ? "OPENGL SCENE  MESHES " + std::to_string(gl_scene->mesh_count()) : vk_scene ? "VULKAN SCENE  MESHES " + std::to_string(vk_scene->mesh_count()) : "CPU RAYCAST " + std::to_string(rw) + " X " + std::to_string(rh)) + "  SDL " + driver,1,{235,244,236,255});
             text(renderer,18,192,external?"SERVER EXTERNAL LOCALHOST":"SERVER EMBEDDED LOCALHOST",1,{235,244,236,255});
@@ -796,7 +841,7 @@ int main(int argc,char** argv) {
                 text(renderer,270,274,settings.fullscreen?"F  FULLSCREEN ON":"F  FULLSCREEN OFF",2,{230,244,233,255});
                 rect(renderer,255,305,450,40,{47,72,67,255});
                 text(renderer,270,319,(gl_scene?"RENDERER  OPENGL  V":vk_scene?"RENDERER  VULKAN  V":"RENDERER  RAYCAST  V"),2,{230,244,233,255});
-                text(renderer,270,353,"LIMITED BY WORLD SIZE / LOADING",1,{180,195,185,255});
+                text(renderer,270,353,"XZ 1024 BLOCKS / Y LOAD MAX 63 CHUNKS",1,{180,195,185,255});
                 rect(renderer,255,455,450,40,{93,166,127,255});
                 text(renderer,420,469,"BACK",2,{12,35,25,255});
                 if(!graphics_message.empty()) text(renderer,260,506,graphics_message,1,{255,190,170,255});

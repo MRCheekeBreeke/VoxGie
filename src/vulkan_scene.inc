@@ -68,12 +68,10 @@ class VulkanScene {
         if(bytes>max_mesh_bytes-mesh_bytes_) { budget_hit_=true; return true; }
         std::vector<Vertex> out; out.reserve(faces.size()*6);
         for(auto& q:faces) {
-            float r=q.material==grass?103:q.material==dirt?144:130;
-            float g=q.material==grass?160:q.material==dirt?112:138;
-            float b=q.material==grass?103:q.material==dirt?83:143;
-            if(q.material==grass && !(q.axis==1 && q.direction==1)) { r=124;g=139;b=94; }
+            auto color=material_color(q.material,q.axis==1 && q.direction==1);
+            float r=float(color.r),g=float(color.g),b=float(color.b);
             float shade=q.axis==1 && q.direction==1?1.f:q.axis==0?.72f:.84f;
-            for(int i : {0,1,2,0,2,3}) { auto p=q.corners[i]; out.push_back({float(c.x*16+p.x),float(c.y*16+p.y),float(c.z*16+p.z),r*shade/255,g*shade/255,b*shade/255,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0)}); }
+            for(int i : {0,1,2,0,2,3}) { auto p=q.corners[i]; out.push_back({float(c.x*16+p.x),float(p.y),float(c.z*16+p.z),r*shade/255,g*shade/255,b*shade/255,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0)}); }
         }
         mesh_bytes_+=bytes; meshes_.emplace(c,Mesh{sig,std::move(out)}); return true;
     }
@@ -253,16 +251,19 @@ public:
             Vector up{-std::sin(yaw)*std::sin(pitch),std::cos(pitch),-std::cos(yaw)*std::sin(pitch)};
             auto dot=[](Vector a,Vector b){return a.x*b.x+a.y*b.y+a.z*b.z;};
             const double aspect=double(width)/height;
+            const double y_origin=std::floor(eye.y/16.0)*16.0;
             std::vector<Vertex> stream;
             for(auto& [c,m]:meshes_) {
                 if(m.vertices.empty()) continue;
                 Vector offset{c.x*16.0+8-eye.x,c.y*16.0+8-eye.y,c.z*16.0+8-eye.z};
                 double z=dot(offset,f),x=dot(offset,right),y=dot(offset,up),bound=14;
                 if(z < -bound || z>maxdist+bound || std::abs(x)>std::max(0.0,z)*aspect*.65+bound*2 || std::abs(y)>std::max(0.0,z)*.65+bound*2) continue;
-                stream.insert(stream.end(),m.vertices.begin(),m.vertices.end());
+                auto first=stream.size(); stream.insert(stream.end(),m.vertices.begin(),m.vertices.end());
+                float y_offset=float(double(c.y*16)-y_origin);
+                for(std::size_t i=first;i<stream.size();++i) stream[i].y+=y_offset;
             }
             auto box=[&](Point p) {
-                float x0=float(p.x-3),x1=float(p.x+3),y0=float(p.y),y1=float(p.y+18),z0=float(p.z-3),z1=float(p.z+3);
+                float x0=float(p.x-3),x1=float(p.x+3),y0=float(p.y-y_origin),y1=float(p.y-y_origin+18),z0=float(p.z-3),z1=float(p.z+3);
                 const float points[8][3]={{x0,y0,z0},{x1,y0,z0},{x1,y1,z0},{x0,y1,z0},{x0,y0,z1},{x1,y0,z1},{x1,y1,z1},{x0,y1,z1}};
                 for(int i : {0,1,2,0,2,3,4,6,5,4,7,6,0,4,5,0,5,1,3,2,6,3,6,7,0,3,7,0,7,4,1,5,6,1,6,2}) stream.push_back({points[i][0],points[i][1],points[i][2],.88f,.47f,.33f,0,0,0});
             };
@@ -282,10 +283,11 @@ public:
             struct Push { float matrix[16],eye_distance[4];int32_t selection[4]; } push{};
             static_assert(sizeof(Push)==96);
             double near_plane=.2,far_plane=std::max(maxdist+32,256.0),k=far_plane/(far_plane-near_plane),sx=1/(aspect*.65),sy=1/.65;
-            double m[]={sx*right.x,-sy*up.x,k*f.x,f.x,sx*right.y,-sy*up.y,k*f.y,f.y,sx*right.z,-sy*up.z,k*f.z,f.z,-sx*dot(right,eye),sy*dot(up,eye),-k*dot(f,eye)-near_plane*k,-dot(f,eye)};
+            Vector rebased_eye=eye; rebased_eye.y-=y_origin;
+            double m[]={sx*right.x,-sy*up.x,k*f.x,f.x,sx*right.y,-sy*up.y,k*f.y,f.y,sx*right.z,-sy*up.z,k*f.z,f.z,-sx*dot(right,rebased_eye),sy*dot(up,rebased_eye),-k*dot(f,rebased_eye)-near_plane*k,-dot(f,rebased_eye)};
             for(int i=0;i<16;++i) push.matrix[i]=float(m[i]);
-            push.eye_distance[0]=float(eye.x);push.eye_distance[1]=float(eye.y);push.eye_distance[2]=float(eye.z);push.eye_distance[3]=float(maxdist);
-            push.selection[0]=static_cast<int32_t>(selected.cell.x);push.selection[1]=static_cast<int32_t>(selected.cell.y);push.selection[2]=static_cast<int32_t>(selected.cell.z);push.selection[3]=selected.voxel?brush:-1;
+            push.eye_distance[0]=float(eye.x);push.eye_distance[1]=float(eye.y-y_origin);push.eye_distance[2]=float(eye.z);push.eye_distance[3]=float(maxdist);
+            push.selection[0]=static_cast<int32_t>(selected.cell.x);push.selection[1]=static_cast<int32_t>(selected.voxel ? double(selected.cell.y)-y_origin : 0);push.selection[2]=static_cast<int32_t>(selected.cell.z);push.selection[3]=selected.voxel?brush:-1;
             require(vkResetCommandBuffer_(command_,0),"reset command buffer");
             VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             require(vkBeginCommandBuffer_(command_,&begin),"begin command buffer");

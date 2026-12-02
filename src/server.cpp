@@ -31,7 +31,7 @@ std::string player_request(Client& client, const std::vector<Client>& clients, c
     double x,y,z;
     if (!(in>>x>>y>>z) || (in>>extra) || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return "ERR arguments\n";
     if (!client.joined) return "ERR join\n";
-    if (x < -512 || x >= 512 || z < -512 || z >= 512 || y < -512 || y >= 512) return "ERR range\n";
+    if (x < -512 || x >= 512 || z < -512 || z >= 512 || y < -double(voxgie::vertical_coordinate_limit) || y >= double(voxgie::vertical_coordinate_limit)) return "ERR range\n";
     client.x=x; client.y=y; client.z=z;
     std::string body; unsigned count=0;
     for (const auto& other:clients) if (other.joined && other.alive && !other.read_closed && other.id!=client.id) {

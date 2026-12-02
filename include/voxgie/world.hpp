@@ -10,13 +10,17 @@ namespace voxgie {
 // Positions are measured in voxels; conversions use mathematical floor, including negatives.
 inline constexpr int chunk_edge = 16;
 inline constexpr double voxel_meters = 0.10;
-// Temporary test world: 64 chunks on each axis, centred at the origin.
+// Horizontal test world: 64 chunks per axis. Y is practically unbounded;
+// the distant numerical guard keeps arithmetic and double precision safe.
 inline constexpr int world_chunks = 64;
 inline constexpr std::size_t change_history_limit = 1024;
 inline constexpr std::int64_t coordinate_limit = world_chunks * chunk_edge / 2;
+inline constexpr std::int64_t vertical_coordinate_limit = std::int64_t{1} << 42;
+inline constexpr std::int64_t vertical_chunk_limit = vertical_coordinate_limit / chunk_edge;
 inline constexpr std::size_t chunk_volume = chunk_edge * chunk_edge * chunk_edge;
 using Voxel = std::uint8_t;
-enum : Voxel { air = 0, grass = 1, dirt = 2, stone = 3 };
+enum : Voxel { air = 0, grass = 1, dirt = 2, stone = 3, sand = 4, gravel = 5, oak_bark = 6, oak_wood = 7, oak_leaves = 8 };
+inline constexpr Voxel max_material = oak_leaves;
 struct Vec3 {
     std::int64_t x{}, y{}, z{};
     bool operator==(const Vec3&) const = default;

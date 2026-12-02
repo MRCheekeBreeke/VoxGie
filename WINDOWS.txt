@@ -1,4 +1,4 @@
-VoxGie 0.0.2 prerelease (prototype, Windows x64)
+VoxGie development build (prototype, Windows x64)
 
 1. Extract the ENTIRE archive to a folder you can write to (not Program Files).
 2. Run PLAY.bat for single-player. The server runs inside the game process.
@@ -10,15 +10,17 @@ Controls: WASD move, mouse look, left click remove, Space jump, F flight, Space 
 Shift down while flying, Shift + mouse wheel changes the break radius (0-5),
 Ctrl sprint, Esc pause, F3 debug, Q quit while paused.
 Graphics settings are in the pause menu. The distance slider requests up to 1024
-chunks, bounded by the finite world; chunks stream in gradually. Large distances
-can be slow on the CPU renderer. RayCast and experimental OpenGL scene rendering
-are selectable. OpenGL uses GPU geometry and a depth buffer, but has not been
-manually validated on Windows hardware. Vulkan is not implemented.
+chunks. X/Z are bounded; height streams around the player with a temporary
+63-chunk vertical loading radius. Large distances can be slow. RayCast, OpenGL
+and experimental Vulkan scene rendering are selectable. Vulkan renders offscreen
+at 960x540 and reads back through CPU for SDL presentation; it is not a swapchain.
+It is tested with software Vulkan, not yet validated on real Windows GPUs.
 
 Newly generated ground has 15 dirt blocks under grass; previously saved chunks
 retain their old terrain. Multi-chunk breaks are not atomic on disk errors.
 World saves: worlds\default beside the game executable. Copy this folder to back up
-world changes. The 64 x 64 x 64 chunk boundary is temporary. Player positions
+world changes. The X/Z boundary is 1024 x 1024 blocks; Y has a distant numeric
+guard. New block IDs do not yet occur in generated terrain. Player positions
 are not saved. The server listens only on 127.0.0.1; this release supports
 multiple local clients, NOT multiplayer between computers or over the internet.
 Both renderers are prototypes, not a final performance target.
