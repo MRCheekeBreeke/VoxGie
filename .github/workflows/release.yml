@@ -1,4 +1,4 @@
-name: Publish 0.0.2 prerelease Windows package
+name: Publish 0.0.3 prerelease Windows package
 on:
   push:
     branches: [arena/c9f0882b-voxgie]
@@ -17,21 +17,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          $json = gh release view 0.0.2 --json isPrerelease,targetCommitish,assets 2>$null
+          $json = gh release view 0.0.3 --json isPrerelease,targetCommitish,assets 2>$null
           if ($LASTEXITCODE -ne 0) { Write-Output 'No prerelease; skipping.'; exit 0 }
           $release = $json | ConvertFrom-Json
-          $asset = $release.assets | Where-Object { $_.name -eq 'VoxGie-0.0.2-windows-x64.zip' }
-          if (-not $release.isPrerelease -or $release.targetCommitish -ne '4a5507057cadd85206b1eae286f125d1441ec3ec' -or $asset) { Write-Output 'Not the expected prerelease, or asset already present; skipping.'; exit 0 }
+          $asset = $release.assets | Where-Object { $_.name -eq 'VoxGie-0.0.3-windows-x64.zip' }
+          if (-not $release.isPrerelease -or $release.targetCommitish -ne '022c8f84f7066ef78ddb883afcfbe3c97e51c319' -or $asset) { Write-Output 'Not the expected prerelease, or asset already present; skipping.'; exit 0 }
           'publish=true' >> $env:GITHUB_OUTPUT
       - uses: actions/checkout@v4
         if: steps.check.outputs.publish == 'true'
         with:
-          ref: 0.0.2
+          ref: 0.0.3
       - name: Verify tag commit
         if: steps.check.outputs.publish == 'true'
         shell: pwsh
         run: |
-          if ((git rev-parse HEAD) -ne '4a5507057cadd85206b1eae286f125d1441ec3ec') { throw 'Tag does not match the tested release commit' }
+          if ((git rev-parse HEAD) -ne '022c8f84f7066ef78ddb883afcfbe3c97e51c319') { throw 'Tag does not match the tested release commit' }
       - name: Configure
         if: steps.check.outputs.publish == 'true'
         run: cmake -S . -B build -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
@@ -50,6 +50,6 @@ jobs:
           New-Item -ItemType Directory -Path package | Out-Null
           Copy-Item build/Release/voxgie_game.exe,build/Release/voxgie_server.exe,build/Release/voxgie_client.exe,build/Release/voxgie_viewer.exe -Destination package/
           Copy-Item PLAY.bat,SERVER.bat,WINDOWS.txt -Destination package/
-          Compress-Archive -Path package/* -DestinationPath VoxGie-0.0.2-windows-x64.zip
-          gh release upload 0.0.2 VoxGie-0.0.2-windows-x64.zip
+          Compress-Archive -Path package/* -DestinationPath VoxGie-0.0.3-windows-x64.zip
+          gh release upload 0.0.3 VoxGie-0.0.3-windows-x64.zip
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
