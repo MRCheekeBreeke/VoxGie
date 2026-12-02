@@ -338,7 +338,15 @@ public:
                 const auto& m=it->second;auto o=e->origin();auto first=entity_frame_.size();
                 entity_frame_.insert(entity_frame_.end(),m.vertices.begin(),m.vertices.end());
                 float dx=float(double(o.x+m.anchor.x)-x_origin),dy=float(double(o.y+m.anchor.y)-y_origin+e->offset_y()),dz=float(double(o.z+m.anchor.z)-z_origin);
-                for(std::size_t i=first;i<entity_frame_.size();++i) {entity_frame_[i].x+=dx;entity_frame_[i].y+=dy;entity_frame_[i].z+=dz;}
+                for(std::size_t i=first;i<entity_frame_.size();++i) {
+                    auto& v=entity_frame_[i];
+                    if(e->rotation_pivot()) {
+                        auto point=e->world_point({double(m.anchor.x)+v.x,double(m.anchor.y)+v.y,double(m.anchor.z)+v.z});
+                        auto normal=e->world_direction({v.nx,v.ny,v.nz});
+                        v.x=float(point.x-x_origin);v.y=float(point.y-y_origin);v.z=float(point.z-z_origin);
+                        v.nx=float(normal.x);v.ny=float(normal.y);v.nz=float(normal.z);
+                    } else {v.x+=dx;v.y+=dy;v.z+=dz;}
+                }
             }
             bool players_changed=origin_changed || players.size()!=cached_players_.size();
             if(!players_changed) for(std::size_t i=0;i<players.size();++i)
@@ -384,7 +392,7 @@ public:
             double m[]={sx*right.x,-sy*up.x,k*f.x,f.x,sx*right.y,-sy*up.y,k*f.y,f.y,sx*right.z,-sy*up.z,k*f.z,f.z,-sx*dot(right,rebased_eye),sy*dot(up,rebased_eye),-k*dot(f,rebased_eye)-near_plane*k,-dot(f,rebased_eye)};
             for(int i=0;i<16;++i) push.matrix[i]=float(m[i]);
             push.eye_distance[0]=float(rebased_eye.x);push.eye_distance[1]=float(rebased_eye.y);push.eye_distance[2]=float(rebased_eye.z);push.eye_distance[3]=float(maxdist);
-            push.selection[0]=static_cast<int32_t>(selected.voxel ? selected.cell.x-origin.x : 0);push.selection[1]=static_cast<int32_t>(selected.voxel ? selected.cell.y-origin.y : 0);push.selection[2]=static_cast<int32_t>(selected.voxel ? selected.cell.z-origin.z : 0);push.selection[3]=selected.voxel?brush:-1;
+            push.selection[0]=static_cast<int32_t>(selected.voxel ? selected.cell.x-origin.x : 0);push.selection[1]=static_cast<int32_t>(selected.voxel ? selected.cell.y-origin.y : 0);push.selection[2]=static_cast<int32_t>(selected.voxel ? selected.cell.z-origin.z : 0);push.selection[3]=selected.voxel && !(selected.entity && selected.entity->rotation_pivot())?brush:-1;
             require(vkResetCommandBuffer_(command_,0),"reset command buffer");
             VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             require(vkBeginCommandBuffer_(command_,&begin),"begin command buffer");

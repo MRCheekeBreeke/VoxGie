@@ -20,7 +20,7 @@
 namespace {
 struct Client {
     Socket fd; std::string input, output; bool alive = true; bool read_closed = false;
-    std::uint64_t id=0; bool joined=false; double x=0,y=0,z=0; bool lan_peer=false; bool entity_mode=false;
+    std::uint64_t id=0; bool joined=false; double x=0,y=0,z=0; bool lan_peer=false; bool entity_mode=false; bool angular_mode=false;
 };
 std::string player_request(Client& client, const std::vector<Client>& clients, const std::string& line, std::uint64_t& next_id, const voxgie::World& world) {
     std::istringstream in(line); std::string cmd,extra; in >> cmd;
@@ -52,7 +52,7 @@ std::string player_request(Client& client, const std::vector<Client>& clients, c
     }
     return "OK " + std::to_string(count) + body + "\n";
 }
-std::string entity_request(voxgie::Scene& scene,const std::string& line,bool enabled) {
+std::string entity_request(voxgie::Scene& scene,const std::string& line,bool enabled,bool angular=false) {
     std::istringstream in(line);std::vector<std::string> t;for(std::string s;in>>s;)t.push_back(s);
     if(t.empty() || !t[0].starts_with("ENTITY_"))return {};
     if(!enabled)return "ERR protocol\n";
@@ -63,6 +63,7 @@ std::string entity_request(voxgie::Scene& scene,const std::string& line,bool ena
         for(const auto& b:scene.bodies()) {
             auto g=scene.entity_geometry(b.id);if(!g)return "ERR entity\n";
             auto p=b.body.origin();out<<' '<<b.id<<' '<<g->revision<<' '<<p.x<<' '<<p.y<<' '<<p.z<<' '<<b.body.offset_y()<<' '<<b.body.velocity_y()<<' '<<g->cells.size();
+            if(angular)out<<" -1 0 0 0 0 0";
         }
         return out.str()+"\n";
     }
@@ -165,9 +166,11 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                             auto response=player_request(c, clients, c.input, next_id, world);
                             if(response.empty()) {
                                 std::istringstream hello(c.input);std::string cmd,version,extra;
-                                if((hello>>cmd>>version) && cmd=="HELLO" && version=="9" && !(hello>>extra)) {c.entity_mode=true;response="OK VOXGIE 9\n";}
+                                if((hello>>cmd>>version) && cmd=="HELLO" && (version=="9" || version=="10") && !(hello>>extra)) {
+                                    c.entity_mode=true;c.angular_mode=version=="10";response="OK VOXGIE "+version+"\n";
+                                } else if(c.angular_mode && c.input=="HELLO")response="OK VOXGIE 10\n";
                             }
-                            if(response.empty())response=entity_request(*scene,c.input,c.entity_mode);
+                            if(response.empty())response=entity_request(*scene,c.input,c.entity_mode,c.angular_mode);
                             if(response.empty()) {
                                 std::istringstream query(c.input);std::string cmd;query>>cmd;
                                 if(cmd=="CHUNK_ENTITY") {
@@ -175,7 +178,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                                     else {
                                         std::string rest;std::getline(query,rest);
                                         auto chunk=voxgie::handle_request(world,"CHUNK_PACK"+rest,storage.get(),false);
-                                        auto entities=entity_request(*scene,"ENTITY_LIST",true);
+                                        auto entities=entity_request(*scene,"ENTITY_LIST",true,c.angular_mode);
                                         if(chunk.empty() || entities.empty() || chunk.back()!='\n' || entities.back()!='\n')response="ERR internal\n";
                                         else {chunk.pop_back();entities.pop_back();response="C "+chunk+" | "+entities+"\n";}
                                     }

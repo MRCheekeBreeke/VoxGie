@@ -72,6 +72,17 @@ with tempfile.TemporaryDirectory() as directory:
             for y in range(200,217):assert request(client,f,f'SET 15 {y} 0 7')=='OK'
             assert request(client,f,'BREAK 15 200 0 0')=='OK 1'
             items=entity_list(client,f);assert len(items)==1,items
+            # A v10 observer gets the additional angular fields while the v9
+            # and legacy streams keep their original wire format.
+            with socket.create_connection(('127.0.0.1',port),timeout=2) as modern:
+                modern.settimeout(5);mf=modern.makefile('rb')
+                assert request(modern,mf,'HELLO 10')=='OK VOXGIE 10'
+                assert request(modern,mf,'HELLO')=='OK VOXGIE 10'
+                modern_list=request(modern,mf,'ENTITY_LIST').split()
+                assert modern_list[:2]==['OK','1'] and len(modern_list)==16,modern_list
+                assert modern_list[-6:]==['-1','0','0','0','0','0'],modern_list
+                chunk,bundle=request(modern,mf,'CHUNK_ENTITY 0 12 0 -1').split(' | ')
+                assert chunk.startswith('C OK ') and bundle.split()[-6:]==['-1','0','0','0','0','0']
             obj=items[0];assert obj['count']==16
             cells=geometry(client,f,obj)
             assert len(cells)==16 and {c[3] for c in cells}=={7}

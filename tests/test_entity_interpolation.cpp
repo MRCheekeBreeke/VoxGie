@@ -27,5 +27,12 @@ int main(){
     EntityInterpolation delayed;CHECK(y(delayed.sample({ptr(*arriving)},2))==100.5);
     CHECK(std::abs(y(delayed.sample({ptr(*arriving)},2.125))-95.25)<1e-8);
     CHECK(y(delayed.sample({ptr(*arriving)},2.25))==90);
+    EntityInterpolation angular;auto turn=*body;RotationPivot pivot{0,1,{1,0,0}};
+    CHECK(turn.set_rotation(pivot,0));CHECK(angular.sample({ptr(turn)},3)[0]->rotation_angle()==0);
+    CHECK(turn.set_rotation(pivot,-.4));CHECK(angular.sample({ptr(turn)},3.1)[0]->rotation_angle()==0);
+    auto half=angular.sample({ptr(turn)},3.15);CHECK(std::abs(half[0]->rotation_angle()+.2)<1e-8);
+    CHECK(std::abs(angular.sample({ptr(turn)},3.2)[0]->rotation_angle()+.4)<1e-8);
+    CHECK(turn.rotation_angle()==-.4 && half[0]->rotation_angle()!=turn.rotation_angle());
+    CHECK(angular.sample({},3.3).empty());CHECK(angular.sample({ptr(turn)},3.4)[0]->rotation_angle()==-.4);
     std::cout<<"Render-only entity interpolation, updates, teleports and deletion verified\n";
 }

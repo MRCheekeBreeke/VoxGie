@@ -3,6 +3,7 @@
 #include <optional>
 #include <memory>
 #include <vector>
+#include <unordered_set>
 
 namespace voxgie {
 // Client-side immutable entity geometry and a separate, replaceable pose.
@@ -19,6 +20,15 @@ public:
     static std::optional<EntityReplica> create(std::uint64_t id,std::uint64_t revision,
         Vec3 origin,double offset_y,const std::vector<BodyCell>& cells);
     bool set_pose(Vec3 origin,double offset_y);
+    // Rotation is around a body-local pivot in the X/Y or Z/Y plane. The
+    // optional broad-phase occupancy is rebuilt atomically for this pose.
+    bool set_rotation(std::optional<RotationPivot> pivot,double angle=0);
+    std::optional<RotationPivot> rotation_pivot() const noexcept {return rotation_;}
+    double rotation_angle() const noexcept {return angle_;}
+    EntityPoint world_point(EntityPoint local) const noexcept;
+    EntityPoint local_point(EntityPoint world) const noexcept;
+    EntityPoint world_direction(EntityPoint local) const noexcept;
+    EntityPoint local_direction(EntityPoint world) const noexcept;
     // First observed pose is presentation metadata for a newly streamed entity;
     // it is not used for authoritative physics or local-space edits.
     bool set_initial_pose(Vec3 origin,double offset_y);
@@ -38,5 +48,8 @@ private:
     double offset_y_=0;
     std::optional<std::pair<Vec3,double>> initial_pose_;
     std::shared_ptr<const VoxelBody::Cells> cells_;
+    std::optional<RotationPivot> rotation_;
+    double angle_=0;
+    std::shared_ptr<const std::unordered_set<Vec3,Vec3Hash>> rotated_occupancy_;
 };
 }

@@ -46,5 +46,25 @@ int main() {
     CHECK(s.apply_page("OK 9 100 0 1 1 0 0 0 7"));
     CHECK(s.apply_list("OK 0") && s.snapshot().empty() && !s.next_page());
     CHECK(before[0]->cells().size()==130); // Published snapshots survive removal.
+    // v10 carries rotation separately from geometry, including updates while
+    // geometry pages are still in flight.
+    EntityStream a(true);
+    CHECK(!a.apply_list("OK 1 4 8 0 100 0 0 0 2 0 1 1 0 0 nan"));
+    CHECK(!a.apply_list("OK 1 4 8 0 100 0 0 0 2 0 1 1 0 0 .5"));
+    CHECK(!a.apply_list("OK 1 4 8 0 100 0 0 0 2 0 1 1 0 100 -.5"));
+    CHECK(!a.apply_list("OK 1 4 8 0 100 0 .5 0 2 0 1 1 0 0 -.5"));
+    CHECK(a.apply_list("OK 1 4 8 0 100 0 0 0 2 0 1 1 0 0 -.2"));
+    CHECK(a.next_page()=="ENTITY_PAGE 4 8 0 128");
+    CHECK(a.apply_list("OK 1 4 8 0 100 0 0 0 2 0 1 1 0 0 -.4"));
+    CHECK(a.apply_page("OK 4 8 0 2 2 0 0 0 7 1 0 0 7"));
+    auto angle_before=a.snapshot();CHECK(angle_before.size()==1 && angle_before[0]->rotation_pivot());
+    CHECK(angle_before[0]->rotation_angle()==-.4);
+    CHECK(a.apply_list("OK 1 4 8 0 100 0 0 0 2 0 1 1 0 0 -.6"));
+    auto angle_after=a.snapshot();CHECK(angle_after[0]->rotation_angle()==-.6 && angle_before[0]->rotation_angle()==-.4);
+    CHECK(&angle_before[0]->cells()==&angle_after[0]->cells());
+    CHECK(!a.apply_list("OK 1 4 8 0 100 0 0 0 2 -1 0 0 0 0 .5"));
+    CHECK(a.snapshot()[0]->rotation_angle()==-.6);
+    CHECK(a.apply_list("OK 1 4 8 0 100 0 .25 -1 2 -1 0 0 0 0 0"));
+    CHECK(!a.snapshot()[0]->rotation_pivot() && a.snapshot()[0]->offset_y()==.25);
     std::cout<<"Revision-safe paginated entity snapshots and independent poses verified\n";
 }

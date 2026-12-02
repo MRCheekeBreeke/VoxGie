@@ -213,8 +213,11 @@ class Network {
             auto end=pending.find('\n'); response=pending.substr(0,end); pending.erase(0,end+1); return true;
         };
         std::string response;
-        if (!request("HELLO 9",response)) { net_close(fd); fail("PROTOCOL ERROR"); return; }
-        const bool entity_mode=response=="OK VOXGIE 9";
+        if (!request("HELLO 10",response)) { net_close(fd); fail("PROTOCOL ERROR"); return; }
+        bool angular_mode=response=="OK VOXGIE 10";
+        if(!angular_mode && response!="OK VOXGIE 9" && response!="OK VOXGIE 8")
+            if(!request("HELLO 9",response)) {net_close(fd);fail("PROTOCOL ERROR");return;}
+        const bool entity_mode=angular_mode || response=="OK VOXGIE 9";
         if(!entity_mode && response!="OK VOXGIE 8") {
             if(!request("HELLO",response) || response!="OK VOXGIE 8") { net_close(fd); fail("PROTOCOL ERROR"); return; }
         }
@@ -230,7 +233,7 @@ class Network {
         if (!(join>>ok>>id>>spawn.x>>spawn.y>>spawn.z) || ok!="OK") { net_close(fd); fail("JOIN FAILED"); return; }
         { std::lock_guard lock(mutex_); spawn_=position_=spawn; spawn_ready_=true; connected_=true; message_="CONNECTED"; }
         auto last_state=Clock::time_point{}, last_revision_check=Clock::time_point{},last_entities=Clock::time_point{};
-        EntityStream entity_stream;
+        EntityStream entity_stream(angular_mode);
         bool chunk_entity_supported=entity_mode;
         std::unordered_map<Vec3,std::shared_ptr<const CachedChunk>,Vec3Hash> pending_chunks;
         auto publish_entities=[&] {
@@ -443,7 +446,7 @@ Voxel sample(const Cache& cache, Vec3 p, bool unknown_solid) {
     if (!chunk) return unknown_solid ? stone : air;
     return chunk->blocks[index(a.x,a.y,a.z)];
 }
-struct Hit { Voxel voxel=air; Vec3 cell{}; Vector normal{}; double dist=0; const EntityReplica* entity=nullptr; Vec3 local{}; };
+struct Hit { Voxel voxel=air; Vec3 cell{}; Vector normal{}; double dist=0; const EntityReplica* entity=nullptr; Vec3 local{},local_normal{}; };
 Hit trace(const Cache& cache, Vector pos, Vector dir, double maxdist) {
     std::int64_t x=std::floor(pos.x),y=std::floor(pos.y),z=std::floor(pos.z);
     auto initial=[](double p,double d,std::int64_t c) { return d==0 ? 1e30 : ((d>0 ? c+1.0 : double(c))-p)/d; };
@@ -505,9 +508,12 @@ Hit trace_scene(const Cache& cache,const EntitySnapshot& entities,Vector pos,Vec
     for(const auto& entity:entities) {
         auto result=entity->trace({pos.x,pos.y,pos.z},{dir.x,dir.y,dir.z},hit.dist);
         if(result && result->distance<hit.dist) {
-            auto o=entity->origin(); auto p=result->local_cell;
-            hit={result->material,{o.x+p.x,o.y+p.y,o.z+p.z},
-                 {double(result->normal.x),double(result->normal.y),double(result->normal.z)},result->distance,entity.get(),p};
+            auto p=result->local_cell;
+            auto centre=entity->world_point({double(p.x)+.5,double(p.y)+.5,double(p.z)+.5});
+            if(!entity->rotation_pivot())centre.y-=entity->offset_y();
+            auto n=entity->world_direction({double(result->normal.x),double(result->normal.y),double(result->normal.z)});
+            hit={result->material,{std::int64_t(std::floor(centre.x)),std::int64_t(std::floor(centre.y)),std::int64_t(std::floor(centre.z))},
+                 {n.x,n.y,n.z},result->distance,entity.get(),p,result->normal};
         }
     }
     return hit;
@@ -586,8 +592,9 @@ void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& ca
         double sky=std::clamp(d.y*0.5+0.5,0.0,1.0);
         double br=175-48*sky,bg=205-40*sky,bb=220-25*sky;
         if(hit.voxel) {
-            int axis=hit.normal.x!=0 ? 0 : hit.normal.y!=0 ? 1 : 2;
-            int direction=axis==0 ? (hit.normal.x>0?1:-1) : axis==1 ? (hit.normal.y>0?1:-1) : (hit.normal.z>0?1:-1);
+            Vector face=hit.entity?Vector{double(hit.local_normal.x),double(hit.local_normal.y),double(hit.local_normal.z)}:hit.normal;
+            int axis=face.x!=0 ? 0 : face.y!=0 ? 1 : 2;
+            int direction=axis==0 ? (face.x>0?1:-1) : axis==1 ? (face.y>0?1:-1) : (face.z>0?1:-1);
             auto pixel=material_pixel(hit.voxel,hit.cell,axis,direction);
             double r=double(pixel&255),g=double((pixel>>8)&255),b=double((pixel>>16)&255);
             if(hit.voxel!=255) {
@@ -600,20 +607,23 @@ void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& ca
             if(hit.voxel!=255) {
                 auto ao=hit.entity ? ambient_corners(hit.local,axis,direction,[&](Vec3 p){auto i=hit.entity->cells().find(p);return i==hit.entity->cells().end()?Voxel(air):i->second;}) : ambient_corners(hit.cell,axis,direction,[&](Vec3 p){return sample(cache,p,false);});
                 Vector q=eye+d*hit.dist;
-                double coords[]={q.x,q.y-(hit.entity?hit.entity->offset_y():0),q.z};int u=(axis+1)%3,v=(axis+2)%3;
+                if(hit.entity) {auto local=hit.entity->local_point({q.x,q.y,q.z});q={local.x,local.y,local.z};}
+                double coords[]={q.x,q.y,q.z};int u=(axis+1)%3,v=(axis+2)%3;
                 double a=std::clamp(coords[u]-std::floor(coords[u]),0.0,1.0), b=std::clamp(coords[v]-std::floor(coords[v]),0.0,1.0);
                 shade*=ambient_factor(ao[0])*(1-a)*(1-b)+ambient_factor(ao[1])*a*(1-b)+ambient_factor(ao[2])*a*b+ambient_factor(ao[3])*(1-a)*b;
             }
             double fog=std::clamp((hit.dist-maxdist*0.5)/(maxdist*0.5),0.0,1.0)*0.8;
             br=r*shade*(1-fog)+br*fog; bg=g*shade*(1-fog)+bg*fog; bb=b*shade*(1-fog)+bb*fog;
             if (selected.voxel && hit.voxel!=255 && hit.entity==selected.entity) {
-                auto dx=hit.cell.x-selected.cell.x,dy=hit.cell.y-selected.cell.y,dz=hit.cell.z-selected.cell.z;
+                auto hit_cell=hit.entity?hit.local:hit.cell;auto selected_cell=selected.entity?selected.local:selected.cell;
+                auto dx=hit_cell.x-selected_cell.x,dy=hit_cell.y-selected_cell.y,dz=hit_cell.z-selected_cell.z;
                 if (dx*dx+dy*dy+dz*dz<=brush_radius*brush_radius) {
                     // Highlight the actual block faces under the spherical brush.
                     Vector q=eye+d*hit.dist;
+                    if(hit.entity) {auto local=hit.entity->local_point({q.x,q.y,q.z});q={local.x,local.y,local.z};}
                     auto frac=[](double v) { return v-std::floor(v); };
-                    double u=hit.normal.x!=0 ? frac(q.z) : frac(q.x);
-                    double v=hit.normal.y!=0 ? frac(q.z) : frac(q.y);
+                    double u=face.x!=0 ? frac(q.z) : frac(q.x);
+                    double v=face.y!=0 ? frac(q.z) : frac(q.y);
                     bool edge=u<0.09 || u>0.91 || v<0.09 || v>0.91;
                     double alpha=edge ? 0.80 : 0.28;
                     br=br*(1-alpha)+255*alpha; bg=bg*(1-alpha)+225*alpha; bb=bb*(1-alpha)+150*alpha;
@@ -1110,7 +1120,7 @@ int main(int argc,char** argv) {
                         if(hit.entity)network.remove_entity(hit.entity->id(),hit.entity->revision(),hit.local,brush_radius);
                         else network.remove(hit.cell,brush_radius);
                     }
-                    else {
+                    else if(!(hit.entity && hit.entity->rotation_pivot())) {
                         Vec3 place{hit.cell.x+std::int64_t(hit.normal.x),hit.cell.y+std::int64_t(hit.normal.y),hit.cell.z+std::int64_t(hit.normal.z)};
                         auto a=address_of(place);
                         if(valid_voxel_position(place) && cache->get(a.chunk) && sample(*cache,place,false)==air && !entity_solid(*entities,place) && !entity_solid(picking,place) && !player_collides(player.feet,[&](Vec3 p){return p==place;})) network.place(place,selected_lamp);

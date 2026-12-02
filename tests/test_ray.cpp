@@ -41,6 +41,17 @@ int main(int argc, char** argv) {
         render_scene(solid,1,1,cache,entities,{},eye,0,0,20,{},0);
         render_scene(selected,1,1,cache,entities,{},eye,0,0,20,hit,0);
         if(sky==solid || selected==solid)return 4;
+        auto rotated=*object;if(!rotated.set_pose({0,0,0},0) || !rotated.set_rotation(RotationPivot{0,1,{0,0,0}},-1.5707963267948966))return 8;
+        EntitySnapshot turned{std::make_shared<const EntityReplica>(rotated)};
+        std::vector<std::uint32_t> turned_pixel(1);
+        render_scene(turned_pixel,1,1,cache,turned,{},eye,0,0,20,{},0);
+        if(turned_pixel!=sky || trace_scene(cache,turned,eye,dir,20).voxel)return 9;
+        auto angled=*object;if(!angled.set_pose({0,0,0},0) || !angled.set_rotation(RotationPivot{0,1,{8,8,0}},-.7853981633974483))return 10;
+        EntitySnapshot angled_objects{std::make_shared<const EntityReplica>(angled)};
+        auto r=angled.world_point({6.0,8.5,12.5});auto d=angled.world_direction({1,0,0});
+        auto angled_hit=trace_scene(cache,angled_objects,{r.x,r.y,r.z},{d.x,d.y,d.z},20);
+        if(!angled_hit.entity || angled_hit.local!=Vec3{7,8,12} || angled_hit.local_normal!=Vec3{-1,0,0} ||
+            std::abs(angled_hit.normal.x+std::sqrt(.5))>1e-8 || std::abs(angled_hit.normal.y-std::sqrt(.5))>1e-8)return 11;
         auto blocked=std::make_shared<CachedChunk>();blocked->empty=false;blocked->blocks[index(8,8,10)]=stone;cache.set({0,0,0},blocked);
         auto before=trace_scene(cache,entities,eye,dir,20);
         if(before.entity || before.voxel!=stone || before.cell!=Vec3{8,8,10})return 5;
@@ -125,6 +136,9 @@ int main(int argc, char** argv) {
                 if(SDL_RenderReadPixels(renderer,&rect,SDL_PIXELFORMAT_ARGB8888,&value,4)!=0)std::abort();return value;
             };
             auto sky=pixel({}),solid=pixel(objects);if(sky==solid){std::cerr<<"OpenGL entity not drawn\n";return 1;}
+            auto turned=*obj;
+            if(!turned.set_pose({0,0,0},0) || !turned.set_rotation(RotationPivot{0,1,{0,0,0}},-1.5707963267948966))return 1;
+            if(pixel({std::make_shared<const EntityReplica>(turned)})!=sky) {std::cerr<<"Rotated entity did not leave the view\n";return 1;}
             auto moved=*obj;if(!moved.set_pose({100,0,0},.25))return 1;
             if(pixel({std::make_shared<const EntityReplica>(moved)})!=sky || pixel({})!=sky) {std::cerr<<"OpenGL entity pose/removal failed\n";return 1;}
         }
@@ -168,6 +182,9 @@ int main(int argc, char** argv) {
                 if(!frame)std::abort();auto p=frame+(300*960+520)*4;return std::array<unsigned char,3>{p[0],p[1],p[2]};
             };
             auto sky=pixel({}),solid=pixel(objects);if(sky==solid){std::cerr<<"Vulkan entity not drawn\n";return 1;}
+            auto turned=*obj;
+            if(!turned.set_pose({0,0,0},0) || !turned.set_rotation(RotationPivot{0,1,{0,0,0}},-1.5707963267948966))return 1;
+            if(pixel({std::make_shared<const EntityReplica>(turned)})!=sky) {std::cerr<<"Rotated entity did not leave the view\n";return 1;}
             auto moved=*obj;if(!moved.set_pose({100,0,0},.25))return 1;
             if(pixel({std::make_shared<const EntityReplica>(moved)})!=sky || pixel({})!=sky) {std::cerr<<"Vulkan entity pose/removal failed\n";return 1;}
         }
@@ -187,6 +204,28 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(25));
         }
         return 1;
+    }
+    if(argc==3 && std::string(argv[2])=="--rotation-stream") {
+        NetRuntime net;if(!net.ok)return 1;Network client(static_cast<unsigned>(std::stoul(argv[1])));
+        client.update({0,6,0},{8,100,8},2);std::string status;bool ready=false;std::shared_ptr<const EntitySnapshot> entities;
+        auto await=[&](double angle) {
+            auto deadline=Clock::now()+std::chrono::seconds(15);
+            while(Clock::now()<deadline) {
+                client.snapshot(status,nullptr,nullptr,&entities,&ready);
+                if(ready && entities->size()==1 && (*entities)[0]->rotation_pivot() && std::abs((*entities)[0]->rotation_angle()-angle)<1e-10)return true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            return false;
+        };
+        if(!await(0))return 2;
+        std::cout<<"READY"<<std::endl;std::string next;std::getline(std::cin,next);
+        if(!await(-.4))return 3;
+        const auto& object=*(*entities)[0];auto origin=object.world_point({.5,.5,-2});auto direction=object.world_direction({0,0,1});
+        auto hit=object.trace(origin,direction,10);
+        if(!hit || hit->local_cell!=Vec3{0,0,0} || hit->normal!=Vec3{0,0,-1})return 4;
+        auto inside=object.world_point({.5,.5,.5});
+        if(!object.intersects_cell({std::int64_t(std::floor(inside.x)),std::int64_t(std::floor(inside.y)),std::int64_t(std::floor(inside.z))}))return 5;
+        std::cout<<"v10 rotated pose, immutable geometry, occupancy and picking verified\n";return 0;
     }
     if(argc==3 && std::string(argv[2])=="--entity-handoff") {
         NetRuntime net;if(!net.ok)return 1;Network client(static_cast<unsigned>(std::stoul(argv[1])));

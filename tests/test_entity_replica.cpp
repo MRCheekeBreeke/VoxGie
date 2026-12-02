@@ -51,5 +51,39 @@ int main() {
             std::cerr<<"ray mismatch "<<i<<" expected "<<found<<" "<<best<<" actual "<<bool(actual)<<" "<<(actual?actual->distance:-1)<<'\n';return 1;
         }
     }
+    // Transform rays into local coordinates, retaining the original edit cell
+    // and normal even for intermediate angles and either axis/direction.
+    auto reference=*object;CHECK(reference.set_pose({15,100,0},0));
+    for(int axis:{0,2})for(int sign:{-1,1})for(double factor:{.1,.37,.8,1.0}) {
+        auto rotated=reference;RotationPivot pivot{axis,sign,axis==0?Vec3{1,0,0}:Vec3{0,0,1}};
+        double angle=-sign*1.5707963267948966*factor;
+        CHECK(rotated.set_rotation(pivot,angle));
+        for(int i=0;i<1000;++i) {
+            EntityPoint origin{rx(rng),ry(rng),rz(rng)},direction{rd(rng),rd(rng),rd(rng)};
+            // Input to world_point is relative to the body origin.
+            EntityPoint local{origin.x-15,origin.y-100,origin.z};
+            auto world=rotated.world_point(local);auto back=rotated.local_point(world);
+            CHECK(std::abs(back.x-local.x)<1e-10 && std::abs(back.y-local.y)<1e-10 && std::abs(back.z-local.z)<1e-10);
+            auto world_direction=rotated.world_direction(direction);
+            auto expected=reference.trace(origin,direction,50),actual=rotated.trace(world,world_direction,50);
+            CHECK(bool(expected)==bool(actual));
+            if(expected && actual) {
+                CHECK(expected->local_cell==actual->local_cell && expected->normal==actual->normal);
+                CHECK(std::abs(expected->distance-actual->distance)<1e-8);
+            }
+        }
+        // Sample voxel interiors at the current pose. Their containing world
+        // cells must be included in conservative player/placement occupancy.
+        for(const auto& cell:cells)for(double x:{.05,.5,.95})for(double y:{.05,.5,.95})for(double z:{.05,.5,.95}) {
+            auto q=rotated.world_point({cell.position.x+x,cell.position.y+y,cell.position.z+z});
+            CHECK(rotated.intersects_cell({std::int64_t(std::floor(q.x)),std::int64_t(std::floor(q.y)),std::int64_t(std::floor(q.z))}));
+        }
+        CHECK(!rotated.set_rotation(pivot,std::numeric_limits<double>::quiet_NaN()));
+        CHECK(rotated.rotation_angle()==angle);
+        CHECK(!rotated.set_pose({16,100,0},0));
+        CHECK(rotated.set_rotation(std::nullopt));
+        CHECK(rotated.set_pose({16,100,0},0));
+    }
+    CHECK(!object->set_rotation(RotationPivot{0,1,{0,0,0}},-.5)); // fractional Y pose
     std::cout<<"Independent entity pose, occupancy and local-grid ray picking verified\n";
 }

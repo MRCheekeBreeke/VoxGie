@@ -6,7 +6,7 @@ class GLScene {
     struct Mesh { GLuint buffer=0; int count=0; std::array<std::uint64_t,27> signature{}; };
 #define GL_BASE_LIST(X) \
     X(glGetIntegerv) X(glGetError) X(glPushAttrib) X(glPopAttrib) X(glPushClientAttrib) X(glPopClientAttrib) \
-    X(glMatrixMode) X(glPushMatrix) X(glPopMatrix) X(glLoadIdentity) X(glLoadMatrixd) X(glTranslated) X(glFrustum) X(glViewport) \
+    X(glMatrixMode) X(glPushMatrix) X(glPopMatrix) X(glLoadIdentity) X(glLoadMatrixd) X(glTranslated) X(glRotated) X(glFrustum) X(glViewport) \
     X(glClear) X(glClearColor) X(glEnable) X(glDisable) X(glDepthFunc) X(glDepthMask) X(glBlendFunc) \
     X(glFogf) X(glFogi) X(glFogfv) X(glPolygonOffset) X(glEnableClientState) X(glDisableClientState) X(glVertexPointer) X(glColorPointer) X(glNormalPointer) X(glTexCoordPointer) X(glDrawArrays) \
     X(glGenTextures) X(glDeleteTextures) X(glBindTexture) X(glTexParameteri) X(glTexImage2D)
@@ -262,7 +262,15 @@ public:
             uniform1f_(x_phase_,float(static_cast<std::uint64_t>(x)&63u));
             uniform1f_(y_phase_,float(static_cast<std::uint64_t>(y)&63u)+float(e->offset_y()));
             uniform1f_(z_phase_,float(static_cast<std::uint64_t>(z)&63u));
-            glPushMatrix_();glTranslated_(double(x)-x_origin,double(y)-y_origin+e->offset_y(),double(z)-z_origin);draw_vertices(m.buffer,m.count);glPopMatrix_();
+            glPushMatrix_();
+            if(auto pivot=e->rotation_pivot()) {
+                glTranslated_(double(o.x+pivot->pivot.x)-x_origin,double(o.y+pivot->pivot.y)-y_origin+e->offset_y(),double(o.z+pivot->pivot.z)-z_origin);
+                constexpr double degrees=180.0/3.14159265358979323846;
+                if(pivot->axis==0)glRotated_(e->rotation_angle()*degrees,0,0,1);
+                else glRotated_(-e->rotation_angle()*degrees,1,0,0);
+                glTranslated_(double(m.anchor.x-pivot->pivot.x),double(m.anchor.y-pivot->pivot.y),double(m.anchor.z-pivot->pivot.z));
+            } else glTranslated_(double(x)-x_origin,double(y)-y_origin+e->offset_y(),double(z)-z_origin);
+            draw_vertices(m.buffer,m.count);glPopMatrix_();
         }
         // Player boxes and brush overlay use the compatibility path.
         use_(0);glDisableClientState_(GL_NORMAL_ARRAY);glDisableClientState_(GL_TEXTURE_COORD_ARRAY);
@@ -281,8 +289,17 @@ public:
                     Vec3 local{selected.local.x+x,selected.local.y+y,selected.local.z+z};
                     if(!selected.entity->cells().contains(local))continue;
                 } else if(sample(cache,p,false)==air) continue;
-                double offset=selected.entity?selected.entity->offset_y():0;
-                box(p.x-x_origin,p.y-y_origin+offset,p.z-z_origin,p.x-x_origin+1,p.y-y_origin+offset+1,p.z-z_origin+1,1,.88f,.59f,.4f);
+                if(selected.entity && selected.entity->rotation_pivot()) {
+                    Vec3 local{selected.local.x+x,selected.local.y+y,selected.local.z+z};
+                    constexpr int corners[8][3]={{0,0,0},{1,0,0},{1,1,0},{0,1,0},{0,0,1},{1,0,1},{1,1,1},{0,1,1}};
+                    EntityPoint points[8];
+                    for(int i=0;i<8;++i)points[i]=selected.entity->world_point({double(local.x+corners[i][0]),double(local.y+corners[i][1]),double(local.z+corners[i][2])});
+                    for(int i:{0,1,2,0,2,3,4,6,5,4,7,6,0,4,5,0,5,1,3,2,6,3,6,7,0,3,7,0,7,4,1,5,6,1,6,2})
+                        extra.push_back({float(points[i].x-x_origin),float(points[i].y-y_origin),float(points[i].z-z_origin),1,.88f,.59f,.4f,0,0,0});
+                } else {
+                    double offset=selected.entity?selected.entity->offset_y():0;
+                    box(p.x-x_origin,p.y-y_origin+offset,p.z-z_origin,p.x-x_origin+1,p.y-y_origin+offset+1,p.z-z_origin+1,1,.88f,.59f,.4f);
+                }
             }
             glEnable_(GL_BLEND); glBlendFunc_(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA); glDepthMask_(GL_FALSE);
             glEnable_(GL_POLYGON_OFFSET_FILL); glPolygonOffset_(-1,-1); temp_draw(extra);

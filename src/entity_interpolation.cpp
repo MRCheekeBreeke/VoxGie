@@ -21,12 +21,27 @@ EntityInterpolation::Snapshot EntityInterpolation::sample(const Snapshot& author
         } else if(!inserted && m.to!=target) {
             m.from=position();m.to=target;m.started=now;m.duration=duration;
         }
+        // A rotation starts only from an aligned pose. Do not retain the old
+        // vertical smoothing when the authoritative body starts rotating.
+        if(entity->rotation_pivot())m={entity->revision(),origin.x,origin.z,target,target,now,duration};
         double y=position();auto integer=static_cast<std::int64_t>(std::floor(y));double fraction=y-double(integer);
         auto visual=std::make_shared<EntityReplica>(*entity);
-        if(!visual->set_pose({origin.x,integer,origin.z},fraction))result.push_back(entity);
-        else result.push_back(std::move(visual));
+        if(!visual->set_pose({origin.x,integer,origin.z},fraction)) {result.push_back(entity);continue;}
+        if(auto pivot=entity->rotation_pivot()) {
+            double target_angle=entity->rotation_angle();
+            auto [a,created]=angular_.try_emplace(entity->id(),Angular{entity->revision(),*pivot,target_angle,target_angle,now});
+            auto& m=a->second;
+            auto current=[&] {double t=std::clamp((now-m.started)/duration,0.0,1.0);return m.from+(m.to-m.from)*t;};
+            if(!created && (m.revision!=entity->revision() || m.pivot.axis!=pivot->axis || m.pivot.sign!=pivot->sign || !(m.pivot.pivot==pivot->pivot) || now<m.started))
+                m={entity->revision(),*pivot,target_angle,target_angle,now};
+            else if(!created && m.to!=target_angle) {m.from=current();m.to=target_angle;m.started=now;}
+            auto angle=current();
+            if(angle!=target_angle && !visual->set_rotation(*pivot,angle)) {result.push_back(entity);continue;}
+        } else angular_.erase(entity->id());
+        result.push_back(std::move(visual));
     }
     for(auto it=motions_.begin();it!=motions_.end();)if(!live.contains(it->first))it=motions_.erase(it);else ++it;
+    for(auto it=angular_.begin();it!=angular_.end();)if(!live.contains(it->first))it=angular_.erase(it);else ++it;
     return result;
 }
 }

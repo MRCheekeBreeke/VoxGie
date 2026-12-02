@@ -19,6 +19,8 @@ std::optional<EntityReplica> EntityReplica::create(std::uint64_t id,std::uint64_
 }
 bool EntityReplica::set_pose(Vec3 origin,double offset_y) {
     if(!valid_voxel_position(origin) || !std::isfinite(offset_y) || offset_y<0 || offset_y>=1)return false;
+    // A rotated pose needs its broad phase rebuilt whenever it is translated.
+    if(rotation_ && (!(origin==origin_) || offset_y!=offset_y_))return false;
     auto fits=[&](Vec3 p){return p.x>=-coordinate_limit-origin.x && p.x<coordinate_limit-origin.x &&
         p.z>=-coordinate_limit-origin.z && p.z<coordinate_limit-origin.z &&
         p.y>=-vertical_coordinate_limit-origin.y && p.y<vertical_coordinate_limit-origin.y;};
@@ -30,8 +32,55 @@ bool EntityReplica::set_initial_pose(Vec3 origin,double offset_y) {
     auto check=*this;if(!check.set_pose(origin,offset_y))return false;
     initial_pose_=std::pair{origin,offset_y};return true;
 }
+bool EntityReplica::set_rotation(std::optional<RotationPivot> pivot,double angle) {
+    constexpr double half_pi=1.57079632679489661923;
+    if(!std::isfinite(angle) || std::abs(angle)>half_pi)return false;
+    if(!pivot) {
+        if(angle!=0)return false;
+        rotation_.reset();angle_=0;rotated_occupancy_.reset();return true;
+    }
+    if(offset_y_!=0 || (pivot->sign!=1 && pivot->sign!=-1) || angle*pivot->sign>0 ||
+       (pivot->axis==0 && pivot->pivot.z!=0) || (pivot->axis==2 && pivot->pivot.x!=0))return false;
+    std::vector<BodyCell> cells;cells.reserve(cells_->size());
+    for(const auto& [p,v]:*cells_)cells.push_back({p,v});
+    auto body=VoxelBody::create(origin_,cells);if(!body)return false;
+    std::vector<Vec3> occupied;
+    if(body->sweep_rotation(*pivot,angle,angle,[](Vec3){return false;},250000,&occupied)!=RotationCheck::clear)return false;
+    auto next=std::make_shared<const std::unordered_set<Vec3,Vec3Hash>>(occupied.begin(),occupied.end());
+    rotation_=pivot;angle_=angle;rotated_occupancy_=std::move(next);return true;
+}
+EntityPoint EntityReplica::world_direction(EntityPoint p) const noexcept {
+    if(!rotation_)return p;
+    double c=std::cos(angle_),s=std::sin(angle_);
+    if(rotation_->axis==0)return {p.x*c-p.y*s,p.x*s+p.y*c,p.z};
+    return {p.x,p.z*s+p.y*c,p.z*c-p.y*s};
+}
+EntityPoint EntityReplica::local_direction(EntityPoint p) const noexcept {
+    if(!rotation_)return p;
+    double c=std::cos(angle_),s=std::sin(angle_);
+    if(rotation_->axis==0)return {p.x*c+p.y*s,-p.x*s+p.y*c,p.z};
+    return {p.x,-p.z*s+p.y*c,p.z*c+p.y*s};
+}
+EntityPoint EntityReplica::world_point(EntityPoint p) const noexcept {
+    if(rotation_) {
+        EntityPoint pivot{double(rotation_->pivot.x),double(rotation_->pivot.y),double(rotation_->pivot.z)};
+        p={p.x-pivot.x,p.y-pivot.y,p.z-pivot.z};p=world_direction(p);
+        p={p.x+pivot.x,p.y+pivot.y,p.z+pivot.z};
+    }
+    return {p.x+double(origin_.x),p.y+double(origin_.y)+offset_y_,p.z+double(origin_.z)};
+}
+EntityPoint EntityReplica::local_point(EntityPoint p) const noexcept {
+    p={p.x-double(origin_.x),p.y-double(origin_.y)-offset_y_,p.z-double(origin_.z)};
+    if(rotation_) {
+        EntityPoint pivot{double(rotation_->pivot.x),double(rotation_->pivot.y),double(rotation_->pivot.z)};
+        p={p.x-pivot.x,p.y-pivot.y,p.z-pivot.z};p=local_direction(p);
+        p={p.x+pivot.x,p.y+pivot.y,p.z+pivot.z};
+    }
+    return p;
+}
 bool EntityReplica::intersects_cell(Vec3 p) const noexcept {
     if(!valid_voxel_position(p))return false;
+    if(rotation_)return rotated_occupancy_->contains(p);
     Vec3 local{p.x-origin_.x,p.y-origin_.y,p.z-origin_.z};
     if(cells_->contains(local))return true;
     if(offset_y_>0){--local.y;return cells_->contains(local);}
@@ -41,7 +90,7 @@ std::optional<EntityRayHit> EntityReplica::trace(EntityPoint ray,EntityPoint dir
     if(!std::isfinite(ray.x)||!std::isfinite(ray.y)||!std::isfinite(ray.z)||
        !std::isfinite(dir.x)||!std::isfinite(dir.y)||!std::isfinite(dir.z)||
        !std::isfinite(max_distance)||max_distance<0 || (dir.x==0 && dir.y==0 && dir.z==0))return std::nullopt;
-    EntityPoint p{ray.x-double(origin_.x),ray.y-double(origin_.y)-offset_y_,ray.z-double(origin_.z)};
+    EntityPoint p=local_point(ray);dir=local_direction(dir);
     double enter=0,exit=max_distance;Vec3 normal{};
     auto slab=[&](double o,double d,double low,double high,Vec3 low_normal,Vec3 high_normal) {
         if(d==0)return o>=low && o<high;

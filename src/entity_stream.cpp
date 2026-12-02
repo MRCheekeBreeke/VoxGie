@@ -24,16 +24,33 @@ std::vector<std::string> tokens(std::string_view s) {
 bool EntityStream::apply_list(std::string_view response) {
     if(response.size()>65536)return false;
     auto t=tokens(response);std::size_t n=0;
-    if(t.size()<2 || t[0]!="OK" || !integer(t[1],n) || n>64 || t.size()!=2+8*n)return false;
+    const std::size_t width=angular_protocol_?14:8;
+    if(t.size()<2 || t[0]!="OK" || !integer(t[1],n) || n>64 || t.size()!=2+width*n)return false;
     std::vector<Record> next;next.reserve(n);std::unordered_set<std::uint64_t> ids;
     for(std::size_t i=0;i<n;++i) {
-        const auto j=2+8*i;Record r;
+        const auto j=2+width*i;Record r;
         if(!integer(t[j],r.id) || !r.id || !ids.insert(r.id).second ||
            !integer(t[j+1],r.revision) || !r.revision ||
            !integer(t[j+2],r.origin.x) || !integer(t[j+3],r.origin.y) || !integer(t[j+4],r.origin.z) ||
            !valid_voxel_position(r.origin) || !number(t[j+5],r.offset) || r.offset<0 || r.offset>=1 ||
            !number(t[j+6],r.velocity) || r.velocity < -100 || r.velocity>0 ||
            !integer(t[j+7],r.count) || !r.count || r.count>VoxelBody::max_voxels)return false;
+        if(angular_protocol_) {
+            int axis=0,sign=0;Vec3 pivot{};
+            if(!integer(t[j+8],axis) || !integer(t[j+9],sign) ||
+               !integer(t[j+10],pivot.x) || !integer(t[j+11],pivot.y) || !integer(t[j+12],pivot.z) ||
+               !number(t[j+13],r.angle))return false;
+            if(axis==-1) {
+                if(sign!=0 || !(pivot==Vec3{}) || r.angle!=0)return false;
+            } else {
+                constexpr double half_pi=1.57079632679489661923;
+                if((axis!=0 && axis!=2) || (axis==0 && pivot.z!=0) || (axis==2 && pivot.x!=0) || (sign!=1 && sign!=-1) || std::abs(r.angle)>half_pi || r.angle*sign>0 || r.offset!=0 || r.velocity!=0 ||
+                   pivot.x < -2*coordinate_limit || pivot.x >= 2*coordinate_limit ||
+                   pivot.z < -2*coordinate_limit || pivot.z >= 2*coordinate_limit ||
+                   pivot.y < -2*vertical_coordinate_limit || pivot.y >= 2*vertical_coordinate_limit)return false;
+                r.pivot=RotationPivot{axis,sign,pivot};
+            }
+        }
         auto old=std::find_if(records_.begin(),records_.end(),[&](const auto& a){return a.id==r.id;});
         if(old==records_.end()) {r.first_origin=r.origin;r.first_offset=r.offset;r.new_entity=true;}
         if(old!=records_.end() && old->revision==r.revision) {
@@ -41,7 +58,8 @@ bool EntityStream::apply_list(std::string_view response) {
             if(old->count!=r.count)return false;
             if(old->ready) {
                 auto updated=std::make_shared<EntityReplica>(*old->ready);
-                if(!updated->set_pose(r.origin,r.offset))return false;
+                if(!updated->set_rotation(std::nullopt) || !updated->set_pose(r.origin,r.offset) ||
+                   (r.pivot && !updated->set_rotation(r.pivot,r.angle)))return false;
                 r.ready=std::move(updated);
             }
         }
@@ -92,7 +110,7 @@ bool EntityStream::apply_page(std::string_view response) {
         auto it=std::find_if(records_.begin(),records_.end(),[&](const auto& r){return r.id==id && r.revision==rev;});
         if(it==records_.end())return false;
         auto object=EntityReplica::create(id,rev,it->origin,it->offset,all);
-        if(!object)return false;
+        if(!object || (it->pivot && !object->set_rotation(it->pivot,it->angle)))return false;
         if(it->new_entity)(void)object->set_initial_pose(it->first_origin,it->first_offset);
         it->ready=std::make_shared<const EntityReplica>(std::move(*object));download_.reset();
     } else {download_->cells.insert(download_->cells.end(),page.begin(),page.end());download_->outstanding=false;}
