@@ -35,7 +35,9 @@ bool EntityStream::apply_list(std::string_view response) {
            !number(t[j+6],r.velocity) || r.velocity < -100 || r.velocity>0 ||
            !integer(t[j+7],r.count) || !r.count || r.count>VoxelBody::max_voxels)return false;
         auto old=std::find_if(records_.begin(),records_.end(),[&](const auto& a){return a.id==r.id;});
+        if(old==records_.end()) {r.first_origin=r.origin;r.first_offset=r.offset;r.new_entity=true;}
         if(old!=records_.end() && old->revision==r.revision) {
+            r.first_origin=old->first_origin;r.first_offset=old->first_offset;r.new_entity=old->new_entity;
             if(old->count!=r.count)return false;
             if(old->ready) {
                 auto updated=std::make_shared<EntityReplica>(*old->ready);
@@ -91,6 +93,7 @@ bool EntityStream::apply_page(std::string_view response) {
         if(it==records_.end())return false;
         auto object=EntityReplica::create(id,rev,it->origin,it->offset,all);
         if(!object)return false;
+        if(it->new_entity)(void)object->set_initial_pose(it->first_origin,it->first_offset);
         it->ready=std::make_shared<const EntityReplica>(std::move(*object));download_.reset();
     } else {download_->cells.insert(download_->cells.end(),page.begin(),page.end());download_->outstanding=false;}
     return true;

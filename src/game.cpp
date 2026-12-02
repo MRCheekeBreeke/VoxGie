@@ -6,6 +6,7 @@
 #include "voxgie/cache_prune.hpp"
 #include "voxgie/mesh.hpp"
 #include "voxgie/entity_stream.hpp"
+#include "voxgie/entity_interpolation.hpp"
 #include "voxgie/entity_mesh.hpp"
 #include "voxgie/ambient.hpp"
 #include "voxgie/light.hpp"
@@ -174,6 +175,7 @@ class Network {
     int radius_=4;
     Point position_{8,40,8}, spawn_{};
     bool spawn_ready_=false;
+    int terrain_version_=0; // zero means the server did not provide world metadata
     std::vector<Point> players_;
     std::shared_ptr<const EntitySnapshot> entities_=std::make_shared<EntitySnapshot>();
     bool entities_ready_=false;
@@ -217,15 +219,35 @@ class Network {
             if(!request("HELLO",response) || response!="OK VOXGIE 8") { net_close(fd); fail("PROTOCOL ERROR"); return; }
         }
         {std::lock_guard lock(mutex_); entities_ready_=!entity_mode;}
+        if(!request("WORLD_INFO",response)) {net_close(fd);fail("WORLD INFO ERROR");return;}
+        if(response.starts_with("OK ")) {
+            int version=0;auto [end,error]=std::from_chars(response.data()+3,response.data()+response.size(),version);
+            if(error!=std::errc{} || end!=response.data()+response.size() || version<1 || version>7) {net_close(fd);fail("WORLD INFO ERROR");return;}
+            std::lock_guard lock(mutex_);terrain_version_=version;
+        } else if(response!="ERR command") {net_close(fd);fail("WORLD INFO ERROR");return;}
         if (!request("JOIN",response)) { net_close(fd); fail("JOIN FAILED"); return; }
         std::istringstream join(response); std::string ok; std::uint64_t id; Point spawn;
         if (!(join>>ok>>id>>spawn.x>>spawn.y>>spawn.z) || ok!="OK") { net_close(fd); fail("JOIN FAILED"); return; }
         { std::lock_guard lock(mutex_); spawn_=position_=spawn; spawn_ready_=true; connected_=true; message_="CONNECTED"; }
         auto last_state=Clock::time_point{}, last_revision_check=Clock::time_point{},last_entities=Clock::time_point{};
         EntityStream entity_stream;
+        std::unordered_map<Vec3,std::shared_ptr<const CachedChunk>,Vec3Hash> pending_chunks;
         auto publish_entities=[&] {
-            auto snapshot=std::make_shared<const EntitySnapshot>(entity_stream.snapshot());
-            std::lock_guard lock(mutex_);entities_=std::move(snapshot);entities_ready_=entity_stream.complete();
+            const bool complete=entity_stream.complete();
+            auto objects=complete ? std::make_shared<const EntitySnapshot>(entity_stream.snapshot()) : nullptr;
+            std::lock_guard lock(mutex_);
+            entities_ready_=complete;
+            if(!complete)return; // Retain the previous visible objects until replacement is complete.
+            bool geometry_changed=objects->size()!=entities_->size();
+            if(!geometry_changed)for(std::size_t i=0;i<objects->size();++i) {
+                if((*objects)[i]->id()!=(*entities_)[i]->id() || (*objects)[i]->revision()!=(*entities_)[i]->revision()) {geometry_changed=true;break;}
+            }
+            for(const auto& [coord,chunk]:pending_chunks) if(chunks_.contains(coord)) {live_cache_.set(coord,chunk);++cache_generation_;}
+            if(!pending_chunks.empty()) {
+                pending_chunks.clear();
+                if(geometry_changed) {snapshot_=std::make_shared<Cache>(live_cache_);snapshot_generation_=cache_generation_;last_snapshot_=Clock::now();}
+            }
+            entities_=std::move(objects);
         };
         std::uint64_t world_revision=0; bool revision_seen=false;
         Vec3 scan_centre{10000,10000,10000}; int scan_radius=-1; std::shared_ptr<const std::vector<Vec3>> order;
@@ -286,7 +308,7 @@ class Network {
                 scan_centre=current_centre; scan_radius=current_radius;
                 order=std::make_shared<const std::vector<Vec3>>(chunk_order(scan_centre,scan_radius)); cursor=0;
                 std::lock_guard lock(mutex_); order_snapshot_=order;
-                prune_cached_chunks(chunks_,old_centre,old_radius,scan_centre,scan_radius,[&](Vec3 c) {live_cache_.set(c,{});++cache_generation_;});
+                prune_cached_chunks(chunks_,old_centre,old_radius,scan_centre,scan_radius,[&](Vec3 c) {live_cache_.set(c,{});pending_chunks.erase(c);++cache_generation_;});
             }
             Vec3 target{}; int edit_radius=0; Voxel edit_material=air; std::uint64_t edit_entity=0,edit_revision=0; bool have=false, editing=false, scan_pending=false;
             {
@@ -309,7 +331,7 @@ class Network {
             if (editing) {
                 auto cmd=edit_entity ? "ENTITY_BREAK "+std::to_string(edit_entity)+" "+std::to_string(edit_revision)+" "+std::to_string(target.x)+" "+std::to_string(target.y)+" "+std::to_string(target.z)+" "+std::to_string(edit_radius) : std::string(edit_material==air?"BREAK ":"PLACE ")+std::to_string(target.x)+" "+std::to_string(target.y)+" "+std::to_string(target.z)+" "+std::to_string(edit_material==air?edit_radius:int(edit_material));
                 if (!request(cmd,response)) { fail("CONNECTION LOST"); break; }
-                if(edit_entity) last_entities=Clock::time_point{};
+                if(entity_mode) last_entities=Clock::time_point{};
                 if (response!="OK" && !response.starts_with("OK ")) {
                     std::lock_guard lock(mutex_);
                     if(response=="ERR capacity") message_="EDIT BLOCKED - WORLD OR BODY LIMIT";
@@ -355,7 +377,18 @@ class Network {
                 if (!valid) { fail("INVALID CHUNK"); break; }
                 dense->index_lamps();chunk=dense;
             }
-            { std::lock_guard lock(mutex_); chunks_[target]={chunk,Clock::now(),revision}; live_cache_.set(target,chunk); ++stats_.full_chunks; ++cache_generation_; }
+            // Entity list must be sampled *after* the chunk response: a tree
+            // may have been detached between the previous list and this read.
+            // Keep the previous terrain visible until all corresponding entity
+            // geometry is present, then publish both under the same lock.
+            if(entity_mode) {
+                if(!request("ENTITY_LIST",response) || !entity_stream.apply_list(response)) {fail("ENTITY LIST ERROR");break;}
+                last_entities=Clock::now();
+                {std::lock_guard lock(mutex_);chunks_[target]={chunk,Clock::now(),revision};pending_chunks[target]=chunk;++stats_.full_chunks;}
+                publish_entities();
+            } else {
+                std::lock_guard lock(mutex_);chunks_[target]={chunk,Clock::now(),revision};live_cache_.set(target,chunk);++stats_.full_chunks;++cache_generation_;
+            }
         }
         net_close(fd); connected_=false;
     }
@@ -364,20 +397,33 @@ public:
     ~Network() { running_=false; if (thread_.joinable()) thread_.join(); }
     void update(Vec3 c, Point p, int radius) { std::lock_guard lock(mutex_); centre_=c; position_=p; radius_=radius; }
     bool take_spawn(Point& p) { std::lock_guard lock(mutex_); if(!spawn_ready_) return false; p=spawn_; spawn_ready_=false; return true; }
-    std::shared_ptr<const Cache> snapshot(std::string& message, std::vector<Point>* players=nullptr, NetworkStats* stats=nullptr) {
+    std::shared_ptr<const Cache> snapshot(std::string& message, std::vector<Point>* players=nullptr, NetworkStats* stats=nullptr, std::shared_ptr<const EntitySnapshot>* entities=nullptr, bool* ready=nullptr) {
         std::lock_guard lock(mutex_);
         if (cache_generation_!=snapshot_generation_ && (snapshot_->empty() || Clock::now()-last_snapshot_>=std::chrono::milliseconds(100))) {
             snapshot_=std::make_shared<Cache>(live_cache_); snapshot_generation_=cache_generation_; last_snapshot_=Clock::now();
         }
-        message=message_; if(players) *players=players_; if(stats) *stats=stats_; return snapshot_;
+        message=message_; if(players) *players=players_; if(stats) *stats=stats_; if(entities)*entities=entities_;if(ready)*ready=entities_ready_;return snapshot_;
     }
     std::shared_ptr<const EntitySnapshot> entity_snapshot(bool& ready) {std::lock_guard lock(mutex_);ready=entities_ready_;return entities_;}
     void remove_entity(std::uint64_t id,std::uint64_t revision,Vec3 p,int radius) {std::lock_guard lock(mutex_);if(edits_.size()<16)edits_.push_back({p,radius,air,id,revision});else message_="EDIT QUEUE FULL";}
     std::shared_ptr<const std::vector<Vec3>> order_snapshot() { std::lock_guard lock(mutex_); return order_snapshot_; }
     void remove(Vec3 p, int radius) { std::lock_guard lock(mutex_); if (edits_.size()<16) edits_.push_back({p,radius,air}); else message_="EDIT QUEUE FULL"; }
     void place(Vec3 p,Voxel material) { std::lock_guard lock(mutex_); if(edits_.size()<16) edits_.push_back({p,0,material}); else message_="EDIT QUEUE FULL"; }
+    int terrain_version() {std::lock_guard lock(mutex_);return terrain_version_;}
     bool connected() const { return connected_; }
 };
+std::string biome_label(int version,Vec3 pos) {
+    if(version==0)return "UNKNOWN";
+    if(version!=static_cast<int>(TerrainVersion::biomes))return "NONE (LEGACY WORLD)";
+    switch(biome_at(pos.x,pos.z)) {
+        case Biome::temperate:return "TEMPERATE";
+        case Biome::forest:return "FOREST";
+        case Biome::taiga:return "TAIGA";
+        case Biome::tundra:return "TUNDRA";
+        case Biome::desert:return "DESERT";
+    }
+    return "UNKNOWN";
+}
 Voxel sample(const Cache& cache, Vec3 p, bool unknown_solid) {
     if (!valid_voxel_position(p)) return unknown_solid ? stone : air;
     auto a=address_of(p); auto chunk=cache.get(a.chunk);
@@ -452,6 +498,11 @@ Hit trace_scene(const Cache& cache,const EntitySnapshot& entities,Vector pos,Vec
         }
     }
     return hit;
+}
+bool same_entity_geometry(const EntitySnapshot& a,const EntitySnapshot& b) {
+    if(a.size()!=b.size())return false;
+    for(std::size_t i=0;i<a.size();++i)if(a[i]->id()!=b[i]->id() || a[i]->revision()!=b[i]->revision())return false;
+    return true;
 }
 bool entity_solid(const EntitySnapshot& entities,Vec3 p) {
     for(const auto& entity:entities)if(entity->intersects_cell(p))return true;
@@ -895,7 +946,8 @@ int main(int argc,char** argv) {
     }
     int result=0;
     {
-    Network network(port,host); auto last=Clock::now(), started=last; int frames=0;
+    Network network(port,host); EntityInterpolation interpolation;EntitySnapshot visual_entities;
+    auto last=Clock::now(), started=last; int frames=0;
     double fps=0, frame_ms=0, render_ms=0, max_frame_ms=0;
     int slow_frames=0;
     bool sent_click=false, sent_pause=false, sent_resume=false, sent_second_pause=false;
@@ -1035,9 +1087,11 @@ int main(int argc,char** argv) {
                 brush_radius=std::clamp(brush_radius+dy,0,5); continue;
             }
             if(!paused && e.type==SDL_MOUSEBUTTONDOWN && (e.button.button==SDL_BUTTON_LEFT || e.button.button==SDL_BUTTON_RIGHT) && network.connected()) {
-                std::string status; auto cache=network.snapshot(status);bool entities_ready=false;auto entities=network.entity_snapshot(entities_ready);
+                std::string status;bool entities_ready=false;std::shared_ptr<const EntitySnapshot> entities;auto cache=network.snapshot(status,nullptr,nullptr,&entities,&entities_ready);
                 if(!entities_ready)continue;
-                Vector eye{player.feet.x,player.feet.y+16.2,player.feet.z}; auto hit=trace_scene(*cache,*entities,eye,look(yaw,pitch),50);
+                Vector eye{player.feet.x,player.feet.y+16.2,player.feet.z};
+                const auto& picking=same_entity_geometry(visual_entities,*entities)?visual_entities:*entities;
+                auto hit=trace_scene(*cache,picking,eye,look(yaw,pitch),50);
                 if(hit.voxel && hit.voxel!=255) {
                     if(e.button.button==SDL_BUTTON_LEFT) {
                         if(hit.entity)network.remove_entity(hit.entity->id(),hit.entity->revision(),hit.local,brush_radius);
@@ -1046,7 +1100,7 @@ int main(int argc,char** argv) {
                     else {
                         Vec3 place{hit.cell.x+std::int64_t(hit.normal.x),hit.cell.y+std::int64_t(hit.normal.y),hit.cell.z+std::int64_t(hit.normal.z)};
                         auto a=address_of(place);
-                        if(valid_voxel_position(place) && cache->get(a.chunk) && sample(*cache,place,false)==air && !entity_solid(*entities,place) && !player_collides(player.feet,[&](Vec3 p){return p==place;})) network.place(place,selected_lamp);
+                        if(valid_voxel_position(place) && cache->get(a.chunk) && sample(*cache,place,false)==air && !entity_solid(*entities,place) && !entity_solid(picking,place) && !player_collides(player.feet,[&](Vec3 p){return p==place;})) network.place(place,selected_lamp);
                     }
                 }
             }
@@ -1056,9 +1110,10 @@ int main(int argc,char** argv) {
         if (network.take_spawn(spawn)) { player.feet=spawn; player.velocity_y=0; have_spawn=true; }
         Vec3 pos{static_cast<std::int64_t>(std::floor(player.feet.x)),static_cast<std::int64_t>(std::floor(player.feet.y)),static_cast<std::int64_t>(std::floor(player.feet.z))};
         network.update(address_of(pos).chunk, player.feet, effective_distance(settings.distance));
-        std::string status; std::vector<Point> others; NetworkStats net_stats; auto cache_snapshot=network.snapshot(status,&others,&net_stats); const Cache& cache=*cache_snapshot;
-        bool entities_ready=false;auto entities=network.entity_snapshot(entities_ready);
-        if(!entities_ready)status="SYNCING ENTITIES";
+        std::string status; std::vector<Point> others; NetworkStats net_stats;bool entities_ready=false;std::shared_ptr<const EntitySnapshot> entities;
+        auto cache_snapshot=network.snapshot(status,&others,&net_stats,&entities,&entities_ready);const Cache& cache=*cache_snapshot;
+        if(!entities_ready && network.connected())status="SYNCING ENTITIES";
+        visual_entities=interpolation.sample(*entities,std::chrono::duration<double>(now.time_since_epoch()).count());
         if(loading) {
             loading_count=loading_total=0;
             if(have_spawn) {
@@ -1073,7 +1128,7 @@ int main(int argc,char** argv) {
             }
         }
         if(!paused && !loading && network.connected() && entities_ready) {
-            if(jump_requested) player_jump(player,[&](Vec3 p){auto v=sample(cache,p,true);return (v!=air && v!=water) || entity_solid(*entities,p);});
+            if(jump_requested) player_jump(player,[&](Vec3 p){auto v=sample(cache,p,true);return (v!=air && v!=water) || entity_solid(*entities,p) || entity_solid(visual_entities,p);});
             const Uint8* keys=SDL_GetKeyboardState(nullptr);
             double forward=double(keys[SDL_SCANCODE_W])-double(keys[SDL_SCANCODE_S]);
             double strafe=double(keys[SDL_SCANCODE_D])-double(keys[SDL_SCANCODE_A]);
@@ -1082,24 +1137,24 @@ int main(int argc,char** argv) {
             double speed=35.0*(sprint?2.0:1.0)*std::min(dt,0.05);
             double vertical=double(keys[SDL_SCANCODE_SPACE])-double(keys[SDL_SCANCODE_LSHIFT]||keys[SDL_SCANCODE_RSHIFT]);
             if(sprint) vertical*=2.0;
-            move_player(player,(std::sin(yaw)*forward+std::cos(yaw)*strafe)*speed,(std::cos(yaw)*forward-std::sin(yaw)*strafe)*speed,vertical,dt,[&](Vec3 p){auto v=sample(cache,p,true);return (v!=air && v!=water) || entity_solid(*entities,p);});
+            move_player(player,(std::sin(yaw)*forward+std::cos(yaw)*strafe)*speed,(std::cos(yaw)*forward-std::sin(yaw)*strafe)*speed,vertical,dt,[&](Vec3 p){auto v=sample(cache,p,true);return (v!=air && v!=water) || entity_solid(*entities,p) || entity_solid(visual_entities,p);});
         }
         jump_requested=false;
         if(jump_stage) jump_peak=std::max(jump_peak,player.feet.y);
         Vector eye{player.feet.x,player.feet.y+16.2,player.feet.z};
         Hit selected;
-        if(!paused && !loading && network.connected() && entities_ready) selected=trace_scene(cache,*entities,eye,look(yaw,pitch),50);
+        if(!paused && !loading && network.connected() && entities_ready) selected=trace_scene(cache,visual_entities,eye,look(yaw,pitch),50);
         auto render_start=Clock::now();
         SDL_SetRenderDrawColor(renderer,0,0,0,255); SDL_RenderClear(renderer);
         if(gl_scene) {
             SDL_RenderFlush(renderer);
-            gl_scene->render(cache_snapshot,*entities,others,eye,yaw,pitch,settings.distance*double(chunk_edge),selected,brush_radius,network.order_snapshot());
+            gl_scene->render(cache_snapshot,visual_entities,others,eye,yaw,pitch,settings.distance*double(chunk_edge),selected,brush_radius,network.order_snapshot());
             if(gl_scene->entity_budget_hit()) {
                 std::cerr<<"OpenGL entity mesh limit; switching to raycast\n";
                 set_backend(0);graphics_message="ENTITY MESH LIMIT - RAYCAST";
             }
         } else if(vk_scene) {
-            auto frame=vk_scene->render(cache_snapshot,*entities,others,eye,yaw,pitch,settings.distance*double(chunk_edge),selected,brush_radius,network.order_snapshot());
+            auto frame=vk_scene->render(cache_snapshot,visual_entities,others,eye,yaw,pitch,settings.distance*double(chunk_edge),selected,brush_radius,network.order_snapshot());
             if(vk_scene->entity_budget_hit()) {
                 std::cerr<<"Vulkan entity mesh limit; switching to raycast\n";
                 set_backend(0);graphics_message="ENTITY MESH LIMIT - RAYCAST";
@@ -1108,7 +1163,7 @@ int main(int argc,char** argv) {
         }
         if(!running) break;
         if(!gl_scene) {
-            if(!vk_scene) {render_scene(pixels,rw,rh,cache,*entities,others,eye,yaw,pitch,settings.distance*double(chunk_edge),selected,brush_radius);SDL_UpdateTexture(tex,nullptr,pixels.data(),rw*4);}
+            if(!vk_scene) {render_scene(pixels,rw,rh,cache,visual_entities,others,eye,yaw,pitch,settings.distance*double(chunk_edge),selected,brush_radius);SDL_UpdateTexture(tex,nullptr,pixels.data(),rw*4);}
             SDL_RenderCopy(renderer,tex,nullptr,nullptr);
         }
         render_ms=std::chrono::duration<double,std::milli>(Clock::now()-render_start).count();
@@ -1124,7 +1179,7 @@ int main(int argc,char** argv) {
             std::string driver=info.name?info.name:"UNKNOWN";
             for(auto& c:driver) c=static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
             auto fmt=[](double d) { char b[48]; std::snprintf(b,sizeof(b),"%.1f",d); return std::string(b); };
-            rect(renderer,8,45,480,220,{8,19,24,210});
+            rect(renderer,8,45,480,238,{8,19,24,210});
             text(renderer,18,56,"F3 / VOXGIE DEBUG",2,{160,235,194,255});
             text(renderer,18,84,"FPS " + fmt(fps) + "  FRAME " + fmt(frame_ms) + " MS  SCENE " + fmt(render_ms) + " MS",1,{235,244,236,255});
             text(renderer,18,102,"XYZ VOXELS " + fmt(player.feet.x) + " / " + fmt(player.feet.y) + " / " + fmt(player.feet.z),1,{235,244,236,255});
@@ -1136,6 +1191,7 @@ int main(int argc,char** argv) {
             text(renderer,18,192,external?"SERVER " + host : "SERVER EMBEDDED LOCALHOST",1,{235,244,236,255});
             text(renderer,18,210,gl_scene && gl_scene->budget_hit()?"OPENGL MESH BUDGET HIT":vk_scene && vk_scene->budget_hit()?"VULKAN MESH BUDGET HIT":"NETWORK " + status,1,{235,244,236,255});
             text(renderer,18,228,"REV CHECKS " + std::to_string(net_stats.revision_checks) + " / FULL " + std::to_string(net_stats.full_chunks) + " / SAME " + std::to_string(net_stats.unchanged_chunks),1,{235,244,236,255});
+            text(renderer,18,246,"BIOME " + biome_label(network.terrain_version(),pos),1,{235,244,236,255});
         }
         if(loading) {
             rect(renderer,0,0,960,540,{7,22,25,255});

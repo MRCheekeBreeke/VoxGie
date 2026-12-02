@@ -27,6 +27,7 @@ private:
         Vec3 origin{};
         double offset{},velocity{};
         std::size_t count{};
+        Vec3 first_origin{};double first_offset{};bool new_entity=false;
         std::shared_ptr<const EntityReplica> ready;
     };
     struct Download {

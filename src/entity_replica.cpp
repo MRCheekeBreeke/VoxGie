@@ -26,6 +26,10 @@ bool EntityReplica::set_pose(Vec3 origin,double offset_y) {
     if(offset_y>0 && max_.y+1>=vertical_coordinate_limit-origin.y)return false;
     origin_=origin;offset_y_=offset_y;return true;
 }
+bool EntityReplica::set_initial_pose(Vec3 origin,double offset_y) {
+    auto check=*this;if(!check.set_pose(origin,offset_y))return false;
+    initial_pose_=std::pair{origin,offset_y};return true;
+}
 bool EntityReplica::intersects_cell(Vec3 p) const noexcept {
     if(!valid_voxel_position(p))return false;
     Vec3 local{p.x-origin_.x,p.y-origin_.y,p.z-origin_.z};

@@ -24,6 +24,7 @@ int main() {
     CHECK(s.apply_page("OK 1 11 128 2 130 128 0 0 7 129 0 0 7"));
     auto before=s.snapshot();CHECK(before.size()==1 && before[0]->cells().size()==130);
     CHECK(before[0]->origin()==Vec3(15,99,0) && before[0]->offset_y()==.5);
+    CHECK(before[0]->initial_pose() && before[0]->initial_pose()->first==Vec3(15,100,0) && before[0]->initial_pose()->second==.25);
     CHECK(s.apply_list("OK 1 1 11 15 98 0 0.75 -1 130"));
     auto after=s.snapshot();CHECK(after.size()==1 && after[0]->origin().y==98);
     CHECK(before[0]->origin().y==99 && &before[0]->cells()==&after[0]->cells());

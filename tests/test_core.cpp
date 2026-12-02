@@ -108,6 +108,9 @@ int main() {
         auto packet=handle_request(palette,"CHUNK_PACK 0 6 0 -1");
         CHECK(packet.starts_with("OK 1 ") && packet.size()==5+chunk_volume*2+1);
     }
+    World version_info; CHECK(handle_request(version_info,"WORLD_INFO")=="OK 1\n");
+    version_info.set_terrain_version(TerrainVersion::biomes);CHECK(handle_request(version_info,"WORLD_INFO")=="OK 7\n");
+    CHECK(handle_request(version_info,"WORLD_INFO extra")=="ERR arguments\n");
     World natural; natural.set_terrain_version(TerrainVersion::natural);
     std::array<std::size_t,max_material+1> generated_counts{};
     for(int cx=-30;cx<30;cx+=3) for(int cz=-30;cz<30;cz+=3) for(int cy=-1;cy<8;++cy) {

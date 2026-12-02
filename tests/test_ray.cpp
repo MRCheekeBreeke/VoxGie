@@ -188,6 +188,29 @@ int main(int argc, char** argv) {
         }
         return 1;
     }
+    if(argc==3 && std::string(argv[2])=="--entity-handoff") {
+        NetRuntime net;if(!net.ok)return 1;Network client(static_cast<unsigned>(std::stoul(argv[1])));
+        client.update({0,6,0},{8,100,8},3);std::string status;bool ready=false;std::shared_ptr<const EntitySnapshot> entities;
+        auto deadline=Clock::now()+std::chrono::seconds(10);
+        while(Clock::now()<deadline) {
+            auto cache=client.snapshot(status,nullptr,nullptr,&entities,&ready);
+            if(ready && sample(*cache,{8,100,8},false)==oak_wood)break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        if(Clock::now()>=deadline)return 1;
+        std::cout<<"READY"<<std::endl;std::string signal;std::getline(std::cin,signal);
+        deadline=Clock::now()+std::chrono::seconds(10);bool saw_loading=false;
+        while(Clock::now()<deadline) {
+            auto cache=client.snapshot(status,nullptr,nullptr,&entities,&ready);
+            bool terrain=sample(*cache,{8,100,8},false)==oak_wood;
+            bool body=entity_solid(*entities,{8,100,8});
+            if(!terrain && !body) {std::cerr<<"Body disappeared during handoff\n";return 2;}
+            if(!ready)saw_loading=true;
+            if(ready && !terrain && body && saw_loading) {std::cout<<"Gap-free terrain to entity handoff verified\n";return 0;}
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        std::cerr<<"Handoff did not complete "<<status<<"\n";return 3;
+    }
     if(argc==3 && std::string(argv[2])=="--entity-motion") {
         NetRuntime net;if(!net.ok)return 1;
         Network client(static_cast<unsigned>(std::stoul(argv[1])));
@@ -320,6 +343,13 @@ int main(int argc, char** argv) {
         std::cout<<"READY"<<std::endl;
         if(!wait_for(air)) { std::cerr<<"Far chunk update not loaded\n"; return 1; }
         std::cout<<"Far chunk loaded and updated\n"; return 0;
+    }
+    if(biome_label(0,{0,0,0})!="UNKNOWN" || biome_label(1,{0,0,0})!="NONE (LEGACY WORLD)")return 1;
+    for(auto x : {-4000,-1,0,5000}) for(auto z : {-3000,0,1234}) {
+        auto name=biome_label(7,{x,0,z});
+        auto b=biome_at(x,z);
+        const char* expected=b==Biome::temperate?"TEMPERATE":b==Biome::forest?"FOREST":b==Biome::taiga?"TAIGA":b==Biome::tundra?"TUNDRA":"DESERT";
+        if(name!=expected)return 1;
     }
     // Material maps are sampled by world voxel, repeat every 64 and wrap negatives.
     for(int id=1;id<=max_material;++id) for(int axis=0;axis<3;++axis) {

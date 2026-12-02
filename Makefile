@@ -21,6 +21,8 @@ build/voxgie_entity_stream_tests: tests/test_entity_stream.cpp src/entity_stream
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_entity_stream.cpp src/entity_stream.cpp src/entity_replica.cpp src/rigid_body.cpp src/world.cpp -o $@
 build/voxgie_entity_mesh_tests: tests/test_entity_mesh.cpp src/entity_mesh.cpp src/entity_replica.cpp src/rigid_body.cpp src/world.cpp include/voxgie/entity_mesh.hpp include/voxgie/entity_replica.hpp include/voxgie/rigid_body.hpp include/voxgie/world.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_entity_mesh.cpp src/entity_mesh.cpp src/entity_replica.cpp src/rigid_body.cpp src/world.cpp -o $@
+build/voxgie_entity_interpolation_tests: tests/test_entity_interpolation.cpp src/entity_interpolation.cpp src/entity_replica.cpp src/rigid_body.cpp src/world.cpp include/voxgie/entity_interpolation.hpp include/voxgie/entity_replica.hpp include/voxgie/rigid_body.hpp include/voxgie/world.hpp | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_entity_interpolation.cpp src/entity_interpolation.cpp src/entity_replica.cpp src/rigid_body.cpp src/world.cpp -o $@
 build/voxgie_scene_tests: tests/test_scene.cpp src/scene.cpp src/fragments.cpp src/water.cpp $(CORE) $(CORE_HEADERS) include/voxgie/scene.hpp include/voxgie/fragments.hpp include/voxgie/water.hpp include/voxgie/storage.hpp include/voxgie/world.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_scene.cpp src/scene.cpp src/fragments.cpp src/water.cpp $(CORE) -o $@
 build/voxgie_fragment_tests: tests/test_fragments.cpp src/fragments.cpp src/rigid_body.cpp src/world.cpp include/voxgie/fragments.hpp include/voxgie/rigid_body.hpp include/voxgie/world.hpp | build
@@ -41,10 +43,11 @@ build/voxgie_mesh_tests: tests/test_mesh.cpp src/mesh.cpp src/world.cpp include/
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_mesh.cpp src/mesh.cpp src/world.cpp -o $@
 build/voxgie_player_tests: tests/test_player.cpp src/player.cpp include/voxgie/player.hpp include/voxgie/world.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_player.cpp src/player.cpp -o $@
-test: all build/voxgie_entity_mesh_tests build/voxgie_entity_stream_tests build/voxgie_entity_replica_tests build/voxgie_scene_tests build/voxgie_fragment_tests build/voxgie_body_storage_tests build/voxgie_rigid_body_tests build/voxgie_transaction_tests build/voxgie_tests build/voxgie_player_tests build/voxgie_mesh_tests build/voxgie_biome_tests build/voxgie_water_tests build/voxgie_light_tests
+test: all build/voxgie_entity_interpolation_tests build/voxgie_entity_mesh_tests build/voxgie_entity_stream_tests build/voxgie_entity_replica_tests build/voxgie_scene_tests build/voxgie_fragment_tests build/voxgie_body_storage_tests build/voxgie_rigid_body_tests build/voxgie_transaction_tests build/voxgie_tests build/voxgie_player_tests build/voxgie_mesh_tests build/voxgie_biome_tests build/voxgie_water_tests build/voxgie_light_tests
 	./build/voxgie_tests
 	./build/voxgie_entity_replica_tests
 	./build/voxgie_entity_stream_tests
+	./build/voxgie_entity_interpolation_tests
 	./build/voxgie_entity_mesh_tests
 	./build/voxgie_scene_tests
 	./build/voxgie_fragment_tests

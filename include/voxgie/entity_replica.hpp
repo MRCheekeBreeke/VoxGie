@@ -19,6 +19,10 @@ public:
     static std::optional<EntityReplica> create(std::uint64_t id,std::uint64_t revision,
         Vec3 origin,double offset_y,const std::vector<BodyCell>& cells);
     bool set_pose(Vec3 origin,double offset_y);
+    // First observed pose is presentation metadata for a newly streamed entity;
+    // it is not used for authoritative physics or local-space edits.
+    bool set_initial_pose(Vec3 origin,double offset_y);
+    std::optional<std::pair<Vec3,double>> initial_pose() const noexcept {return initial_pose_;}
     std::uint64_t id() const noexcept {return id_;}
     std::uint64_t revision() const noexcept {return revision_;}
     Vec3 origin() const noexcept {return origin_;}
@@ -32,6 +36,7 @@ private:
     std::uint64_t id_=0,revision_=0;
     Vec3 origin_{},min_{},max_{};
     double offset_y_=0;
+    std::optional<std::pair<Vec3,double>> initial_pose_;
     std::shared_ptr<const VoxelBody::Cells> cells_;
 };
 }
