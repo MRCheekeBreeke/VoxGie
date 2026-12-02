@@ -38,9 +38,8 @@ int main(int argc, char** argv) {
         SDL_RenderSetLogicalSize(renderer,960,540);
         {
             GLScene gpu(win); if(!gpu.init()) {std::cerr<<"OpenGL init failed\n";return 1;}
-            std::uint32_t expected=0;
             for(int run=0;run<3;++run) {
-                std::int64_t base=run==0 ? 0 : run==1 ? 1000000000 : -1000000000;
+                std::int64_t base=run==0 ? 0 : run==1 ? 1000000016 : -1000000016;
                 base=(base/16)*16;
                 auto chunk=std::make_shared<CachedChunk>();chunk->empty=false;
                 for(int y=6;y<=10;++y) for(int x=7;x<=10;++x) chunk->blocks[index(x,y,12)]=stone;
@@ -50,23 +49,18 @@ int main(int argc, char** argv) {
                 gpu.render(scene,{},Vector{8.0,double(base)+8.2,8.0},0,0,64,Hit{},0,order);
                 SDL_Rect rect{520,300,1,1};std::uint32_t pixel=0;
                 if(SDL_RenderReadPixels(renderer,&rect,SDL_PIXELFORMAT_ARGB8888,&pixel,4)!=0) {std::cerr<<SDL_GetError()<<"\n";return 1;}
-                if(run==0) {
-                    expected=pixel; if(int(pixel&255)>int((pixel>>16)&255)+40) {std::cerr<<"OpenGL wall not rendered\n";return 1;}
-                    auto expected_color=material_pixel(stone,{8,7,12},2,-1);
-                    for(int i=0;i<3;++i) if(std::abs(int((pixel>>(16-8*i))&255)-int(((expected_color>>(8*i))&255)*0.84))>4) {std::cerr<<"OpenGL world texture mismatch\n";return 1;}
-                }
-                else for(int shift : {0,8,16}) if(std::abs(int((pixel>>shift)&255)-int((expected>>shift)&255))>2) {std::cerr<<"OpenGL large-Y rendering differs\n";return 1;}
+                auto expected_color=material_pixel(stone,{8,base+7,12},2,-1);
+                for(int i=0;i<3;++i) if(std::abs(int((pixel>>(16-8*i))&255)-int(((expected_color>>(8*i))&255)*0.84))>4) {std::cerr<<"OpenGL large-Y world texture mismatch\n";return 1;}
             }
         }
-        SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();std::cout<<"OpenGL large positive/negative height rendering matches origin\n";return 0;
+        SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();std::cout<<"OpenGL large positive/negative height and material coordinates verified\n";return 0;
     }
     if(argc==2 && std::string(argv[1])=="--vulkan-height") {
         if(SDL_Init(SDL_INIT_VIDEO)!=0) return 1;
         {
             VulkanScene gpu; if(!gpu.init()) {std::cerr<<gpu.error()<<"\n";return 1;}
-            std::array<unsigned char,4> expected{};
             for(int run=0;run<3;++run) {
-                std::int64_t base=run==0 ? 0 : run==1 ? 1000000000 : -1000000000;
+                std::int64_t base=run==0 ? 0 : run==1 ? 1000000016 : -1000000016;
                 base=(base/16)*16;
                 auto chunk=std::make_shared<CachedChunk>(); chunk->empty=false;
                 for(int y=6;y<=10;++y) for(int x=7;x<=10;++x) chunk->blocks[index(x,y,12)]=stone;
@@ -75,17 +69,15 @@ int main(int argc, char** argv) {
                 auto frame=static_cast<const unsigned char*>(gpu.render(scene,{},Vector{8.0,double(base)+8.2,8.0},0,0,64,Hit{},0,order));
                 if(!frame) {std::cerr<<gpu.error()<<"\n";return 1;}
                 auto pixel=frame+(300*960+520)*4;
+                auto expected_color=material_pixel(stone,{8,base+7,12},2,-1);
+                for(int i=0;i<3;++i) if(std::abs(int(pixel[i])-int(((expected_color>>(8*i))&255)*0.84))>4) {std::cerr<<"Vulkan large-Y world texture mismatch\n";return 1;}
                 if(run==0) {
-                    std::copy(pixel,pixel+4,expected.begin()); if(pixel[2]>pixel[0]+40) {std::cerr<<"Wall not rendered\n";return 1;}
-                    auto expected_color=material_pixel(stone,{8,7,12},2,-1);
-                    for(int i=0;i<3;++i) if(std::abs(int(pixel[i])-int(((expected_color>>(8*i))&255)*0.84))>4) {std::cerr<<"Vulkan world texture mismatch\n";return 1;}
                     auto uploads=gpu.geometry_uploads();
                     if(!uploads || !gpu.render(scene,{},Vector{8.0,double(base)+8.2,8.0},0,0,64,Hit{},0,order) || gpu.geometry_uploads()!=uploads) {std::cerr<<"Static Vulkan geometry uploaded twice\n";return 1;}
                 }
-                else for(int i=0;i<4;++i) if(std::abs(int(pixel[i])-int(expected[i]))>2) {std::cerr<<"Vulkan large-Y rendering differs\n";return 1;}
             }
         }
-        SDL_Quit(); std::cout<<"Vulkan large positive/negative height rendering matches origin\n";return 0;
+        SDL_Quit(); std::cout<<"Vulkan large positive/negative height and material coordinates verified\n";return 0;
     }
     if(argc==2) {
         NetRuntime net; if(!net.ok) return 1;

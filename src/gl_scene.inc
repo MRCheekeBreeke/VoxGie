@@ -68,9 +68,9 @@ class GLScene {
         if(it!=meshes_.end() && it->second.signature==sig) return false;
         // Rebuild when this chunk or any neighbour changes, including unloading.
         if(it!=meshes_.end()) erase(it);
-        if(current->uniform==stone) {
+        if(current->uniform>0) {
             bool enclosed=true;
-            for(auto d:neighbors) { auto p=cache.get(add(c,d)); if(!p || p->uniform!=stone) { enclosed=false; break; } }
+            for(auto d:neighbors) { auto p=cache.get(add(c,d)); if(!p || p->uniform<=0) { enclosed=false; break; } }
             if(enclosed) { meshes_.emplace(c,Mesh{0,0,sig}); return false; }
         }
         auto outside=[&](Vec3 p)->Voxel {

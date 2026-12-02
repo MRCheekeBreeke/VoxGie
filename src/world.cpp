@@ -82,10 +82,15 @@ Tree tree_at(std::int64_t gx,std::int64_t gz) {
     t.leaves.push_back({x+leanx,y+h,z+leanz,8,7,8});
     return t;
 }
-Voxel tree_sample(const Tree& tree,Vec3 p) {
+Voxel tree_sample(const Tree& tree,Vec3 p,bool include_leaves) {
     double x=double(p.x)+0.5,y=double(p.y)+0.5,z=double(p.z)+0.5;
     bool bark=false,wood=false;
     for(const auto& s:tree.segments) {
+        // Capsules have a tight AABB; avoid projection and division for distant voxels.
+        const double radius=std::max(s.r0,s.r1);
+        if(x<std::min(s.ax,s.bx)-radius || x>std::max(s.ax,s.bx)+radius ||
+           y<std::min(s.ay,s.by)-radius || y>std::max(s.ay,s.by)+radius ||
+           z<std::min(s.az,s.bz)-radius || z>std::max(s.az,s.bz)+radius) continue;
         double dx=s.bx-s.ax,dy=s.by-s.ay,dz=s.bz-s.az;
         double u=std::clamp(((x-s.ax)*dx+(y-s.ay)*dy+(z-s.az)*dz)/(dx*dx+dy*dy+dz*dz),0.0,1.0);
         double vx=x-s.ax-u*dx,vy=y-s.ay-u*dy,vz=z-s.az-u*dz;
@@ -94,7 +99,9 @@ Voxel tree_sample(const Tree& tree,Vec3 p) {
     }
     if(wood) return oak_wood;
     if(bark) return oak_bark;
+    if(!include_leaves) return air;
     for(const auto& l:tree.leaves) {
+        if(std::abs(x-l.x)>=l.rx || std::abs(y-l.y)>=l.ry || std::abs(z-l.z)>=l.rz) continue;
         double dx=(x-l.x)/l.rx,dy=(y-l.y)/l.ry,dz=(z-l.z)/l.rz;
         if(dx*dx+dy*dy+dz*dz<1) return oak_leaves;
     }
@@ -125,11 +132,12 @@ bool leaf_shape(Vec3 p) noexcept {
 Voxel natural_voxel(Vec3 p,const std::vector<Tree>& trees,int h,TerrainVersion version) {
     auto v=ground(p.y,h); if(v!=air) return v;
     Voxel result=air;
+    const bool include_leaves=version==TerrainVersion::natural || leaf_shape(p);
     for(const auto& t:trees) {
         // Tree fits within 42 blocks of its trunk.
         if(std::abs(double(p.x)-t.segments[0].ax)>42 || std::abs(double(p.z)-t.segments[0].az)>42 || double(p.y)>t.segments[0].by+20 || double(p.y)<t.segments[0].ay-2) continue;
-        auto v2=tree_sample(t,p); if(v2==oak_wood || v2==oak_bark) return v2;
-        if(v2==oak_leaves && (version==TerrainVersion::natural || leaf_shape(p))) result=v2;
+        auto v2=tree_sample(t,p,include_leaves); if(v2==oak_wood || v2==oak_bark) return v2;
+        if(v2==oak_leaves) result=v2;
     }
     return result;
 }

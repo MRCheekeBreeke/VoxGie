@@ -70,8 +70,8 @@ class VulkanScene {
         auto sig=signature(cache,c);
         if(it!=meshes_.end() && it->second.signature==sig) return false;
         if(it!=meshes_.end()) erase(it);
-        if(current->uniform==stone) {
-            bool enclosed=true; for(auto d:neighbors) { auto p=cache.get(add(c,d)); if(!p || p->uniform!=stone) { enclosed=false;break; } }
+        if(current->uniform>0) {
+            bool enclosed=true; for(auto d:neighbors) { auto p=cache.get(add(c,d)); if(!p || p->uniform<=0) { enclosed=false;break; } }
             if(enclosed) { meshes_.emplace(c,Mesh{sig,{}}); ++mesh_generation_; return false; }
         }
         auto faces=mesh_chunk(current->blocks,[&](Vec3 p){ return sample(cache,{c.x*16+p.x,c.y*16+p.y,c.z*16+p.z},false); });
