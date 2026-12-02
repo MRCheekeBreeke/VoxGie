@@ -44,14 +44,15 @@ int main(int argc, char** argv) {
                 std::int64_t bz=run==3 ? -coordinate_limit : run==4 ? coordinate_limit-32 : 0;
                 base=(base/16)*16;
                 auto chunk=std::make_shared<CachedChunk>();chunk->empty=false;
-                for(int y=6;y<=10;++y) for(int x=7;x<=10;++x) chunk->blocks[index(x,y,12)]=stone;
+                Voxel material=run==3 ? Voxel(snow) : run==4 ? Voxel(birch_bark) : Voxel(stone);
+                for(int y=6;y<=10;++y) for(int x=7;x<=10;++x) chunk->blocks[index(x,y,12)]=material;
                 auto scene=std::make_shared<Cache>();scene->set({bx/16,base/16,bz/16},chunk);
                 auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{bx/16,base/16,bz/16}});
                 SDL_SetRenderDrawColor(renderer,0,0,0,255);SDL_RenderClear(renderer);SDL_RenderFlush(renderer);
                 gpu.render(scene,{},Vector{double(bx)+8.0,double(base)+8.2,double(bz)+8.0},0,0,64,Hit{},0,order);
                 SDL_Rect rect{520,300,1,1};std::uint32_t pixel=0;
                 if(SDL_RenderReadPixels(renderer,&rect,SDL_PIXELFORMAT_ARGB8888,&pixel,4)!=0) {std::cerr<<SDL_GetError()<<"\n";return 1;}
-                auto expected_color=material_pixel(stone,{bx+8,base+7,bz+12},2,-1);
+                auto expected_color=material_pixel(material,{bx+8,base+7,bz+12},2,-1);
                 for(int i=0;i<3;++i) if(std::abs(int((pixel>>(16-8*i))&255)-int(((expected_color>>(8*i))&255)*0.84))>4) {std::cerr<<"OpenGL large-Y world texture mismatch\n";return 1;}
             }
         }
@@ -67,13 +68,14 @@ int main(int argc, char** argv) {
                 std::int64_t bz=run==3 ? -coordinate_limit : run==4 ? coordinate_limit-32 : 0;
                 base=(base/16)*16;
                 auto chunk=std::make_shared<CachedChunk>(); chunk->empty=false;
-                for(int y=6;y<=10;++y) for(int x=7;x<=10;++x) chunk->blocks[index(x,y,12)]=stone;
+                Voxel material=run==3 ? Voxel(snow) : run==4 ? Voxel(birch_bark) : Voxel(stone);
+                for(int y=6;y<=10;++y) for(int x=7;x<=10;++x) chunk->blocks[index(x,y,12)]=material;
                 auto scene=std::make_shared<Cache>();scene->set({bx/16,base/16,bz/16},chunk);
                 auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{bx/16,base/16,bz/16}});
                 auto frame=static_cast<const unsigned char*>(gpu.render(scene,{},Vector{double(bx)+8.0,double(base)+8.2,double(bz)+8.0},0,0,64,Hit{},0,order));
                 if(!frame) {std::cerr<<gpu.error()<<"\n";return 1;}
                 auto pixel=frame+(300*960+520)*4;
-                auto expected_color=material_pixel(stone,{bx+8,base+7,bz+12},2,-1);
+                auto expected_color=material_pixel(material,{bx+8,base+7,bz+12},2,-1);
                 for(int i=0;i<3;++i) if(std::abs(int(pixel[i])-int(((expected_color>>(8*i))&255)*0.84))>4) {std::cerr<<"Vulkan large-Y world texture mismatch\n";return 1;}
                 if(run==0) {
                     auto uploads=gpu.geometry_uploads();
@@ -82,6 +84,20 @@ int main(int argc, char** argv) {
             }
         }
         SDL_Quit(); std::cout<<"Vulkan large positive/negative height and material coordinates verified\n";return 0;
+    }
+    if(argc==3 && std::string(argv[2])=="--uniform-material") {
+        NetRuntime net;if(!net.ok)return 1;
+        Network client(static_cast<unsigned>(std::stoul(argv[1])));
+        auto deadline=Clock::now()+std::chrono::seconds(10);
+        while(Clock::now()<deadline) {
+            client.update({0,10,0},{8,160,8},3);
+            std::string status;auto snapshot=client.snapshot(status);
+            if(auto c=snapshot->get({0,10,0});c && c->uniform==snow && c->blocks[index(0,0,0)]==snow) {
+                std::cout<<"Two-digit uniform material decoded\n";return 0;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        std::cerr<<"Uniform material not received\n";return 1;
     }
     if(argc==3 && std::string(argv[2])=="--moving-stream") {
         NetRuntime net;if(!net.ok)return 1;
@@ -115,14 +131,14 @@ int main(int argc, char** argv) {
                 auto c=snapshot->get({0,3,10});
                 if(c && c->blocks[index(8,7,8)]==wanted) {
                     auto hit=trace(*snapshot,{8.5,55.5,8.5},{0,0,1},200);
-                    if(wanted==stone) return hit.voxel==stone && hit.cell==Vec3{8,55,168};
+                    if(wanted==snow) return hit.voxel==snow && hit.cell==Vec3{8,55,168};
                     return hit.voxel==air;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
             return false;
         };
-        if(!wait_for(stone)) { std::cerr<<"Far chunk not loaded\n"; return 1; }
+        if(!wait_for(snow)) { std::cerr<<"Far chunk not loaded\n"; return 1; }
         std::cout<<"READY"<<std::endl;
         if(!wait_for(air)) { std::cerr<<"Far chunk update not loaded\n"; return 1; }
         std::cout<<"Far chunk loaded and updated\n"; return 0;

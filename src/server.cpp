@@ -146,9 +146,9 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         if(lan_listener!=invalid_socket && (fds[2].revents & POLLIN)) {
             char query[64];sockaddr_in peer{};NetSockLen size=sizeof(peer);
             auto n=recvfrom(discovery,query,sizeof(query),0,reinterpret_cast<sockaddr*>(&peer),&size);
-            const std::string expected="VOXGIE_DISCOVER_5";
+            const std::string expected="VOXGIE_DISCOVER_6";
             if(n==static_cast<decltype(n)>(expected.size()) && std::memcmp(query,expected.data(),expected.size())==0) {
-                const std::string response="VOXGIE_SERVER_5 "+std::to_string(lan->tcp_port);
+                const std::string response="VOXGIE_SERVER_6 "+std::to_string(lan->tcp_port);
                 sendto(discovery,response.data(),static_cast<int>(response.size()),0,reinterpret_cast<sockaddr*>(&peer),size);
             }
         }

@@ -62,7 +62,7 @@ class GLScene {
         constexpr std::array<int,6> standard={0,1,2,0,2,3}, flipped={1,2,3,1,3,0};
         const auto& triangles=q.ambient[0]+q.ambient[2]>q.ambient[1]+q.ambient[3] ? flipped : standard;
         for(int i : triangles) {
-            auto p=q.corners[i]; vertices.push_back({float(p.x),float(p.y),float(p.z),ambient_factor(q.ambient[i]),1,1,float(q.material)/16.0f,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0)});
+            auto p=q.corners[i]; vertices.push_back({float(p.x),float(p.y),float(p.z),ambient_factor(q.ambient[i]),1,1,float(q.material)/32.0f,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0)});
         }
     }
     // Returns true if the relatively expensive mesher ran.

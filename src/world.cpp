@@ -131,21 +131,21 @@ bool leaf_shape(Vec3 p) noexcept {
     int length=std::abs(coords[a]-centre_a),width=std::abs(coords[b]-centre_b);
     return coords[plane]==normal && length<=2 && width<=(length==2 ? 0 : 1);
 }
-std::shared_ptr<const OrganicTree> cached_organic(std::int64_t x,std::int64_t z,bool expanded,bool fuller) {
+std::shared_ptr<const OrganicTree> cached_organic(std::int64_t x,std::int64_t z,bool expanded,bool fuller,bool biome) {
     static std::mutex mutex;
     static std::unordered_map<Vec3,std::shared_ptr<const OrganicTree>,Vec3Hash> cache;
     static std::deque<Vec3> insertion_order;
     // Bound retained geometry even if callers inspect many grid cells. Active
     // shared_ptrs remain valid when an entry is evicted.
     constexpr std::size_t cache_limit=96;
-    Vec3 key{x,fuller ? 2 : expanded ? 1 : 0,z};
+    Vec3 key{x,biome ? 3 : fuller ? 2 : expanded ? 1 : 0,z};
     std::lock_guard lock(mutex);
     auto it=cache.find(key); if(it!=cache.end()) return it->second;
-    auto result=std::make_shared<const OrganicTree>(generate_organic_tree(x,z,expanded,fuller));
+    auto result=std::make_shared<const OrganicTree>(biome ? generate_biome_tree(x,z) : generate_organic_tree(x,z,expanded,fuller));
     if(cache.size()>=cache_limit) {cache.erase(insertion_order.front());insertion_order.pop_front();}
     cache.emplace(key,result);insertion_order.push_back(key);return result;
 }
-std::vector<std::shared_ptr<const OrganicTree>> organic_near(std::int64_t x,std::int64_t z,bool expanded,bool fuller) {
+std::vector<std::shared_ptr<const OrganicTree>> organic_near(std::int64_t x,std::int64_t z,bool expanded,bool fuller,bool biome) {
     std::vector<std::shared_ptr<const OrganicTree>> trees;
     auto gx=floor_div(x,80),gz=floor_div(z,80);
     for(int dz=-1;dz<=1;++dz) for(int dx=-1;dx<=1;++dx) {
@@ -157,13 +157,13 @@ std::vector<std::shared_ptr<const OrganicTree>> organic_near(std::int64_t x,std:
         seed=mix(seed);double px=double(tx*80)+12+double(seed%1000000)/1000000.0*56;
         seed=mix(seed);double pz=double(tz*80)+12+double(seed%1000000)/1000000.0*56;
         if(std::abs(double(x)-px)>56 || std::abs(double(z)-pz)>56) continue;
-        auto tree=cached_organic(tx,tz,expanded,fuller); if(!tree->blocks.empty()) trees.push_back(std::move(tree));
+        auto tree=cached_organic(tx,tz,expanded,fuller,biome); if(!tree->blocks.empty()) trees.push_back(std::move(tree));
     }
     return trees;
 }
 Voxel overlay_tree(Voxel base,Voxel tree) {
-    if(base==air || base==oak_leaves) return tree;
-    if(base==oak_bark && tree==oak_wood) return tree;
+    if(base==air || base==oak_leaves || base==spruce_leaves || base==pine_leaves || base==birch_leaves || base==maple_leaves) return tree;
+    if((base==oak_bark && tree==oak_wood) || (base==spruce_bark && tree==spruce_wood) || (base==pine_bark && tree==pine_wood) || (base==birch_bark && tree==birch_wood) || (base==maple_bark && tree==maple_wood)) return tree;
     return base;
 }
 Voxel natural_voxel(Vec3 p,const std::vector<Tree>& trees,int h,TerrainVersion version) {
@@ -179,6 +179,14 @@ Voxel natural_voxel(Vec3 p,const std::vector<Tree>& trees,int h,TerrainVersion v
     return result;
 }
 
+}
+Biome biome_at(std::int64_t x,std::int64_t z) noexcept {
+    const auto temperature=field(x,z,2500,811), moisture=field(x,z,1900,1309);
+    if(temperature < -.34) return Biome::tundra;
+    if(temperature > .28 && moisture < -.10) return Biome::desert;
+    if(temperature < -.05) return Biome::taiga;
+    if(moisture > .12) return Biome::forest;
+    return Biome::temperate;
 }
 OrganicTree generate_organic_tree(std::int64_t gx,std::int64_t gz,bool expanded,bool fuller) {
     OrganicTree tree;
@@ -304,6 +312,78 @@ OrganicTree generate_organic_tree(std::int64_t gx,std::int64_t gz,bool expanded,
     }
     return tree;
 }
+OrganicTree generate_biome_tree(std::int64_t gx,std::int64_t gz) {
+    OrganicTree tree;
+    auto seed=mix(std::uint64_t(gx)^mix(std::uint64_t(gz)+781));
+    auto rnd=[&] {seed=mix(seed);return double(seed%1000000)/1000000.0;};
+    double xx=double(gx*80)+12+rnd()*56,zz=double(gz*80)+12+rnd()*56;
+    if((std::abs(xx)<105 && std::abs(zz)<105) || rnd()<.2 ||
+       xx<-coordinate_limit+56 || xx>=coordinate_limit-56 || zz<-coordinate_limit+56 || zz>=coordinate_limit-56) return tree;
+    const auto x=std::int64_t(std::floor(xx)),z=std::int64_t(std::floor(zz));
+    const int ground_y=natural_height(x,z);if(ground_y < -11 || ground_y >= 22) return tree;
+    auto biome=biome_at(x,z);auto choice=mix(std::uint64_t(gx)^mix(std::uint64_t(gz)+11233));
+    if(biome==Biome::desert || (biome==Biome::tundra && choice%5!=0)) return tree;
+    // 0 oak, 1 birch, 2 maple, 3 spruce, 4 pine.
+    int species=0;
+    if(biome==Biome::taiga) species=(choice%5==0?1:choice%2?3:4);
+    else if(biome==Biome::tundra) species=3;
+    else {int n=int(choice%8);species=n<3?0:n<5?1:n<7?2:n==7?4:3;}
+    if(species<=2) {
+        tree=generate_organic_tree(gx,gz,true,true);
+        Voxel bark=species==1?birch_bark:species==2?maple_bark:oak_bark;
+        Voxel wood=species==1?birch_wood:species==2?maple_wood:oak_wood;
+        Voxel leaves=species==1?birch_leaves:species==2?maple_leaves:oak_leaves;
+        for(auto& [p,v]:tree.blocks) { (void)p; if(v==oak_bark)v=bark;else if(v==oak_wood)v=wood;else if(v==oak_leaves)v=leaves; }
+        tree.by_chunk.clear();
+        for(auto& [p,v]:tree.blocks) {auto a=address_of(p);tree.by_chunk[a.chunk].push_back({index(a.x,a.y,a.z),v});}
+        return tree;
+    }
+    const Voxel bark=species==3?spruce_bark:pine_bark, wood=species==3?spruce_wood:pine_wood, leaves=species==3?spruce_leaves:pine_leaves;
+    const int base=ground_y+1, h=55+int(rnd()*26);
+    auto put_wood=[&](Vec3 p,Voxel v) {
+        if(!valid_voxel_position(p))return;
+        auto [it,added]=tree.blocks.try_emplace(p,v);
+        if(!added && (v==wood || it->second==leaves))it->second=v;
+    };
+    auto leaf=[&](Vec3 p) {if(valid_voxel_position(p))tree.blocks.try_emplace(p,leaves);};
+    for(int y=0;y<=h;++y) {
+        int radius=y<h*2/3?2:1;
+        for(int dz=-radius;dz<=radius;++dz) for(int dx=-radius;dx<=radius;++dx)
+            if(dx*dx+dz*dz<=radius*radius) put_wood({x+dx,base+y,z+dz},dx==0 && dz==0?wood:bark);
+    }
+    constexpr double tau=6.283185307179586;
+    const int first=species==3?15:h*55/100;
+    for(int y=first;y<h-2;y+=species==3?5:6) {
+        double frac=double(h-y)/double(h-first);
+        int len=2+int((species==3?13:10)*frac);
+        double offset=rnd()*.5;
+        for(int branch=0;branch<7;++branch) {
+            double a=tau*(double(branch)/7+offset);
+            Vec3 start{x,base+y,z};
+            Vec3 end{x+std::int64_t(std::lround(std::cos(a)*len)),base+y+1,z+std::int64_t(std::lround(std::sin(a)*len))};
+            Vec3 cur=start;
+            Vec3 side=std::abs(std::cos(a))>std::abs(std::sin(a)) ? Vec3{0,0,1} : Vec3{1,0,0};
+            auto needles=[&](Vec3 p) {
+                leaf({p.x,p.y-1,p.z});leaf({p.x,p.y-2,p.z});
+                leaf({p.x+side.x,p.y,p.z+side.z});leaf({p.x-side.x,p.y,p.z-side.z});
+                leaf({p.x+side.x,p.y-1,p.z+side.z});leaf({p.x-side.x,p.y-1,p.z-side.z});
+            };
+            auto step=[&](Vec3 goal) {
+                while(cur.x!=goal.x) {cur.x+=cur.x<goal.x?1:-1;put_wood(cur,bark);needles(cur);}
+                while(cur.y!=goal.y) {cur.y+=cur.y<goal.y?1:-1;put_wood(cur,bark);needles(cur);}
+                while(cur.z!=goal.z) {cur.z+=cur.z<goal.z?1:-1;put_wood(cur,bark);needles(cur);}
+            };
+            for(int i=1;i<=len;++i) {
+                double f=double(i)/len;
+                step({start.x+std::int64_t(std::llround((end.x-start.x)*f)),start.y+std::int64_t(std::llround((end.y-start.y)*f)),start.z+std::int64_t(std::llround((end.z-start.z)*f))});
+            }
+            leaf({cur.x,cur.y+1,cur.z});
+        }
+    }
+    tree.trunks=1;tree.branch_levels=2;
+    for(const auto& [p,v]:tree.blocks) {auto a=address_of(p);tree.by_chunk[a.chunk].push_back({index(a.x,a.y,a.z),v});}
+    return tree;
+}
 std::size_t Vec3Hash::operator()(const Vec3& p) const noexcept {
     return static_cast<std::size_t>(mix(static_cast<std::uint64_t>(p.x)) ^ mix(static_cast<std::uint64_t>(p.y) + 1) ^ mix(static_cast<std::uint64_t>(p.z) + 2));
 }
@@ -341,12 +421,18 @@ Chunk World::generate_chunk(Vec3 c) const {
     if(terrain_!=TerrainVersion::legacy) {
         if(base_y>160) { out.fill(air); return out; }
         if(base_y+chunk_edge-1 < -64) { out.fill(stone); return out; }
-        if(terrain_==TerrainVersion::organic || terrain_==TerrainVersion::expanded || terrain_==TerrainVersion::canopy) {
+        if(terrain_==TerrainVersion::organic || terrain_==TerrainVersion::expanded || terrain_==TerrainVersion::canopy || terrain_==TerrainVersion::biomes) {
             for(int z=0;z<chunk_edge;++z) for(int x=0;x<chunk_edge;++x) {
                 auto wx=c.x*chunk_edge+x,wz=c.z*chunk_edge+z;int h=natural_height(wx,wz);
-                for(int y=0;y<chunk_edge;++y) out[index(x,y,z)]=ground(base_y+y,h);
+                auto biome=terrain_==TerrainVersion::biomes ? biome_at(wx,wz) : Biome::temperate;
+                for(int y=0;y<chunk_edge;++y) {
+                    auto wy=base_y+y;auto v=ground(wy,h);
+                    if(biome==Biome::desert && wy<=h && h-wy<5) v=sand;
+                    if(biome==Biome::tundra && wy==h && h>=-13) v=snow;
+                    out[index(x,y,z)]=v;
+                }
             }
-            for(const auto& tree:organic_near(c.x*chunk_edge+8,c.z*chunk_edge+8,terrain_!=TerrainVersion::organic,terrain_==TerrainVersion::canopy)) {
+            for(const auto& tree:organic_near(c.x*chunk_edge+8,c.z*chunk_edge+8,terrain_!=TerrainVersion::organic,terrain_==TerrainVersion::canopy,terrain_==TerrainVersion::biomes)) {
                 auto it=tree->by_chunk.find(c);if(it==tree->by_chunk.end())continue;
                 for(auto [i,v]:it->second) out[i]=overlay_tree(out[i],v);
             }
@@ -378,9 +464,14 @@ Voxel World::get(Vec3 p) const {
     if(terrain_==TerrainVersion::legacy) return generated_voxel(p);
     if(p.y>160) return air;
     if(p.y<-64) return stone;
-    if(terrain_==TerrainVersion::organic || terrain_==TerrainVersion::expanded || terrain_==TerrainVersion::canopy) {
-        Voxel v=ground(p.y,natural_height(p.x,p.z));
-        for(const auto& tree:organic_near(p.x,p.z,terrain_!=TerrainVersion::organic,terrain_==TerrainVersion::canopy)) {auto it=tree->blocks.find(p);if(it!=tree->blocks.end()) v=overlay_tree(v,it->second);}
+    if(terrain_==TerrainVersion::organic || terrain_==TerrainVersion::expanded || terrain_==TerrainVersion::canopy || terrain_==TerrainVersion::biomes) {
+        int h=natural_height(p.x,p.z);Voxel v=ground(p.y,h);
+        if(terrain_==TerrainVersion::biomes) {
+            auto biome=biome_at(p.x,p.z);
+            if(biome==Biome::desert && p.y<=h && h-p.y<5) v=sand;
+            if(biome==Biome::tundra && p.y==h && h>=-13) v=snow;
+        }
+        for(const auto& tree:organic_near(p.x,p.z,terrain_!=TerrainVersion::organic,terrain_==TerrainVersion::canopy,terrain_==TerrainVersion::biomes)) {auto it=tree->blocks.find(p);if(it!=tree->blocks.end()) v=overlay_tree(v,it->second);}
         return v;
     }
     return natural_voxel(p,nearby_trees(p.x,p.z),natural_height(p.x,p.z),terrain_);

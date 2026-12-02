@@ -1,7 +1,7 @@
 import os, socket, subprocess, sys, tempfile, time
 from pathlib import Path
 
-def probe(timeout=.3, message=b'VOXGIE_DISCOVER_5'):
+def probe(timeout=.3, message=b'VOXGIE_DISCOVER_6'):
     with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s:
         s.settimeout(timeout);s.sendto(message,('127.0.0.1',27021))
         try: return s.recvfrom(128)[0]
@@ -17,7 +17,7 @@ with tempfile.TemporaryDirectory() as directory:
         time.sleep(.3); assert probe(.1) is None
         deadline=time.time()+3
         while time.time()<deadline:
-            if probe(.2)==b'VOXGIE_SERVER_5 27023': break
+            if probe(.2)==b'VOXGIE_SERVER_6 27023': break
         else: raise AssertionError('LAN discovery did not open')
         assert probe(.1,b'BAD_QUERY') is None
         # Separate TCP clients can edit and observe the same persisted world.
@@ -44,7 +44,7 @@ with tempfile.TemporaryDirectory() as directory:
     try:
         deadline=time.time()+5
         while time.time()<deadline:
-            if probe(.2)==b'VOXGIE_SERVER_5 27022': break
+            if probe(.2)==b'VOXGIE_SERVER_6 27022': break
         else: raise AssertionError('standalone LAN not discoverable')
         game=subprocess.run([sys.argv[1],'--settings',str(path/'settings'),'--smoke',str(path/'shot.ppm'),
                              '--smoke-seconds','3','--discover-smoke'],env=env,capture_output=True,timeout=20)

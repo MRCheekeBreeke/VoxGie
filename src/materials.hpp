@@ -3,7 +3,7 @@
 #include <array>
 #include <cstdint>
 namespace voxgie {
-inline constexpr int texture_size=64, texture_layers=8;
+inline constexpr int texture_size=64, texture_layers=21;
 // RGBA8, packed as R in the low byte. The map is 6.4 m across, not per-block.
 inline constexpr std::array<std::uint32_t,texture_size*texture_size*texture_layers> material_pixels={
 #include "material_pixels.inc"
@@ -13,7 +13,8 @@ inline int material_layer(Voxel material, int axis, int direction) noexcept {
     case grass: return axis==1 && direction>0 ? 0 : 1;
     case dirt: return 1; case stone: return 2; case sand: return 3;
     case gravel: return 4; case oak_bark: return 5; case oak_wood: return 6;
-    case oak_leaves: return 7; default: return -1;
+    case oak_leaves: return 7;
+    default: return material>=spruce_bark && material<=snow ? int(material)-1 : -1;
     }
 }
 inline std::uint32_t material_pixel(Voxel material,Vec3 cell,int axis,int direction) noexcept {

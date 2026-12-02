@@ -23,7 +23,7 @@ int main() {
     auto c = w.chunk(address_of(p).chunk); a = address_of(p); CHECK(c[index(a.x,a.y,a.z)] == stone);
     CHECK(!w.set({100, 100, 100}, stone)); CHECK(!w.set(p, max_material+1));
     CHECK(!w.set({coordinate_limit + 1, 0, 0}, stone));
-    CHECK(handle_request(w, "HELLO") == "OK VOXGIE 5\n");
+    CHECK(handle_request(w, "HELLO") == "OK VOXGIE 6\n");
     CHECK(handle_request(w, "GET -17 100 32") == "OK 3\n");
     CHECK(handle_request(w, "SET 0 0 0 -1") == "ERR material\n");
     CHECK(handle_request(w, "GET 1x 2 3") == "ERR arguments\n");
@@ -109,7 +109,7 @@ int main() {
         CHECK(packet.starts_with("OK 1 ") && packet.size()==5+chunk_volume*2+1);
     }
     World natural; natural.set_terrain_version(TerrainVersion::natural);
-    std::array<std::size_t,9> generated_counts{};
+    std::array<std::size_t,max_material+1> generated_counts{};
     for(int cx=-30;cx<30;cx+=3) for(int cz=-30;cz<30;cz+=3) for(int cy=-1;cy<8;++cy) {
         Vec3 cp{cx,cy,cz}; auto chunk=natural.chunk(cp);
         for(auto v:chunk) ++generated_counts[v];
@@ -118,7 +118,7 @@ int main() {
             CHECK(chunk[index(x,y,z)]==natural.get({cx*16+x,cy*16+y,cz*16+z}));
         }
     }
-    for(int material=0;material<=max_material;++material) CHECK(generated_counts[material]>0);
+    for(int material=0;material<=oak_leaves;++material) CHECK(generated_counts[material]>0);
     CHECK(natural.chunk({-20,2,10})==natural.chunk({-20,2,10}));
     World leafy;leafy.set_terrain_version(TerrainVersion::leafy);
     std::size_t old_leaves=0,new_leaves=0,adjacent_leaves=0;

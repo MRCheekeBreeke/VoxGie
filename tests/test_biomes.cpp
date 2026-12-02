@@ -1,0 +1,70 @@
+#include "voxgie/world.hpp"
+#include <algorithm>
+#include <array>
+#include <cstdlib>
+#include <deque>
+#include <iostream>
+#include <unordered_set>
+#define CHECK(x) do { if(!(x)){std::cerr<<"FAIL "<<__LINE__<<" "<<#x<<'\n';std::exit(1);} } while(0)
+using namespace voxgie;
+int species(Voxel v) {
+    if(v==oak_leaves)return 0;if(v==birch_leaves)return 1;if(v==maple_leaves)return 2;
+    if(v==spruce_leaves)return 3;if(v==pine_leaves)return 4;return -1;
+}
+int main() {
+    std::array<int,5> biomes{},trees{};
+    for(int z=-10000;z<=10000;z+=500) for(int x=-10000;x<=10000;x+=500) {
+        auto b=biome_at(x,z);++biomes[static_cast<int>(b)];CHECK(b==biome_at(x,z));
+    }
+    for(auto n:biomes)CHECK(n>0);
+    World world;world.set_terrain_version(TerrainVersion::biomes);
+    constexpr Vec3 dirs[]={{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
+    for(int gz=-40;gz<=40;gz+=2) for(int gx=-40;gx<=40;gx+=2) {
+        if(std::all_of(trees.begin(),trees.end(),[](int n){return n>=3;})) break;
+        auto tree=generate_biome_tree(gx,gz);if(tree.blocks.empty())continue;
+        int kind=-1;Vec3 base{};bool have_base=false;
+        for(const auto& [p,v]:tree.blocks) if(species(v)>=0) {kind=species(v);break;}
+        CHECK(kind>=0);if(trees[kind]>=3)continue;++trees[kind];
+        // Foliage connects to wood and wood forms one connected skeleton.
+        std::unordered_set<Vec3,Vec3Hash> seen;std::deque<Vec3> queue;std::size_t wood_count=0;
+        for(const auto& [p,v]:tree.blocks) if(species(v)<0) {++wood_count;if(!have_base){base=p;have_base=true;}}
+        CHECK(have_base);seen.insert(base);queue.push_back(base);
+        while(!queue.empty()) {auto p=queue.front();queue.pop_front();for(auto d:dirs) {
+            Vec3 q{p.x+d.x,p.y+d.y,p.z+d.z};auto it=tree.blocks.find(q);
+            if(it!=tree.blocks.end() && species(it->second)<0 && seen.insert(q).second)queue.push_back(q);
+        }}
+        CHECK(seen.size()==wood_count);
+        for(const auto& [p,v]:tree.blocks) if(species(v)<0)queue.push_back(p);
+        while(!queue.empty()) {auto p=queue.front();queue.pop_front();for(auto d:dirs) {
+            Vec3 q{p.x+d.x,p.y+d.y,p.z+d.z};auto it=tree.blocks.find(q);
+            if(it!=tree.blocks.end() && species(it->second)>=0 && seen.insert(q).second)queue.push_back(q);
+        }}
+        CHECK(seen.size()==tree.blocks.size());
+        CHECK(tree.blocks==generate_biome_tree(gx,gz).blocks);
+        int checked=0;
+        for(const auto& [c,entries]:tree.by_chunk) {
+            auto data=world.chunk(c);
+            for(std::size_t k=0;k<entries.size();k+=std::max<std::size_t>(1,entries.size()/8)) {
+                auto i=entries[k].first;int x=int(i%16),z=int((i/16)%16),y=int(i/256);
+                Vec3 pos{c.x*16+x,c.y*16+y,c.z*16+z};
+                CHECK(data[i]!=air);CHECK(data[i]==world.get(pos));
+            }
+            if(++checked==10)break;
+        }
+    }
+    for(auto n:trees)CHECK(n>=3);
+    // Sample generated desert/tundra surfaces and check get and chunk match.
+    int desert=0,tundra=0;
+    for(int z=-9000;z<=9000;z+=1100) for(int x=-9000;x<=9000;x+=1100) {
+        auto b=biome_at(x,z);if(b!=Biome::desert && b!=Biome::tundra)continue;
+        for(int y=-40;y<=30;++y) {
+            Vec3 p{x,y,z};auto v=world.get(p);auto a=address_of(p);
+            CHECK(world.chunk(a.chunk)[index(a.x,a.y,a.z)]==v);
+            if(b==Biome::desert && v==sand)++desert;
+            if(b==Biome::tundra && v==snow)++tundra;
+        }
+        if(desert && tundra) break;
+    }
+    CHECK(desert && tundra);
+    std::cout<<"Biomes, tree species, connectivity and chunk consistency verified\n";
+}

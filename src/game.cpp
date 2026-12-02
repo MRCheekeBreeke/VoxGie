@@ -144,7 +144,7 @@ class Network {
             auto end=pending.find('\n'); response=pending.substr(0,end); pending.erase(0,end+1); return true;
         };
         std::string response;
-        if (!request("HELLO",response) || response!="OK VOXGIE 5") { net_close(fd); fail("PROTOCOL ERROR"); return; }
+        if (!request("HELLO",response) || response!="OK VOXGIE 6") { net_close(fd); fail("PROTOCOL ERROR"); return; }
         if (!request("JOIN",response)) { net_close(fd); fail("JOIN FAILED"); return; }
         std::istringstream join(response); std::string ok; std::uint64_t id; Point spawn;
         if (!(join>>ok>>id>>spawn.x>>spawn.y>>spawn.z) || ok!="OK") { net_close(fd); fail("JOIN FAILED"); return; }
@@ -244,16 +244,20 @@ class Network {
             if(ec!=std::errc{} || end!=response.data()+sep || revision<0) { fail("CHUNK ERROR"); break; }
             std::shared_ptr<const CachedChunk> chunk;
             auto payload=response.substr(sep+1);
-            if(payload.size()==3 && payload[0]=='U' && payload[1]==' ' && payload[2]>='0' && payload[2]<='0'+max_material) {
-                chunk=uniform[payload[2]-'0'];
+            if(payload.starts_with("U ")) {
+                int material=-1;
+                auto [end_material,error]=std::from_chars(payload.data()+2,payload.data()+payload.size(),material);
+                if(error!=std::errc{} || end_material!=payload.data()+payload.size() || material<0 || material>max_material) {fail("INVALID CHUNK");break;}
+                chunk=uniform[static_cast<std::size_t>(material)];
             } else {
                 if(payload.size()!=chunk_volume*2) { fail("CHUNK ERROR"); break; }
                 auto dense=std::make_shared<CachedChunk>(); bool valid=true;
+                auto hex=[](char c)->int {if(c>='0' && c<='9')return c-'0';if(c>='a' && c<='f')return c-'a'+10;return -1;};
                 for (std::size_t i=0;i<chunk_volume;++i) {
-                    char h=payload[i*2], l=payload[i*2+1];
-                    if (h!='0' || l<'0' || l>'0'+max_material) { valid=false; break; }
-                    dense->blocks[i]=static_cast<Voxel>(l-'0');
-                    if (l!='0') dense->empty=false;
+                    int hi=hex(payload[i*2]),lo=hex(payload[i*2+1]);int value=hi*16+lo;
+                    if(hi<0 || lo<0 || value>max_material) {valid=false;break;}
+                    dense->blocks[i]=static_cast<Voxel>(value);
+                    if(value!=0) dense->empty=false;
                 }
                 if (!valid) { fail("INVALID CHUNK"); break; }
                 chunk=dense;
@@ -647,14 +651,14 @@ int main(int argc,char** argv) {
             }
             if(page==Menu::servers && scan!=invalid_socket) {
                 if(now-last_scan>std::chrono::seconds(2)) {
-                    const std::string query="VOXGIE_DISCOVER_5"; sockaddr_in dest{}; dest.sin_family=AF_INET;dest.sin_port=htons(27021);
+                    const std::string query="VOXGIE_DISCOVER_6"; sockaddr_in dest{}; dest.sin_family=AF_INET;dest.sin_port=htons(27021);
                     dest.sin_addr.s_addr=htonl(INADDR_BROADCAST);sendto(scan,query.data(),static_cast<int>(query.size()),0,reinterpret_cast<sockaddr*>(&dest),sizeof(dest));
                     dest.sin_addr.s_addr=htonl(INADDR_LOOPBACK);sendto(scan,query.data(),static_cast<int>(query.size()),0,reinterpret_cast<sockaddr*>(&dest),sizeof(dest));
                     last_scan=now;
                 }
                 char buf[128]; sockaddr_in peer{};NetSockLen len=sizeof(peer); int n;
                 while((n=static_cast<int>(recvfrom(scan,buf,sizeof(buf),0,reinterpret_cast<sockaddr*>(&peer),&len)))>0) {
-                    std::string reply(buf,static_cast<std::size_t>(n));const std::string prefix="VOXGIE_SERVER_5 ";
+                    std::string reply(buf,static_cast<std::size_t>(n));const std::string prefix="VOXGIE_SERVER_6 ";
                     if(!reply.starts_with(prefix) || ntohs(peer.sin_port)!=27021) continue;
                     unsigned advertised=0;auto [end,ec]=std::from_chars(reply.data()+prefix.size(),reply.data()+reply.size(),advertised);
                     if(ec!=std::errc{} || end!=reply.data()+reply.size() || advertised==0 || advertised>65535) continue;

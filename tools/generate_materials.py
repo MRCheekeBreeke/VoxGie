@@ -9,7 +9,7 @@ from pathlib import Path
 root = Path(__file__).resolve().parents[1]
 out = root/'assets'/'materials'; out.mkdir(parents=True, exist_ok=True)
 size=64
-materials=[('grass',(91,133,69)),('dirt',(130,94,65)),('stone',(137,140,140)),('sand',(202,186,139)),('gravel',(119,116,109)),('bark',(91,68,47)),('wood',(174,139,91)),('leaves',(68,130,52))]
+materials=[('grass',(91,133,69)),('dirt',(130,94,65)),('stone',(137,140,140)),('sand',(202,186,139)),('gravel',(119,116,109)),('bark',(91,68,47)),('wood',(174,139,91)),('leaves',(68,130,52)),('spruce_bark',(83,64,50)),('spruce_wood',(170,140,100)),('spruce_leaves',(44,96,65)),('pine_bark',(115,75,48)),('pine_wood',(196,157,106)),('pine_leaves',(76,118,59)),('birch_bark',(210,207,189)),('birch_wood',(220,203,166)),('birch_leaves',(118,151,67)),('maple_bark',(98,80,68)),('maple_wood',(191,158,120)),('maple_leaves',(160,112,47)),('snow',(224,233,237))]
 def png(path, pixels):
     def chunk(kind,data): return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data)&0xffffffff)
     scan=b''.join(b'\0'+bytes(c for p in pixels[y*size:(y+1)*size] for c in p) for y in range(size))
@@ -25,9 +25,10 @@ for m,(name,base) in enumerate(materials):
             value=patches[y//4][x//4]
             if speckle[y][x]==0: value-=1
             if speckle[y][x]==1: value+=1
-            if name=='bark':
+            if name.endswith('bark'):
                 value+=(-1 if (x+(y//12)%2)%7 in (0,1) else 0)
-            elif name=='wood':
+                if name=='birch_bark' and y%11 in (1,2) and x%13<5: value=-3
+            elif name.endswith('wood'):
                 radius=math.hypot(x-32,y-32)
                 value+=(-1 if int(radius)%7 in (0,1) else 0)
             elif name=='gravel':

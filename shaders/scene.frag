@@ -13,7 +13,7 @@ int layer_for(int id,vec3 n) {
     if(id==4) return 3;
     if(id==5) return 4;
     if(id==6) return 5;
-    if(id==7) return 6;
+    if(id>=7 && id<=21) return id-1;
     return 7;
 }
 void main() {
