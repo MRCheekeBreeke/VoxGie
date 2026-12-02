@@ -231,6 +231,7 @@ class Network {
         { std::lock_guard lock(mutex_); spawn_=position_=spawn; spawn_ready_=true; connected_=true; message_="CONNECTED"; }
         auto last_state=Clock::time_point{}, last_revision_check=Clock::time_point{},last_entities=Clock::time_point{};
         EntityStream entity_stream;
+        bool chunk_entity_supported=entity_mode;
         std::unordered_map<Vec3,std::shared_ptr<const CachedChunk>,Vec3Hash> pending_chunks;
         auto publish_entities=[&] {
             const bool complete=entity_stream.complete();
@@ -344,12 +345,22 @@ class Network {
             }
             std::int64_t known=-1;
             { std::lock_guard lock(mutex_); auto it=chunks_.find(target); if (it!=chunks_.end()) known=it->second.revision; }
-            auto cmd="CHUNK_PACK "+std::to_string(target.x)+" "+std::to_string(target.y)+" "+std::to_string(target.z)+" "+std::to_string(known);
-            if (!request(cmd,response)) { fail("CHUNK ERROR"); break; }
+            auto args=" "+std::to_string(target.x)+" "+std::to_string(target.y)+" "+std::to_string(target.z)+" "+std::to_string(known);
+            if(!request(std::string(chunk_entity_supported?"CHUNK_ENTITY":"CHUNK_PACK")+args,response)) {fail("CHUNK ERROR");break;}
+            if(chunk_entity_supported && response=="ERR command") {
+                chunk_entity_supported=false;
+                if(!request("CHUNK_PACK"+args,response)) {fail("CHUNK ERROR");break;}
+            }
+            if(chunk_entity_supported) {
+                auto separator=response.find(" | ");
+                if(!response.starts_with("C ") || separator==std::string::npos || !entity_stream.apply_list(response.substr(separator+3))) {fail("ENTITY LIST ERROR");break;}
+                response=response.substr(2,separator-2);last_entities=Clock::now();
+            }
             if (response=="SAME") {
-                std::lock_guard lock(mutex_); auto it=chunks_.find(target);
-                if (it!=chunks_.end()) it->second.updated=Clock::now();
-                ++stats_.unchanged_chunks;
+                {std::lock_guard lock(mutex_); auto it=chunks_.find(target);
+                 if (it!=chunks_.end()) it->second.updated=Clock::now();
+                 ++stats_.unchanged_chunks;}
+                if(chunk_entity_supported)publish_entities();
                 continue;
             }
             auto sep=response.find(' ',3);
@@ -377,13 +388,15 @@ class Network {
                 if (!valid) { fail("INVALID CHUNK"); break; }
                 dense->index_lamps();chunk=dense;
             }
-            // Entity list must be sampled *after* the chunk response: a tree
-            // may have been detached between the previous list and this read.
-            // Keep the previous terrain visible until all corresponding entity
-            // geometry is present, then publish both under the same lock.
+            // CHUNK_ENTITY reads both in one server operation; on older v9
+            // servers, query the list after the chunk. A tree may detach between
+            // the previous list and this read. Retain old terrain until all
+            // corresponding geometry is ready, then publish both under one lock.
             if(entity_mode) {
-                if(!request("ENTITY_LIST",response) || !entity_stream.apply_list(response)) {fail("ENTITY LIST ERROR");break;}
-                last_entities=Clock::now();
+                if(!chunk_entity_supported) {
+                    if(!request("ENTITY_LIST",response) || !entity_stream.apply_list(response)) {fail("ENTITY LIST ERROR");break;}
+                    last_entities=Clock::now();
+                }
                 {std::lock_guard lock(mutex_);chunks_[target]={chunk,Clock::now(),revision};pending_chunks[target]=chunk;++stats_.full_chunks;}
                 publish_entities();
             } else {

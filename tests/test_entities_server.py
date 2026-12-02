@@ -64,6 +64,10 @@ with tempfile.TemporaryDirectory() as directory:
             assert request(client,f,'HELLO')=='OK VOXGIE 9'
             assert request(legacy,lf,'HELLO')=='OK VOXGIE 8'
             assert request(client,f,'ENTITY_LIST')=='OK 0'
+            assert request(legacy,lf,'CHUNK_ENTITY 0 12 0 -1')=='ERR protocol'
+            chunk,list_response=request(client,f,'CHUNK_ENTITY 0 12 0 -1').split(' | ')
+            assert chunk.startswith('C OK ') and list_response=='OK 0'
+            assert request(client,f,'CHUNK_ENTITY 0 12 0 invalid').startswith('C ERR arguments | OK 0')
             assert request(client,f,'SET 15 120 0 3')=='OK'
             for y in range(200,217):assert request(client,f,f'SET 15 {y} 0 7')=='OK'
             assert request(client,f,'BREAK 15 200 0 0')=='OK 1'

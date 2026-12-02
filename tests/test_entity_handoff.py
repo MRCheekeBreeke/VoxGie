@@ -19,13 +19,15 @@ with socket.socket() as listener:
                     elif cmd=='ENTITY_LIST':response='OK 1 1 1 8 100 8 0 0 1' if active else 'OK 0'
                     elif cmd=='ENTITY_PAGE':
                         time.sleep(.65);response='OK 1 1 0 1 1 0 0 0 7'
-                    elif cmd=='CHUNK_PACK':
+                    elif cmd=='CHUNK_ENTITY' and len(sys.argv)<3:response='ERR command'
+                    elif cmd in ('CHUNK_PACK','CHUNK_ENTITY'):
                         coord=tuple(map(int,parts[1:4]));rev=int(active and coord==(0,6,0))
                         if int(parts[4])==rev:response='SAME'
                         elif coord==(0,6,0) and not active:
                             blocks=bytearray(4096);blocks[8+16*(8+16*4)]=7
                             response='OK 0 '+blocks.hex()
                         else:response='OK '+str(rev)+' U 0'
+                        if cmd=='CHUNK_ENTITY': response='C '+response+' | '+('OK 1 1 1 8 100 8 0 0 1' if active else 'OK 0')
                     else:response='ERR command'
                     stream.write((response+'\n').encode())
         except (OSError,ConnectionError):pass

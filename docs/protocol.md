@@ -42,6 +42,7 @@ TCP, ASCII/UTF-8, одно сообщение в строке, окончани�
 
 | Запрос v9 | Ответ | Смысл |
 | --- | --- | --- |
+| `CHUNK_ENTITY x y z known` | `C <ответ CHUNK_PACK> | <ответ ENTITY_LIST>` | Согласованная пара из одного серверного шага; `known` как в `CHUNK_PACK` |
 | `ENTITY_LIST` | `OK n [id rev ox oy oz offset_y velocity_y count]...` | ID, ревизия геометрии, трансформ, скорость и размер каждого тела; порядок может изменяться |
 | `ENTITY_PAGE id rev start limit` | `OK id rev start n total [x y z material]...` | Порция до 128 локальных вокселей (координаты относительно origin) |
 | `ENTITY_BREAK id rev x y z radius` | `OK n` | Разрушить сферу в локальных координатах только указанной сущности |

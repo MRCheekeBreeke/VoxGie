@@ -169,6 +169,19 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                             }
                             if(response.empty())response=entity_request(*scene,c.input,c.entity_mode);
                             if(response.empty()) {
+                                std::istringstream query(c.input);std::string cmd;query>>cmd;
+                                if(cmd=="CHUNK_ENTITY") {
+                                    if(!c.entity_mode)response="ERR protocol\n";
+                                    else {
+                                        std::string rest;std::getline(query,rest);
+                                        auto chunk=voxgie::handle_request(world,"CHUNK_PACK"+rest,storage.get(),false);
+                                        auto entities=entity_request(*scene,"ENTITY_LIST",true);
+                                        if(chunk.empty() || entities.empty() || chunk.back()!='\n' || entities.back()!='\n')response="ERR internal\n";
+                                        else {chunk.pop_back();entities.pop_back();response="C "+chunk+" | "+entities+"\n";}
+                                    }
+                                }
+                            }
+                            if(response.empty()) {
                                 std::istringstream input(c.input);std::string cmd,sx,sy,sz,sr,extra;
                                 input>>cmd;std::int64_t x=0,y=0,z=0,r=0;
                                 auto parse=[](const std::string& s,std::int64_t& value){auto [end,ec]=std::from_chars(s.data(),s.data()+s.size(),value);return ec==std::errc{} && end==s.data()+s.size();};
