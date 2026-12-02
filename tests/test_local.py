@@ -1,5 +1,16 @@
-import os, re, socket, subprocess, sys, tempfile, time
+import os, re, socket, subprocess, sys, tempfile, time, threading, queue
 from pathlib import Path
+
+def wait_port(process):
+    lines=queue.Queue()
+    def read():
+        for _ in range(2): lines.put(process.stdout.readline().decode(errors='replace'))
+    threading.Thread(target=read,daemon=True).start()
+    for _ in range(2):
+        line=lines.get(timeout=10)
+        match=re.search(r'LOCAL SERVER PORT (\d+)',line)
+        if match: return int(match.group(1))
+    raise AssertionError('No embedded server port in startup output')
 
 with tempfile.TemporaryDirectory() as directory:
     world = str(Path(directory)/'world')
@@ -10,12 +21,7 @@ with tempfile.TemporaryDirectory() as directory:
     p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     try:
         # The embedded server prints its ephemeral port after it has bound and locked the world.
-        lines=[]; port=None
-        for _ in range(2):
-            line=p.stdout.readline().decode(errors='replace'); lines.append(line)
-            m=re.search(r'LOCAL SERVER PORT (\d+)',line)
-            if m: port=int(m.group(1)); break
-        assert port, lines
+        port=wait_port(p)
         with socket.create_connection(('127.0.0.1',port),timeout=3) as client:
             client.settimeout(3); f=client.makefile('rb')
             client.sendall(b'SET 1 100 1 3\n'); assert f.readline()==b'OK\n'
@@ -31,11 +37,8 @@ with tempfile.TemporaryDirectory() as directory:
         saved=list(Path(world).glob('*.vgc')); assert saved
         again=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env)
         try:
-            for _ in range(2):
-                line=again.stdout.readline().decode(errors='replace'); m=re.search(r'LOCAL SERVER PORT (\d+)',line)
-                if m: break
-            assert m
-            with socket.create_connection(('127.0.0.1',int(m.group(1))),timeout=3) as c:
+            port2=wait_port(again)
+            with socket.create_connection(('127.0.0.1',port2),timeout=3) as c:
                 c.sendall(b'GET 1 100 1\n'); assert c.makefile('rb').readline()==b'OK 3\n'
             _,err=again.communicate(timeout=20); assert again.returncode==0,err.decode(errors='replace')
         finally:
