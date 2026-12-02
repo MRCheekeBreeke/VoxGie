@@ -200,6 +200,48 @@ int main() {
         CHECK(w.get({72,220,1})==air && w.view_get({72,220,1})==oak_wood);
     }
     {World w;Storage s(entities);s.load(w);Scene scene(w,s);CHECK(scene.bodies().size()==1 && w.grains().size()==4);}
+    // An off-centre body actually tips in the authoritative scene, remains
+    // one editable object, and reloads with the rotated geometry.
+    auto tipping=dir/"tipping";fs::create_directories(tipping);
+    {
+        World w;Storage s(tipping);s.load(w);std::string error;
+        CHECK(s.set(w,{15,199,0},stone,error));CHECK(s.set(w,{16,189,0},stone,error));
+        std::vector<BodyCell> voxels;for(int x=0;x<11;++x)voxels.push_back({{x,0,0},oak_wood});
+        auto body=VoxelBody::create({15,200,0},voxels);CHECK(body && s.set_scene(w,{},{{1,*body}},error));
+        Scene scene(w,s);auto revision=scene.entity_geometry(1)->revision;
+        auto terrain_revision=w.terrain_sequence();
+        // This obstacle intersects the swept arc but neither endpoint.
+        scene.tick(.05,[](Vec3 p){return p==Vec3{19,198,0};});
+        CHECK(scene.bodies()[0].body.cells().contains({10,0,0}));
+        for(int i=0;i<25;++i)scene.tick(.05,[](Vec3){return false;});
+        CHECK(scene.bodies().size()==1 && scene.bodies()[0].body.cells().size()==11);
+        CHECK(scene.entity_geometry(1)->revision!=revision && w.terrain_sequence()==terrain_revision);
+        CHECK(scene.break_entity(1,revision,{0,0,0},0)=="ERR stale\n");
+        CHECK(w.view_get({16,190,0})==oak_wood && w.view_get({25,200,0})==air);
+        CHECK(scene.checkpoint(error));
+    }
+    {
+        World w;Storage s(tipping);s.load(w);Scene scene(w,s);
+        CHECK(scene.bodies().size()==1 && scene.bodies()[0].body.cells().size()==11);
+        CHECK(w.view_get({16,190,0})==oak_wood && w.view_get({25,200,0})==air);
+    }
+    // The per-tick sweep budget uses round-robin scheduling: more than twenty
+    // resting bodies cannot permanently starve a later unstable body.
+    auto fairness=dir/"rotation-fairness";fs::create_directories(fairness);
+    {
+        World w;Storage s(fairness);s.load(w);std::string error;std::vector<StoredBody> bodies;
+        for(int i=0;i<24;++i) {
+            const int x=100+i*10;CHECK(s.set(w,{x,219,0},stone,error));
+            auto body=VoxelBody::create({x,220,0},{{{0,0,0},oak_wood},{{0,1,0},oak_wood}});
+            CHECK(body);bodies.push_back({std::uint64_t(i+1),*body});
+        }
+        const int x=340;CHECK(s.set(w,{x,219,0},stone,error));CHECK(s.set(w,{x+1,214,0},stone,error));
+        std::vector<BodyCell> beam;for(int i=0;i<6;++i)beam.push_back({{i,0,0},oak_wood});
+        auto body=VoxelBody::create({x,220,0},beam);CHECK(body);bodies.push_back({25,*body});
+        CHECK(s.set_scene(w,{},bodies,error));Scene scene(w,s);
+        for(int i=0;i<30;++i)scene.tick(.05,[](Vec3){return false;});
+        CHECK(w.view_get({x+1,215,0})==oak_wood && w.view_get({x+5,220,0})==air);
+    }
     // Exercise an actual generated voxel tree, not only an artificial column.
     auto natural=dir/"natural";fs::create_directories(natural);
     {

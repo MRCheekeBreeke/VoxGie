@@ -151,3 +151,33 @@ with tempfile.TemporaryDirectory() as directory:
     finally:stop(server)
     assert water_units()==8
 print('Finite water flows, is network-visible, and survives restart without sources')
+
+# A connected structure supported at one end tips as one body and the
+# resulting orientation is visible to clients and survives a restart.
+with tempfile.TemporaryDirectory() as directory:
+    with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+    server,client=start(directory,port)
+    try:
+        with client:
+            f=client.makefile('rb')
+            for x,y,z in [(15,199,0),(16,198,0),(17,188,0)]:
+                client.sendall(f'SET {x} {y} {z} 3\n'.encode());assert f.readline()==b'OK\n'
+            for x in range(15,27):
+                client.sendall(f'SET {x} 200 0 7\n'.encode());assert f.readline()==b'OK\n'
+            client.sendall(b'BREAK 15 200 0 0\n');assert f.readline()==b'OK 1\n'
+            deadline=time.monotonic()+8
+            while time.monotonic()<deadline:
+                client.sendall(b'GET 17 189 0\n')
+                if f.readline()==b'OK 7\n':break
+                time.sleep(.05)
+            else:raise AssertionError('body did not tip around its support')
+            client.sendall(b'GET 26 199 0\n');assert f.readline()==b'OK 0\n'
+            # Windows terminate() is abrupt; allow the periodic body checkpoint.
+            time.sleep(1.2)
+    finally:stop(server)
+    server,client=start(directory,port)
+    try:
+        with client:
+            client.sendall(b'GET 17 189 0\n');assert client.makefile('rb').readline()==b'OK 7\n'
+    finally:stop(server)
+print('Supported body tips, synchronizes and reloads with its orientation')

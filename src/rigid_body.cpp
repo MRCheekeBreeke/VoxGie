@@ -81,6 +81,79 @@ std::optional<std::vector<VoxelBody>> VoxelBody::edited(const std::vector<BodyCe
     for(auto& part:parts) {VoxelBody body;body.origin_=origin_;body.offset_y_=offset_y_;body.velocity_y_=velocity_y_;body.cells_=std::move(part);result.push_back(std::move(body));}
     return result;
 }
+bool VoxelBody::topple(const Blocked& blocked,const std::function<std::uint64_t(Voxel)>& mass,std::size_t max_checks) {
+    if(offset_y_!=0 || velocity_y_!=0 || cells_.empty() || cells_.size()>4096 || max_checks==0)return false;
+    long double sum_x=0,sum_z=0,total=0;
+    std::vector<Vec3> supports;supports.reserve(cells_.size());
+    for(const auto& [p,v]:cells_) {
+        auto weight=mass(v);if(!weight)return false;
+        total+=weight;sum_x+=static_cast<long double>(weight)*(static_cast<long double>(p.x)+.5L);
+        sum_z+=static_cast<long double>(weight)*(static_cast<long double>(p.z)+.5L);
+        Vec3 local_below{p.x,p.y-1,p.z};if(cells_.contains(local_below))continue;
+        auto below=add(origin_,local_below);
+        if(!valid_voxel_position(below) || blocked(below))supports.push_back(p);
+    }
+    if(supports.empty())return false;
+    std::int64_t min_x=supports[0].x,max_x=min_x,min_z=supports[0].z,max_z=min_z;
+    for(auto p:supports){min_x=std::min(min_x,p.x);max_x=std::max(max_x,p.x);min_z=std::min(min_z,p.z);max_z=std::max(max_z,p.z);}
+    auto cx=sum_x/total,cz=sum_z/total;
+    long double best=0;int axis=0,sign=0;
+    auto candidate=[&](long double excess,int next_axis,int next_sign){if(excess>best+1e-9L){best=excess;axis=next_axis;sign=next_sign;}};
+    candidate(cx-(static_cast<long double>(max_x)+1),0,1);candidate(static_cast<long double>(min_x)-cx,0,-1);
+    candidate(cz-(static_cast<long double>(max_z)+1),2,1);candidate(static_cast<long double>(min_z)-cz,2,-1);
+    if(!sign)return false;
+    const std::int64_t edge=axis==0?(sign>0?max_x+1:min_x):(sign>0?max_z+1:min_z);
+    std::int64_t pivot_y=std::numeric_limits<std::int64_t>::min();
+    for(auto p:supports) {
+        auto h=axis==0?p.x:p.z;
+        if(h==(sign>0?edge-1:edge))pivot_y=std::max(pivot_y,p.y);
+    }
+    if(pivot_y==std::numeric_limits<std::int64_t>::min())return false;
+    // Sweep a rotating unit square in horizontal/Y planes. Exact extrema of
+    // each of its four corners over each angular interval bound the sweep;
+    // checking the enclosing grid cells is conservative (may reject a clear
+    // rotation) but cannot pass through a solid voxel between sampled angles.
+    constexpr int steps=24;constexpr double pi=3.14159265358979323846;
+    const double target=sign>0?-pi/2:pi/2;
+    std::size_t checks=0;
+    for(int step=0;step<steps;++step) {
+        double t0=target*double(step)/steps,t1=target*double(step+1)/steps;
+        double lo=std::min(t0,t1),hi=std::max(t0,t1);
+        for(const auto& [p,v]:cells_) {
+            (void)v;auto h=axis==0?p.x:p.z;
+            double xmin=std::numeric_limits<double>::infinity(),xmax=-xmin,ymin=xmin,ymax=-xmin;
+            auto add_point=[&](double a,double b,double t) {
+                double x=a*std::cos(t)-b*std::sin(t),y=a*std::sin(t)+b*std::cos(t);
+                xmin=std::min(xmin,x);xmax=std::max(xmax,x);ymin=std::min(ymin,y);ymax=std::max(ymax,y);
+            };
+            for(int dh=0;dh<=1;++dh)for(int dy=0;dy<=1;++dy) {
+                double a=double(h-edge+dh),b=double(p.y-pivot_y+dy);
+                add_point(a,b,lo);add_point(a,b,hi);
+                for(double base:{std::atan2(-b,a),std::atan2(a,b)})for(int k=-2;k<=2;++k) {
+                    double t=base+k*pi;if(t>lo && t<hi)add_point(a,b,t);
+                }
+            }
+            constexpr double epsilon=1e-8;
+            auto h0=static_cast<std::int64_t>(std::floor(xmin+epsilon)),h1=static_cast<std::int64_t>(std::ceil(xmax-epsilon))-1;
+            auto y0=static_cast<std::int64_t>(std::floor(ymin+epsilon)),y1=static_cast<std::int64_t>(std::ceil(ymax-epsilon))-1;
+            for(auto hh=h0;hh<=h1;++hh)for(auto yy=y0;yy<=y1;++yy) {
+                if(++checks>max_checks)return false;
+                Vec3 q=axis==0?Vec3{origin_.x+edge+hh,origin_.y+pivot_y+yy,origin_.z+p.z}
+                              :Vec3{origin_.x+p.x,origin_.y+pivot_y+yy,origin_.z+edge+hh};
+                if(!valid_voxel_position(q) || blocked(q))return false;
+            }
+        }
+    }
+    Cells rotated;rotated.reserve(cells_.size());
+    for(const auto& [p,v]:cells_) {
+        auto h=axis==0?p.x:p.z;
+        auto next_h=sign>0?edge+(p.y-pivot_y):edge-(p.y-pivot_y+1);
+        auto next_y=sign>0?pivot_y-(h-edge+1):pivot_y+(h-edge);
+        Vec3 q=axis==0?Vec3{next_h,next_y,p.z}:Vec3{p.x,next_y,next_h};
+        if(!fits(origin_,q) || !rotated.emplace(q,v).second)return false;
+    }
+    cells_=std::move(rotated);return true;
+}
 bool VoxelBody::fall(double dt,const Blocked& blocked) {
     if(!std::isfinite(dt) || dt<=0)return false;
     // Fixed caller timestep; avoids unbounded work for a stalled frame.

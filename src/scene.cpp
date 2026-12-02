@@ -165,6 +165,7 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
     if(snapshot ? !storage_.set_scene(world_,updates,next,error) : !storage_.set_chunks(world_,updates,error))return "ERR "+(error.empty()?std::string("storage"):error)+"\n";
     if(snapshot)dirty_=false;
     if(changed_bodies){bodies_=std::move(next);next_id_=next_id;refresh_entities();refresh_view();}
+    if(!updates.empty() || changed_bodies)next_topple_.clear();
     return "OK "+std::to_string(removed)+"\n";
 }
 std::string Scene::break_entity(std::uint64_t id,std::uint64_t revision,Vec3 local,int radius) {
@@ -209,7 +210,7 @@ std::string Scene::break_entity(std::uint64_t id,std::uint64_t revision,Vec3 loc
     }
     std::vector<std::pair<Vec3,Chunk>> updates;updates.reserve(changed.size());for(auto& entry:changed)updates.push_back(entry);
     std::string error;if(!storage_.set_scene(world_,updates,next,error))return "ERR "+(error.empty()?std::string("storage"):error)+"\n";
-    bodies_=std::move(next);next_id_=next_id;dirty_=false;refresh_entities();refresh_view();
+    bodies_=std::move(next);next_id_=next_id;dirty_=false;refresh_entities();refresh_view();next_topple_.clear();
     return "OK "+std::to_string(edits.size())+"\n";
 }
 bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked) {
@@ -217,15 +218,32 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked) {
     std::unordered_map<Vec3,std::uint64_t,Vec3Hash> occupied;
     auto add_body=[&](const StoredBody& b) {for(auto [p,v]:b.body.cells()){(void)v;auto q=world_pos(b.body,p,false);occupied[q]=b.id;if(b.body.offset_y()>0){++q.y;occupied[q]=b.id;}}};
     for(const auto& b:bodies_)add_body(b);
-    bool moved=false;
+    bool moved=false,geometry_changed=false;
+    std::unordered_map<Vec3,Chunk,Vec3Hash> collision_chunks;
+    auto terrain=[&](Vec3 p) {
+        auto a=address_of(p);auto it=collision_chunks.find(a.chunk);
+        if(it==collision_chunks.end())it=collision_chunks.emplace(a.chunk,world_.chunk(a.chunk)).first;
+        return it->second[index(a.x,a.y,a.z)]!=air;
+    };
+    std::vector<bool> supported;supported.reserve(bodies_.size());
     for(auto& b:bodies_) {
         auto old_origin=b.body.origin();auto old_offset=b.body.offset_y(),old_speed=b.body.velocity_y();
-        b.body.fall(dt,[&](Vec3 p){auto it=occupied.find(p);return world_.get(p)!=air || external_blocked(p) || (it!=occupied.end() && it->second!=b.id);});
+        auto blocked=[&](Vec3 p){auto it=occupied.find(p);return terrain(p) || external_blocked(p) || (it!=occupied.end() && it->second!=b.id);};
+        supported.push_back(b.body.fall(dt,blocked));
         if(!(old_origin==b.body.origin()) || old_offset!=b.body.offset_y() || old_speed!=b.body.velocity_y())moved=true;
-        // This conservative broad phase uses the old positions until next tick;
-        // it may delay another body but must not let it pass through this one.
+        // Conservative broad phase retains old and new positions until next tick.
         add_body(b);
     }
+    // One bounded sweep per tick, round-robin with backoff for failed attempts.
+    for(std::size_t i=0;i<bodies_.size();++i) {
+        const auto n=(rotation_cursor_+i)%bodies_.size();auto& b=bodies_[n];
+        if(!supported[n] || (next_topple_.contains(b.id) && grain_tick_<next_topple_[b.id]))continue;
+        rotation_cursor_=(n+1)%bodies_.size();next_topple_[b.id]=grain_tick_+20;
+        auto blocked=[&](Vec3 p){auto it=occupied.find(p);return terrain(p) || external_blocked(p) || (it!=occupied.end() && it->second!=b.id);};
+        if(b.body.topple(blocked,default_voxel_mass_grams,250000)){moved=true;geometry_changed=true;add_body(b);}
+        break;
+    }
+    if(geometry_changed)refresh_entities();
     if(moved){dirty_=true;refresh_view();}
     // Bound work per tick; rotate the sorted traversal so settled cells cannot
     // starve other grains. Changes are planned on a private chunk snapshot.

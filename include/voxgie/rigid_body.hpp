@@ -21,7 +21,7 @@ using StructureQuery=std::function<StructureCell(Vec3)>;
 StructureComponent find_structure(Vec3 seed,const StructureQuery& query,std::size_t max_cells);
 
 // Prototype separate voxel object, with body-local coordinates and translation.
-// It does not yet implement rotation, body-body contact or networking.
+// The scene supplies body/body collisions and network views.
 struct BodyCell { Vec3 position; Voxel material; };
 class VoxelBody {
 public:
@@ -44,6 +44,12 @@ public:
     // must initially be disjoint from it. Unknown cells must be reported blocked.
     // Returns true when the body is supported by a blocker. Axis-aligned only.
     bool fall(double dt,const Blocked& blocked);
+    // If the mass centre lies beyond the support footprint, conservatively
+    // sweep a 90-degree lattice rotation about a support edge. This is a
+    // discrete approximation, not continuous angular-velocity dynamics.
+    // Returns false without modifying the body if stable, blocked or over budget.
+    bool topple(const Blocked& blocked,const std::function<std::uint64_t(Voxel)>& mass,
+                std::size_t max_checks=1000000);
 private:
     Vec3 origin_{};
     double offset_y_=0,velocity_y_=0;

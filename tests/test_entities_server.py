@@ -113,3 +113,44 @@ with tempfile.TemporaryDirectory() as directory:
             assert len([cell for p in parts for cell in geometry(client,f,p)])==15
     finally:stop(server)
 print('Separate entity stream, terrain isolation, revision-safe local edits and restart verified')
+
+# A supported, off-centre beam rotates as a single entity. Its geometry revision
+# changes but terrain revisions do not, and old page/edit requests are rejected.
+with tempfile.TemporaryDirectory() as directory:
+    with socket.socket() as sock: sock.bind(('127.0.0.1',0)); port=sock.getsockname()[1]
+    server,client=start(directory,port)
+    try:
+        with client:
+            f=client.makefile('rb');assert request(client,f,'HELLO 9')=='OK VOXGIE 9'
+            for x,y,z in [(15,199,0),(16,198,0),(17,188,0),(20,197,0)]:
+                assert request(client,f,f'SET {x} {y} {z} 3')=='OK'
+            for x in range(15,27):assert request(client,f,f'SET {x} 200 0 7')=='OK'
+            assert request(client,f,'BREAK 15 200 0 0')=='OK 1'
+            time.sleep(.35) # Blocked arc keeps the original geometry stable.
+            items=entity_list(client,f);assert len(items)==1,items
+            old=items[0]; old_cells=geometry(client,f,old)
+            assert len(old_cells)==11 and len({c[0] for c in old_cells})==11
+            assert request(client,f,'SET 20 197 0 0')=='OK'
+            terrain_rev=int(request(client,f,'REVISION').split()[1])
+            deadline=time.monotonic()+6
+            while time.monotonic()<deadline:
+                items=entity_list(client,f)
+                if items and items[0]['rev']!=old['rev']:break
+                time.sleep(.05)
+            else:raise AssertionError('entity did not topple after removing obstruction')
+            new=items[0];assert new['id']==old['id'] and new['count']==old['count']
+            new_cells=geometry(client,f,new)
+            assert len({c[0] for c in new_cells})==1 and len({c[1] for c in new_cells})==11
+            assert int(request(client,f,'REVISION').split()[1])==terrain_rev
+            assert request(client,f,f"ENTITY_PAGE {old['id']} {old['rev']} 0 1")=='ERR stale'
+            assert request(client,f,f"ENTITY_BREAK {old['id']} {old['rev']} 0 0 0 0")=='ERR stale'
+            time.sleep(1.2)
+    finally:stop(server)
+    server,client=start(directory,port)
+    try:
+        with client:
+            f=client.makefile('rb');assert request(client,f,'HELLO 9')=='OK VOXGIE 9'
+            items=entity_list(client,f);assert len(items)==1 and items[0]['id']==old['id']
+            assert geometry(client,f,items[0])==new_cells
+    finally:stop(server)
+print('Toppling changes only entity geometry revision and survives restart')

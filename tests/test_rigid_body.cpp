@@ -89,6 +89,39 @@ int main() {
         CHECK(recovered.size()+removed.size()==chain.size());CHECK(parent->cells().size()==chain.size());
         for(const auto& c:chain)if(!removed.contains(c.position))CHECK(recovered.at(c.position)==c.material);
     }
+    // A connected beam supported only at one end tips about the support
+    // edge, retaining all materials and local voxel adjacency.
+    auto mass=[](Voxel v)->std::uint64_t{return v==oak_leaves?100:600;};
+    std::vector<BodyCell> beam;
+    for(int x=0;x<6;++x)beam.push_back({{x,0,0},x==5?Voxel(oak_leaves):Voxel(oak_wood)});
+    auto make_beam=[&]{return VoxelBody::create({0,200,0},beam);};
+    auto support=[](Vec3 p){return p==Vec3{0,199,0};};
+    auto tipping=make_beam();CHECK(tipping && tipping->topple(support,mass));CHECK(tipping->cells().size()==6);
+    for(int x=0;x<6;++x)CHECK(tipping->cells().at({1,-x,0})==(x==5?oak_leaves:oak_wood));
+    std::vector<BodyCell> rotated;for(auto [p,v]:tipping->cells())rotated.push_back({p,v});CHECK(VoxelBody::create(tipping->origin(),rotated));
+    auto blocked_beam=make_beam();CHECK(blocked_beam);
+    auto obstruction=[](Vec3 p){return p==Vec3{0,199,0} || p==Vec3{4,199,0};};
+    CHECK(!blocked_beam->topple(obstruction,mass));
+    for(const auto& c:beam)CHECK(blocked_beam->cells().at(c.position)==c.material);
+    CHECK(!blocked_beam->topple(support,mass,10)); // bounded sweep is atomic
+    CHECK(!blocked_beam->topple([](Vec3){return false;},mass));
+    CHECK(!blocked_beam->topple(support,[](Voxel){return std::uint64_t{0};}));
+    auto centred=VoxelBody::create({0,200,0},{{{0,0,0},oak_wood},{{0,1,0},oak_wood}});CHECK(centred && !centred->topple(support,mass));
+    // Rotation in the other horizontal axis and negative direction.
+    std::vector<BodyCell> negative;for(int z=0;z>-6;--z)negative.push_back({{0,0,z},oak_wood});
+    auto zbeam=VoxelBody::create({0,200,0},negative);CHECK(zbeam && zbeam->topple(support,mass));
+    for(int z=0;z>-6;--z)CHECK(zbeam->cells().at({0,z,-1})==oak_wood);
+    std::vector<BodyCell> neg_x,pos_z;
+    for(int i=0;i<6;++i){neg_x.push_back({{-i,0,0},oak_wood});pos_z.push_back({{0,0,i},oak_wood});}
+    auto xb=VoxelBody::create({0,200,0},neg_x),zb=VoxelBody::create({0,200,0},pos_z);
+    CHECK(xb && zb && xb->topple(support,mass) && zb->topple(support,mass));
+    for(int i=0;i<6;++i){CHECK(xb->cells().at({-1,-i,0})==oak_wood);CHECK(zb->cells().at({0,-i,1})==oak_wood);}
+    auto boundary=VoxelBody::create({0,-vertical_coordinate_limit+1,0},beam);CHECK(boundary);
+    auto lower_support=[](Vec3 p){return p==Vec3{0,-vertical_coordinate_limit,0};};
+    CHECK(!boundary->topple(lower_support,mass));
+    for(const auto& c:beam)CHECK(boundary->cells().at(c.position)==c.material);
+    auto in_flight=make_beam();CHECK(in_flight);in_flight->fall(.05,no_obstacle);
+    CHECK(!in_flight->topple(support,mass));
     auto high=VoxelBody::create({0,vertical_coordinate_limit-1,0},{{{0,0,0},stone}});CHECK(high);
     high->fall(.05,no_obstacle);CHECK(high->offset_y()>0);
     CHECK(!high->edited({{{1,1,0},stone}})); // fractional top would leave the world
