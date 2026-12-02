@@ -50,7 +50,11 @@ jobs:
           ctest --test-dir build -C Release --output-on-failure 2>&1 | Tee-Object -FilePath test-log.txt
           $code = $LASTEXITCODE
           if ($code -ne 0) {
-            Get-Content test-log.txt | Select-Object -Last 40 | ForEach-Object { Write-Output "::error::$_" }
+            # GitHub limits annotations per step, so surface failures and the
+            # final CTest summary first instead of the start of a long tail.
+            $lines = @(Get-Content test-log.txt)
+            [array]::Reverse($lines)
+            $lines | Select-String -Pattern 'fail|error|exception|timeout' | Select-Object -First 10 | ForEach-Object { Write-Output "::error::$_" }
             exit $code
           }
       - name: Package
