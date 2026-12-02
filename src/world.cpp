@@ -5,6 +5,7 @@
 #include <vector>
 #include <memory>
 #include <mutex>
+#include <unordered_set>
 
 namespace voxgie {
 namespace {
@@ -475,6 +476,22 @@ Voxel World::get(Vec3 p) const {
         return v;
     }
     return natural_voxel(p,nearby_trees(p.x,p.z),natural_height(p.x,p.z),terrain_);
+}
+Voxel World::view_get(Vec3 p) const {
+    auto it=overlay_.find(p);return it==overlay_.end()?get(p):it->second;
+}
+Chunk World::view_chunk(Vec3 c) const {
+    auto out=chunk(c);auto it=overlay_chunks_.find(c);
+    if(it!=overlay_chunks_.end())for(auto [n,v]:it->second)out[n]=v;
+    return out;
+}
+void World::set_body_overlay(const std::unordered_map<Vec3,Voxel,Vec3Hash>& cells,const std::unordered_set<Vec3,Vec3Hash>& occupancy) {
+    std::unordered_set<Vec3,Vec3Hash> dirty;
+    for(auto [p,v]:overlay_) {auto it=cells.find(p);if(it==cells.end() || it->second!=v)dirty.insert(address_of(p).chunk);}
+    for(auto [p,v]:cells) {auto it=overlay_.find(p);if(it==overlay_.end() || it->second!=v)dirty.insert(address_of(p).chunk);}
+    overlay_=cells;body_occupancy_=occupancy;overlay_chunks_.clear();
+    for(auto [p,v]:overlay_) {auto a=address_of(p);overlay_chunks_[a.chunk].emplace_back(index(a.x,a.y,a.z),v);}
+    for(auto c:dirty){++revisions_[c];record_change(c);}
 }
 bool World::set(Vec3 p, Voxel value) {
     if (!valid_voxel_position(p) || value > max_material) return false;

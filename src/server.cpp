@@ -1,6 +1,8 @@
 #include "voxgie/protocol.hpp"
 #include "voxgie/storage.hpp"
 #include "voxgie/server.hpp"
+#include "voxgie/scene.hpp"
+#include <chrono>
 #include <memory>
 #include <algorithm>
 #include <cmath>
@@ -31,7 +33,7 @@ std::string player_request(Client& client, const std::vector<Client>& clients, c
             // Place the entire player footprint above terrain, including edits.
             int top=-64;
             for(int z=int(client.z)-3;z<int(client.z)+3;++z) for(int x=int(client.x)-3;x<int(client.x)+3;++x)
-                for(int y=160;y>=-64;--y) if(world.get({x,y,z})!=voxgie::air) {top=std::max(top,y);break;}
+                for(int y=160;y>=-64;--y) if(world.view_get({x,y,z})!=voxgie::air) {top=std::max(top,y);break;}
             client.y=std::max(40.0,top+1.0);
         }
         return "OK " + std::to_string(client.id) + " " + std::to_string(client.x) + " " + std::to_string(client.y) + " " + std::to_string(client.z) + "\n";
@@ -60,12 +62,11 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
     };
     voxgie::World world;
     std::unique_ptr<voxgie::Storage> storage;
+    std::unique_ptr<voxgie::Scene> scene;
     try {
         storage = std::make_unique<voxgie::Storage>(world_path);
         storage->load(world);
-        // The runtime does not yet simulate or serve separate bodies. Do not
-        // allow a client to edit a world whose objects it would silently omit.
-        if(!storage->load_bodies().empty()) throw std::runtime_error("World contains voxel bodies; this build cannot run them yet");
+        scene=std::make_unique<voxgie::Scene>(world,*storage);
     } catch (const std::exception& e) { return fail(std::string("World load failed: ")+e.what()); }
     NetRuntime net; if (!net.ok) return fail("Socket initialization failed");
     Socket listener = socket(AF_INET, SOCK_STREAM, 0);
@@ -84,6 +85,8 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
     std::vector<Client> clients;
     std::uint64_t next_id=0;
     int result=0;
+    using SimClock=std::chrono::steady_clock;
+    auto next_tick=SimClock::now()+std::chrono::milliseconds(50),last_checkpoint=SimClock::now();
     Socket lan_listener=invalid_socket, discovery=invalid_socket;
     auto close_lan=[&] { if(lan_listener!=invalid_socket) net_close(lan_listener); if(discovery!=invalid_socket) net_close(discovery); lan_listener=discovery=invalid_socket; };
     while (should_run()) {
@@ -111,7 +114,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         if(lan_listener!=invalid_socket) {fds.push_back({lan_listener,POLLIN,0});fds.push_back({discovery,POLLIN,0});}
         const std::size_t client_offset=fds.size();
         for (const auto& c : clients) fds.push_back({c.fd, static_cast<short>((c.read_closed ? 0 : POLLIN) | (!c.output.empty() ? POLLOUT : 0)), 0});
-        int ready = net_poll(fds.data(), fds.size(), 250);
+        int ready = net_poll(fds.data(), fds.size(), scene->has_bodies()?50:250);
         if (ready < 0) { if (net_retry(net_error())) continue; std::perror("poll"); result=1; break; }
         const auto existing = clients.size();
         for (std::size_t i = 0; i < existing; ++i) {
@@ -126,6 +129,15 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                         if (buf[j] == '\n') {
                             if (!c.input.empty() && c.input.back() == '\r') c.input.pop_back();
                             auto response=player_request(c, clients, c.input, next_id, world);
+                            if(response.empty()) {
+                                std::istringstream input(c.input);std::string cmd,sx,sy,sz,sr,extra;
+                                input>>cmd;std::int64_t x=0,y=0,z=0,r=0;
+                                auto parse=[](const std::string& s,std::int64_t& value){auto [end,ec]=std::from_chars(s.data(),s.data()+s.size(),value);return ec==std::errc{} && end==s.data()+s.size();};
+                                if(cmd=="BREAK" && input>>sx>>sy>>sz>>sr && !(input>>extra) && parse(sx,x) && parse(sy,y) && parse(sz,z) && parse(sr,r)) {
+                                    if(r<0 || r>5)response="ERR radius\n";
+                                    else response=scene->break_blocks({x,y,z},static_cast<int>(r));
+                                }
+                            }
                             c.output += response.empty() ? voxgie::handle_request(world, c.input, storage.get()) : response;
                             c.input.clear();
                             // A published transaction can be partially applied only
@@ -148,6 +160,19 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             if (c.read_closed && c.output.empty()) c.alive = false;
         }
         if(storage->poisoned()) {std::cerr<<"Stopping server; transaction recovery required"<<std::endl;break;}
+        auto now=SimClock::now();
+        if(scene->has_bodies() && now>=next_tick) {
+            scene->tick(.05,[&](voxgie::Vec3 p) {
+                for(const auto& player:clients) if(player.joined && player.alive && !player.read_closed &&
+                    p.x+1.0>player.x-3 && p.x<player.x+3 && p.y+1.0>player.y && p.y<player.y+18 && p.z+1.0>player.z-3 && p.z<player.z+3)return true;
+                return false;
+            });
+            next_tick=now+std::chrono::milliseconds(50);
+            if(now-last_checkpoint>=std::chrono::seconds(1)) {
+                std::string error;if(!scene->checkpoint(error)){std::cerr<<"Body checkpoint failed: "<<error<<std::endl;result=1;break;}
+                last_checkpoint=now;
+            }
+        } else if(!scene->has_bodies()) next_tick=now+std::chrono::milliseconds(50);
         for (auto it = clients.begin(); it != clients.end();) {
             if (!it->alive) { net_close(it->fd); it = clients.erase(it); } else ++it;
         }
@@ -168,6 +193,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             }
         }
     }
+    if(result==0) {std::string error;if(!scene->checkpoint(error)){std::cerr<<"Final body checkpoint failed: "<<error<<std::endl;result=1;}}
     for (auto& c : clients) net_close(c.fd);
     close_lan(); if(lan) lan->status=0;
     net_close(listener);

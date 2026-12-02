@@ -126,6 +126,28 @@ int main(int argc, char** argv) {
         }
         SDL_Quit(); std::cout<<"Vulkan large positive/negative height and material coordinates verified\n";return 0;
     }
+    if(argc==3 && std::string(argv[2])=="--scene-network") {
+        NetRuntime net;if(!net.ok)return 1;
+        Network client(static_cast<unsigned>(std::stoul(argv[1])));
+        client.update({0,12,0},{15,192,0},3);
+        auto await=[&](auto condition) {
+            auto deadline=Clock::now()+std::chrono::seconds(15);
+            while(Clock::now()<deadline) {
+                std::string status;auto cache=client.snapshot(status);
+                if(condition(*cache))return true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+            return false;
+        };
+        if(!await([](const Cache& cache){
+            if(!cache.get({0,12,0}) || !cache.get({0,12,-1}))return false;
+            auto hit=trace(cache,Vector{15.5,195.5,-5},Vector{0,0,1},30);
+            return hit.voxel==oak_wood && hit.cell==Vec3{15,195,0};
+        }))return 1;
+        client.remove({15,199,0},0);
+        if(!await([](const Cache& cache){return sample(cache,{15,207,0},false)==air && sample(cache,{15,191,0},false)==oak_wood;}))return 2;
+        std::cout<<"Interactive client cache traces and edits a server body\n";return 0;
+    }
     if(argc==3 && std::string(argv[2])=="--rgb-network") {
         NetRuntime net;if(!net.ok)return 1;
         Network one(static_cast<unsigned>(std::stoul(argv[1]))),two(static_cast<unsigned>(std::stoul(argv[1])));

@@ -39,7 +39,7 @@ std::string handle_request(World& w, std::string_view line, Storage* storage) {
         if (t[0] != "CHUNK" && material < -1) return "ERR arguments\n";
         auto revision=w.revision(p);
         if (t[0] != "CHUNK" && material >= 0 && static_cast<std::uint64_t>(material) == revision) return "SAME\n";
-        auto chunk = w.chunk(p);
+        auto chunk = w.view_chunk(p);
         if (t[0] == "CHUNK_PACK" && std::all_of(chunk.begin()+1,chunk.end(),[&](Voxel v){return v==chunk[0];}))
             return "OK " + std::to_string(revision) + " U " + std::to_string(chunk[0]) + "\n";
         constexpr char hex[] = "0123456789abcdef";
@@ -73,12 +73,13 @@ std::string handle_request(World& w, std::string_view line, Storage* storage) {
     }
     if (t[0] == "PLACE") {
         if(material < red_lamp || material > blue_lamp) return "ERR material\n";
-        if(w.get(p)!=air) return "ERR occupied\n";
+        if(w.view_get(p)!=air || w.has_body_voxel(p)) return "ERR occupied\n";
         if(storage) { std::string error; return storage->set(w,p,static_cast<Voxel>(material),error) ? "OK\n" : "ERR " + error + "\n"; }
         return w.set(p,static_cast<Voxel>(material)) ? "OK\n" : "ERR capacity\n";
     }
-    if (t[0] == "GET") return "OK " + std::to_string(w.get(p)) + "\n";
+    if (t[0] == "GET") return "OK " + std::to_string(w.view_get(p)) + "\n";
     if (material < 0 || material > max_material) return "ERR material\n";
+    if (w.has_body_voxel(p)) return "ERR occupied\n";
     if (storage) {
         std::string error;
         return storage->set(w, p, static_cast<Voxel>(material), error) ? "OK\n" : "ERR " + error + "\n";

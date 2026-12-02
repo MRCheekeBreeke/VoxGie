@@ -286,7 +286,14 @@ class Network {
             if (editing) {
                 auto cmd=std::string(edit_material==air?"BREAK ":"PLACE ")+std::to_string(target.x)+" "+std::to_string(target.y)+" "+std::to_string(target.z)+" "+std::to_string(edit_material==air?edit_radius:int(edit_material));
                 if (!request(cmd,response)) { fail("CONNECTION LOST"); break; }
-                if (response!="OK" && !response.starts_with("OK ")) { std::lock_guard lock(mutex_); message_="EDIT FAILED "+response; continue; }
+                if (response!="OK" && !response.starts_with("OK ")) {
+                    std::lock_guard lock(mutex_);
+                    if(response=="ERR fragment_pending") message_="EDIT BLOCKED - SMALL FRAGMENTS NOT SUPPORTED";
+                    else if(response=="ERR capacity") message_="EDIT BLOCKED - WORLD OR BODY LIMIT";
+                    else message_="EDIT FAILED - SERVER ERROR";
+                    continue;
+                }
+                { std::lock_guard lock(mutex_); message_="CONNECTED"; }
                 target=address_of(target).chunk;
             }
             std::int64_t known=-1;

@@ -49,10 +49,13 @@ with tempfile.TemporaryDirectory() as directory:
     for byte in data:h=((h^byte)*16777619)&0xffffffff
     data+=struct.pack('>I',h)
     Path(directory,'bodies.vgo').write_bytes(data)
-    process=subprocess.run([sys.argv[1],str(port),directory],capture_output=True,timeout=5)
-    assert process.returncode!=0 and b'voxel bodies' in process.stderr.lower(),process.stderr
+    process,client=start(directory,port)
+    try:
+        with client:
+            client.sendall(b'HELLO\n'); assert client.makefile('rb').readline()==b'OK VOXGIE 7\n'
+    finally: stop(process)
     # Missing marker must not let a body snapshot be mistaken for a legacy world.
     Path(directory,'generator.txt').write_text('biomes-7\n')
     process=subprocess.run([sys.argv[1],str(port),directory],capture_output=True,timeout=5)
     assert process.returncode!=0 and b'marker' in process.stderr.lower(),process.stderr
-print('Unsupported saved body worlds fail closed')
+print('Body worlds reopen, and missing format markers fail closed')

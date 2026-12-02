@@ -7,14 +7,16 @@ CORE_HEADERS = include/voxgie/body_storage.hpp include/voxgie/rigid_body.hpp
 all: build/voxgie_server build/voxgie_client build/voxgie_viewer
 build:
 	mkdir -p build
-build/voxgie_server: src/server_main.cpp src/server.cpp $(CORE) $(CORE_HEADERS) include/voxgie/server.hpp include/voxgie/net.hpp include/voxgie/world.hpp include/voxgie/protocol.hpp include/voxgie/storage.hpp | build
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/server_main.cpp src/server.cpp $(CORE) -o $@
+build/voxgie_server: src/server_main.cpp src/server.cpp src/scene.cpp src/fragments.cpp $(CORE) $(CORE_HEADERS) include/voxgie/scene.hpp include/voxgie/fragments.hpp include/voxgie/server.hpp include/voxgie/net.hpp include/voxgie/world.hpp include/voxgie/protocol.hpp include/voxgie/storage.hpp | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/server_main.cpp src/server.cpp src/scene.cpp src/fragments.cpp $(CORE) -o $@
 build/voxgie_client: src/client.cpp include/voxgie/net.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 build/voxgie_viewer: src/viewer.cpp src/world.cpp include/voxgie/world.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/viewer.cpp src/world.cpp -o $@
 build/voxgie_tests: tests/test_core.cpp $(CORE) $(CORE_HEADERS) include/voxgie/world.hpp include/voxgie/protocol.hpp include/voxgie/storage.hpp include/voxgie/chunk_order.hpp include/voxgie/cache_prune.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_core.cpp $(CORE) -o $@
+build/voxgie_scene_tests: tests/test_scene.cpp src/scene.cpp src/fragments.cpp $(CORE) $(CORE_HEADERS) include/voxgie/scene.hpp include/voxgie/fragments.hpp include/voxgie/storage.hpp include/voxgie/world.hpp | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_scene.cpp src/scene.cpp src/fragments.cpp $(CORE) -o $@
 build/voxgie_fragment_tests: tests/test_fragments.cpp src/fragments.cpp src/rigid_body.cpp src/world.cpp include/voxgie/fragments.hpp include/voxgie/rigid_body.hpp include/voxgie/world.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_fragments.cpp src/fragments.cpp src/rigid_body.cpp src/world.cpp -o $@
 build/voxgie_body_storage_tests: tests/test_body_storage.cpp $(CORE) include/voxgie/body_storage.hpp include/voxgie/rigid_body.hpp include/voxgie/storage.hpp | build
@@ -33,8 +35,9 @@ build/voxgie_mesh_tests: tests/test_mesh.cpp src/mesh.cpp src/world.cpp include/
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_mesh.cpp src/mesh.cpp src/world.cpp -o $@
 build/voxgie_player_tests: tests/test_player.cpp src/player.cpp include/voxgie/player.hpp include/voxgie/world.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_player.cpp src/player.cpp -o $@
-test: all build/voxgie_fragment_tests build/voxgie_body_storage_tests build/voxgie_rigid_body_tests build/voxgie_transaction_tests build/voxgie_tests build/voxgie_player_tests build/voxgie_mesh_tests build/voxgie_biome_tests build/voxgie_water_tests build/voxgie_light_tests
+test: all build/voxgie_scene_tests build/voxgie_fragment_tests build/voxgie_body_storage_tests build/voxgie_rigid_body_tests build/voxgie_transaction_tests build/voxgie_tests build/voxgie_player_tests build/voxgie_mesh_tests build/voxgie_biome_tests build/voxgie_water_tests build/voxgie_light_tests
 	./build/voxgie_tests
+	./build/voxgie_scene_tests
 	./build/voxgie_fragment_tests
 	./build/voxgie_body_storage_tests
 	./build/voxgie_rigid_body_tests
@@ -44,6 +47,7 @@ test: all build/voxgie_fragment_tests build/voxgie_body_storage_tests build/voxg
 	./build/voxgie_light_tests
 	./build/voxgie_player_tests
 	./build/voxgie_mesh_tests
+	python3 tests/test_scene_server.py ./build/voxgie_server
 	python3 tests/test_transaction_server.py ./build/voxgie_server
 	python3 tests/test_network.py ./build/voxgie_server ./build/voxgie_client
 clean:

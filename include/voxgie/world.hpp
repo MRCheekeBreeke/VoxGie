@@ -5,6 +5,7 @@
 #include <deque>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace voxgie {
 // Positions are measured in voxels; conversions use mathematical floor, including negatives.
@@ -54,6 +55,12 @@ public:
     explicit World(std::size_t max_modified_chunks = 4096) : max_modified_chunks_(max_modified_chunks) {}
     // get/chunk require valid_voxel_position/valid_chunk_position respectively.
     Voxel get(Vec3 p) const;
+    // Client view overlays separate simulated bodies without writing them into
+    // terrain. Storage and simulation always use get()/chunk(), not this view.
+    Voxel view_get(Vec3 p) const;
+    Chunk view_chunk(Vec3 c) const;
+    void set_body_overlay(const std::unordered_map<Vec3,Voxel,Vec3Hash>& cells,const std::unordered_set<Vec3,Vec3Hash>& occupancy);
+    bool has_body_voxel(Vec3 p) const { return body_occupancy_.contains(p); }
     // Set before loading any chunks; saved worlds pin their generator version.
     void set_terrain_version(TerrainVersion v) { terrain_=v; }
     TerrainVersion terrain_version() const noexcept { return terrain_; }
@@ -72,6 +79,9 @@ public:
 private:
     Chunk generate_chunk(Vec3 c) const;
     std::unordered_map<Vec3, Chunk, Vec3Hash> chunks_;
+    std::unordered_map<Vec3,Voxel,Vec3Hash> overlay_;
+    std::unordered_set<Vec3,Vec3Hash> body_occupancy_;
+    std::unordered_map<Vec3,std::vector<std::pair<std::size_t,Voxel>>,Vec3Hash> overlay_chunks_;
     std::unordered_map<Vec3, std::uint64_t, Vec3Hash> revisions_;
     struct Change { std::uint64_t sequence; Vec3 chunk; };
     void record_change(Vec3 c);
