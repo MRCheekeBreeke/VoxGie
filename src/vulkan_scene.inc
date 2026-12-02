@@ -43,7 +43,7 @@ class VulkanScene {
     std::string error_;
     static constexpr int width=960, height=540;
     static constexpr std::size_t max_mesh_bytes=128u*1024u*1024u;
-    struct Vertex { float x,y,z,r,g,b,nx,ny,nz; };
+    struct Vertex { float x,y,z,r,g,b,nx,ny,nz,lr,lg,lb; };
     struct Mesh { std::array<std::uint64_t,27> signature{}; std::vector<Vertex> vertices; };
     std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
     std::shared_ptr<const std::vector<Vec3>> order_;
@@ -77,14 +77,16 @@ class VulkanScene {
             bool enclosed=true; for(auto d:neighbors) { auto p=cache.get(add(c,d)); if(!p || p->uniform<=0) { enclosed=false;break; } }
             if(enclosed) { meshes_.emplace(c,Mesh{sig,{}}); ++mesh_generation_; return false; }
         }
-        auto faces=mesh_chunk(current->blocks,[&](Vec3 p){ return sample(cache,{c.x*16+p.x,c.y*16+p.y,c.z*16+p.z},false); });
+        auto lights=cache.light_chunk(c);
+        auto faces=mesh_chunk(current->blocks,[&](Vec3 p){ return sample(cache,{c.x*16+p.x,c.y*16+p.y,c.z*16+p.z},false); },lights->empty());
         std::size_t bytes=faces.size()*6*sizeof(Vertex);
         if(bytes>max_mesh_bytes-mesh_bytes_) { budget_hit_=true; return true; }
         std::vector<Vertex> out; out.reserve(faces.size()*6);
         for(auto& q:faces) {
+            auto light=face_light(*lights,q,c);
             constexpr std::array<int,6> standard={0,1,2,0,2,3}, flipped={1,2,3,1,3,0};
             const auto& triangles=q.ambient[0]+q.ambient[2]>q.ambient[1]+q.ambient[3] ? flipped : standard;
-            for(int i : triangles) { auto p=q.corners[i]; out.push_back({float(p.x),float(p.y),float(p.z),float(q.material),ambient_factor(q.ambient[i]),0,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0)}); }
+            for(int i : triangles) { auto p=q.corners[i]; out.push_back({float(p.x),float(p.y),float(p.z),float(q.material),ambient_factor(q.ambient[i]),0,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0),light.r/15.0f,light.g/15.0f,light.b/15.0f}); }
         }
         mesh_bytes_+=bytes; meshes_.emplace(c,Mesh{sig,std::move(out)}); ++mesh_generation_; return true;
     }
@@ -156,8 +158,8 @@ class VulkanScene {
             for(auto& s:stages) { s.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;s.pName="main"; }
             stages[0].stage=VK_SHADER_STAGE_VERTEX_BIT;stages[0].module=vert;stages[1].stage=VK_SHADER_STAGE_FRAGMENT_BIT;stages[1].module=frag;
             VkVertexInputBindingDescription binding{0,sizeof(Vertex),VK_VERTEX_INPUT_RATE_VERTEX};
-            VkVertexInputAttributeDescription attrs[]={{0,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,x)},{1,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,r)},{2,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,nx)}};
-            VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};vi.vertexBindingDescriptionCount=1;vi.pVertexBindingDescriptions=&binding;vi.vertexAttributeDescriptionCount=3;vi.pVertexAttributeDescriptions=attrs;
+            VkVertexInputAttributeDescription attrs[]={{0,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,x)},{1,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,r)},{2,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,nx)},{3,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,lr)}};
+            VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};vi.vertexBindingDescriptionCount=1;vi.pVertexBindingDescriptions=&binding;vi.vertexAttributeDescriptionCount=4;vi.pVertexAttributeDescriptions=attrs;
             VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};ia.topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
             VkViewport viewport{0,0,float(width),float(height),0,1};VkRect2D scissor{{0,0},{width,height}};
             VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};vp.viewportCount=1;vp.pViewports=&viewport;vp.scissorCount=1;vp.pScissors=&scissor;

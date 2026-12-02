@@ -5,7 +5,7 @@
 #include <unordered_map>
 #include <vector>
 namespace voxgie {
-// Experimental RGB block-light solver, not yet connected to renderer/server.
+// RGB block-light solver used by the client renderers.
 // Channels use 0..15 and independently lose one unit per face step.
 struct RgbLight { std::uint8_t r{},g{},b{}; bool operator==(const RgbLight&) const = default; };
 struct LightSource { Vec3 position; RgbLight intensity; };

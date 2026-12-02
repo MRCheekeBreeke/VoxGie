@@ -3,7 +3,7 @@
 from pathlib import Path
 from PIL import Image
 root = Path(__file__).resolve().parents[1]
-names = ['grass', 'dirt', 'stone', 'sand', 'gravel', 'bark', 'wood', 'leaves', 'spruce_bark', 'spruce_wood', 'spruce_leaves', 'pine_bark', 'pine_wood', 'pine_leaves', 'birch_bark', 'birch_wood', 'birch_leaves', 'maple_bark', 'maple_wood', 'maple_leaves', 'snow']
+names = ['grass', 'dirt', 'stone', 'sand', 'gravel', 'bark', 'wood', 'leaves', 'spruce_bark', 'spruce_wood', 'spruce_leaves', 'pine_bark', 'pine_wood', 'pine_leaves', 'birch_bark', 'birch_wood', 'birch_leaves', 'maple_bark', 'maple_wood', 'maple_leaves', 'snow', 'red_lamp', 'green_lamp', 'blue_lamp']
 images = [Image.open(root/'assets'/'materials'/(name+'.png')).convert('RGBA') for name in names]
 if not all(image.size == (64, 64) for image in images):
     raise SystemExit('All material images must be exactly 64x64 pixels')

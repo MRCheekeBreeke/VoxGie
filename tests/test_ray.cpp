@@ -27,6 +27,39 @@ static Hit reference(const Cache& cache, Vector p, Vector d, double limit) {
     return {air,{},{},std::min(distance,limit)};
 }
 int main(int argc, char** argv) {
+    if(argc==2 && std::string(argv[1])=="--rgb-cache") {
+        auto make=[](Voxel block=air) {auto c=std::make_shared<CachedChunk>();c->blocks.fill(block);c->empty=block==air;c->uniform=block;return c;};
+        Cache scene;
+        auto left=make();left->blocks[index(14,8,8)]=red_lamp;left->empty=false;left->uniform=-1;left->index_lamps();
+        auto right=make();right->blocks[index(2,8,8)]=stone;right->empty=false;right->uniform=-1;right->index_lamps();
+        scene.set({0,0,0},left);scene.set({1,0,0},right);
+        auto original=scene;auto initial=scene.light_chunk({1,0,0});
+        if(!(light_sample(*initial,{17,8,8})==RgbLight{12,0,0})) return 1;
+        auto faces=mesh_chunk(right->blocks,[](Vec3){return Voxel(air);},false);
+        if(faces.size()!=6) return 2;
+        for(const auto& f:faces) {
+            Vec3 p{18,8,8};if(f.axis==0)p.x+=f.direction;else if(f.axis==1)p.y+=f.direction;else p.z+=f.direction;
+            if(!(face_light(*initial,f,{1,0,0})==light_sample(*initial,p))) return 3;
+        }
+        auto wall=make();wall->blocks[index(14,8,8)]=red_lamp;
+        for(int y=0;y<16;++y)for(int z=0;z<16;++z)wall->blocks[index(15,y,z)]=stone;
+        wall->empty=false;wall->uniform=-1;wall->index_lamps();scene.set({0,0,0},wall);
+        if(!(light_sample(*scene.light_chunk({1,0,0}),{17,8,8})==RgbLight{})) return 4;
+        if(!(light_sample(*original.light_chunk({1,0,0}),{17,8,8})==RgbLight{12,0,0})) return 5;
+        scene.set({0,0,0},make());if(!scene.light_chunk({1,0,0})->empty())return 6;
+        scene.set({0,0,0},left);scene.set({1,0,0},{});if(!(light_sample(*scene.light_chunk({1,0,0}),{16,8,8})==RgbLight{}))return 7;
+        auto blue=make();blue->blocks[index(2,8,8)]=blue_lamp;blue->empty=false;blue->uniform=-1;blue->index_lamps();scene.set({1,0,0},blue);
+        if(!(light_sample(*scene.light_chunk({1,0,0}),{16,8,8})==RgbLight{13,0,13})) return 8;
+        // Exercise the production CPU raster path, not just the solver.
+        Cache unlit,lit;auto plane=make();plane->empty=false;plane->uniform=-1;
+        for(int y=6;y<=10;++y)for(int x=7;x<=10;++x)plane->blocks[index(x,y,12)]=stone;
+        auto colored=std::make_shared<CachedChunk>(); colored->blocks=plane->blocks; colored->blocks[index(11,8,10)]=red_lamp;colored->empty=false;colored->uniform=-1;colored->index_lamps();
+        unlit.set({0,0,0},plane);lit.set({0,0,0},colored);
+        std::vector<std::uint32_t> a(1),b(1);Vector eye{8.5,8.5,8};
+        render_scene(a,1,1,unlit,{},eye,0,0,64,{},0);render_scene(b,1,1,lit,{},eye,0,0,64,{},0);
+        if(((b[0]>>16)&255)<=((a[0]>>16)&255) || (b[0]&0xffff)!=(a[0]&0xffff))return 9;
+        std::cout<<"RGB loaded chunks, occlusion, mixing, faces, snapshot, invalidation and CPU rendering verified\n";return 0;
+    }
     if(argc==2 && std::string(argv[1])=="--gl-height") {
         if(SDL_Init(SDL_INIT_VIDEO)!=0) return 1;
         SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE,24);
@@ -38,7 +71,8 @@ int main(int argc, char** argv) {
         SDL_RenderSetLogicalSize(renderer,960,540);
         {
             GLScene gpu(win); if(!gpu.init()) {std::cerr<<"OpenGL init failed\n";return 1;}
-            for(int run=0;run<5;++run) {
+            std::array<int,3> lit_pixel{};
+            for(int run=0;run<7;++run) {
                 std::int64_t base=run==1 ? 1000000016 : run==2 ? -1000000016 : 0;
                 std::int64_t bx=run==3 ? coordinate_limit-32 : run==4 ? -coordinate_limit : 0;
                 std::int64_t bz=run==3 ? -coordinate_limit : run==4 ? coordinate_limit-32 : 0;
@@ -46,6 +80,7 @@ int main(int argc, char** argv) {
                 auto chunk=std::make_shared<CachedChunk>();chunk->empty=false;
                 Voxel material=run==3 ? Voxel(snow) : run==4 ? Voxel(birch_bark) : Voxel(stone);
                 for(int y=6;y<=10;++y) for(int x=7;x<=10;++x) chunk->blocks[index(x,y,12)]=material;
+                if(run==5) {chunk->blocks[index(11,8,10)]=red_lamp;chunk->index_lamps();}
                 auto scene=std::make_shared<Cache>();scene->set({bx/16,base/16,bz/16},chunk);
                 auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{bx/16,base/16,bz/16}});
                 SDL_SetRenderDrawColor(renderer,0,0,0,255);SDL_RenderClear(renderer);SDL_RenderFlush(renderer);
@@ -53,7 +88,9 @@ int main(int argc, char** argv) {
                 SDL_Rect rect{520,300,1,1};std::uint32_t pixel=0;
                 if(SDL_RenderReadPixels(renderer,&rect,SDL_PIXELFORMAT_ARGB8888,&pixel,4)!=0) {std::cerr<<SDL_GetError()<<"\n";return 1;}
                 auto expected_color=material_pixel(material,{bx+8,base+7,bz+12},2,-1);
-                for(int i=0;i<3;++i) if(std::abs(int((pixel>>(16-8*i))&255)-int(((expected_color>>(8*i))&255)*0.84))>4) {std::cerr<<"OpenGL large-Y world texture mismatch\n";return 1;}
+                if(run==5) for(int i=0;i<3;++i)lit_pixel[i]=(pixel>>(16-8*i))&255;
+                else for(int i=0;i<3;++i) if(std::abs(int((pixel>>(16-8*i))&255)-int(((expected_color>>(8*i))&255)*0.84))>4) {std::cerr<<"OpenGL large-Y world texture mismatch\n";return 1;}
+                if(run==6 && (lit_pixel[0]<=int((pixel>>16)&255)+5 || std::abs(lit_pixel[1]-int((pixel>>8)&255))>2 || std::abs(lit_pixel[2]-int(pixel&255))>2)) {std::cerr<<"OpenGL RGB rendering/removal mismatch\n";return 1;}
             }
         }
         SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();std::cout<<"OpenGL large positive/negative height and material coordinates verified\n";return 0;
@@ -62,7 +99,8 @@ int main(int argc, char** argv) {
         if(SDL_Init(SDL_INIT_VIDEO)!=0) return 1;
         {
             VulkanScene gpu; if(!gpu.init()) {std::cerr<<gpu.error()<<"\n";return 1;}
-            for(int run=0;run<5;++run) {
+            std::array<int,3> lit_pixel{};
+            for(int run=0;run<7;++run) {
                 std::int64_t base=run==1 ? 1000000016 : run==2 ? -1000000016 : 0;
                 std::int64_t bx=run==3 ? coordinate_limit-32 : run==4 ? -coordinate_limit : 0;
                 std::int64_t bz=run==3 ? -coordinate_limit : run==4 ? coordinate_limit-32 : 0;
@@ -70,13 +108,16 @@ int main(int argc, char** argv) {
                 auto chunk=std::make_shared<CachedChunk>(); chunk->empty=false;
                 Voxel material=run==3 ? Voxel(snow) : run==4 ? Voxel(birch_bark) : Voxel(stone);
                 for(int y=6;y<=10;++y) for(int x=7;x<=10;++x) chunk->blocks[index(x,y,12)]=material;
+                if(run==5) {chunk->blocks[index(11,8,10)]=red_lamp;chunk->index_lamps();}
                 auto scene=std::make_shared<Cache>();scene->set({bx/16,base/16,bz/16},chunk);
                 auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{bx/16,base/16,bz/16}});
                 auto frame=static_cast<const unsigned char*>(gpu.render(scene,{},Vector{double(bx)+8.0,double(base)+8.2,double(bz)+8.0},0,0,64,Hit{},0,order));
                 if(!frame) {std::cerr<<gpu.error()<<"\n";return 1;}
                 auto pixel=frame+(300*960+520)*4;
                 auto expected_color=material_pixel(material,{bx+8,base+7,bz+12},2,-1);
-                for(int i=0;i<3;++i) if(std::abs(int(pixel[i])-int(((expected_color>>(8*i))&255)*0.84))>4) {std::cerr<<"Vulkan large-Y world texture mismatch\n";return 1;}
+                if(run==5) for(int i=0;i<3;++i)lit_pixel[i]=pixel[i];
+                else for(int i=0;i<3;++i) if(std::abs(int(pixel[i])-int(((expected_color>>(8*i))&255)*0.84))>4) {std::cerr<<"Vulkan large-Y world texture mismatch\n";return 1;}
+                if(run==6 && (lit_pixel[0]<=int(pixel[0])+5 || std::abs(lit_pixel[1]-int(pixel[1]))>2 || std::abs(lit_pixel[2]-int(pixel[2]))>2)) {std::cerr<<"Vulkan RGB rendering/removal mismatch\n";return 1;}
                 if(run==0) {
                     auto uploads=gpu.geometry_uploads();
                     if(!uploads || !gpu.render(scene,{},Vector{double(bx)+8.0,double(base)+8.2,double(bz)+8.0},0,0,64,Hit{},0,order) || gpu.geometry_uploads()!=uploads) {std::cerr<<"Static Vulkan geometry uploaded twice\n";return 1;}
@@ -84,6 +125,26 @@ int main(int argc, char** argv) {
             }
         }
         SDL_Quit(); std::cout<<"Vulkan large positive/negative height and material coordinates verified\n";return 0;
+    }
+    if(argc==3 && std::string(argv[2])=="--rgb-network") {
+        NetRuntime net;if(!net.ok)return 1;
+        Network one(static_cast<unsigned>(std::stoul(argv[1]))),two(static_cast<unsigned>(std::stoul(argv[1])));
+        one.update({0,100,0},{8,1608,8},3);two.update({0,100,0},{8,1608,8},3);
+        auto await=[&](auto condition) {
+            auto deadline=Clock::now()+std::chrono::seconds(15);
+            while(Clock::now()<deadline) {
+                std::string status;auto a=one.snapshot(status),b=two.snapshot(status);
+                if(condition(*a,*b))return true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+            return false;
+        };
+        if(!await([](const Cache& a,const Cache& b){return a.get({0,100,0}) && a.get({1,100,0}) && b.get({0,100,0}) && b.get({1,100,0});}))return 1;
+        Vec3 position{15,1608,8};one.place(position,red_lamp);
+        if(!await([&](const Cache& a,const Cache& b){return sample(a,position,false)==red_lamp && sample(b,position,false)==red_lamp && light_sample(*b.light_chunk({1,100,0}),{16,1608,8})==RgbLight{14,0,0};}))return 2;
+        one.remove(position,0);
+        if(!await([&](const Cache& a,const Cache& b){return sample(a,position,false)==air && sample(b,position,false)==air && light_sample(*b.light_chunk({1,100,0}),{16,1608,8})==RgbLight{};}))return 3;
+        std::cout<<"Two clients place, synchronize and remove cross-chunk RGB source\n";return 0;
     }
     if(argc==3 && std::string(argv[2])=="--uniform-material") {
         NetRuntime net;if(!net.ok)return 1;

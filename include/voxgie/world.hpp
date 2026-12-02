@@ -23,8 +23,9 @@ enum : Voxel { air = 0, grass = 1, dirt = 2, stone = 3, sand = 4, gravel = 5, oa
     spruce_bark = 9, spruce_wood = 10, spruce_leaves = 11,
     pine_bark = 12, pine_wood = 13, pine_leaves = 14,
     birch_bark = 15, birch_wood = 16, birch_leaves = 17,
-    maple_bark = 18, maple_wood = 19, maple_leaves = 20, snow = 21 };
-inline constexpr Voxel max_material = snow;
+    maple_bark = 18, maple_wood = 19, maple_leaves = 20, snow = 21,
+    red_lamp = 22, green_lamp = 23, blue_lamp = 24 };
+inline constexpr Voxel max_material = blue_lamp;
 struct Vec3 {
     std::int64_t x{}, y{}, z{};
     bool operator==(const Vec3&) const = default;

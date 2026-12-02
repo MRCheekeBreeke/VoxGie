@@ -6,6 +6,7 @@
 #include "voxgie/cache_prune.hpp"
 #include "voxgie/mesh.hpp"
 #include "voxgie/ambient.hpp"
+#include "voxgie/light.hpp"
 #include "voxgie/storage.hpp"
 #include "materials.hpp"
 #include <SDL.h>
@@ -43,9 +44,17 @@ struct CachedChunk {
     Chunk blocks{};
     bool empty=true;
     int uniform=-1;
+    std::vector<std::pair<std::size_t,Voxel>> lamps;
+    void index_lamps() {
+        lamps.clear();
+        for(std::size_t i=0;i<blocks.size();++i) if(blocks[i]>=red_lamp && blocks[i]<=blue_lamp) lamps.push_back({i,blocks[i]});
+    }
 };
 struct NetworkStats { std::uint64_t revision_checks=0, full_chunks=0, unchanged_chunks=0; };
 class Cache {
+    struct LightEntry {std::array<std::uint64_t,27> signature{};std::shared_ptr<const LightCells> value;};
+    struct LightMemo {std::mutex mutex;std::unordered_map<Vec3,LightEntry,Vec3Hash> chunks;};
+    std::shared_ptr<LightMemo> light_memo_=std::make_shared<LightMemo>();
     static constexpr int page_edge=8;
     struct Page { std::array<std::shared_ptr<const CachedChunk>,page_edge*page_edge> chunks{}; std::size_t used=0; };
     struct Slice { std::unordered_map<Vec3,std::shared_ptr<Page>,Vec3Hash> pages; };
@@ -86,7 +95,60 @@ public:
     }
     std::size_t size() const {return count_;}
     bool empty() const {return count_==0;}
+    // Cache per-surface-chunk colored light. All emitters and blockers which
+    // can affect one of its faces fit within the 3x3x3 neighbouring chunks:
+    // a level-15 source reaches at most 14 face-connected steps.
+    std::shared_ptr<const LightCells> light_chunk(Vec3 c) const {
+        static const auto no_light=std::make_shared<const LightCells>();
+        if(!valid_chunk_position(c))return no_light;
+        std::array<std::uint64_t,27> signature{};
+        std::array<const CachedChunk*,27> chunks{};bool any=false;int i=0;
+        for(int y=-1;y<=1;++y) for(int z=-1;z<=1;++z) for(int x=-1;x<=1;++x) {
+            chunks[i]=get({c.x+x,c.y+y,c.z+z});
+            if(chunks[i]) {signature[i]=chunks[i]->identity;any=any || !chunks[i]->lamps.empty();}
+            ++i;
+        }
+        if(!any)return no_light;
+        {
+            std::lock_guard lock(light_memo_->mutex);auto it=light_memo_->chunks.find(c);
+            if(it!=light_memo_->chunks.end() && it->second.signature==signature)return it->second.value;
+        }
+        const Vec3 base{c.x*16,c.y*16,c.z*16};
+        auto within=[&](Vec3 p,int margin){return p.x>=base.x-margin && p.x<=base.x+15+margin && p.y>=base.y-margin && p.y<=base.y+15+margin && p.z>=base.z-margin && p.z<=base.z+15+margin;};
+        std::vector<LightSource> sources;i=0;
+        for(int y=-1;y<=1;++y) for(int z=-1;z<=1;++z) for(int x=-1;x<=1;++x,++i) if(chunks[i]) {
+            Vec3 corner{(c.x+x)*16,(c.y+y)*16,(c.z+z)*16};
+            for(auto [n,v]:chunks[i]->lamps) {
+                Vec3 p{corner.x+std::int64_t(n%16),corner.y+std::int64_t(n/256),corner.z+std::int64_t((n/16)%16)};
+                if(!within(p,15))continue;
+                RgbLight color=v==red_lamp?RgbLight{15,0,0}:v==green_lamp?RgbLight{0,15,0}:RgbLight{0,0,15};
+                sources.push_back({p,color});
+            }
+        }
+        if(sources.empty())return no_light;
+        auto values=propagate_rgb(sources,[&](Vec3 p) {
+            if(!within(p,15))return true;
+            auto a=address_of(p);auto chunk=get(a.chunk);
+            return !chunk || chunk->blocks[index(a.x,a.y,a.z)]!=air;
+        });
+        for(auto it=values.begin();it!=values.end();) if(!within(it->first,1))it=values.erase(it);else ++it;
+        auto result=std::make_shared<const LightCells>(std::move(values));
+        {
+            std::lock_guard lock(light_memo_->mutex);
+            if(light_memo_->chunks.size()>=128 && light_memo_->chunks.find(c)==light_memo_->chunks.end())light_memo_->chunks.erase(light_memo_->chunks.begin());
+            light_memo_->chunks[c]={signature,result};
+        }
+        return result;
+    }
 };
+RgbLight light_sample(const LightCells& cells,Vec3 p) {auto it=cells.find(p);return it==cells.end()?RgbLight{}:it->second;}
+// Cell directly outside a unit face; a lit mesh disables merging so its light
+// may vary independently at each visible block face.
+RgbLight face_light(const LightCells& cells,const MeshQuad& face,Vec3 chunk) {
+    auto p=face.corners[0];Vec3 world{chunk.x*16+p.x,chunk.y*16+p.y,chunk.z*16+p.z};
+    if(face.direction<0) {if(face.axis==0)--world.x;else if(face.axis==1)--world.y;else --world.z;}
+    return light_sample(cells,world);
+}
 
 namespace {
 struct Vector { double x,y,z; };
@@ -103,7 +165,7 @@ class Network {
     std::shared_ptr<const Cache> snapshot_ = std::make_shared<Cache>();
     std::uint64_t cache_generation_=0, snapshot_generation_=0;
     Clock::time_point last_snapshot_{};
-    struct Edit { Vec3 position; int radius; };
+    struct Edit { Vec3 position; int radius; Voxel material; };
     std::deque<Edit> edits_;
     Vec3 centre_{0,2,0};
     int radius_=4;
@@ -144,7 +206,7 @@ class Network {
             auto end=pending.find('\n'); response=pending.substr(0,end); pending.erase(0,end+1); return true;
         };
         std::string response;
-        if (!request("HELLO",response) || response!="OK VOXGIE 6") { net_close(fd); fail("PROTOCOL ERROR"); return; }
+        if (!request("HELLO",response) || response!="OK VOXGIE 7") { net_close(fd); fail("PROTOCOL ERROR"); return; }
         if (!request("JOIN",response)) { net_close(fd); fail("JOIN FAILED"); return; }
         std::istringstream join(response); std::string ok; std::uint64_t id; Point spawn;
         if (!(join>>ok>>id>>spawn.x>>spawn.y>>spawn.z) || ok!="OK") { net_close(fd); fail("JOIN FAILED"); return; }
@@ -154,7 +216,7 @@ class Network {
         Vec3 scan_centre{10000,10000,10000}; int scan_radius=-1; std::shared_ptr<const std::vector<Vec3>> order;
         std::size_t cursor=0; std::deque<Vec3> refresh;
         std::array<std::shared_ptr<const CachedChunk>,max_material+1> uniform;
-        for (int i=0;i<=max_material;++i) { auto c=std::make_shared<CachedChunk>(); c->blocks.fill(static_cast<Voxel>(i)); c->empty=(i==0); c->uniform=i; uniform[i]=c; }
+        for (int i=0;i<=max_material;++i) { auto c=std::make_shared<CachedChunk>(); c->blocks.fill(static_cast<Voxel>(i)); c->empty=(i==0); c->uniform=i; if(i>=red_lamp) c->index_lamps(); uniform[i]=c; }
         while (running_) {
             if (Clock::now()-last_revision_check >= std::chrono::milliseconds(500)) {
                 if (!revision_seen) {
@@ -203,10 +265,10 @@ class Network {
                 std::lock_guard lock(mutex_); order_snapshot_=order;
                 prune_cached_chunks(chunks_,old_centre,old_radius,scan_centre,scan_radius,[&](Vec3 c) {live_cache_.set(c,{});++cache_generation_;});
             }
-            Vec3 target{}; int edit_radius=0; bool have=false, editing=false, scan_pending=false;
+            Vec3 target{}; int edit_radius=0; Voxel edit_material=air; bool have=false, editing=false, scan_pending=false;
             {
                 std::lock_guard lock(mutex_);
-                if (!edits_.empty()) { target=edits_.front().position; edit_radius=edits_.front().radius; edits_.pop_front(); have=true; editing=true; }
+                if (!edits_.empty()) { target=edits_.front().position; edit_radius=edits_.front().radius; edit_material=edits_.front().material; edits_.pop_front(); have=true; editing=true; }
                 else {
                     while (!refresh.empty() && !have) {
                         target=refresh.front(); refresh.pop_front();
@@ -222,9 +284,9 @@ class Network {
             }
             if (!have) { if(!scan_pending) std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
             if (editing) {
-                auto cmd="BREAK "+std::to_string(target.x)+" "+std::to_string(target.y)+" "+std::to_string(target.z)+" "+std::to_string(edit_radius);
+                auto cmd=std::string(edit_material==air?"BREAK ":"PLACE ")+std::to_string(target.x)+" "+std::to_string(target.y)+" "+std::to_string(target.z)+" "+std::to_string(edit_material==air?edit_radius:int(edit_material));
                 if (!request(cmd,response)) { fail("CONNECTION LOST"); break; }
-                if (!response.starts_with("OK ")) { std::lock_guard lock(mutex_); message_="EDIT FAILED "+response; continue; }
+                if (response!="OK" && !response.starts_with("OK ")) { std::lock_guard lock(mutex_); message_="EDIT FAILED "+response; continue; }
                 target=address_of(target).chunk;
             }
             std::int64_t known=-1;
@@ -260,7 +322,7 @@ class Network {
                     if(value!=0) dense->empty=false;
                 }
                 if (!valid) { fail("INVALID CHUNK"); break; }
-                chunk=dense;
+                dense->index_lamps();chunk=dense;
             }
             { std::lock_guard lock(mutex_); chunks_[target]={chunk,Clock::now(),revision}; live_cache_.set(target,chunk); ++stats_.full_chunks; ++cache_generation_; }
         }
@@ -279,7 +341,8 @@ public:
         message=message_; if(players) *players=players_; if(stats) *stats=stats_; return snapshot_;
     }
     std::shared_ptr<const std::vector<Vec3>> order_snapshot() { std::lock_guard lock(mutex_); return order_snapshot_; }
-    void remove(Vec3 p, int radius) { std::lock_guard lock(mutex_); if (edits_.size()<16) edits_.push_back({p,radius}); else message_="EDIT QUEUE FULL"; }
+    void remove(Vec3 p, int radius) { std::lock_guard lock(mutex_); if (edits_.size()<16) edits_.push_back({p,radius,air}); else message_="EDIT QUEUE FULL"; }
+    void place(Vec3 p,Voxel material) { std::lock_guard lock(mutex_); if(edits_.size()<16) edits_.push_back({p,0,material}); else message_="EDIT QUEUE FULL"; }
     bool connected() const { return connected_; }
 };
 Voxel sample(const Cache& cache, Vec3 p, bool unknown_solid) {
@@ -399,6 +462,7 @@ void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& ca
     Vector f=look(yaw,pitch),right{std::cos(yaw),0,-std::sin(yaw)};
     Vector up{-std::sin(yaw)*std::sin(pitch),std::cos(pitch),-std::cos(yaw)*std::sin(pitch)};
     auto stripe = [&](int first, int last) {
+    std::unordered_map<Vec3,std::shared_ptr<const LightCells>,Vec3Hash> light_chunks;
     for(int y=first;y<last;++y) for(int x=0;x<w;++x) {
         double px=(2.0*(x+0.5)/w-1)*(double(w)/h)*0.65,py=(1-2.0*(y+0.5)/h)*0.65;
         Vector d=normalize(f+right*px+up*py); auto hit=trace(cache,eye,d,maxdist);
@@ -413,6 +477,12 @@ void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& ca
             int direction=axis==0 ? (hit.normal.x>0?1:-1) : axis==1 ? (hit.normal.y>0?1:-1) : (hit.normal.z>0?1:-1);
             auto pixel=material_pixel(hit.voxel,hit.cell,axis,direction);
             double r=double(pixel&255),g=double((pixel>>8)&255),b=double((pixel>>16)&255);
+            if(hit.voxel!=255) {
+                auto c=address_of(hit.cell).chunk;auto it=light_chunks.find(c);
+                if(it==light_chunks.end())it=light_chunks.emplace(c,cache.light_chunk(c)).first;
+                auto light=light_sample(*it->second,{hit.cell.x+std::int64_t(hit.normal.x),hit.cell.y+std::int64_t(hit.normal.y),hit.cell.z+std::int64_t(hit.normal.z)});
+                r*=1.0+.65*light.r/15.0;g*=1.0+.65*light.g/15.0;b*=1.0+.65*light.b/15.0;
+            }
             double shade=hit.normal.y>0.5?1.0:hit.normal.x!=0?0.72:0.84;
             if(hit.voxel!=255) {
                 auto ao=ambient_corners(hit.cell,axis,direction,[&](Vec3 p){return sample(cache,p,false);});
@@ -563,7 +633,7 @@ int main(int argc,char** argv) {
     SDL_Texture* tex=make_texture(bool(vk_scene));
     if(!tex) { std::cerr<<"Texture: "<<SDL_GetError()<<'\n';vk_scene.reset();gl_scene.reset();SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();return 1; }
     std::vector<std::uint32_t> pixels(static_cast<std::size_t>(rw)*rh); Player player; double yaw=0,pitch=-0.12;
-    bool paused=false, graphics=false, debug=false, running=true, dragging_slider=false, renderer_menu=false, jump_requested=false; int brush_radius=0; SDL_SetRelativeMouseMode(SDL_TRUE);
+    bool paused=false, graphics=false, debug=false, running=true, dragging_slider=false, renderer_menu=false, jump_requested=false; int brush_radius=0; Voxel selected_lamp=red_lamp; SDL_SetRelativeMouseMode(SDL_TRUE);
     auto save_config = [&] { std::string error; if(!save_settings(settings_path,settings,error)) { graphics_message="SETTINGS SAVE FAILED"; std::cerr<<error<<'\n'; } };
     auto set_quality = [&] {
         int next = settings.resolution==240 ? 320 : settings.resolution==320 ? 400 : 240;
@@ -651,14 +721,14 @@ int main(int argc,char** argv) {
             }
             if(page==Menu::servers && scan!=invalid_socket) {
                 if(now-last_scan>std::chrono::seconds(2)) {
-                    const std::string query="VOXGIE_DISCOVER_6"; sockaddr_in dest{}; dest.sin_family=AF_INET;dest.sin_port=htons(27021);
+                    const std::string query="VOXGIE_DISCOVER_7"; sockaddr_in dest{}; dest.sin_family=AF_INET;dest.sin_port=htons(27021);
                     dest.sin_addr.s_addr=htonl(INADDR_BROADCAST);sendto(scan,query.data(),static_cast<int>(query.size()),0,reinterpret_cast<sockaddr*>(&dest),sizeof(dest));
                     dest.sin_addr.s_addr=htonl(INADDR_LOOPBACK);sendto(scan,query.data(),static_cast<int>(query.size()),0,reinterpret_cast<sockaddr*>(&dest),sizeof(dest));
                     last_scan=now;
                 }
                 char buf[128]; sockaddr_in peer{};NetSockLen len=sizeof(peer); int n;
                 while((n=static_cast<int>(recvfrom(scan,buf,sizeof(buf),0,reinterpret_cast<sockaddr*>(&peer),&len)))>0) {
-                    std::string reply(buf,static_cast<std::size_t>(n));const std::string prefix="VOXGIE_SERVER_6 ";
+                    std::string reply(buf,static_cast<std::size_t>(n));const std::string prefix="VOXGIE_SERVER_7 ";
                     if(!reply.starts_with(prefix) || ntohs(peer.sin_port)!=27021) continue;
                     unsigned advertised=0;auto [end,ec]=std::from_chars(reply.data()+prefix.size(),reply.data()+reply.size(),advertised);
                     if(ec!=std::errc{} || end!=reply.data()+reply.size() || advertised==0 || advertised>65535) continue;
@@ -875,6 +945,7 @@ int main(int argc,char** argv) {
                     else if(key==SDLK_f) set_fullscreen();
                     continue;
                 }
+                if(!paused && key>=SDLK_1 && key<=SDLK_3) { selected_lamp=static_cast<Voxel>(red_lamp+(key-SDLK_1)); continue; }
                 if(!paused && key==SDLK_SPACE && !player.flying) { jump_requested=true; continue; }
                 if(!paused && key==SDLK_f) { player.flying=!player.flying; player.velocity_y=0; }
                 else if(paused && key==SDLK_q) running=false;
@@ -914,10 +985,17 @@ int main(int argc,char** argv) {
                 int dy=e.wheel.direction==SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
                 brush_radius=std::clamp(brush_radius+dy,0,5); continue;
             }
-            if(!paused && e.type==SDL_MOUSEBUTTONDOWN && e.button.button==SDL_BUTTON_LEFT && network.connected()) {
+            if(!paused && e.type==SDL_MOUSEBUTTONDOWN && (e.button.button==SDL_BUTTON_LEFT || e.button.button==SDL_BUTTON_RIGHT) && network.connected()) {
                 std::string status; auto cache=network.snapshot(status);
                 Vector eye{player.feet.x,player.feet.y+16.2,player.feet.z}; auto hit=trace(*cache,eye,look(yaw,pitch),50);
-                if(hit.voxel) network.remove(hit.cell,brush_radius);
+                if(hit.voxel && hit.voxel!=255) {
+                    if(e.button.button==SDL_BUTTON_LEFT) network.remove(hit.cell,brush_radius);
+                    else {
+                        Vec3 place{hit.cell.x+std::int64_t(hit.normal.x),hit.cell.y+std::int64_t(hit.normal.y),hit.cell.z+std::int64_t(hit.normal.z)};
+                        auto a=address_of(place);
+                        if(valid_voxel_position(place) && cache->get(a.chunk) && sample(*cache,place,false)==air && !player_collides(player.feet,[&](Vec3 p){return p==place;})) network.place(place,selected_lamp);
+                    }
+                }
             }
         }
         if (!running) break;
@@ -977,7 +1055,7 @@ int main(int argc,char** argv) {
         text(renderer,650,12,player.flying?"MODE FLIGHT":"MODE WALK",2,{160,235,194,255});
         rect(renderer,8,490,825,42,{13,27,31,190});
         text(renderer,18,502,"WASD MOVE / CTRL SPRINT / SPACE JUMP / F FLY / SHIFT WHEEL BRUSH / LMB BREAK / ESC PAUSE / F3",1,{225,239,230,255});
-        text(renderer,18,516,status + "  /  BRUSH RADIUS " + std::to_string(brush_radius) + " BLOCKS" + (gl_scene && gl_scene->budget_hit() ? " / OPENGL MESH LIMIT" : vk_scene && vk_scene->budget_hit()? " / VULKAN MESH LIMIT":""),1,{175,220,190,255});
+        text(renderer,18,516,status + "  /  BRUSH RADIUS " + std::to_string(brush_radius) + " BLOCKS" + " / LAMP " + (selected_lamp==red_lamp?"RED":selected_lamp==green_lamp?"GREEN":"BLUE") + " [1-3]" + (gl_scene && gl_scene->budget_hit() ? " / OPENGL MESH LIMIT" : vk_scene && vk_scene->budget_hit()? " / VULKAN MESH LIMIT":""),1,{175,220,190,255});
         rect(renderer,477,261,6,18,{255,255,255,220}); rect(renderer,471,267,18,6,{255,255,255,220});
         if(debug) {
             SDL_RendererInfo info{}; SDL_GetRendererInfo(renderer,&info);

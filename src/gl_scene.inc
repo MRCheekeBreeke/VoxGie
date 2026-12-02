@@ -2,13 +2,13 @@
 // exposing client-side networking types to the engine.
 #include "gl_shaders.hpp"
 class GLScene {
-    struct Vertex { float x,y,z,r,g,b,a,nx,ny,nz; };
+    struct Vertex { float x,y,z,r,g,b,a,nx,ny,nz,lr,lg,lb; };
     struct Mesh { GLuint buffer=0; int count=0; std::array<std::uint64_t,27> signature{}; };
 #define GL_BASE_LIST(X) \
     X(glGetIntegerv) X(glGetError) X(glPushAttrib) X(glPopAttrib) X(glPushClientAttrib) X(glPopClientAttrib) \
     X(glMatrixMode) X(glPushMatrix) X(glPopMatrix) X(glLoadIdentity) X(glLoadMatrixd) X(glTranslated) X(glFrustum) X(glViewport) \
     X(glClear) X(glClearColor) X(glEnable) X(glDisable) X(glDepthFunc) X(glDepthMask) X(glBlendFunc) \
-    X(glFogf) X(glFogi) X(glFogfv) X(glPolygonOffset) X(glEnableClientState) X(glDisableClientState) X(glVertexPointer) X(glColorPointer) X(glNormalPointer) X(glDrawArrays) \
+    X(glFogf) X(glFogi) X(glFogfv) X(glPolygonOffset) X(glEnableClientState) X(glDisableClientState) X(glVertexPointer) X(glColorPointer) X(glNormalPointer) X(glTexCoordPointer) X(glDrawArrays) \
     X(glGenTextures) X(glDeleteTextures) X(glBindTexture) X(glTexParameteri) X(glTexImage2D)
 #define DECLARE_GL(name) decltype(&::name) name##_ = nullptr;
     GL_BASE_LIST(DECLARE_GL)
@@ -34,6 +34,7 @@ class GLScene {
     PFNGLUNIFORM1IPROC uniform1i_=nullptr;
     PFNGLUNIFORM1FPROC uniform1f_=nullptr;
     PFNGLACTIVETEXTUREPROC active_texture_=nullptr;
+    PFNGLCLIENTACTIVETEXTUREARBPROC client_active_texture_=nullptr;
     GLuint program_=0, material_texture_=0;
     GLint x_phase_=-1, y_phase_=-1, z_phase_=-1, max_distance_=-1;
     SDL_Window* window_;
@@ -58,11 +59,11 @@ class GLScene {
         if(it->second.buffer) { del_(1,&it->second.buffer); gpu_bytes_-=std::size_t(it->second.count)*sizeof(Vertex); }
         meshes_.erase(it);
     }
-    static void quad(std::vector<Vertex>& vertices,const MeshQuad& q) {
+    static void quad(std::vector<Vertex>& vertices,const MeshQuad& q,RgbLight light) {
         constexpr std::array<int,6> standard={0,1,2,0,2,3}, flipped={1,2,3,1,3,0};
         const auto& triangles=q.ambient[0]+q.ambient[2]>q.ambient[1]+q.ambient[3] ? flipped : standard;
         for(int i : triangles) {
-            auto p=q.corners[i]; vertices.push_back({float(p.x),float(p.y),float(p.z),ambient_factor(q.ambient[i]),1,1,float(q.material)/32.0f,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0)});
+            auto p=q.corners[i]; vertices.push_back({float(p.x),float(p.y),float(p.z),ambient_factor(q.ambient[i]),1,1,float(q.material)/32.0f,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0),light.r/15.0f,light.g/15.0f,light.b/15.0f});
         }
     }
     // Returns true if the relatively expensive mesher ran.
@@ -82,10 +83,11 @@ class GLScene {
             Vec3 world{c.x*16+p.x,c.y*16+p.y,c.z*16+p.z};
             return sample(cache,world,false);
         };
-        auto faces=mesh_chunk(current->blocks,outside);
+        auto lights=cache.light_chunk(c);
+        auto faces=mesh_chunk(current->blocks,outside,lights->empty());
         if(faces.empty()) { meshes_.emplace(c,Mesh{0,0,sig}); return true; }
         std::vector<Vertex> vertices; vertices.reserve(faces.size()*6);
-        for(auto& face:faces) quad(vertices,face);
+        for(auto& face:faces) quad(vertices,face,face_light(*lights,face,c));
         std::size_t bytes=vertices.size()*sizeof(Vertex);
         if(bytes>budget-gpu_bytes_) { budget_hit_=true; return true; }
         for(int i=0;i<16 && glGetError_()!=GL_NO_ERROR;++i) {} // Discard pre-existing SDL errors.
@@ -100,6 +102,7 @@ class GLScene {
         glVertexPointer_(3,GL_FLOAT,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,x)));
         glColorPointer_(4,GL_FLOAT,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,r)));
         glNormalPointer_(GL_FLOAT,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,nx)));
+        glTexCoordPointer_(3,GL_FLOAT,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,lr)));
         glDrawArrays_(GL_TRIANGLES,0,count);
     }
     void temp_draw(const std::vector<Vertex>& vertices) {
@@ -129,6 +132,7 @@ public:
         GL_PROC(program_log_,PFNGLGETPROGRAMINFOLOGPROC,"glGetProgramInfoLog") GL_PROC(delete_program_,PFNGLDELETEPROGRAMPROC,"glDeleteProgram")
         GL_PROC(uniform_location_,PFNGLGETUNIFORMLOCATIONPROC,"glGetUniformLocation") GL_PROC(uniform1i_,PFNGLUNIFORM1IPROC,"glUniform1i")
         GL_PROC(uniform1f_,PFNGLUNIFORM1FPROC,"glUniform1f") GL_PROC(active_texture_,PFNGLACTIVETEXTUREPROC,"glActiveTexture")
+        GL_PROC(client_active_texture_,PFNGLCLIENTACTIVETEXTUREARBPROC,"glClientActiveTexture")
 #undef GL_PROC
         GLint depth=0; glGetIntegerv_(GL_DEPTH_BITS,&depth); if(depth<16) return false;
         auto shader=[&](GLenum type,const char* source)->GLuint {
@@ -180,7 +184,8 @@ public:
         glDepthMask_(GL_TRUE); glDepthFunc_(GL_LEQUAL); glClearColor_(0.59f,0.72f,0.80f,1); glClear_(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
         glEnable_(GL_FOG); glFogi_(GL_FOG_MODE,GL_LINEAR); GLfloat fog[]={.59f,.72f,.80f,1}; glFogfv_(GL_FOG_COLOR,fog);
         glFogf_(GL_FOG_START,float(maxdist*.5)); glFogf_(GL_FOG_END,float(maxdist));
-        glEnableClientState_(GL_VERTEX_ARRAY); glEnableClientState_(GL_COLOR_ARRAY);glEnableClientState_(GL_NORMAL_ARRAY);glDisableClientState_(GL_TEXTURE_COORD_ARRAY);
+        client_active_texture_(GL_TEXTURE0);
+        glEnableClientState_(GL_VERTEX_ARRAY); glEnableClientState_(GL_COLOR_ARRAY);glEnableClientState_(GL_NORMAL_ARRAY);glEnableClientState_(GL_TEXTURE_COORD_ARRAY);
         active_texture_(GL_TEXTURE0);glBindTexture_(GL_TEXTURE_2D,material_texture_);use_(program_);
         uniform1i_(uniform_location_(program_,"atlas"),0);uniform1f_(max_distance_,float(maxdist));
         if(order_!=order) { order_=order; cursor_=0; }
@@ -221,7 +226,7 @@ public:
             glPushMatrix_(); glTranslated_(double(c.x*16)-x_origin,double(c.y*16)-y_origin,double(c.z*16)-z_origin); draw_vertices(m.buffer,m.count); glPopMatrix_();
         }
         // Player boxes and brush overlay use the compatibility path.
-        use_(0);glDisableClientState_(GL_NORMAL_ARRAY);
+        use_(0);glDisableClientState_(GL_NORMAL_ARRAY);glDisableClientState_(GL_TEXTURE_COORD_ARRAY);
         std::vector<Vertex> extra;
         auto box=[&](double x0,double y0,double z0,double x1,double y1,double z1,float r,float g,float b,float a) {
             const float p[8][3]={{float(x0),float(y0),float(z0)},{float(x1),float(y0),float(z0)},{float(x1),float(y1),float(z0)},{float(x0),float(y1),float(z0)},{float(x0),float(y0),float(z1)},{float(x1),float(y0),float(z1)},{float(x1),float(y1),float(z1)},{float(x0),float(y1),float(z1)}};

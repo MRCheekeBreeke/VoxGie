@@ -2,7 +2,7 @@
 #include "voxgie/ambient.hpp"
 #include <array>
 namespace voxgie {
-std::vector<MeshQuad> mesh_chunk(const Chunk& chunk, const NeighborQuery& outside) {
+std::vector<MeshQuad> mesh_chunk(const Chunk& chunk, const NeighborQuery& outside, bool merge) {
     std::vector<MeshQuad> result;
     for(int axis=0;axis<3;++axis) for(int dir : {-1,1}) {
         const int u=(axis+1)%3, v=(axis+2)%3;
@@ -27,7 +27,7 @@ std::vector<MeshQuad> mesh_chunk(const Chunk& chunk, const NeighborQuery& outsid
             for(int b=0;b<chunk_edge;++b) for(int a=0;a<chunk_edge;++a) {
                 auto material=mask[a+chunk_edge*b]; if(material==air) continue;
                 auto shade=shades[a+chunk_edge*b];
-                bool flat=shade[0]==shade[1] && shade[0]==shade[2] && shade[0]==shade[3];
+                bool flat=merge && shade[0]==shade[1] && shade[0]==shade[2] && shade[0]==shade[3];
                 auto matches_cell=[&](int i) {return flat && mask[i]==material && shades[i]==shade;};
                 int width=1,height=1;
                 while(a+width<chunk_edge && matches_cell(a+width+chunk_edge*b)) ++width;
