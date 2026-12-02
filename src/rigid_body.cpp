@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <deque>
+#include <limits>
 #include <unordered_set>
 
 namespace voxgie {
