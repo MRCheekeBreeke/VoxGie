@@ -122,6 +122,24 @@ int main() {
             CHECK(swept.contains(q));
         }
     }
+    // Short angular intervals can advance up to an obstacle even when the
+    // legacy all-or-nothing 90 degree turn is rejected.
+    auto pivot=plan->tipping_pivot(support,mass);CHECK(pivot && pivot->axis==0 && pivot->sign==1);
+    auto ground_obstacle=[](Vec3 p){return p==Vec3{0,199,0} || p==Vec3{3,197,0};};
+    std::vector<Vec3> partial{{19,20,21}};
+    CHECK(plan->sweep_rotation(*pivot,0,-.1,ground_obstacle,100000,&partial)==RotationCheck::clear);
+    CHECK(plan->sweep_rotation(*pivot,0,-pi/2,ground_obstacle,100000,&partial)==RotationCheck::blocked);
+    auto saved_partial=partial;
+    CHECK(plan->sweep_rotation(*pivot,0,-.1,support,1,&partial)==RotationCheck::limit);
+    CHECK(partial==saved_partial && plan->cells()==original);
+    CHECK(plan->sweep_rotation(*pivot,0,std::numeric_limits<double>::quiet_NaN(),support,100,&partial)==RotationCheck::invalid);
+    CHECK(plan->sweep_rotation({1,1,{}},0,-.1,support,100,&partial)==RotationCheck::invalid);
+    CHECK(plan->sweep_rotation({0,1,{std::numeric_limits<std::int64_t>::max(),0,0}},0,-.1,support,100,&partial)==RotationCheck::invalid);
+    CHECK(partial==saved_partial);
+    // A penetration smaller than the old sweep epsilon is still a collision.
+    auto one=VoxelBody::create({0,200,0},{{{0,0,0},oak_wood}});CHECK(one);
+    auto below=[](Vec3 p){return p.y<200;};
+    CHECK(one->sweep_rotation({0,1,{0,0,0}},0,-1e-10,below,1000)==RotationCheck::blocked);
     auto repeat=*plan;RotationSweep again;
     CHECK(repeat.topple(support,mass,1000000,&again));CHECK(sweep.cells==again.cells);
     RotationSweep unchanged;unchanged.axis=17;unchanged.cells.push_back({19,20,21});
@@ -164,6 +182,31 @@ int main() {
         }
     };
     check_sweep(beam,0,1);check_sweep(neg_x,0,-1);check_sweep(pos_z,2,1);check_sweep(negative,2,-1);
+    // Each short interval's bounds cover samples throughout that interval,
+    // for either sign and either horizontal plane, including reversed ranges.
+    auto check_intervals=[&](const std::vector<BodyCell>& shape,int axis,int sign) {
+        auto source=VoxelBody::create({0,200,0},shape);CHECK(source);
+        auto pv=source->tipping_pivot(support,mass);CHECK(pv && pv->axis==axis && pv->sign==sign);
+        auto edge=axis==0?pv->pivot.x:pv->pivot.z;
+        for(int interval=0;interval<12;++interval) {
+            double a=-sign*pi*interval/24,b=-sign*pi*(interval+1)/24;
+            std::vector<Vec3> forward,reverse;
+            CHECK(source->sweep_rotation(*pv,a,b,[](Vec3){return false;},100000,&forward)==RotationCheck::clear);
+            CHECK(source->sweep_rotation(*pv,b,a,[](Vec3){return false;},100000,&reverse)==RotationCheck::clear);
+            CHECK(forward==reverse);
+            std::unordered_set<Vec3,Vec3Hash> covered(forward.begin(),forward.end());
+            for(int sample=0;sample<=20;++sample)for(const auto& voxel:shape) {
+                auto p=voxel.position;double t=a+(b-a)*sample/20;
+                for(double dx:{.01,.5,.99})for(double dy:{.01,.5,.99}) {
+                    double h=double(axis==0?p.x:p.z)+dx-edge,y=double(p.y)+dy-pv->pivot.y;
+                    auto hh=edge+static_cast<std::int64_t>(std::floor(h*std::cos(t)-y*std::sin(t)));
+                    auto yy=200+pv->pivot.y+static_cast<std::int64_t>(std::floor(h*std::sin(t)+y*std::cos(t)));
+                    Vec3 world=axis==0?Vec3{hh,yy,p.z}:Vec3{p.x,yy,hh};CHECK(covered.contains(world));
+                }
+            }
+        }
+    };
+    check_intervals(beam,0,1);check_intervals(neg_x,0,-1);check_intervals(pos_z,2,1);check_intervals(negative,2,-1);
     auto boundary=VoxelBody::create({0,-vertical_coordinate_limit+1,0},beam);CHECK(boundary);
     auto lower_support=[](Vec3 p){return p==Vec3{0,-vertical_coordinate_limit,0};};
     CHECK(!boundary->topple(lower_support,mass));

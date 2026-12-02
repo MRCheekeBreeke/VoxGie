@@ -29,6 +29,10 @@ struct BodyCell { Vec3 position; Voxel material; };
 // only a set of checked cells: callers must manage reservation and lifetime.
 // No sweep is returned for a partially blocked turn.
 struct RotationSweep {int axis=0,sign=0;Vec3 pivot{};std::vector<Vec3> cells;};
+// Pivot for a turn in the horizontal/Y plane. The angle is signed: a positive
+// X or Z fall direction rotates by -pi/2, and a negative one by +pi/2.
+struct RotationPivot {int axis=0,sign=0;Vec3 pivot{};};
+enum class RotationCheck {clear, blocked, limit, invalid};
 class VoxelBody {
 public:
     static constexpr std::size_t max_voxels=65536;
@@ -50,6 +54,16 @@ public:
     // must initially be disjoint from it. Unknown cells must be reported blocked.
     // Returns true when the body is supported by a blocker. Axis-aligned only.
     bool fall(double dt,const Blocked& blocked);
+    // Select the same support edge used by topple without changing geometry.
+    // A stable, airborne, oversized or massless body has no pivot.
+    std::optional<RotationPivot> tipping_pivot(const Blocked& blocked,
+        const std::function<std::uint64_t(Voxel)>& mass) const;
+    // Check an arbitrary angular interval in [-pi/2, pi/2]. Angles describe
+    // rotation in the selected horizontal/Y plane about a local pivot. Output
+    // is replaced only on clear; no state or reservation is changed here.
+    // The enclosing cell bounds may reject a physically clear interval.
+    RotationCheck sweep_rotation(const RotationPivot& pivot,double from,double to,
+        const Blocked& blocked,std::size_t max_checks,std::vector<Vec3>* cells=nullptr) const;
     // If the mass centre lies beyond the support footprint, conservatively
     // sweep a 90-degree lattice rotation about a support edge. This is a
     // discrete approximation, not continuous angular-velocity dynamics.

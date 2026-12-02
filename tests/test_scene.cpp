@@ -254,7 +254,28 @@ int main() {
         auto response=scene.break_blocks(base,5);CHECK(response.starts_with("OK ") && scene.has_bodies());
         auto mass=scene.bodies()[0].body.cells().size();CHECK(mass>8);
         for(int i=0;i<40;++i)scene.tick(.05,[](Vec3){return false;});
-        CHECK(scene.bodies()[0].body.cells().size()==mass);std::string error;CHECK(scene.checkpoint(error));
+        CHECK(scene.bodies()[0].body.cells().size()==mass);
+        // Its canopy blocks a full quarter-turn, but many smaller sweeps are
+        // possible before first contact. This does not yet animate the scene.
+        const auto& body=scene.bodies()[0].body;auto before=body.cells();
+        std::unordered_map<Vec3,Chunk,Vec3Hash> collision_chunks;
+        auto terrain=[&](Vec3 p) {
+            auto a=address_of(p);auto it=collision_chunks.find(a.chunk);
+            if(it==collision_chunks.end())it=collision_chunks.emplace(a.chunk,w.chunk(a.chunk)).first;
+            return it->second[index(a.x,a.y,a.z)]!=air;
+        };
+        auto pivot=body.tipping_pivot(terrain,default_voxel_mass_grams);CHECK(pivot);
+        constexpr double pi=3.14159265358979323846;
+        CHECK(body.sweep_rotation(*pivot,0,-pivot->sign*pi/2,terrain,3000000)==RotationCheck::blocked);
+        int clear_intervals=0;bool reached_obstacle=false;
+        for(int i=0;i<24;++i) {
+            double a=-pivot->sign*pi*i/48,b=-pivot->sign*pi*(i+1)/48;
+            auto result=body.sweep_rotation(*pivot,a,b,terrain,250000);
+            if(result==RotationCheck::blocked){reached_obstacle=true;break;}
+            CHECK(result==RotationCheck::clear);++clear_intervals;
+        }
+        CHECK(clear_intervals>0 && reached_obstacle && body.cells()==before);
+        std::string error;CHECK(scene.checkpoint(error));
     }
     {World w;Storage s(natural);s.load(w);Scene scene(w,s);CHECK(scene.has_bodies());}
     fs::remove_all(dir);std::cout<<"Authoritative tree extraction, falling, splitting, view and restart verified\n";
