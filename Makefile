@@ -16,6 +16,8 @@ build/voxgie_tests: tests/test_core.cpp $(CORE) include/voxgie/world.hpp include
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_core.cpp $(CORE) -o $@
 build/voxgie_transaction_tests: tests/test_transaction.cpp $(CORE) include/voxgie/storage.hpp include/voxgie/world.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_transaction.cpp $(CORE) -o $@
+build/voxgie_rigid_body_tests: tests/test_rigid_body.cpp src/rigid_body.cpp src/world.cpp include/voxgie/rigid_body.hpp include/voxgie/world.hpp | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_rigid_body.cpp src/rigid_body.cpp src/world.cpp -o $@
 build/voxgie_light_tests: tests/test_light.cpp src/light.cpp src/world.cpp include/voxgie/light.hpp include/voxgie/world.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_light.cpp src/light.cpp src/world.cpp -o $@
 build/voxgie_water_tests: tests/test_water.cpp src/water.cpp src/world.cpp include/voxgie/water.hpp include/voxgie/world.hpp | build
@@ -26,8 +28,9 @@ build/voxgie_mesh_tests: tests/test_mesh.cpp src/mesh.cpp src/world.cpp include/
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_mesh.cpp src/mesh.cpp src/world.cpp -o $@
 build/voxgie_player_tests: tests/test_player.cpp src/player.cpp include/voxgie/player.hpp include/voxgie/world.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_player.cpp src/player.cpp -o $@
-test: all build/voxgie_transaction_tests build/voxgie_tests build/voxgie_player_tests build/voxgie_mesh_tests build/voxgie_biome_tests build/voxgie_water_tests build/voxgie_light_tests
+test: all build/voxgie_rigid_body_tests build/voxgie_transaction_tests build/voxgie_tests build/voxgie_player_tests build/voxgie_mesh_tests build/voxgie_biome_tests build/voxgie_water_tests build/voxgie_light_tests
 	./build/voxgie_tests
+	./build/voxgie_rigid_body_tests
 	./build/voxgie_transaction_tests
 	./build/voxgie_biome_tests
 	./build/voxgie_water_tests

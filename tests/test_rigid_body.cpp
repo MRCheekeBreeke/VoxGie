@@ -1,0 +1,96 @@
+#include "voxgie/rigid_body.hpp"
+#include <cmath>
+#include <cstdlib>
+#include <iostream>
+#include <limits>
+#include <unordered_set>
+#include <random>
+#include <algorithm>
+#define CHECK(x) do{if(!(x)){std::cerr<<"FAIL "<<__LINE__<<" "<<#x<<'\n';std::exit(1);}}while(0)
+using namespace voxgie;
+int main() {
+    std::unordered_map<Vec3,StructureCell,Vec3Hash> field;
+    for(int y=0;y<5;++y)field[{15,y,0}]=StructureCell::rigid;
+    field[{16,4,0}]=StructureCell::rigid;field[{17,4,0}]=StructureCell::rigid;
+    auto query=[&](Vec3 p){auto it=field.find(p);return it==field.end()?StructureCell::empty:it->second;};
+    auto loose=find_structure({15,0,0},query,100);
+    CHECK(loose.status==StructureStatus::detached && loose.cells.size()==7);
+    CHECK(find_structure({15,0,0},query,6).status==StructureStatus::limit);
+    CHECK(find_structure({15,0,0},query,0).status==StructureStatus::limit);
+    field[{15,-1,0}]=StructureCell::anchor;
+    CHECK(find_structure({15,0,0},query,100).status==StructureStatus::supported);
+    field[{15,-1,0}]=StructureCell::unknown;
+    CHECK(find_structure({15,0,0},query,100).status==StructureStatus::unknown);
+    field[{16,-1,0}]=StructureCell::anchor;
+    CHECK(find_structure({15,0,0},query,100).status==StructureStatus::unknown); // not touching rigid component
+    field[{16,3,0}]=StructureCell::anchor;
+    CHECK(find_structure({15,0,0},query,100).status==StructureStatus::supported); // support beats unknown
+    CHECK(find_structure({coordinate_limit-1,4,0},[](Vec3){return StructureCell::rigid;},1).status==StructureStatus::limit);
+    CHECK(find_structure({coordinate_limit,0,0},query,100).status==StructureStatus::unknown);
+    CHECK(find_structure({coordinate_limit-1,4,0},[](Vec3 p){return p.x==coordinate_limit-1 && p.y==4 && p.z==0?StructureCell::rigid:StructureCell::empty;},10).status==StructureStatus::unknown);
+
+    std::vector<BodyCell> voxels;
+    for(int y=0;y<5;++y)voxels.push_back({{0,y,0},oak_bark});
+    voxels.push_back({{1,4,0},oak_wood});voxels.push_back({{2,4,0},oak_leaves});
+    auto body=VoxelBody::create({15,20,0},voxels);CHECK(body && body->cells().size()==7);
+    CHECK(!VoxelBody::create({0,0,0},{{{0,0,0},oak_wood},{{2,0,0},oak_wood}}));
+    CHECK(!VoxelBody::create({0,0,0},{{{0,0,0},oak_wood},{{0,0,0},stone}}));
+    CHECK(!VoxelBody::create({coordinate_limit-1,0,0},{{{1,0,0},stone}}));
+    CHECK(!VoxelBody::create({0,0,0},{{{0,0,0},air}}));
+    auto floor=[](Vec3 p){return p.y<=0;};
+    bool landed=false;bool fractional=false;
+    for(int i=0;i<200;++i) {
+        landed=body->fall(.05,floor);
+        if(body->offset_y()>0 && body->offset_y()<1)fractional=true;
+        for(auto [p,v]:body->cells()) { (void)v; CHECK(body->origin().y+p.y>=1); }
+        if(landed)break;
+    }
+    CHECK(landed && fractional && body->origin().y==1 && body->offset_y()==0 && body->velocity_y()==0);
+    CHECK(body->fall(.05,floor)); // resting, not sinking
+    CHECK(!body->fall(std::numeric_limits<double>::quiet_NaN(),floor));
+    CHECK(!body->fall(-1,floor));
+    auto no_obstacle=[](Vec3){return false;};
+    auto moving=VoxelBody::create({15,20,0},voxels);CHECK(moving);moving->fall(.05,no_obstacle);
+    auto pieces=moving->edited({{{0,2,0},air}});CHECK(pieces && pieces->size()==2);
+    CHECK(moving->cells().size()==7 && (*pieces)[0].cells().size()+(*pieces)[1].cells().size()==6);
+    for(auto& p:*pieces) {CHECK(p.velocity_y()==moving->velocity_y());CHECK(p.offset_y()==moving->offset_y());CHECK(p.origin()==moving->origin());}
+    // Material replacement and adding an isolated voxel create editable bodies,
+    // never converting the structure to independent individual falling grains.
+    auto edited=moving->edited({{{0,3,0},stone},{{10,0,0},blue_lamp}});CHECK(edited && edited->size()==2);
+    CHECK((*edited)[0].cells().size()+(*edited)[1].cells().size()==8);
+    CHECK(!moving->edited({{{0,0,0},air},{{0,0,0},stone}}));
+    CHECK(!moving->edited({{{0,0,0},Voxel(max_material+1)}}));
+    CHECK(moving->cells().size()==7);
+    std::vector<BodyCell> erase;for(auto [p,v]:moving->cells()){(void)v;erase.push_back({p,air});}
+    auto empty=moving->edited(erase);CHECK(empty && empty->empty());
+    // Unknown terrain is supplied as blocked. No tunnelling even at terminal speed.
+    auto falling=VoxelBody::create({0,1000,0},{{{0,0,0},stone},{{1,0,0},stone}});CHECK(falling);
+    for(int i=0;i<1000 && !falling->fall(.05,[](Vec3 p){return p.y<=30;});++i){}
+    CHECK(falling->origin().y==31 && falling->offset_y()==0 && falling->velocity_y()==0);
+    auto edge=VoxelBody::create({0,-vertical_coordinate_limit+1,0},{{{0,0,0},stone}});CHECK(edge);
+    for(int i=0;i<20 && !edge->fall(.05,no_obstacle);++i){}
+    CHECK(edge->origin().y==-vertical_coordinate_limit && edge->offset_y()==0);
+    // Cutting random connected objects must partition every remaining voxel
+    // exactly once, independent of insertion order and without changing parent.
+    std::mt19937 rng(4163);
+    for(int trial=0;trial<50;++trial) {
+        std::vector<BodyCell> chain;
+        for(int i=0;i<50;++i)chain.push_back({{i,0,0},i%2?Voxel(oak_bark):Voxel(oak_wood)});
+        std::shuffle(chain.begin(),chain.end(),rng);auto parent=VoxelBody::create({-40,100,0},chain);CHECK(parent);
+        std::vector<BodyCell> cuts;std::unordered_set<Vec3,Vec3Hash> removed;
+        for(int i=0;i<50;++i)if(rng()%5==0){cuts.push_back({{i,0,0},air});removed.insert({i,0,0});}
+        auto split=parent->edited(cuts);CHECK(split);
+        std::unordered_map<Vec3,Voxel,Vec3Hash> recovered;
+        for(const auto& part:*split) {
+            std::vector<BodyCell> check;
+            for(auto [p,v]:part.cells()){CHECK(recovered.emplace(p,v).second);check.push_back({p,v});}
+            CHECK(VoxelBody::create(part.origin(),check));
+        }
+        CHECK(recovered.size()+removed.size()==chain.size());CHECK(parent->cells().size()==chain.size());
+        for(const auto& c:chain)if(!removed.contains(c.position))CHECK(recovered.at(c.position)==c.material);
+    }
+    auto high=VoxelBody::create({0,vertical_coordinate_limit-1,0},{{{0,0,0},stone}});CHECK(high);
+    high->fall(.05,no_obstacle);CHECK(high->offset_y()>0);
+    CHECK(!high->edited({{{1,1,0},stone}})); // fractional top would leave the world
+    std::cout<<"Bounded connected structures, voxel edits, splitting and axis-aligned falling verified\n";
+}
