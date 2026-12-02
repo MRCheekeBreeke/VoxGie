@@ -621,8 +621,9 @@ int main(int argc,char** argv) {
             else if(gl_stage==1 && elapsed>800) { click(480,336);++gl_stage; }
             else if(gl_stage==2 && elapsed>1100) { click(480,325);++gl_stage; }
             else if(gl_stage==3 && elapsed>1400) { click(480,390);++gl_stage; }
-            else if(gl_stage==4 && elapsed>1800) { press(SDLK_ESCAPE);++gl_stage; }
-            else if(gl_stage==5 && elapsed>2100) { press(SDLK_ESCAPE);++gl_stage; }
+            else if(gl_stage==4 && elapsed>1700) { press(SDLK_f);++gl_stage; }
+            else if(gl_stage==5 && elapsed>2000) { click(480,475);++gl_stage; }
+            else if(gl_stage==6 && elapsed>2300) { click(480,280);++gl_stage; }
         }
         if (jump_smoke && jump_stage==0 && now-started>std::chrono::seconds(2)) {
             jump_start=player.feet.y; jump_peak=jump_start;
@@ -722,7 +723,7 @@ int main(int argc,char** argv) {
         SDL_SetRenderDrawColor(renderer,0,0,0,255); SDL_RenderClear(renderer);
         if(gl_scene) {
             SDL_RenderFlush(renderer);
-            gl_scene->render(cache,others,eye,yaw,pitch,settings.distance*double(chunk_edge),selected,brush_radius,network.order_snapshot());
+            gl_scene->render(cache_snapshot,others,eye,yaw,pitch,settings.distance*double(chunk_edge),selected,brush_radius,network.order_snapshot());
         } else {
             render_scene(pixels,rw,rh,cache,others,eye,yaw,pitch,settings.distance*double(chunk_edge),selected,brush_radius);
             SDL_UpdateTexture(tex,nullptr,pixels.data(),rw*4);
@@ -734,7 +735,7 @@ int main(int argc,char** argv) {
         text(renderer,650,12,player.flying?"MODE FLIGHT":"MODE WALK",2,{160,235,194,255});
         rect(renderer,8,490,825,42,{13,27,31,190});
         text(renderer,18,502,"WASD MOVE / CTRL SPRINT / SPACE JUMP / F FLY / SHIFT WHEEL BRUSH / LMB BREAK / ESC PAUSE / F3",1,{225,239,230,255});
-        text(renderer,18,516,status + "  /  BRUSH RADIUS " + std::to_string(brush_radius) + " BLOCKS",1,{175,220,190,255});
+        text(renderer,18,516,status + "  /  BRUSH RADIUS " + std::to_string(brush_radius) + " BLOCKS" + (gl_scene && gl_scene->budget_hit() ? " / OPENGL MESH LIMIT" : ""),1,{175,220,190,255});
         rect(renderer,477,261,6,18,{255,255,255,220}); rect(renderer,471,267,18,6,{255,255,255,220});
         if(debug) {
             SDL_RendererInfo info{}; SDL_GetRendererInfo(renderer,&info);
@@ -798,7 +799,7 @@ int main(int argc,char** argv) {
             early_saved=true;
         }
         if(!screenshot.empty() && Clock::now()-started>std::chrono::seconds(smoke_seconds)) {
-            if(!network.connected() || cache.empty() || (exercise && (!player.flying || !paused || !sent_resume || !sent_second_pause)) || (graphics_smoke && (!debug || !graphics || settings.distance!=1024 || graphics_stage!=10 || graphics_message!="VULKAN SCENE NOT IMPLEMENTED" || settings.resolution!=400 || !settings.fullscreen || settings.opengl_present)) || (debug_smoke && !debug) || (brush_smoke && (!player.flying || brush_radius!=2 || brush_stage!=3)) || (jump_smoke && (jump_stage!=1 || jump_peak<jump_start+5 || std::abs(player.feet.y-jump_start)>0.1)) || (gl_smoke && (!gl_scene || gl_stage!=6 || gl_scene->mesh_count()==0)) || !save_screenshot(renderer,screenshot.c_str())) { std::cerr<<"Smoke test failed: "<<status<<'\n';result=1; }
+            if(!network.connected() || cache.empty() || (exercise && (!player.flying || !paused || !sent_resume || !sent_second_pause)) || (graphics_smoke && (!debug || !graphics || settings.distance!=1024 || graphics_stage!=10 || graphics_message!="VULKAN SCENE NOT IMPLEMENTED" || settings.resolution!=400 || !settings.fullscreen || settings.opengl_present)) || (debug_smoke && !debug) || (brush_smoke && (!player.flying || brush_radius!=2 || brush_stage!=3)) || (jump_smoke && (jump_stage!=1 || jump_peak<jump_start+5 || std::abs(player.feet.y-jump_start)>0.1)) || (gl_smoke && (!gl_scene || gl_stage!=7 || !settings.fullscreen || paused || gl_scene->mesh_count()==0)) || !save_screenshot(renderer,screenshot.c_str())) { std::cerr<<"Smoke test failed: "<<status<<'\n';result=1; }
             std::cout << "Frames: " << frames << " in " << std::chrono::duration<double>(Clock::now()-started).count() << " seconds; loaded chunks: " << cache.size() << "; full chunks: " << net_stats.full_chunks << "; same chunks: " << net_stats.unchanged_chunks << "; backend: " << (gl_scene?"OPENGL":"RAYCAST") << "; max frame ms: " << max_frame_ms << "; frames over 100ms: " << slow_frames << "\n";
             running=false;
         }

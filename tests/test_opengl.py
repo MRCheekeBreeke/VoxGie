@@ -20,8 +20,10 @@ with tempfile.TemporaryDirectory() as directory:
                         client.sendall(f'SET {x} {y} 12 {value}\n'.encode()); assert f.readline()==b'OK\n'
             def pixel(path):
                 data=path.read_bytes(); magic, dimensions, maxval, pixels=data.split(b'\n',3)
-                assert (magic,dimensions,maxval)==(b'P6',b'960 540',b'255')
-                i=(300*960+520)*3
+                assert (magic,dimensions,maxval)==(b'P6',b'1024 768',b'255'),(magic,dimensions,maxval)
+                # 960x540 logical viewport scaled into 1024x768 with vertical bars.
+                x=round(520*1024/960); y=96+round(300*576/540)
+                i=(y*1024+x)*3
                 return tuple(pixels[i:i+3])
             edit(3)
             image=Path(directory)/'gl.ppm'; early=Path(directory)/'early.ppm'; settings=Path(directory)/'settings'
@@ -38,7 +40,7 @@ with tempfile.TemporaryDirectory() as directory:
             out,err=game.communicate(timeout=30)
             assert game.returncode==0,(out.decode(errors='replace'),err.decode(errors='replace'))
             assert b'backend: OPENGL' in out,out
-            assert 'renderer 1' in settings.read_text().splitlines()
+            assert 'renderer 1' in settings.read_text().splitlines() and 'fullscreen 1' in settings.read_text().splitlines()
             before,after=pixel(early),pixel(image)
             assert sum(abs(a-b) for a,b in zip(before,after))>30,(before,after)
             assert after[2]>after[0]+15,(before,after) # sky is bluer than the grey stone
