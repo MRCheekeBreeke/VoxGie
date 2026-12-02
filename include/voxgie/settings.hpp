@@ -13,7 +13,8 @@ struct GraphicsSettings {
     int distance = 4; // requested radius; loading is bounded by the test world
     int resolution = 320; // raycast width, 240/320/400
     bool fullscreen = false;
-    bool opengl_present = false; // CPU raycast scene; OpenGL is only the SDL presentation backend.
+    bool opengl_present = false; // legacy SDL presentation preference
+    int renderer = 0; // 0=CPU raycast, 1=OpenGL scene
 };
 GraphicsSettings load_settings(const std::filesystem::path& path);
 bool save_settings(const std::filesystem::path& path, const GraphicsSettings& value, std::string& error);

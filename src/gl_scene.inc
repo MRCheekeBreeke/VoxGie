@@ -1,0 +1,180 @@
+// OpenGL 2.1 compatibility backend. Included here to share Cache/Hit without
+// exposing client-side networking types to the engine.
+class GLScene {
+    struct Vertex { float x,y,z,r,g,b,a; };
+    struct Mesh { GLuint buffer=0; int count=0; std::array<std::uint64_t,7> signature{}; };
+#define GL_BASE_LIST(X) \
+    X(glGetIntegerv) X(glGetError) X(glPushAttrib) X(glPopAttrib) X(glPushClientAttrib) X(glPopClientAttrib) \
+    X(glMatrixMode) X(glPushMatrix) X(glPopMatrix) X(glLoadIdentity) X(glLoadMatrixd) X(glFrustum) X(glViewport) \
+    X(glClear) X(glClearColor) X(glEnable) X(glDisable) X(glDepthFunc) X(glDepthMask) X(glBlendFunc) \
+    X(glFogf) X(glFogi) X(glFogfv) X(glPolygonOffset) X(glEnableClientState) X(glDisableClientState) X(glVertexPointer) X(glColorPointer) X(glDrawArrays)
+#define DECLARE_GL(name) decltype(&::name) name##_ = nullptr;
+    GL_BASE_LIST(DECLARE_GL)
+#undef DECLARE_GL
+    PFNGLGENBUFFERSPROC gen_=nullptr;
+    PFNGLBINDBUFFERPROC bind_=nullptr;
+    PFNGLBUFFERDATAPROC data_=nullptr;
+    PFNGLDELETEBUFFERSPROC del_=nullptr;
+    PFNGLUSEPROGRAMPROC use_=nullptr;
+    SDL_Window* window_;
+    std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
+    std::vector<Vec3> order_;
+    Vec3 centre_{10000,10000,10000}; int radius_=-1;
+    std::size_t cursor_=0, gpu_bytes_=0;
+    bool budget_hit_=false;
+    static constexpr std::size_t budget=256u*1024u*1024u;
+    static constexpr std::array<Vec3,6> neighbors={Vec3{-1,0,0},Vec3{1,0,0},Vec3{0,-1,0},Vec3{0,1,0},Vec3{0,0,-1},Vec3{0,0,1}};
+    static Vec3 add(Vec3 a, Vec3 b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
+    static std::array<std::uint64_t,7> signature(const Cache& cache,Vec3 c) {
+        std::array<std::uint64_t,7> out{};
+        if(auto p=cache.get(c)) out[0]=p->identity;
+        for(int i=0;i<6;++i) if(auto p=cache.get(add(c,neighbors[i]))) out[i+1]=p->identity;
+        return out;
+    }
+    void erase(typename std::unordered_map<Vec3,Mesh,Vec3Hash>::iterator it) {
+        if(it->second.buffer) { del_(1,&it->second.buffer); gpu_bytes_-=std::size_t(it->second.count)*sizeof(Vertex); }
+        meshes_.erase(it);
+    }
+    static void quad(std::vector<Vertex>& vertices,const MeshQuad& q, Vec3 c) {
+        float r=q.material==grass?103:q.material==dirt?144:130;
+        float g=q.material==grass?160:q.material==dirt?112:138;
+        float b=q.material==grass?103:q.material==dirt?83:143;
+        if(q.material==grass && !(q.axis==1 && q.direction==1)) { r=124;g=139;b=94; }
+        float shade=q.axis==1 && q.direction==1?1.0f:q.axis==0?0.72f:0.84f;
+        for(int i : {0,1,2,0,2,3}) {
+            auto p=q.corners[i]; vertices.push_back({float(c.x*16+p.x),float(c.y*16+p.y),float(c.z*16+p.z),r*shade/255,g*shade/255,b*shade/255,1});
+        }
+    }
+    void update_one(const Cache& cache,Vec3 c) {
+        auto current=cache.get(c); auto it=meshes_.find(c);
+        if(!current || current->empty) { if(it!=meshes_.end()) erase(it); return; }
+        auto sig=signature(cache,c);
+        if(it!=meshes_.end() && it->second.signature==sig) return;
+        // Rebuild when this chunk or any neighbour changes, including unloading.
+        if(it!=meshes_.end()) erase(it);
+        if(current->uniform==stone) {
+            bool enclosed=true;
+            for(auto d:neighbors) { auto p=cache.get(add(c,d)); if(!p || p->uniform!=stone) { enclosed=false; break; } }
+            if(enclosed) { meshes_.emplace(c,Mesh{0,0,sig}); return; }
+        }
+        auto outside=[&](Vec3 p)->Voxel {
+            Vec3 world{c.x*16+p.x,c.y*16+p.y,c.z*16+p.z};
+            return sample(cache,world,false);
+        };
+        auto faces=mesh_chunk(current->blocks,outside);
+        if(faces.empty()) { meshes_.emplace(c,Mesh{0,0,sig}); return; }
+        std::vector<Vertex> vertices; vertices.reserve(faces.size()*6);
+        for(auto& face:faces) quad(vertices,face,c);
+        std::size_t bytes=vertices.size()*sizeof(Vertex);
+        if(bytes>budget-gpu_bytes_) { budget_hit_=true; return; }
+        for(int i=0;i<16 && glGetError_()!=GL_NO_ERROR;++i) {} // Discard pre-existing SDL errors.
+        GLuint buffer=0; gen_(1,&buffer); bind_(GL_ARRAY_BUFFER,buffer);
+        data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(bytes),vertices.data(),GL_STATIC_DRAW);
+        if(!buffer || glGetError_()!=GL_NO_ERROR) { if(buffer) del_(1,&buffer); budget_hit_=true; return; }
+        gpu_bytes_+=bytes; meshes_.emplace(c,Mesh{buffer,static_cast<int>(vertices.size()),sig});
+    }
+    void draw_vertices(GLuint buffer,int count) {
+        bind_(GL_ARRAY_BUFFER,buffer);
+        glVertexPointer_(3,GL_FLOAT,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,x)));
+        glColorPointer_(4,GL_FLOAT,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,r)));
+        glDrawArrays_(GL_TRIANGLES,0,count);
+    }
+    void temp_draw(const std::vector<Vertex>& vertices) {
+        if(vertices.empty()) return;
+        GLuint buffer=0; gen_(1,&buffer); bind_(GL_ARRAY_BUFFER,buffer);
+        data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(vertices.size()*sizeof(Vertex)),vertices.data(),GL_STREAM_DRAW);
+        draw_vertices(buffer,static_cast<int>(vertices.size())); del_(1,&buffer);
+    }
+public:
+    explicit GLScene(SDL_Window* window): window_(window) {}
+    bool init() {
+#define LOAD_GL(name) name##_ = reinterpret_cast<decltype(name##_)>(SDL_GL_GetProcAddress(#name)); if(!name##_) return false;
+        GL_BASE_LIST(LOAD_GL)
+#undef LOAD_GL
+        gen_=reinterpret_cast<PFNGLGENBUFFERSPROC>(SDL_GL_GetProcAddress("glGenBuffers"));
+        bind_=reinterpret_cast<PFNGLBINDBUFFERPROC>(SDL_GL_GetProcAddress("glBindBuffer"));
+        data_=reinterpret_cast<PFNGLBUFFERDATAPROC>(SDL_GL_GetProcAddress("glBufferData"));
+        del_=reinterpret_cast<PFNGLDELETEBUFFERSPROC>(SDL_GL_GetProcAddress("glDeleteBuffers"));
+        use_=reinterpret_cast<PFNGLUSEPROGRAMPROC>(SDL_GL_GetProcAddress("glUseProgram"));
+        if(!gen_ || !bind_ || !data_ || !del_ || !use_) return false;
+        GLint depth=0; glGetIntegerv_(GL_DEPTH_BITS,&depth);
+        return depth>=16;
+    }
+    ~GLScene() { if(del_) for(auto& [_,mesh]:meshes_) if(mesh.buffer) del_(1,&mesh.buffer); }
+    std::size_t mesh_count() const { return meshes_.size(); }
+    bool budget_hit() const { return budget_hit_; }
+    void render(const Cache& cache, const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist, Hit selected,int brush, Vec3 centre,int radius) {
+        // SDL's renderer state is restored exactly so its HUD can be queued afterward.
+        glPushAttrib_(GL_ALL_ATTRIB_BITS); glPushClientAttrib_(GL_CLIENT_ALL_ATTRIB_BITS);
+        GLint old_program=0; glGetIntegerv_(GL_CURRENT_PROGRAM,&old_program); use_(0);
+        GLint old_matrix=0; glGetIntegerv_(GL_MATRIX_MODE,&old_matrix);
+        glMatrixMode_(GL_PROJECTION); glPushMatrix_(); glLoadIdentity_();
+        const double n=0.2, f=std::max(maxdist+32,256.0), aspect=960.0/540;
+        glFrustum_(-aspect*.65*n,aspect*.65*n,-.65*n,.65*n,n,f);
+        Vector forward=look(yaw,pitch),right{std::cos(yaw),0,-std::sin(yaw)};
+        Vector up{-std::sin(yaw)*std::sin(pitch),std::cos(pitch),-std::cos(yaw)*std::sin(pitch)};
+        auto dot=[](Vector a,Vector b){return a.x*b.x+a.y*b.y+a.z*b.z;};
+        GLdouble view[]={right.x,up.x,-forward.x,0,right.y,up.y,-forward.y,0,right.z,up.z,-forward.z,0,-dot(right,eye),-dot(up,eye),dot(forward,eye),1};
+        glMatrixMode_(GL_MODELVIEW); glPushMatrix_(); glLoadMatrixd_(view);
+        int w=0,h=0; SDL_GL_GetDrawableSize(window_,&w,&h);
+        int vw=std::min(w,int(h*aspect)), vh=std::min(h,int(w/aspect));
+        glViewport_((w-vw)/2,(h-vh)/2,vw,vh);
+        glDisable_(GL_SCISSOR_TEST); glDisable_(GL_TEXTURE_2D);
+        glDisable_(GL_BLEND); glDisable_(GL_CULL_FACE); glDisable_(GL_LIGHTING); glDisable_(GL_ALPHA_TEST); glEnable_(GL_DEPTH_TEST);
+        glDepthMask_(GL_TRUE); glDepthFunc_(GL_LEQUAL); glClearColor_(0.59f,0.72f,0.80f,1); glClear_(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+        glEnable_(GL_FOG); glFogi_(GL_FOG_MODE,GL_LINEAR); GLfloat fog[]={.59f,.72f,.80f,1}; glFogfv_(GL_FOG_COLOR,fog);
+        glFogf_(GL_FOG_START,float(maxdist*.5)); glFogf_(GL_FOG_END,float(maxdist));
+        glEnableClientState_(GL_VERTEX_ARRAY); glEnableClientState_(GL_COLOR_ARRAY); glDisableClientState_(GL_TEXTURE_COORD_ARRAY);
+        if(!(centre_==centre) || radius_!=radius) { centre_=centre;radius_=radius;order_=chunk_order(centre,radius);cursor_=0; }
+        // Bounded work per frame; near chunks are reconsidered every frame for edits.
+        auto start=Clock::now(); int built=0;
+        for(std::size_t i=0;i<std::min<std::size_t>(343,order_.size()) && built<8;++i) {
+            auto sig=signature(cache,order_[i]); auto it=meshes_.find(order_[i]);
+            auto c=cache.get(order_[i]);
+            if(!c || c->empty) { if(it!=meshes_.end()) erase(it); }
+            else if(it==meshes_.end() || it->second.signature!=sig) { update_one(cache,order_[i]); ++built; }
+        }
+        std::size_t scanned=0;
+        while(!order_.empty() && scanned<4096 && built<8 && Clock::now()-start<std::chrono::milliseconds(4)) {
+            if(cursor_>=order_.size()) cursor_=0;
+            Vec3 c=order_[cursor_++]; ++scanned;
+            auto current=cache.get(c); auto it=meshes_.find(c);
+            if(!current || current->empty) { if(it!=meshes_.end()) erase(it); continue; }
+            auto sig=signature(cache,c);
+            if(it==meshes_.end() || it->second.signature!=sig) { update_one(cache,c); ++built; }
+        }
+        // Drop meshes outside the cache when the player moves or distance shrinks.
+        for(auto it=meshes_.begin();it!=meshes_.end();) {
+            auto c=it->first; if(!cache.get(c)) { auto doomed=it++; erase(doomed); } else ++it;
+        }
+        for(auto& [c,m]:meshes_) {
+            if(!m.buffer) continue;
+            Vector offset{c.x*16.0+8-eye.x,c.y*16.0+8-eye.y,c.z*16.0+8-eye.z};
+            double z=dot(offset,forward),x=dot(offset,right),y=dot(offset,up),bound=14;
+            if(z < -bound || z > maxdist+bound || std::abs(x)>std::max(0.0,z)*aspect*.65+bound*2 || std::abs(y)>std::max(0.0,z)*.65+bound*2) continue;
+            draw_vertices(m.buffer,m.count);
+        }
+        // Player boxes and brush overlay share the same GPU depth buffer.
+        std::vector<Vertex> extra;
+        auto box=[&](double x0,double y0,double z0,double x1,double y1,double z1,float r,float g,float b,float a) {
+            const float p[8][3]={{float(x0),float(y0),float(z0)},{float(x1),float(y0),float(z0)},{float(x1),float(y1),float(z0)},{float(x0),float(y1),float(z0)},{float(x0),float(y0),float(z1)},{float(x1),float(y0),float(z1)},{float(x1),float(y1),float(z1)},{float(x0),float(y1),float(z1)}};
+            for(int i : {0,1,2,0,2,3,4,6,5,4,7,6,0,4,5,0,5,1,3,2,6,3,6,7,0,3,7,0,7,4,1,5,6,1,6,2}) extra.push_back({p[i][0],p[i][1],p[i][2],r,g,b,a});
+        };
+        for(auto p:players) box(p.x-3,p.y,p.z-3,p.x+3,p.y+18,p.z+3,.88f,.47f,.33f,1);
+        temp_draw(extra); extra.clear();
+        if(selected.voxel) {
+            for(int y=-brush;y<=brush;++y) for(int z=-brush;z<=brush;++z) for(int x=-brush;x<=brush;++x) {
+                if(x*x+y*y+z*z>brush*brush) continue;
+                Vec3 p{selected.cell.x+x,selected.cell.y+y,selected.cell.z+z};
+                if(sample(cache,p,false)==air) continue;
+                box(p.x,p.y,p.z,p.x+1,p.y+1,p.z+1,1,.88f,.59f,.4f);
+            }
+            glEnable_(GL_BLEND); glBlendFunc_(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA); glDepthMask_(GL_FALSE);
+            glEnable_(GL_POLYGON_OFFSET_FILL); glPolygonOffset_(-1,-1); temp_draw(extra);
+        }
+        bind_(GL_ARRAY_BUFFER,0);
+        glMatrixMode_(GL_MODELVIEW); glPopMatrix_(); glMatrixMode_(GL_PROJECTION); glPopMatrix_(); glMatrixMode_(old_matrix);
+        use_(old_program); glPopClientAttrib_(); glPopAttrib_();
+    }
+#undef GL_BASE_LIST
+};
