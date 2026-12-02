@@ -2,6 +2,7 @@
 #include "voxgie/water.hpp"
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <unordered_map>
@@ -13,6 +14,18 @@ constexpr std::size_t body_limit=64;
 bool tree_material(Voxel v) {return v>=oak_bark && v<=maple_leaves;}
 Vec3 world_pos(const VoxelBody& b,Vec3 p,bool display) {
     auto o=b.origin();return {o.x+p.x,o.y+p.y+(display && b.offset_y()>=0.5?1:0),o.z+p.z};
+}
+std::vector<Vec3> occupied_cells(const StoredBody& b) {
+    std::vector<Vec3> result;
+    if(b.rotation) {
+        auto angle=b.rotation->angle();
+        if(b.body.sweep_rotation(b.rotation->pivot(),angle,angle,[](Vec3){return false;},250000,&result)!=RotationCheck::clear)
+            throw std::runtime_error("Invalid rotated body occupancy");
+    } else {
+        result.reserve(b.body.cells().size()*(b.body.offset_y()>0?2:1));
+        for(auto [p,v]:b.body.cells()) {(void)v;auto q=world_pos(b.body,p,false);result.push_back(q);if(b.body.offset_y()>0){++q.y;result.push_back(q);}}
+    }
+    return result;
 }
 bool in_brush(Vec3 p,Vec3 c,int r) {
     auto x=p.x-c.x,y=p.y-c.y,z=p.z-c.z;
@@ -26,6 +39,21 @@ Scene::Scene(World& world,Storage& storage):world_(world),storage_(storage),bodi
         next_id_=std::max(next_id_,record.id+1);
     }
     refresh_entities();refresh_view();
+}
+bool Scene::has_rotation() const noexcept {
+    return std::any_of(bodies_.begin(),bodies_.end(),[](const StoredBody& b){return bool(b.rotation);});
+}
+const std::vector<Vec3>& Scene::body_occupancy(const StoredBody& b) {
+    const auto* geometry=entity_geometry(b.id);if(!geometry)throw std::runtime_error("Missing body geometry");
+    int axis=-1,sign=0;Vec3 pivot{};double angle=0;
+    if(b.rotation) {auto p=b.rotation->pivot();axis=p.axis;sign=p.sign;pivot=p.pivot;angle=b.rotation->angle();}
+    auto it=occupancy_cache_.find(b.id);
+    if(it!=occupancy_cache_.end()) {
+        const auto& c=it->second;
+        if(c.revision==geometry->revision && c.origin==b.body.origin() && c.offset==b.body.offset_y() && c.axis==axis && c.sign==sign && c.pivot==pivot && c.angle==angle)return c.cells;
+    }
+    OccupancyCache c{geometry->revision,b.body.origin(),pivot,b.body.offset_y(),angle,axis,sign,occupied_cells(b)};
+    return occupancy_cache_.insert_or_assign(b.id,std::move(c)).first->second.cells;
 }
 const Scene::EntityGeometry* Scene::entity_geometry(std::uint64_t id) const {
     auto it=entity_geometry_.find(id);return it==entity_geometry_.end()?nullptr:&it->second;
@@ -50,26 +78,69 @@ void Scene::refresh_entities() {
         }
     }
     entity_geometry_=std::move(next);
+    for(auto it=occupancy_cache_.begin();it!=occupancy_cache_.end();)if(!entity_geometry_.contains(it->first))it=occupancy_cache_.erase(it);else ++it;
 }
 void Scene::refresh_view() {
     std::unordered_map<Vec3,Voxel,Vec3Hash> overlay;
-    std::unordered_map<Vec3,std::uint64_t,Vec3Hash> occupied;
+    std::unordered_map<Vec3,std::vector<std::uint64_t>,Vec3Hash> occupied;
+    std::unordered_map<std::uint64_t,const StoredBody*> by_id;
+    for(const auto& b:bodies_)by_id.emplace(b.id,&b);
+    std::unordered_map<std::uint64_t,std::unordered_set<std::uint64_t>> compatible_pairs;
+    auto compatible=[&](const StoredBody& a,const StoredBody& b) {
+        if(compatible_pairs[a.id].contains(b.id))return true;
+        if(!a.rotation || !b.rotation || !(a.body.origin()==b.body.origin()) || a.rotation->angle()!=b.rotation->angle())return false;
+        auto x=a.rotation->pivot(),y=b.rotation->pivot();
+        if(x.axis!=y.axis || x.sign!=y.sign || !(x.pivot==y.pivot))return false;
+        // These are fragments of the same lattice transform. Disjoint local
+        // voxels cannot geometrically overlap, even if their AABBs do.
+        const auto* smaller=&a.body.cells();const auto* larger=&b.body.cells();
+        if(smaller->size()>larger->size())std::swap(smaller,larger);
+        for(const auto& [p,v]:*smaller){(void)v;if(larger->contains(p))return false;}
+        compatible_pairs[a.id].insert(b.id);return true;
+    };
+    auto record_occupied=[&](Vec3 q,const StoredBody& b) {
+        auto& ids=occupied[q];
+        for(auto id:ids)if(id!=b.id && !compatible(*by_id.at(id),b))throw std::runtime_error("Bodies overlap");
+        if(std::find(ids.begin(),ids.end(),b.id)==ids.end())ids.push_back(b.id);
+    };
     std::unordered_map<Vec3,Chunk,Vec3Hash> chunks;
     auto solid=[&](Vec3 p) {
         auto a=address_of(p);auto it=chunks.find(a.chunk);
         if(it==chunks.end())it=chunks.emplace(a.chunk,world_.chunk(a.chunk)).first;
         return it->second[index(a.x,a.y,a.z)]!=air;
     };
-    for(const auto& b:bodies_)for(auto [p,v]:b.body.cells()) {
-        auto q=world_pos(b.body,p,false);
-        for(int i=0;i<(b.body.offset_y()>0?2:1);++i) {
-            auto cell=q;cell.y+=i;
-            if(!valid_voxel_position(cell) || solid(cell))throw std::runtime_error("Body overlaps terrain or leaves world");
-            auto [it,inserted]=occupied.emplace(cell,b.id);
-            if(!inserted && it->second!=b.id)throw std::runtime_error("Bodies overlap");
+    for(const auto& b:bodies_) {
+        if(b.rotation) {
+            auto pivot=b.rotation->pivot();double angle=b.rotation->angle();
+            for(auto q:body_occupancy(b)) {
+                if(solid(q))throw std::runtime_error("Rotated body overlaps terrain");
+                record_occupied(q,b);
+            }
+            double c=std::cos(angle),s=std::sin(angle);auto origin=b.body.origin();
+            for(auto [p,v]:b.body.cells()) {
+                double h=double((pivot.axis==0?p.x:p.z)-(pivot.axis==0?pivot.pivot.x:pivot.pivot.z))+.5;
+                double y=double(p.y-pivot.pivot.y)+.5;
+                auto hcell=static_cast<std::int64_t>(std::floor(h*c-y*s));
+                auto ycell=static_cast<std::int64_t>(std::floor(h*s+y*c));
+                Vec3 q=pivot.axis==0?Vec3{origin.x+pivot.pivot.x+hcell,origin.y+pivot.pivot.y+ycell,origin.z+p.z}
+                                       :Vec3{origin.x+p.x,origin.y+pivot.pivot.y+ycell,origin.z+pivot.pivot.z+hcell};
+                // The legacy overlay is only an approximation; rotated worlds
+                // cannot be accessed by legacy clients. Duplicate centres are
+                // harmless because the authoritative geometry remains separate.
+                if(valid_voxel_position(q) && !solid(q))overlay.emplace(q,v);
+            }
+            continue;
         }
-        auto visible=world_pos(b.body,p,true);
-        if(!valid_voxel_position(visible) || !overlay.emplace(visible,v).second)throw std::runtime_error("Body view overlaps or leaves world");
+        for(auto [p,v]:b.body.cells()) {
+            auto q=world_pos(b.body,p,false);
+            for(int i=0;i<(b.body.offset_y()>0?2:1);++i) {
+                auto cell=q;cell.y+=i;
+                if(!valid_voxel_position(cell) || solid(cell))throw std::runtime_error("Body overlaps terrain or leaves world");
+                record_occupied(cell,b);
+            }
+            auto visible=world_pos(b.body,p,true);
+            if(!valid_voxel_position(visible) || !overlay.emplace(visible,v).second)throw std::runtime_error("Body view overlaps or leaves world");
+        }
     }
     std::unordered_set<Vec3,Vec3Hash> occupancy;occupancy.reserve(occupied.size());for(auto [p,id]:occupied){(void)id;occupancy.insert(p);}
     world_.set_body_overlay(overlay,occupancy);
@@ -77,6 +148,7 @@ void Scene::refresh_view() {
 std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
     if(!valid_voxel_position(centre))return "ERR range\n";
     if(radius<0 || radius>5)return "ERR radius\n";
+    if(include_bodies && has_rotation())return "ERR moving\n";
     std::unordered_map<Vec3,Chunk,Vec3Hash> changed,read_cache;
     auto read=[&](Vec3 p)->Voxel {
         auto a=address_of(p);auto it=changed.find(a.chunk);if(it!=changed.end())return it->second[index(a.x,a.y,a.z)];
@@ -121,10 +193,7 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
     // Validate all placements against surviving bodies and terrain before
     // publishing either the chunk edits or the replacement body snapshot.
     std::unordered_set<Vec3,Vec3Hash> body_cells;
-    for(const auto& b:next)for(auto [p,v]:b.body.cells()) {
-        (void)v;auto q=world_pos(b.body,p,false);body_cells.insert(q);
-        if(b.body.offset_y()>0){++q.y;body_cells.insert(q);}
-    }
+    for(const auto& b:next)for(auto q:occupied_cells(b))body_cells.insert(q);
     for(auto [p,v]:grain_cells) {
         if(!valid_voxel_position(p) || read(p)!=air || body_cells.contains(p))return "ERR occupied\n";
         write(p,v);
@@ -182,6 +251,22 @@ std::string Scene::break_entity(std::uint64_t id,std::uint64_t revision,Vec3 loc
     for(auto [p,v]:it->body.cells()) {(void)v;if(in_brush(p,local,radius))edits.push_back({p,air});}
     if(edits.empty())return "OK 0\n";
     auto parts=it->body.edited(edits);if(!parts)return "ERR body\n";
+    if(it->rotation) {
+        // Keep all fragments as independent oriented bodies. They stop at the
+        // current angle rather than snapping or losing voxels to chunk grains.
+        std::vector<StoredBody> next;next.reserve(bodies_.size()+parts->size());
+        for(const auto& b:bodies_)if(b.id!=id)next.push_back(b);
+        auto next_id=next_id_;bool first=true;
+        for(auto& part:*parts) {
+            if(next.size()>=body_limit || (!first && next_id==std::numeric_limits<std::uint64_t>::max()))return "ERR capacity\n";
+            auto motion=RotationMotion::restore(part,it->rotation->pivot(),it->rotation->angle(),true,[](Vec3){return false;},250000);
+            if(!motion)return "ERR body\n";
+            next.push_back({first?id:next_id++,std::move(part),std::move(motion)});first=false;
+        }
+        std::string error;if(!storage_.set_scene(world_,{},next,error))return "ERR "+(error.empty()?std::string("storage"):error)+"\n";
+        bodies_=std::move(next);next_id_=next_id;dirty_=false;refresh_entities();refresh_view();next_topple_.clear();
+        return "OK "+std::to_string(edits.size())+"\n";
+    }
     std::vector<StoredBody> next;next.reserve(bodies_.size()+parts->size());
     for(const auto& b:bodies_)if(b.id!=id)next.push_back(b);
     std::uint64_t next_id=next_id_;bool kept_parent_id=false;
@@ -197,10 +282,7 @@ std::string Scene::break_entity(std::uint64_t id,std::uint64_t revision,Vec3 loc
         }
     }
     std::unordered_set<Vec3,Vec3Hash> occupied;
-    for(const auto& b:next)for(auto [p,v]:b.body.cells()) {
-        (void)v;auto q=world_pos(b.body,p,false);occupied.insert(q);
-        if(b.body.offset_y()>0){++q.y;occupied.insert(q);}
-    }
+    for(const auto& b:next)for(auto q:occupied_cells(b))occupied.insert(q);
     std::unordered_map<Vec3,Chunk,Vec3Hash> changed;
     for(auto [p,v]:grains) {
         if(!valid_voxel_position(p) || occupied.contains(p))return "ERR occupied\n";
@@ -213,10 +295,11 @@ std::string Scene::break_entity(std::uint64_t id,std::uint64_t revision,Vec3 loc
     bodies_=std::move(next);next_id_=next_id;dirty_=false;refresh_entities();refresh_view();next_topple_.clear();
     return "OK "+std::to_string(edits.size())+"\n";
 }
-bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked) {
+bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,bool angular_enabled) {
     if(bodies_.empty() && world_.grains().empty() && world_.waters().empty())return false;
-    std::unordered_map<Vec3,std::uint64_t,Vec3Hash> occupied;
-    auto add_body=[&](const StoredBody& b) {for(auto [p,v]:b.body.cells()){(void)v;auto q=world_pos(b.body,p,false);occupied[q]=b.id;if(b.body.offset_y()>0){++q.y;occupied[q]=b.id;}}};
+    std::unordered_map<Vec3,std::vector<std::uint64_t>,Vec3Hash> occupied;
+    auto record=[&](Vec3 q,std::uint64_t id) {auto& ids=occupied[q];if(std::find(ids.begin(),ids.end(),id)==ids.end())ids.push_back(id);};
+    auto add_body=[&](const StoredBody& b) {for(auto q:body_occupancy(b))record(q,b.id);};
     for(const auto& b:bodies_)add_body(b);
     bool moved=false,geometry_changed=false;
     std::unordered_map<Vec3,Chunk,Vec3Hash> collision_chunks;
@@ -228,19 +311,51 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked) {
     std::vector<bool> supported;supported.reserve(bodies_.size());
     for(auto& b:bodies_) {
         auto old_origin=b.body.origin();auto old_offset=b.body.offset_y(),old_speed=b.body.velocity_y();
-        auto blocked=[&](Vec3 p){auto it=occupied.find(p);return terrain(p) || external_blocked(p) || (it!=occupied.end() && it->second!=b.id);};
-        supported.push_back(b.body.fall(dt,blocked));
-        if(!(old_origin==b.body.origin()) || old_offset!=b.body.offset_y() || old_speed!=b.body.velocity_y())moved=true;
-        // Conservative broad phase retains old and new positions until next tick.
-        add_body(b);
+        auto blocked=[&](Vec3 p){auto it=occupied.find(p);return terrain(p) || external_blocked(p) || (it!=occupied.end() && std::any_of(it->second.begin(),it->second.end(),[&](auto id){return id!=b.id;}));};
+        supported.push_back(b.rotation?false:b.body.fall(dt,blocked));
+        if(!(old_origin==b.body.origin()) || old_offset!=b.body.offset_y() || old_speed!=b.body.velocity_y()) {
+            moved=true;
+            // Conservative broad phase retains old and new positions until next tick.
+            add_body(b);
+        }
     }
-    // One bounded sweep per tick, round-robin with backoff for failed attempts.
+    // One bounded rotation step per tick, round-robin with backoff.
     for(std::size_t i=0;i<bodies_.size();++i) {
         const auto n=(rotation_cursor_+i)%bodies_.size();auto& b=bodies_[n];
-        if(!supported[n] || (next_topple_.contains(b.id) && grain_tick_<next_topple_[b.id]))continue;
+        if(b.rotation && (!angular_enabled || b.rotation->stopped() || std::abs(b.rotation->angle())>=1.57079632679489661923))continue;
+        if(!b.rotation && (!supported[n] || (next_topple_.contains(b.id) && grain_tick_<next_topple_[b.id])))continue;
         rotation_cursor_=(n+1)%bodies_.size();next_topple_[b.id]=grain_tick_+20;
-        auto blocked=[&](Vec3 p){auto it=occupied.find(p);return terrain(p) || external_blocked(p) || (it!=occupied.end() && it->second!=b.id);};
-        if(b.body.topple(blocked,default_voxel_mass_grams,250000)){moved=true;geometry_changed=true;add_body(b);}
+        auto blocked=[&](Vec3 p){auto it=occupied.find(p);return terrain(p) || external_blocked(p) || (it!=occupied.end() && std::any_of(it->second.begin(),it->second.end(),[&](auto id){return id!=b.id;}));};
+        if(angular_enabled) {
+            if(!b.rotation) {
+                auto pivot=b.body.tipping_pivot(blocked,default_voxel_mass_grams);
+                if(!pivot && b.body.cells().size()>=9) {
+                    // Approximate the felling impact for tall detached wood:
+                    // select a reproducible lean when the mass is balanced.
+                    Vec3 low=b.body.cells().begin()->first,high=low;bool wood=false;
+                    for(auto [p,v]:b.body.cells()) {
+                        low.x=std::min(low.x,p.x);low.y=std::min(low.y,p.y);low.z=std::min(low.z,p.z);
+                        high.x=std::max(high.x,p.x);high.y=std::max(high.y,p.y);high.z=std::max(high.z,p.z);
+                        wood |= v==oak_bark || v==oak_wood || v==spruce_bark || v==spruce_wood || v==pine_bark || v==pine_wood || v==birch_bark || v==birch_wood || v==maple_bark || v==maple_wood;
+                    }
+                    if(wood && high.y-low.y>std::max(high.x-low.x,high.z-low.z)) {
+                        constexpr int directions[]={1,-1,2,-2};
+                        for(int i=0;i<4 && !pivot;++i) {
+                            auto candidate=b.body.tipping_pivot(blocked,default_voxel_mass_grams,directions[(b.id+i)%4]);
+                            if(candidate && b.body.sweep_rotation(*candidate,0,-candidate->sign*.05,blocked,250000)==RotationCheck::clear)pivot=candidate;
+                        }
+                    }
+                }
+                if(pivot)b.rotation=RotationMotion::begin(b.body,*pivot,blocked,250000);
+            }
+            if(b.rotation) {
+                auto old=b.rotation->angle();auto old_stopped=b.rotation->stopped();
+                auto result=b.rotation->advance(std::min(dt,.05),1.0,blocked,250000);
+                if(result==RotationMotion::Step::invalid)throw std::runtime_error("Invalid rotation step");
+                if((result==RotationMotion::Step::stopped || result==RotationMotion::Step::limit) && b.rotation->angle()==0) b.rotation.reset();
+                else if(b.rotation && (old!=b.rotation->angle() || old_stopped!=b.rotation->stopped())){moved=true;add_body(b);}
+            }
+        } else if(!b.rotation && b.body.topple(blocked,default_voxel_mass_grams,250000)) {moved=true;geometry_changed=true;occupancy_cache_.erase(b.id);add_body(b);}
         break;
     }
     if(geometry_changed)refresh_entities();

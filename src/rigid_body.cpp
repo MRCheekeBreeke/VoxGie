@@ -82,7 +82,7 @@ std::optional<std::vector<VoxelBody>> VoxelBody::edited(const std::vector<BodyCe
     for(auto& part:parts) {VoxelBody body;body.origin_=origin_;body.offset_y_=offset_y_;body.velocity_y_=velocity_y_;body.cells_=std::move(part);result.push_back(std::move(body));}
     return result;
 }
-std::optional<RotationPivot> VoxelBody::tipping_pivot(const Blocked& blocked,const std::function<std::uint64_t(Voxel)>& mass) const {
+std::optional<RotationPivot> VoxelBody::tipping_pivot(const Blocked& blocked,const std::function<std::uint64_t(Voxel)>& mass,int impact_direction) const {
     if(offset_y_!=0 || velocity_y_!=0 || cells_.empty() || cells_.size()>4096)return std::nullopt;
     long double sum_x=0,sum_z=0,total=0;
     std::vector<Vec3> supports;supports.reserve(cells_.size());
@@ -102,6 +102,11 @@ std::optional<RotationPivot> VoxelBody::tipping_pivot(const Blocked& blocked,con
     auto candidate=[&](long double excess,int next_axis,int next_sign){if(excess>best+1e-9L){best=excess;axis=next_axis;sign=next_sign;}};
     candidate(cx-(static_cast<long double>(max_x)+1),0,1);candidate(static_cast<long double>(min_x)-cx,0,-1);
     candidate(cz-(static_cast<long double>(max_z)+1),2,1);candidate(static_cast<long double>(min_z)-cz,2,-1);
+    // Landing gives tall, balanced bodies a deterministic small impulse. The
+    // caller opts into this only on impact; stable resting bodies are unchanged.
+    if(!sign && (impact_direction==1 || impact_direction==-1 || impact_direction==2 || impact_direction==-2)) {
+        axis=std::abs(impact_direction)==1?0:2;sign=impact_direction>0?1:-1;
+    }
     if(!sign)return std::nullopt;
     const std::int64_t edge=axis==0?(sign>0?max_x+1:min_x):(sign>0?max_z+1:min_z);
     std::int64_t pivot_y=std::numeric_limits<std::int64_t>::min();

@@ -205,6 +205,24 @@ int main(int argc, char** argv) {
         }
         return 1;
     }
+    if(argc==3 && std::string(argv[2])=="--live-rotation") {
+        NetRuntime net;if(!net.ok)return 1;Network client(static_cast<unsigned>(std::stoul(argv[1])));
+        client.update({21,12,0},{0,300,0},2);std::string status;bool ready=false;std::shared_ptr<const EntitySnapshot> entities;
+        auto deadline=Clock::now()+std::chrono::seconds(15);
+        while(Clock::now()<deadline) {
+            client.snapshot(status,nullptr,nullptr,&entities,&ready);
+            if(ready && entities->size()==1 && (*entities)[0]->rotation_pivot() && std::abs((*entities)[0]->rotation_angle())>.001) {
+                const auto& e=*(*entities)[0];auto cell=e.cells().begin()->first;
+                auto origin=e.world_point({double(cell.x)+.5,double(cell.y)+.5,double(cell.z)-2});auto direction=e.world_direction({0,0,1});
+                auto hit=e.trace(origin,direction,10);if(!hit || hit->local_cell!=cell)return 3;
+                auto pos=e.world_point({double(cell.x)+.5,double(cell.y)+.5,double(cell.z)+.5});
+                if(!e.intersects_cell({std::int64_t(std::floor(pos.x)),std::int64_t(std::floor(pos.y)),std::int64_t(std::floor(pos.z))}))return 4;
+                return 0;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        std::cerr<<"No rotated pose from real server: "<<status<<"\n";return 2;
+    }
     if(argc==3 && std::string(argv[2])=="--rotation-stream") {
         NetRuntime net;if(!net.ok)return 1;Network client(static_cast<unsigned>(std::stoul(argv[1])));
         client.update({0,6,0},{8,100,8},2);std::string status;bool ready=false;std::shared_ptr<const EntitySnapshot> entities;

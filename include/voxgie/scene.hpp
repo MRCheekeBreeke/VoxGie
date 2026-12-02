@@ -16,8 +16,9 @@ public:
     std::string break_entity(std::uint64_t id,std::uint64_t revision,Vec3 local,int radius);
     struct EntityGeometry {std::uint64_t revision=0;std::vector<BodyCell> cells;};
     const EntityGeometry* entity_geometry(std::uint64_t id) const;
-    bool tick(double dt,const std::function<bool(Vec3)>& external_blocked);
+    bool tick(double dt,const std::function<bool(Vec3)>& external_blocked,bool angular_enabled=false);
     bool checkpoint(std::string& error);
+    bool has_rotation() const noexcept;
     bool has_bodies() const noexcept {return !bodies_.empty();}
     bool has_activity() const noexcept {return !bodies_.empty() || !world_.grains().empty() || !world_.waters().empty();}
     const std::vector<StoredBody>& bodies() const noexcept {return bodies_;}
@@ -31,6 +32,9 @@ private:
     std::uint64_t grain_tick_=0;
     std::uint64_t next_geometry_revision_=1;
     std::unordered_map<std::uint64_t,EntityGeometry> entity_geometry_;
+    struct OccupancyCache {std::uint64_t revision{};Vec3 origin{},pivot{};double offset{},angle{};int axis=-1,sign=0;std::vector<Vec3> cells;};
+    std::unordered_map<std::uint64_t,OccupancyCache> occupancy_cache_;
+    const std::vector<Vec3>& body_occupancy(const StoredBody& body);
     void refresh_entities();
     void refresh_view();
 };

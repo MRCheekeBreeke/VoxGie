@@ -244,6 +244,42 @@ int main() {
         for(int i=0;i<30;++i)scene.tick(.05,[](Vec3){return false;});
         CHECK(w.view_get({x+1,215,0})==oak_wood && w.view_get({x+5,220,0})==air);
     }
+    // Server-authoritative intermediate poses remain separate from terrain,
+    // reserve their occupied cells, stop at an obstacle and survive restart.
+    auto turning=dir/"turning";fs::create_directories(turning);
+    double saved_angle=0;std::uint64_t saved_revision=0;
+    {
+        World w;Storage s(turning);s.load(w);std::string error;
+        CHECK(s.set(w,{350,199,0},stone,error));CHECK(s.set(w,{353,197,0},stone,error));
+        std::vector<BodyCell> cells;for(int x=0;x<12;++x)cells.push_back({{x,0,0},oak_wood});
+        auto body=VoxelBody::create({350,200,0},cells);CHECK(body && s.set_scene(w,{},{{1,*body}},error));
+        Scene scene(w,s);saved_revision=scene.entity_geometry(1)->revision;
+        CHECK(scene.tick(.05,[](Vec3){return false;},true));
+        CHECK(scene.has_rotation() && scene.bodies()[0].rotation && scene.bodies()[0].rotation->angle()<0);
+        CHECK(scene.entity_geometry(1)->revision==saved_revision && scene.bodies()[0].body.cells()==body->cells());
+        std::vector<Vec3> occupied;auto& rot=*scene.bodies()[0].rotation;
+        CHECK(body->sweep_rotation(rot.pivot(),rot.angle(),rot.angle(),[](Vec3){return false;},250000,&occupied)==RotationCheck::clear);
+        CHECK(!occupied.empty());for(auto p:occupied)CHECK(w.has_body_voxel(p) && w.get(p)==air);
+        CHECK(handle_request(w,"SET "+std::to_string(occupied[0].x)+" "+std::to_string(occupied[0].y)+" "+std::to_string(occupied[0].z)+" 3",&s)=="ERR occupied\n");
+        for(int i=0;i<40 && !scene.bodies()[0].rotation->stopped();++i)scene.tick(.05,[](Vec3){return false;},true);
+        CHECK(scene.bodies()[0].rotation && scene.bodies()[0].rotation->stopped());
+        saved_angle=scene.bodies()[0].rotation->angle();CHECK(saved_angle<-.05);
+        CHECK(scene.checkpoint(error));
+    }
+    {
+        World w;Storage s(turning);s.load(w);Scene scene(w,s);
+        CHECK(scene.has_rotation() && scene.bodies()[0].rotation->stopped());
+        CHECK(scene.bodies()[0].rotation->angle()==saved_angle && scene.bodies()[0].body.cells().size()==12);
+        CHECK(!scene.tick(.05,[](Vec3){return false;},true));
+        auto revision=scene.entity_geometry(1)->revision;
+        CHECK(scene.break_entity(1,revision,{5,0,0},0)=="OK 1\n");
+        CHECK(scene.bodies().size()==2 && scene.bodies()[0].rotation && scene.bodies()[1].rotation);
+        CHECK(scene.bodies()[0].body.cells().size()+scene.bodies()[1].body.cells().size()==11);
+        CHECK(scene.bodies()[0].rotation->angle()==saved_angle && scene.bodies()[1].rotation->angle()==saved_angle);
+        CHECK(scene.break_entity(1,revision,{0,0,0},0)=="ERR stale\n");
+    }
+    {World w;Storage s(turning);s.load(w);Scene scene(w,s);CHECK(scene.bodies().size()==2 && scene.has_rotation());
+        CHECK(scene.bodies()[0].body.cells().size()+scene.bodies()[1].body.cells().size()==11);}
     // Exercise an actual generated voxel tree, not only an artificial column.
     auto natural=dir/"natural";fs::create_directories(natural);
     {
@@ -288,5 +324,28 @@ int main() {
         std::string error;CHECK(scene.checkpoint(error));
     }
     {World w;Storage s(natural);s.load(w);Scene scene(w,s);CHECK(scene.has_bodies());}
+    auto natural_turn=dir/"natural-turn";fs::create_directories(natural_turn);
+    double active_angle=0;std::uint64_t active_id=0;
+    {
+        World w;Storage s(natural_turn);s.load(w);Scene scene(w,s);
+        auto tree=generate_biome_tree(-6,-6);Vec3 base{};bool have=false;
+        for(const auto& [p,v]:tree.blocks)if(v!=oak_leaves && v!=spruce_leaves && v!=pine_leaves && v!=birch_leaves && v!=maple_leaves)
+            if(!have || p.y<base.y){base=p;have=true;}
+        CHECK(have);base.y+=3;CHECK(scene.break_blocks(base,5).starts_with("OK ") && scene.has_bodies());
+        bool angled=false;for(int i=0;i<120 && !angled;++i) {
+            scene.tick(.05,[](Vec3){return false;},true);
+            for(const auto& b:scene.bodies())if(b.rotation && std::abs(b.rotation->angle())>.001)angled=true;
+        }
+        CHECK(angled);
+        for(const auto& b:scene.bodies())if(b.rotation && !b.rotation->stopped()) {active_id=b.id;active_angle=b.rotation->angle();break;}
+        CHECK(active_id!=0);std::string error;CHECK(scene.checkpoint(error));
+    }
+    {
+        World w;Storage s(natural_turn);s.load(w);Scene scene(w,s);CHECK(scene.has_rotation());
+        auto find_active=[&]()->const StoredBody* {for(const auto& b:scene.bodies())if(b.id==active_id)return &b;return nullptr;};
+        auto b=find_active();CHECK(b && b->rotation && !b->rotation->stopped() && b->rotation->angle()==active_angle);
+        scene.tick(.05,[](Vec3){return false;},true);b=find_active();
+        CHECK(b && b->rotation && (b->rotation->angle()!=active_angle || b->rotation->stopped()));
+    }
     fs::remove_all(dir);std::cout<<"Authoritative tree extraction, falling, splitting, view and restart verified\n";
 }

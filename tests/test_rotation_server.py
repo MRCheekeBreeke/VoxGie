@@ -1,0 +1,80 @@
+import socket, subprocess, sys, tempfile, time
+from pathlib import Path
+
+
+def start(path, port):
+    proc=subprocess.Popen([sys.argv[1],str(port),path],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    for _ in range(200):
+        try:
+            sock=socket.create_connection(('127.0.0.1',port),timeout=.2);sock.settimeout(10)
+            return proc,sock
+        except OSError:
+            if proc.poll() is not None: raise AssertionError(proc.stderr.read().decode(errors='replace'))
+            time.sleep(.02)
+    proc.kill();proc.wait();raise AssertionError('server did not start')
+
+
+def stop(proc):
+    running=proc.poll() is None
+    if running: proc.terminate()
+    try: proc.wait(timeout=10)
+    except subprocess.TimeoutExpired: proc.kill();proc.wait();raise AssertionError('server did not stop')
+    if proc.returncode!=0 and not (sys.platform=='win32' and running and proc.returncode==1):
+        raise AssertionError(proc.stderr.read().decode(errors='replace'))
+
+
+def req(sock,stream,text):
+    sock.sendall((text+'\n').encode());line=stream.readline().decode().strip()
+    assert line,(text,'closed');return line
+
+
+def entities(sock,stream):
+    words=req(sock,stream,'ENTITY_LIST').split();assert words[0]=='OK'
+    count=int(words[1]);assert len(words)==2+14*count,words
+    return [words[2+14*i:16+14*i] for i in range(count)]
+
+
+with tempfile.TemporaryDirectory() as directory:
+    with socket.socket() as p: p.bind(('127.0.0.1',0));port=p.getsockname()[1]
+    proc,client=start(directory,port)
+    try:
+        with client:
+            stream=client.makefile('rb');assert req(client,stream,'HELLO 10')=='OK VOXGIE 10'
+            assert req(client,stream,'SET 351 198 0 3')=='OK'
+            assert req(client,stream,'SET 354 196 0 3')=='OK'
+            for x in range(350,363):assert req(client,stream,f'SET {x} 200 0 7')=='OK'
+            assert req(client,stream,'BREAK 350 200 0 0')=='OK 1'
+            angles=[];record=None;deadline=time.monotonic()+8
+            while time.monotonic()<deadline:
+                items=entities(client,stream)
+                if items and int(items[0][8])!=-1:
+                    record=items[0];angles.append(float(record[13]))
+                    if len(set(angles))>=3:break
+                time.sleep(.02)
+            assert record is not None and len(set(angles))>=3,angles
+            assert all(a<=0 for a in angles),angles
+            entity,revision=int(record[0]),int(record[1]);assert int(record[7])==12
+            chunk,bundle=req(client,stream,'CHUNK_ENTITY 21 12 0 -1').split(' | ')
+            assert chunk.startswith('C OK ') and len(bundle.split())==16
+            if len(sys.argv)>2:
+                observed=subprocess.run([sys.argv[2],str(port),'--live-rotation'],capture_output=True,text=True,timeout=20)
+                assert observed.returncode==0,(observed.returncode,observed.stdout,observed.stderr)
+            # Older versions are not given an incorrect, axis-aligned view.
+            for hello in ('HELLO','HELLO 9'):
+                with socket.create_connection(('127.0.0.1',port),timeout=2) as old:
+                    old.settimeout(4);f=old.makefile('rb');assert req(old,f,hello)=='ERR protocol'
+            # Local edits split an inclined body into separate oriented pieces.
+            assert req(client,stream,f'ENTITY_BREAK {entity} {revision} 5 0 0 0')=='OK 1'
+            pieces=entities(client,stream);assert len(pieces)==2 and sum(int(p[7]) for p in pieces)==11,pieces
+            assert all(int(p[8])==0 and float(p[13])<0 for p in pieces),pieces
+            assert req(client,stream,f'ENTITY_BREAK {entity} {revision} 0 0 0 0')=='ERR stale'
+            marker=Path(directory,'generator.txt').read_text().strip();assert marker.endswith('+rotation-1'),marker
+    finally:stop(proc)
+    proc,client=start(directory,port)
+    try:
+        with client:
+            stream=client.makefile('rb');assert req(client,stream,'HELLO 10')=='OK VOXGIE 10'
+            pieces=entities(client,stream);assert len(pieces)==2 and sum(int(p[7]) for p in pieces)==11,pieces
+            assert all(int(p[8])==0 and float(p[13])<0 for p in pieces),pieces
+    finally:stop(proc)
+print('Server rotation, v10 streaming, legacy gating, oriented edits and restart verified')

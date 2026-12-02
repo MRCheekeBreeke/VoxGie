@@ -339,6 +339,7 @@ class Network {
                 if (response!="OK" && !response.starts_with("OK ")) {
                     std::lock_guard lock(mutex_);
                     if(response=="ERR capacity") message_="EDIT BLOCKED - WORLD OR BODY LIMIT";
+                    else if(response=="ERR moving") message_="EDIT BLOCKED - ROTATED BODY";
                     else message_="EDIT FAILED - SERVER ERROR";
                     continue;
                 }

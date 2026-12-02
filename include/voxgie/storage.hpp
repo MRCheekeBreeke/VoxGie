@@ -36,11 +36,13 @@ private:
     bool body_format_=false;
     bool grain_format_=false;
     bool water_format_=false;
+    bool rotation_format_=false;
     bool write_chunk(World& world, Vec3 c, const Chunk& chunk, std::string& error);
     void recover(World& world);
     void pin_body_format();
     void pin_grain_format();
     void pin_water_format();
+    void pin_rotation_format();
     bool commit(World& world,const std::vector<std::pair<Vec3,Chunk>>& chunks,const std::vector<std::uint8_t>* body_snapshot,std::string& error);
 #ifdef _WIN32
     void* lock_handle_ = nullptr;

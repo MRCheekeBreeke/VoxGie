@@ -1,6 +1,7 @@
 #include "voxgie/storage.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -30,6 +31,23 @@ int main() {
     bool threw=false;try{(void)encode_bodies({{1,*second},{1,*body}});}catch(const std::exception&){threw=true;}CHECK(threw);
     CHECK(!VoxelBody::restore({0,0,0},{{{0,0,0},stone}},0,std::numeric_limits<double>::infinity()));
     CHECK(!VoxelBody::restore({0,0,0},{{{0,0,0},stone}},1,0));
+
+    // A versioned angular snapshot preserves pose and motion without changing
+    // the encoding of older unrotated bodies.
+    auto bar=VoxelBody::create({0,160,0},{{{0,0,0},oak_wood},{{1,0,0},oak_wood}});CHECK(bar);
+    auto motion=RotationMotion::begin(*bar,{0,1,{1,0,0}},[](Vec3){return false;},100000);CHECK(motion);
+    CHECK(motion->advance(.05,1,[](Vec3){return false;},100000)==RotationMotion::Step::moved);
+    std::vector<StoredBody> rotating{{3,*bar,*motion},{4,*second}};
+    auto v2=encode_bodies(rotating);CHECK(std::string(v2.begin(),v2.begin()+5)=="VGO02");
+    auto restored=decode_bodies(v2);CHECK(restored.size()==2 && restored[0].rotation && !restored[1].rotation);
+    CHECK(restored[0].rotation->angle()==motion->angle() && restored[0].body.cells()==bar->cells());
+    CHECK(restored[0].rotation->pivot().pivot==Vec3(1,0,0));
+    CHECK(restored[0].rotation->advance(.05,1,[](Vec3){return false;},100000)==RotationMotion::Step::moved);
+    CHECK(std::abs(restored[0].rotation->angle()+.1)<1e-12);
+    auto malformed=v2;malformed[61]=2;checksum(malformed);CHECK(rejected(malformed)); // invalid flag
+    malformed=v2;for(int i=0;i<8;++i)malformed[88+i]=0;malformed[88]=0x7f;malformed[89]=0xf8;checksum(malformed);CHECK(rejected(malformed)); // NaN angle
+    bool mismatch=false;try{(void)encode_bodies({{3,*second,*motion}});}catch(const std::exception&){mismatch=true;}CHECK(mismatch);
+    CHECK(!RotationMotion::restore(*bar,{0,1,{1,0,0}},.5,false,[](Vec3){return false;},100000));
 
     auto dir=fs::temp_directory_path()/("voxgie-bodies-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));fs::create_directories(dir);
     const Vec3 a{0,10,0},b{1,10,0};
@@ -90,6 +108,40 @@ int main() {
     CHECK(failed && !fs::exists(dir2/"0_10_0.vgc") && fs::exists(journal));
     {std::ofstream out(journal,std::ios::binary|std::ios::trunc);out.write(reinterpret_cast<const char*>(journal_bytes.data()),journal_bytes.size());}
     {World w(4);Storage s(dir2);s.load(w);CHECK(w.chunk(a)[0]==stone);CHECK(s.load_bodies().size()==1);}
+    // Pin the new marker before journal publication; add grain/water formats
+    // later without losing that marker. Old versions reject the world metadata.
+    auto spin=dir/"rotation";fs::create_directories(spin);
+    {
+        World w;Storage store(spin);store.load(w);std::string error;
+        CHECK(store.set_scene(w,{},rotating,error));
+        {std::ifstream in(spin/"generator.txt");std::string marker;in>>marker;CHECK(marker=="biomes-7+objects-1+rotation-1");}
+        auto c=w.chunk({0,20,0});c[0]=make_grain(sand);CHECK(store.set_scene(w,{{{0,20,0},c}},rotating,error));
+        c[1]=make_water(3);CHECK(store.set_scene(w,{{{0,20,0},c}},rotating,error));
+        {std::ifstream in(spin/"generator.txt");std::string marker;in>>marker;CHECK(marker=="biomes-7+objects-1+grains-1+water-1+rotation-1");}
+    }
+    {
+        World w;Storage store(spin);store.load(w);auto loaded=store.load_bodies();
+        CHECK(loaded.size()==2 && loaded[0].rotation && loaded[0].rotation->angle()==motion->angle());
+    }
+    // Crash after publishing a rotation journal must restore both terrain and
+    // angular pose atomically, just like older body transactions.
+    auto spin_recovery=dir/"rotation-recovery";fs::create_directories(spin_recovery);
+    {
+        World w;Storage store(spin_recovery);store.load(w);std::string error;
+        auto chunk=w.chunk({0,20,0});chunk[0]=stone;fs::create_directory(spin_recovery/"bodies.vgo");
+        CHECK(!store.set_scene(w,{{{0,20,0},chunk}},rotating,error));
+        CHECK(store.poisoned() && fs::exists(spin_recovery/".transaction.vgj"));
+    }
+    fs::remove(spin_recovery/"bodies.vgo");
+    {
+        World w;Storage store(spin_recovery);store.load(w);auto loaded=store.load_bodies();
+        CHECK(w.get({0,320,0})==stone && loaded.size()==2 && loaded[0].rotation);
+        CHECK(loaded[0].rotation->angle()==motion->angle());
+        CHECK(!fs::exists(spin_recovery/".transaction.vgj"));
+    }
+    // Missing feature marker rejects the newer snapshot before serving.
+    {std::ofstream out(spin/"generator.txt",std::ios::trunc);out<<"biomes-7+objects-1+grains-1+water-1\n";}
+    failed=false;try{World w;Storage store(spin);store.load(w);}catch(const std::exception&){failed=true;}CHECK(failed);
     fs::remove_all(dir);
     std::cout<<"Body snapshots, motion, terrain transactions, failure recovery and corruption verified\n";
 }

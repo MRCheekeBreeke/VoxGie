@@ -63,7 +63,10 @@ std::string entity_request(voxgie::Scene& scene,const std::string& line,bool ena
         for(const auto& b:scene.bodies()) {
             auto g=scene.entity_geometry(b.id);if(!g)return "ERR entity\n";
             auto p=b.body.origin();out<<' '<<b.id<<' '<<g->revision<<' '<<p.x<<' '<<p.y<<' '<<p.z<<' '<<b.body.offset_y()<<' '<<b.body.velocity_y()<<' '<<g->cells.size();
-            if(angular)out<<" -1 0 0 0 0 0";
+            if(angular) {
+                if(b.rotation) {auto r=b.rotation->pivot();out<<' '<<r.axis<<' '<<r.sign<<' '<<r.pivot.x<<' '<<r.pivot.y<<' '<<r.pivot.z<<' '<<b.rotation->angle();}
+                else out<<" -1 0 0 0 0 0";
+            }
         }
         return out.str()+"\n";
     }
@@ -163,11 +166,17 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                     for (decltype(n) j = 0; j < n && c.alive; ++j) {
                         if (buf[j] == '\n') {
                             if (!c.input.empty() && c.input.back() == '\r') c.input.pop_back();
+                            // Legacy clients cannot represent a non-lattice pose.
+                            // Refuse them before they can see or edit a false overlay.
+                            if(scene->has_rotation() && !c.angular_mode && c.input!="HELLO 10") {
+                                c.output+="ERR protocol\n";c.read_closed=true;c.input.clear();break;
+                            }
                             auto response=player_request(c, clients, c.input, next_id, world);
                             if(response.empty()) {
                                 std::istringstream hello(c.input);std::string cmd,version,extra;
                                 if((hello>>cmd>>version) && cmd=="HELLO" && (version=="9" || version=="10") && !(hello>>extra)) {
-                                    c.entity_mode=true;c.angular_mode=version=="10";response="OK VOXGIE "+version+"\n";
+                                    if(version=="9" && scene->has_rotation())response="ERR protocol\n";
+                                    else {c.entity_mode=true;c.angular_mode=version=="10";response="OK VOXGIE "+version+"\n";}
                                 } else if(c.angular_mode && c.input=="HELLO")response="OK VOXGIE 10\n";
                             }
                             if(response.empty())response=entity_request(*scene,c.input,c.entity_mode,c.angular_mode);
@@ -226,11 +235,14 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         auto now=SimClock::now();
         if(scene->has_activity() && now>=next_tick) {
           try {
+            bool any_modern=false,any_legacy=false;
+            for(const auto& c:clients)if(c.alive && !c.read_closed) {if(c.angular_mode)any_modern=true;else any_legacy=true;}
+            const bool angular_enabled=!any_legacy && (any_modern || scene->has_rotation());
             scene->tick(.05,[&](voxgie::Vec3 p) {
                 for(const auto& player:clients) if(player.joined && player.alive && !player.read_closed &&
                     p.x+1.0>player.x-3 && p.x<player.x+3 && p.y+1.0>player.y && p.y<player.y+18 && p.z+1.0>player.z-3 && p.z<player.z+3)return true;
                 return false;
-            });
+            },angular_enabled);
           } catch(const std::exception& e) {std::cerr<<"Scene tick failed: "<<e.what()<<std::endl;result=1;break;}
             next_tick=now+std::chrono::milliseconds(50);
             if(now-last_checkpoint>=std::chrono::seconds(1)) {

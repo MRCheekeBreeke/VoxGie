@@ -186,12 +186,14 @@ Storage::~Storage() {
 }
 void Storage::load(World& world) {
     if(poisoned_)throw std::runtime_error("Storage recovery requires a new Storage instance");
-    body_format_=false;grain_format_=false;water_format_=false;
+    body_format_=false;grain_format_=false;water_format_=false;rotation_format_=false;
     // Pin generator before reading chunks. Worlds predating metadata keep legacy terrain.
     auto metadata=directory_/"generator.txt";
     if(std::filesystem::exists(metadata)) {
         std::ifstream input(metadata); std::string version,extra;
         if(!(input>>version) || (input>>extra)) throw std::runtime_error("Invalid generator metadata");
+        constexpr std::string_view rotation_suffix="+rotation-1";
+        if(version.ends_with(rotation_suffix)) {rotation_format_=true;version.resize(version.size()-rotation_suffix.size());}
         constexpr std::string_view water_suffix="+water-1";
         if(version.ends_with(water_suffix)) {water_format_=true;version.resize(version.size()-water_suffix.size());}
         constexpr std::string_view grains_suffix="+grains-1";
@@ -199,6 +201,7 @@ void Storage::load(World& world) {
         constexpr std::string_view suffix="+objects-1";
         if(version.ends_with(suffix)) {body_format_=true;version.resize(version.size()-suffix.size());}
         if(water_format_ && !grain_format_)throw std::runtime_error("Water format without grain marker");
+        if(rotation_format_ && !body_format_)throw std::runtime_error("Rotation format without body marker");
         if(grain_format_ && !body_format_)throw std::runtime_error("Grain format without body marker");
         if(version=="legacy-1") world.set_terrain_version(TerrainVersion::legacy);
         else if(version=="natural-2") world.set_terrain_version(TerrainVersion::natural);
@@ -240,6 +243,7 @@ std::vector<StoredBody> Storage::load_bodies() const {
     std::vector<std::uint8_t> data(static_cast<std::size_t>(size));std::ifstream in(path,std::ios::binary);
     in.read(reinterpret_cast<char*>(data.data()),static_cast<std::streamsize>(data.size()));
     if(!in || in.peek()!=std::char_traits<char>::eof())throw std::runtime_error("Cannot read body snapshot");
+    if(!rotation_format_ && data.size()>=5 && data[4]=='2')throw std::runtime_error("Rotation snapshot without world format marker");
     return decode_bodies(data);
 }
 void Storage::recover(World& world) {
@@ -250,6 +254,7 @@ void Storage::recover(World& world) {
     if(!water_format_)for(const auto& [c,chunk]:tx.chunks) { (void)c;if(std::any_of(chunk.begin(),chunk.end(),is_water))throw std::runtime_error("Water transaction without world format marker"); }
     if(!grain_format_)for(const auto& [c,chunk]:tx.chunks) { (void)c;if(std::any_of(chunk.begin(),chunk.end(),is_grain))throw std::runtime_error("Grain transaction without world format marker"); }
     if(tx.bodies && !body_format_)throw std::runtime_error("Body transaction without world format marker");
+    if(tx.bodies && !rotation_format_ && tx.bodies->size()>=5 && (*tx.bodies)[4]=='2')throw std::runtime_error("Rotation transaction without world format marker");
     std::size_t new_chunks=0;std::uint64_t old_water=0,new_water=0;
     for(const auto& [c,chunk]:tx.chunks) {
         if(!world.has_chunk(c))++new_chunks;
@@ -278,9 +283,11 @@ void Storage::pin_grain_format() {
     if(grain_format_)return;
     pin_body_format();
     std::ifstream in(directory_/"generator.txt");std::string version,extra;
-    if(!(in>>version) || (in>>extra) || !version.ends_with("+objects-1"))throw std::runtime_error("Invalid generator metadata");
+    if(!(in>>version) || (in>>extra))throw std::runtime_error("Invalid generator metadata");
+    if(rotation_format_) {if(!version.ends_with("+rotation-1"))throw std::runtime_error("Invalid generator metadata");version.resize(version.size()-11);}
+    if(!version.ends_with("+objects-1"))throw std::runtime_error("Invalid generator metadata");
     in.close();
-    std::string text=version+"+grains-1\n";std::vector<std::uint8_t> bytes(text.begin(),text.end());
+    std::string text=version+"+grains-1"+(rotation_format_?"+rotation-1":"")+"\n";std::vector<std::uint8_t> bytes(text.begin(),text.end());
     bool published=false;
     try {publish_file(directory_,"generator.txt",bytes,true,published);grain_format_=true;}
     catch(...) {if(published)poisoned_=true;throw;}
@@ -289,9 +296,20 @@ void Storage::pin_water_format() {
     if(water_format_)return;
     pin_grain_format();
     std::ifstream in(directory_/"generator.txt");std::string version,extra;
-    if(!(in>>version) || (in>>extra) || !version.ends_with("+objects-1+grains-1"))throw std::runtime_error("Invalid generator metadata");
-    in.close();std::string text=version+"+water-1\n";std::vector<std::uint8_t> bytes(text.begin(),text.end());bool published=false;
+    if(!(in>>version) || (in>>extra))throw std::runtime_error("Invalid generator metadata");
+    if(rotation_format_) {if(!version.ends_with("+rotation-1"))throw std::runtime_error("Invalid generator metadata");version.resize(version.size()-11);}
+    if(!version.ends_with("+objects-1+grains-1"))throw std::runtime_error("Invalid generator metadata");
+    in.close();std::string text=version+"+water-1"+(rotation_format_?"+rotation-1":"")+"\n";std::vector<std::uint8_t> bytes(text.begin(),text.end());bool published=false;
     try {publish_file(directory_,"generator.txt",bytes,true,published);water_format_=true;}
+    catch(...) {if(published)poisoned_=true;throw;}
+}
+void Storage::pin_rotation_format() {
+    if(rotation_format_)return;
+    pin_body_format();
+    std::ifstream in(directory_/"generator.txt");std::string version,extra;
+    if(!(in>>version) || (in>>extra) || version.find("+objects-1")==std::string::npos || version.ends_with("+rotation-1"))throw std::runtime_error("Invalid generator metadata");
+    in.close();std::string text=version+"+rotation-1\n";std::vector<std::uint8_t> bytes(text.begin(),text.end());bool published=false;
+    try {publish_file(directory_,"generator.txt",bytes,true,published);rotation_format_=true;}
     catch(...) {if(published)poisoned_=true;throw;}
 }
 bool Storage::set_chunks(World& world,const std::vector<std::pair<Vec3,Chunk>>& input,std::string& error) {
@@ -331,6 +349,7 @@ bool Storage::commit(World& world,const std::vector<std::pair<Vec3,Chunk>>& inpu
         if(body_snapshot)pin_body_format();
         if(has_grains)pin_grain_format();
         if(has_water)pin_water_format();
+        if(body_snapshot && body_snapshot->size()>=5 && (*body_snapshot)[4]=='2')pin_rotation_format();
         auto journal=encode_transaction(updates,body_snapshot);publish_file(directory_,transaction_name,journal,false,published);poisoned_=true;
         for(const auto& [c,chunk]:updates) if(!write_chunk(world,c,chunk,error))throw std::runtime_error("Chunk write failed: "+error);
         if(body_snapshot) {bool object_published=false;publish_file(directory_,bodies_name,*body_snapshot,true,object_published);}

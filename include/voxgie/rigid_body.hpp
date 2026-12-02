@@ -57,7 +57,7 @@ public:
     // Select the same support edge used by topple without changing geometry.
     // A stable, airborne, oversized or massless body has no pivot.
     std::optional<RotationPivot> tipping_pivot(const Blocked& blocked,
-        const std::function<std::uint64_t(Voxel)>& mass) const;
+        const std::function<std::uint64_t(Voxel)>& mass,int impact_direction=0) const;
     // Check an arbitrary angular interval in [-pi/2, pi/2]. Angles describe
     // rotation in the selected horizontal/Y plane about a local pivot. Output
     // is replaced only on clear; no state or reservation is changed here.

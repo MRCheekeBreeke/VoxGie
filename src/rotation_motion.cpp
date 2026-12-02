@@ -2,10 +2,17 @@
 #include <algorithm>
 #include <cmath>
 namespace voxgie {
+std::optional<RotationMotion> RotationMotion::restore(const VoxelBody& body,RotationPivot pivot,double angle,bool stopped,
+    const VoxelBody::Blocked& blocked,std::size_t max_checks) {
+    constexpr double half_pi=1.57079632679489661923;
+    if(!std::isfinite(angle) || std::abs(angle)>half_pi || angle*pivot.sign>0 || body.velocity_y()!=0 ||
+       (pivot.axis==0 && pivot.pivot.z!=0) || (pivot.axis==2 && pivot.pivot.x!=0) ||
+       body.sweep_rotation(pivot,angle,angle,blocked,max_checks)!=RotationCheck::clear)return std::nullopt;
+    RotationMotion result;result.body_=body;result.pivot_=pivot;result.angle_=angle;result.stopped_=stopped;return result;
+}
 std::optional<RotationMotion> RotationMotion::begin(const VoxelBody& body,RotationPivot pivot,
     const VoxelBody::Blocked& blocked,std::size_t max_checks) {
-    if(body.sweep_rotation(pivot,0,0,blocked,max_checks)!=RotationCheck::clear)return std::nullopt;
-    RotationMotion result;result.body_=body;result.pivot_=pivot;return result;
+    return restore(body,pivot,0,false,blocked,max_checks);
 }
 RotationMotion::Step RotationMotion::advance(double dt,double speed,
     const VoxelBody::Blocked& blocked,std::size_t max_checks) {

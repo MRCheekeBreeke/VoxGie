@@ -3,6 +3,7 @@ import socket, subprocess, sys, threading, time
 with socket.socket() as listener:
     listener.bind(('127.0.0.1',0)); listener.listen(1); port=listener.getsockname()[1]
     changed=threading.Event()
+    v10=len(sys.argv)>2 and sys.argv[2]=='v10'
     def serve():
         try:
             with listener.accept()[0] as client, client.makefile('rwb',buffering=0) as stream:
@@ -10,13 +11,13 @@ with socket.socket() as listener:
                     line=stream.readline()
                     if not line:break
                     parts=line.decode().split(); cmd=parts[0]; active=changed.is_set()
-                    if cmd=='HELLO': response='OK VOXGIE 9'
+                    if cmd=='HELLO': response='OK VOXGIE 10' if v10 else 'OK VOXGIE 9'
                     elif cmd=='WORLD_INFO':response='OK 7'
                     elif cmd=='JOIN':response='OK 1 8 100 8'
                     elif cmd=='STATE':response='OK 0'
                     elif cmd=='REVISION':response='OK '+str(int(active))
                     elif cmd=='CHANGES':response='OK 1 1 0 6 0' if active and parts[1]=='0' else 'OK '+str(int(active))+' 0'
-                    elif cmd=='ENTITY_LIST':response='OK 1 1 1 8 100 8 0 0 1' if active else 'OK 0'
+                    elif cmd=='ENTITY_LIST':response=('OK 1 1 1 8 100 8 0 0 1'+(' -1 0 0 0 0 0' if v10 else '')) if active else 'OK 0'
                     elif cmd=='ENTITY_PAGE':
                         time.sleep(.65);response='OK 1 1 0 1 1 0 0 0 7'
                     elif cmd=='CHUNK_ENTITY' and len(sys.argv)<3:response='ERR command'
@@ -27,7 +28,7 @@ with socket.socket() as listener:
                             blocks=bytearray(4096);blocks[8+16*(8+16*4)]=7
                             response='OK 0 '+blocks.hex()
                         else:response='OK '+str(rev)+' U 0'
-                        if cmd=='CHUNK_ENTITY': response='C '+response+' | '+('OK 1 1 1 8 100 8 0 0 1' if active else 'OK 0')
+                        if cmd=='CHUNK_ENTITY': response='C '+response+' | '+(('OK 1 1 1 8 100 8 0 0 1'+(' -1 0 0 0 0 0' if v10 else '')) if active else 'OK 0')
                     else:response='ERR command'
                     stream.write((response+'\n').encode())
         except (OSError,ConnectionError):pass

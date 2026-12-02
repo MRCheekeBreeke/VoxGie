@@ -63,6 +63,7 @@ test: all build/voxgie_rotation_motion_tests build/voxgie_entity_interpolation_t
 	./build/voxgie_player_tests
 	./build/voxgie_mesh_tests
 	python3 tests/test_scene_server.py ./build/voxgie_server
+	python3 tests/test_rotation_server.py ./build/voxgie_server
 	python3 tests/test_entities_server.py ./build/voxgie_server
 	python3 tests/test_transaction_server.py ./build/voxgie_server
 	python3 tests/test_network.py ./build/voxgie_server ./build/voxgie_client
