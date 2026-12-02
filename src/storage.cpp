@@ -99,6 +99,12 @@ bool Storage::set(World& world, Vec3 p, Voxel value, std::string& error) {
     auto a = address_of(p);
     if (!world.can_modify(a.chunk)) { error="capacity"; return false; }
     auto chunk = world.chunk(a.chunk); chunk[index(a.x,a.y,a.z)] = value;
+    return set_chunk(world,a.chunk,chunk,error);
+}
+bool Storage::set_chunk(World& world, Vec3 c, const Chunk& chunk, std::string& error) {
+    if (!valid_chunk_position(c) || std::any_of(chunk.begin(),chunk.end(),[](Voxel v){return v>stone;})) { error="range"; return false; }
+    if (world.chunk(c)==chunk) return true;
+    if (!world.can_modify(c)) { error="capacity"; return false; }
     auto sum=checksum(chunk);
     unsigned char bytes[4] = {static_cast<unsigned char>(sum>>24),static_cast<unsigned char>(sum>>16),static_cast<unsigned char>(sum>>8),static_cast<unsigned char>(sum)};
 #ifdef _WIN32
@@ -116,9 +122,9 @@ bool Storage::set(World& world, Vec3 p, Voxel value, std::string& error) {
         if (!FlushFileBuffers(fd)) throw std::runtime_error("FlushFileBuffers failed");
         if (!CloseHandle(fd)) { fd=INVALID_HANDLE_VALUE; throw std::runtime_error("CloseHandle failed"); }
         fd=INVALID_HANDLE_VALUE;
-        if (!MoveFileExW(temp.c_str(),(directory_/name(a.chunk)).c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) throw std::runtime_error("MoveFileEx failed");
+        if (!MoveFileExW(temp.c_str(),(directory_/name(c)).c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) throw std::runtime_error("MoveFileEx failed");
         renamed=true;
-        if (!world.load_chunk(a.chunk,chunk)) throw std::runtime_error("Failed to publish chunk");
+        if (!world.load_chunk(c,chunk)) throw std::runtime_error("Failed to publish chunk");
         return true;
     } catch (const std::exception& e) {
         if(fd!=INVALID_HANDLE_VALUE) CloseHandle(fd);
@@ -135,11 +141,11 @@ bool Storage::set(World& world, Vec3 p, Voxel value, std::string& error) {
         if (fsync(fd) != 0) throw std::runtime_error(std::strerror(errno));
         if (close(fd) != 0) { fd=-1; throw std::runtime_error(std::strerror(errno)); }
         fd=-1;
-        if (rename(temp.c_str(),(directory_/name(a.chunk)).c_str()) != 0) throw std::runtime_error(std::strerror(errno));
+        if (rename(temp.c_str(),(directory_/name(c)).c_str()) != 0) throw std::runtime_error(std::strerror(errno));
         renamed = true;
         // After rename, publish the same state in memory even if directory fsync fails.
         // This avoids contradicting a file already visible on disk.
-        if (!world.load_chunk(a.chunk,chunk)) throw std::runtime_error("Failed to publish chunk");
+        if (!world.load_chunk(c,chunk)) throw std::runtime_error("Failed to publish chunk");
         int dirfd = open(directory_.c_str(),O_RDONLY);
         if (dirfd < 0) throw std::runtime_error(std::strerror(errno));
         int status = fsync(dirfd); int saved_errno = errno; close(dirfd);

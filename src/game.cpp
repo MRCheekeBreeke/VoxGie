@@ -41,7 +41,8 @@ class Network {
     struct Entry { std::shared_ptr<const CachedChunk> chunk; Clock::time_point updated; std::int64_t revision; };
     std::mutex mutex_;
     std::unordered_map<Vec3,Entry,Vec3Hash> chunks_;
-    std::deque<Vec3> edits_;
+    struct Edit { Vec3 position; int radius; };
+    std::deque<Edit> edits_;
     Vec3 centre_{0,2,0};
     int radius_=4;
     Point position_{8,40,8}, spawn_{};
@@ -70,7 +71,7 @@ class Network {
             auto end=pending.find('\n'); response=pending.substr(0,end); pending.erase(0,end+1); return true;
         };
         std::string response;
-        if (!request("HELLO",response) || response!="OK VOXGIE 2") { net_close(fd); fail("PROTOCOL ERROR"); return; }
+        if (!request("HELLO",response) || response!="OK VOXGIE 3") { net_close(fd); fail("PROTOCOL ERROR"); return; }
         if (!request("JOIN",response)) { net_close(fd); fail("JOIN FAILED"); return; }
         std::istringstream join(response); std::string ok; std::uint64_t id; Point spawn;
         if (!(join>>ok>>id>>spawn.x>>spawn.y>>spawn.z) || ok!="OK") { net_close(fd); fail("JOIN FAILED"); return; }
@@ -116,10 +117,10 @@ class Network {
                 { std::lock_guard lock(mutex_); players_=std::move(others); }
                 last_state=Clock::now();
             }
-            Vec3 target{}; bool have=false, editing=false;
+            Vec3 target{}; int edit_radius=0; bool have=false, editing=false;
             {
                 std::lock_guard lock(mutex_);
-                if (!edits_.empty()) { target=edits_.front(); edits_.pop_front(); have=true; editing=true; }
+                if (!edits_.empty()) { target=edits_.front().position; edit_radius=edits_.front().radius; edits_.pop_front(); have=true; editing=true; }
                 else {
                     // Fetch missing nearby chunks first; refresh loaded chunks for other clients' edits.
                     double best=1e30;
@@ -128,7 +129,8 @@ class Network {
                         Vec3 c{centre_.x+dx,centre_.y+dy,centre_.z+dz}; if (!valid_chunk_position(c)) continue;
                         auto it=chunks_.find(c); bool missing=it==chunks_.end();
                         if (!missing && it->second.updated!=Clock::time_point{}) continue;
-                        double score=dx*dx+dy*dy+dz*dz+(missing ? 0 : 1000);
+                        // Edits must refresh promptly even while the surrounding area is still loading.
+                        double score=dx*dx+dy*dy+dz*dz+(missing ? 1000 : 0);
                         if(score<best) { best=score;target=c;have=true; }
                     }
                     for (auto it=chunks_.begin();it!=chunks_.end();) {
@@ -139,9 +141,9 @@ class Network {
             }
             if (!have) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
             if (editing) {
-                auto cmd="SET "+std::to_string(target.x)+" "+std::to_string(target.y)+" "+std::to_string(target.z)+" 0";
+                auto cmd="BREAK "+std::to_string(target.x)+" "+std::to_string(target.y)+" "+std::to_string(target.z)+" "+std::to_string(edit_radius);
                 if (!request(cmd,response)) { fail("CONNECTION LOST"); break; }
-                if (response!="OK") { std::lock_guard lock(mutex_); message_="EDIT FAILED "+response; continue; }
+                if (!response.starts_with("OK ")) { std::lock_guard lock(mutex_); message_="EDIT FAILED "+response; continue; }
                 target=address_of(target).chunk;
             }
             std::int64_t known=-1;
@@ -181,7 +183,7 @@ public:
         for (auto& [c,e]:chunks_) out.emplace(c,e.chunk);
         message=message_; if(players) *players=players_; if(stats) *stats=stats_; return out;
     }
-    void remove(Vec3 p) { std::lock_guard lock(mutex_); if (edits_.size()<16) edits_.push_back(p); }
+    void remove(Vec3 p, int radius) { std::lock_guard lock(mutex_); if (edits_.size()<16) edits_.push_back({p,radius}); else message_="EDIT QUEUE FULL"; }
     bool connected() const { return connected_; }
 };
 Voxel sample(const Cache& cache, Vec3 p, bool unknown_solid) {
@@ -293,7 +295,7 @@ public:
         std::unique_lock lock(mutex_); done_.wait(lock,[&]{ return finished_==3; });
     }
 };
-void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& cache,const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist) {
+void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& cache,const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist,Hit selected,int brush_radius) {
     Vector f=look(yaw,pitch),right{std::cos(yaw),0,-std::sin(yaw)};
     Vector up{-std::sin(yaw)*std::sin(pitch),std::cos(pitch),-std::cos(yaw)*std::sin(pitch)};
     auto stripe = [&](int first, int last) {
@@ -314,6 +316,19 @@ void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& ca
             double shade=hit.normal.y>0.5?1.0:hit.normal.x!=0?0.72:0.84;
             double fog=std::clamp((hit.dist-maxdist*0.5)/(maxdist*0.5),0.0,1.0)*0.8;
             br=r*shade*(1-fog)+br*fog; bg=g*shade*(1-fog)+bg*fog; bb=b*shade*(1-fog)+bb*fog;
+            if (selected.voxel && hit.voxel<=stone) {
+                auto dx=hit.cell.x-selected.cell.x,dy=hit.cell.y-selected.cell.y,dz=hit.cell.z-selected.cell.z;
+                if (dx*dx+dy*dy+dz*dz<=brush_radius*brush_radius) {
+                    // Highlight the actual block faces under the spherical brush.
+                    Vector q=eye+d*hit.dist;
+                    auto frac=[](double v) { return v-std::floor(v); };
+                    double u=hit.normal.x!=0 ? frac(q.z) : frac(q.x);
+                    double v=hit.normal.y!=0 ? frac(q.z) : frac(q.y);
+                    bool edge=u<0.09 || u>0.91 || v<0.09 || v>0.91;
+                    double alpha=edge ? 0.80 : 0.28;
+                    br=br*(1-alpha)+255*alpha; bg=bg*(1-alpha)+225*alpha; bb=bb*(1-alpha)+150*alpha;
+                }
+            }
         }
         pixels[static_cast<std::size_t>(x+w*y)]=rgb(int(br),int(bg),int(bb));
     }
@@ -366,7 +381,7 @@ bool save_screenshot(SDL_Renderer* renderer, const char* path) {
 }
 }
 int main(int argc,char** argv) {
-    unsigned port=0, smoke_seconds=3; std::string screenshot; bool exercise=false, fly_smoke=false, graphics_smoke=false, debug_smoke=false, external=false;
+    unsigned port=0, smoke_seconds=3; std::string screenshot; bool exercise=false, fly_smoke=false, graphics_smoke=false, debug_smoke=false, brush_smoke=false, external=false;
     std::filesystem::path world_path, settings_path;
     for(int i=1;i<argc;++i) {
         std::string arg=argv[i];
@@ -382,9 +397,10 @@ int main(int argc,char** argv) {
         else if(arg=="--fly-smoke") fly_smoke=true;
         else if(arg=="--graphics-smoke") graphics_smoke=true;
         else if(arg=="--debug-smoke") debug_smoke=true;
+        else if(arg=="--brush-smoke") brush_smoke=true;
         else { std::cerr<<"Usage: voxgie_game [--port PORT] [--smoke screenshot.ppm]\n";return 1; }
     }
-    if ((exercise || fly_smoke || graphics_smoke || debug_smoke) && screenshot.empty()) { std::cerr << "--exercise requires --smoke\n"; return 1; }
+    if ((exercise || fly_smoke || graphics_smoke || debug_smoke || brush_smoke) && screenshot.empty()) { std::cerr << "--exercise requires --smoke\n"; return 1; }
     if (external && !world_path.empty()) { std::cerr << "--world cannot be used with --port\n"; return 1; }
     if (settings_path.empty()) {
         try { settings_path=executable_directory(argv[0])/"settings.cfg"; }
@@ -418,7 +434,7 @@ int main(int argc,char** argv) {
     SDL_Texture* tex=SDL_CreateTexture(renderer,SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_STREAMING,rw,rh);
     if(!tex) { std::cerr<<"Texture: "<<SDL_GetError()<<'\n';SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();return 1; }
     std::vector<std::uint32_t> pixels(static_cast<std::size_t>(rw)*rh); Player player; double yaw=0,pitch=-0.12;
-    bool paused=false, graphics=false, debug=false, running=true; SDL_SetRelativeMouseMode(SDL_TRUE);
+    bool paused=false, graphics=false, debug=false, running=true, dragging_slider=false, renderer_menu=false; int brush_radius=0; SDL_SetRelativeMouseMode(SDL_TRUE);
     auto save_config = [&] { std::string error; if(!save_settings(settings_path,settings,error)) { graphics_message="SETTINGS SAVE FAILED"; std::cerr<<error<<'\n'; } };
     auto set_quality = [&] {
         int next = settings.resolution==240 ? 320 : settings.resolution==320 ? 400 : 240;
@@ -449,6 +465,16 @@ int main(int argc,char** argv) {
         if(!tex) { graphics_message="TEXTURE CREATION FAILED"; running=false; return; }
         settings.opengl_present=next; save_config();
     };
+    auto set_distance_from_x = [&](float x) {
+        double t=std::clamp((double(x)-300.0)/380.0,0.0,1.0);
+        auto i=static_cast<std::size_t>(std::lround(t*(distance_steps.size()-1)));
+        settings.distance=distance_steps[i];
+    };
+    auto step_distance = [&] {
+        auto it=std::find(distance_steps.begin(),distance_steps.end(),settings.distance);
+        settings.distance=(it==distance_steps.end() || ++it==distance_steps.end()) ? distance_steps.front() : *it;
+        save_config();
+    };
     std::atomic<bool> server_running{true};
     std::thread local_server;
     if (!external) {
@@ -475,8 +501,8 @@ int main(int argc,char** argv) {
     double fps=0, frame_ms=0, render_ms=0, max_frame_ms=0;
     int slow_frames=0;
     bool sent_click=false, sent_pause=false, sent_resume=false, sent_second_pause=false;
-    int graphics_stage=0;
-    if (exercise || fly_smoke) { SDL_Event key{}; key.type=SDL_KEYDOWN; key.key.keysym.sym=SDLK_f; SDL_PushEvent(&key); }
+    int graphics_stage=0, brush_stage=0;
+    if (exercise || fly_smoke || brush_smoke) { SDL_Event key{}; key.type=SDL_KEYDOWN; key.key.keysym.sym=SDLK_f; SDL_PushEvent(&key); }
     if (debug_smoke) { SDL_Event key{}; key.type=SDL_KEYDOWN; key.key.keysym.sym=SDLK_F3; SDL_PushEvent(&key); }
     while(running) {
         auto now=Clock::now(); double dt=std::chrono::duration<double>(now-last).count();last=now;
@@ -496,13 +522,28 @@ int main(int argc,char** argv) {
         if (graphics_smoke) {
             auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(now-started).count();
             auto press=[](SDL_Keycode key) { SDL_Event e{}; e.type=SDL_KEYDOWN; e.key.keysym.sym=key; SDL_PushEvent(&e); };
+            auto click=[&](Uint32 type, float x, float y) {
+                SDL_Event e{}; e.type=type; e.button.button=SDL_BUTTON_LEFT; e.button.windowID=SDL_GetWindowID(win);
+                SDL_RenderLogicalToWindow(renderer,x,y,&e.button.x,&e.button.y); SDL_PushEvent(&e);
+            };
             if(graphics_stage==0 && elapsed>300) { press(SDLK_F3); ++graphics_stage; }
             else if(graphics_stage==1 && elapsed>600) { press(SDLK_ESCAPE); ++graphics_stage; }
-            else if(graphics_stage==2 && elapsed>900) { SDL_Event e{}; e.type=SDL_MOUSEBUTTONDOWN;e.button.button=SDL_BUTTON_LEFT;e.button.x=480;e.button.y=336;SDL_PushEvent(&e);++graphics_stage; }
+            else if(graphics_stage==2 && elapsed>900) { click(SDL_MOUSEBUTTONDOWN,480,336); ++graphics_stage; }
             else if(graphics_stage==3 && elapsed>1200) { press(SDLK_d); ++graphics_stage; }
             else if(graphics_stage==4 && elapsed>1500) { press(SDLK_r); ++graphics_stage; }
             else if(graphics_stage==5 && elapsed>1800) { press(SDLK_f); ++graphics_stage; }
-            else if(graphics_stage==6 && elapsed>2100) { press(SDLK_o); ++graphics_stage; }
+            else if(graphics_stage==6 && elapsed>2100) { click(SDL_MOUSEBUTTONDOWN,680,195); ++graphics_stage; }
+            else if(graphics_stage==7 && elapsed>2250) { click(SDL_MOUSEBUTTONUP,680,195); ++graphics_stage; }
+            else if(graphics_stage==8 && elapsed>2400) { click(SDL_MOUSEBUTTONDOWN,480,325); ++graphics_stage; }
+            else if(graphics_stage==9 && elapsed>2550) { click(SDL_MOUSEBUTTONDOWN,480,360); ++graphics_stage; }
+        }
+        if (brush_smoke) {
+            auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(now-started).count();
+            if(brush_stage==0 && elapsed>900) {
+                SDL_SetModState(KMOD_LSHIFT); SDL_Event e{}; e.type=SDL_MOUSEWHEEL; e.wheel.y=2; SDL_PushEvent(&e); ++brush_stage;
+            } else if(brush_stage==1 && elapsed>1400) {
+                SDL_Event e{}; e.type=SDL_MOUSEBUTTONDOWN; e.button.button=SDL_BUTTON_LEFT; SDL_PushEvent(&e); ++brush_stage;
+            } else if(brush_stage==2 && elapsed>1700) { SDL_SetModState(KMOD_NONE); ++brush_stage; }
         }
         SDL_Event e;
         while(SDL_PollEvent(&e)) {
@@ -511,12 +552,14 @@ int main(int argc,char** argv) {
                 auto key=e.key.keysym.sym;
                 if(key==SDLK_F3) { debug=!debug; continue; }
                 if(key==SDLK_ESCAPE) {
-                    if(graphics) graphics=false;
+                    if(dragging_slider) { dragging_slider=false; save_config(); }
+                    if(graphics && renderer_menu) renderer_menu=false;
+                    else if(graphics) graphics=false;
                     else { paused=!paused; SDL_SetRelativeMouseMode(paused?SDL_FALSE:SDL_TRUE); }
                     continue;
                 }
                 if(graphics) {
-                    if(key==SDLK_d) { settings.distance=settings.distance==5?2:settings.distance+1; save_config(); }
+                    if(key==SDLK_d) step_distance();
                     else if(key==SDLK_r) set_quality();
                     else if(key==SDLK_f) set_fullscreen();
                     else if(key==SDLK_o) set_presentation();
@@ -526,33 +569,46 @@ int main(int argc,char** argv) {
                 else if(paused && key==SDLK_q) running=false;
             }
             if(!paused && e.type==SDL_MOUSEMOTION) { yaw+=e.motion.xrel*0.0025; pitch=std::clamp(pitch-e.motion.yrel*0.0025,-1.54,1.54); }
+            if (paused && graphics && dragging_slider && e.type==SDL_MOUSEMOTION) { set_distance_from_x(float(e.motion.x)); continue; }
+            if (paused && graphics && dragging_slider && e.type==SDL_MOUSEBUTTONUP && e.button.button==SDL_BUTTON_LEFT) {
+                set_distance_from_x(float(e.button.x)); dragging_slider=false; save_config(); continue;
+            }
             if(paused && e.type==SDL_MOUSEBUTTONDOWN && e.button.button==SDL_BUTTON_LEFT) {
-                float mx,my; SDL_RenderWindowToLogical(renderer,e.button.x,e.button.y,&mx,&my);
+                // SDL_RenderSetLogicalSize already transforms SDL mouse events into logical coordinates.
+                const float mx=float(e.button.x), my=float(e.button.y);
                 if(graphics && mx>=255 && mx<=705) {
-                    if(my>=170 && my<210) { settings.distance=settings.distance==5?2:settings.distance+1; save_config(); }
+                    if(renderer_menu && my>=345 && my<435) {
+                        if(my<375) graphics_message="VULKAN SCENE NOT IMPLEMENTED";
+                        else if(my<405) graphics_message="OPENGL SCENE NOT IMPLEMENTED";
+                        else graphics_message.clear();
+                        renderer_menu=false;
+                    } else if(my>=170 && my<210) { set_distance_from_x(mx); dragging_slider=true; }
                     else if(my>=215 && my<255) set_quality();
                     else if(my>=260 && my<300) set_fullscreen();
-                    else if(my>=305 && my<345) set_presentation();
-                    else if(my>=350 && my<390) graphics_message="VULKAN NOT IMPLEMENTED";
-                    else if(my>=405 && my<445) graphics=false;
+                    else if(my>=305 && my<345) renderer_menu=!renderer_menu;
+                    else if(my>=455 && my<495) { graphics=false;renderer_menu=false; }
                 } else if(!graphics && mx>=350 && mx<=610) {
                     if(my>=260 && my<=300) { paused=false;SDL_SetRelativeMouseMode(SDL_TRUE); }
                     else if(my>=316 && my<=356) graphics=true;
                     else if(my>=372 && my<=412) running=false;
                 }
-                continue; // A menu click must not remove the block behind the button.
+                continue;
+            }
+            if(!paused && e.type==SDL_MOUSEWHEEL && (SDL_GetModState() & KMOD_SHIFT)) {
+                int dy=e.wheel.direction==SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
+                brush_radius=std::clamp(brush_radius+dy,0,5); continue;
             }
             if(!paused && e.type==SDL_MOUSEBUTTONDOWN && e.button.button==SDL_BUTTON_LEFT && network.connected()) {
                 std::string status; auto cache=network.snapshot(status);
                 Vector eye{player.feet.x,player.feet.y+16.2,player.feet.z}; auto hit=trace(cache,eye,look(yaw,pitch),50);
-                if(hit.voxel) network.remove(hit.cell);
+                if(hit.voxel) network.remove(hit.cell,brush_radius);
             }
         }
         if (!running) break;
         Point spawn;
         if (network.take_spawn(spawn)) { player.feet=spawn; player.velocity_y=0; }
         Vec3 pos{static_cast<std::int64_t>(std::floor(player.feet.x)),static_cast<std::int64_t>(std::floor(player.feet.y)),static_cast<std::int64_t>(std::floor(player.feet.z))};
-        network.update(address_of(pos).chunk, player.feet, settings.distance);
+        network.update(address_of(pos).chunk, player.feet, effective_distance(settings.distance));
         std::string status; std::vector<Point> others; NetworkStats net_stats; Cache cache=network.snapshot(status,&others,&net_stats);
         if(!paused && network.connected()) {
             const Uint8* keys=SDL_GetKeyboardState(nullptr);
@@ -566,8 +622,10 @@ int main(int argc,char** argv) {
             move_player(player,(std::sin(yaw)*forward+std::cos(yaw)*strafe)*speed,(std::cos(yaw)*forward-std::sin(yaw)*strafe)*speed,vertical,dt,[&](Vec3 p){return sample(cache,p,true)!=air;});
         }
         Vector eye{player.feet.x,player.feet.y+16.2,player.feet.z};
+        Hit selected;
+        if(!paused && network.connected()) selected=trace(cache,eye,look(yaw,pitch),50);
         auto render_start=Clock::now();
-        render_scene(pixels,rw,rh,cache,others,eye,yaw,pitch,settings.distance*double(chunk_edge));
+        render_scene(pixels,rw,rh,cache,others,eye,yaw,pitch,effective_distance(settings.distance)*double(chunk_edge),selected,brush_radius);
         render_ms=std::chrono::duration<double,std::milli>(Clock::now()-render_start).count();
         SDL_UpdateTexture(tex,nullptr,pixels.data(),rw*4);
         SDL_SetRenderDrawColor(renderer,0,0,0,255); SDL_RenderClear(renderer);
@@ -577,7 +635,7 @@ int main(int argc,char** argv) {
         text(renderer,650,12,player.flying?"MODE FLIGHT":"MODE WALK",2,{160,235,194,255});
         rect(renderer,8,490,825,42,{13,27,31,190});
         text(renderer,18,502,"WASD MOVE / CTRL SPRINT / F FLY / SPACE SHIFT UP DOWN / LMB REMOVE / ESC PAUSE / F3 INFO",1,{225,239,230,255});
-        text(renderer,18,516,status,1,{175,220,190,255});
+        text(renderer,18,516,status + "  /  BRUSH RADIUS " + std::to_string(brush_radius) + " BLOCKS",1,{175,220,190,255});
         rect(renderer,477,261,6,18,{255,255,255,220}); rect(renderer,471,267,18,6,{255,255,255,220});
         if(debug) {
             SDL_RendererInfo info{}; SDL_GetRendererInfo(renderer,&info);
@@ -590,7 +648,7 @@ int main(int argc,char** argv) {
             text(renderer,18,102,"XYZ VOXELS " + fmt(player.feet.x) + " / " + fmt(player.feet.y) + " / " + fmt(player.feet.z),1,{235,244,236,255});
             auto cp=address_of(pos).chunk;
             text(renderer,18,120,"CHUNK " + std::to_string(cp.x) + " / " + std::to_string(cp.y) + " / " + std::to_string(cp.z),1,{235,244,236,255});
-            text(renderer,18,138,"DISTANCE " + std::to_string(settings.distance) + " CHUNKS  LOADED " + std::to_string(cache.size()),1,{235,244,236,255});
+            text(renderer,18,138,"DISTANCE " + std::to_string(settings.distance) + " / ACTUAL " + std::to_string(effective_distance(settings.distance)) + "  LOADED " + std::to_string(cache.size()),1,{235,244,236,255});
             text(renderer,18,156,"CACHE RAW " + fmt(cache.size()*double(chunk_volume)/1048576.0) + " MIB  PLAYERS " + std::to_string(others.size()+1),1,{235,244,236,255});
             text(renderer,18,174,"CPU RAYCAST " + std::to_string(rw) + " X " + std::to_string(rh) + "  SDL " + driver,1,{235,244,236,255});
             text(renderer,18,192,external?"SERVER EXTERNAL LOCALHOST":"SERVER EMBEDDED LOCALHOST",1,{235,244,236,255});
@@ -600,22 +658,31 @@ int main(int argc,char** argv) {
         if(paused) {
             rect(renderer,0,0,960,540,{4,12,15,170});
             if(graphics) {
-                rect(renderer,225,100,510,370,{20,39,40,245});
-                text(renderer,345,122,"GRAPHICS",3,{237,248,239,255});
-                text(renderer,320,153,"SCENE RENDERER  CPU RAYCAST ONLY",1,{170,205,190,255});
+                rect(renderer,225,85,510,440,{20,39,40,245});
+                text(renderer,345,102,"GRAPHICS",3,{237,248,239,255});
+                text(renderer,270,146,"DISTANCE " + std::to_string(settings.distance) + " CHUNKS / ACTUAL " + std::to_string(effective_distance(settings.distance)),1,{190,220,200,255});
                 rect(renderer,255,170,450,40,{47,72,67,255});
-                text(renderer,270,184,"D  DISTANCE " + std::to_string(settings.distance) + " CHUNKS",2,{230,244,233,255});
+                rect(renderer,300,188,380,5,{120,155,145,255});
+                auto slider_it=std::find(distance_steps.begin(),distance_steps.end(),settings.distance);
+                auto slider_index=slider_it==distance_steps.end()?0:std::distance(distance_steps.begin(),slider_it);
+                int knob=300+int(slider_index*380/(distance_steps.size()-1));
+                rect(renderer,knob-5,180,10,20,{155,232,184,255});
                 rect(renderer,255,215,450,40,{47,72,67,255});
                 text(renderer,270,229,"R  CPU RESOLUTION " + std::to_string(rw) + " X " + std::to_string(rh),2,{230,244,233,255});
                 rect(renderer,255,260,450,40,{47,72,67,255});
                 text(renderer,270,274,settings.fullscreen?"F  FULLSCREEN ON":"F  FULLSCREEN OFF",2,{230,244,233,255});
                 rect(renderer,255,305,450,40,{47,72,67,255});
-                text(renderer,270,319,settings.opengl_present?"O  OPENGL DISPLAY":"O  AUTO DISPLAY",2,{230,244,233,255});
-                rect(renderer,255,350,450,40,{40,50,50,255});
-                text(renderer,270,364,"VULKAN  NOT IMPLEMENTED",2,{150,170,164,255});
-                rect(renderer,255,405,450,40,{93,166,127,255});
-                text(renderer,420,419,"BACK",2,{12,35,25,255});
-                if(!graphics_message.empty()) text(renderer,260,452,graphics_message,1,{255,190,170,255});
+                text(renderer,270,319,"RENDERER  RAYCAST  V",2,{230,244,233,255});
+                text(renderer,270,353,"ACTUAL RENDER LIMIT 6 CHUNKS",1,{180,195,185,255});
+                rect(renderer,255,455,450,40,{93,166,127,255});
+                text(renderer,420,469,"BACK",2,{12,35,25,255});
+                if(!graphics_message.empty()) text(renderer,260,506,graphics_message,1,{255,190,170,255});
+                if(renderer_menu) {
+                    rect(renderer,255,345,450,90,{31,52,50,255});
+                    text(renderer,270,354,"VULKAN  NOT IMPLEMENTED",2,{150,170,164,255});
+                    text(renderer,270,384,"OPENGL  NOT IMPLEMENTED",2,{150,170,164,255});
+                    text(renderer,270,414,"RAYCAST",2,{230,244,233,255});
+                }
             } else {
                 rect(renderer,310,155,340,290,{20,39,40,245});
                 text(renderer,415,185,"PAUSED",3,{237,248,239,255});
@@ -628,7 +695,7 @@ int main(int argc,char** argv) {
         }
         ++frames;
         if(!screenshot.empty() && Clock::now()-started>std::chrono::seconds(smoke_seconds)) {
-            if(!network.connected() || cache.empty() || (exercise && (!player.flying || !paused || !sent_resume || !sent_second_pause)) || (graphics_smoke && (!debug || !graphics || settings.distance!=5 || settings.resolution!=400 || !settings.fullscreen || settings.opengl_present)) || (debug_smoke && !debug) || !save_screenshot(renderer,screenshot.c_str())) { std::cerr<<"Smoke test failed: "<<status<<'\n';result=1; }
+            if(!network.connected() || cache.empty() || (exercise && (!player.flying || !paused || !sent_resume || !sent_second_pause)) || (graphics_smoke && (!debug || !graphics || settings.distance!=1024 || graphics_stage!=10 || graphics_message!="VULKAN SCENE NOT IMPLEMENTED" || settings.resolution!=400 || !settings.fullscreen || settings.opengl_present)) || (debug_smoke && !debug) || (brush_smoke && (!player.flying || brush_radius!=2 || brush_stage!=3)) || !save_screenshot(renderer,screenshot.c_str())) { std::cerr<<"Smoke test failed: "<<status<<'\n';result=1; }
             std::cout << "Frames: " << frames << " in " << std::chrono::duration<double>(Clock::now()-started).count() << " seconds; loaded chunks: " << cache.size() << "; full chunks: " << net_stats.full_chunks << "; same chunks: " << net_stats.unchanged_chunks << "; max frame ms: " << max_frame_ms << "; frames over 100ms: " << slow_frames << "\n";
             running=false;
         }

@@ -15,7 +15,7 @@ namespace voxgie {
 GraphicsSettings load_settings(const std::filesystem::path& path) {
     GraphicsSettings s; std::ifstream in(path); std::string key; int value;
     while (in >> key >> value) {
-        if (key=="distance" && value>=2 && value<=5) s.distance=value;
+        if (key=="distance" && valid_distance(value)) s.distance=value;
         else if (key=="resolution" && (value==240 || value==320 || value==400)) s.resolution=value;
         else if (key=="fullscreen" && (value==0 || value==1)) s.fullscreen=value!=0;
         else if (key=="opengl_present" && (value==0 || value==1)) s.opengl_present=value!=0;

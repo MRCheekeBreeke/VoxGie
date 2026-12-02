@@ -3,6 +3,7 @@
 #include <charconv>
 #include <sstream>
 #include <vector>
+#include <unordered_map>
 namespace voxgie {
 namespace {
 bool number(const std::string& s, std::int64_t& n) {
@@ -14,7 +15,7 @@ std::string handle_request(World& w, std::string_view line, Storage* storage) {
     std::istringstream in{std::string(line)};
     std::vector<std::string> t;
     for (std::string s; in >> s;) t.push_back(s);
-    if (t.size() == 1 && t[0] == "HELLO") return "OK VOXGIE 2\n";
+    if (t.size() == 1 && t[0] == "HELLO") return "OK VOXGIE 3\n";
     if (t.size() == 1 && t[0] == "REVISION") return "OK " + std::to_string(w.sequence()) + "\n";
     if (!t.empty() && t[0] == "CHANGES") {
         std::int64_t since=0;
@@ -27,11 +28,11 @@ std::string handle_request(World& w, std::string_view line, Storage* storage) {
         return out + "\n";
     }
     if (t.size() == 1 && t[0] == "STATS") return "OK " + std::to_string(w.modified_chunks()) + "\n";
-    if (t.empty() || (t[0] != "GET" && t[0] != "SET" && t[0] != "CHUNK" && t[0] != "CHUNK_IF")) return "ERR command\n";
-    if (t.size() != ((t[0] == "SET" || t[0] == "CHUNK_IF") ? 5u : 4u)) return "ERR arguments\n";
+    if (t.empty() || (t[0] != "GET" && t[0] != "SET" && t[0] != "CHUNK" && t[0] != "CHUNK_IF" && t[0] != "BREAK")) return "ERR command\n";
+    if (t.size() != ((t[0] == "SET" || t[0] == "CHUNK_IF" || t[0] == "BREAK") ? 5u : 4u)) return "ERR arguments\n";
     Vec3 p; std::int64_t material = 0;
     if (!number(t[1], p.x) || !number(t[2], p.y) || !number(t[3], p.z) ||
-        ((t[0] == "SET" || t[0] == "CHUNK_IF") && !number(t[4], material))) return "ERR arguments\n";
+        ((t[0] == "SET" || t[0] == "CHUNK_IF" || t[0] == "BREAK") && !number(t[4], material))) return "ERR arguments\n";
     if (t[0] == "CHUNK" || t[0] == "CHUNK_IF") {
         if (!valid_chunk_position(p)) return "ERR range\n";
         if (t[0] == "CHUNK_IF" && material < -1) return "ERR arguments\n";
@@ -46,6 +47,27 @@ std::string handle_request(World& w, std::string_view line, Storage* storage) {
         return out + '\n';
     }
     if (!valid_voxel_position(p)) return "ERR range\n";
+    if (t[0] == "BREAK") {
+        if (material < 0 || material > 5) return "ERR radius\n";
+        int r=static_cast<int>(material), count=0;
+        std::unordered_map<Vec3,Chunk,Vec3Hash> changed;
+        for(int dy=-r;dy<=r;++dy) for(int dz=-r;dz<=r;++dz) for(int dx=-r;dx<=r;++dx) {
+            if(dx*dx+dy*dy+dz*dz>r*r) continue;
+            Vec3 q{p.x+dx,p.y+dy,p.z+dz};
+            if(!valid_voxel_position(q) || w.get(q)==air) continue;
+            auto a=address_of(q); auto it=changed.find(a.chunk);
+            if(it==changed.end()) it=changed.emplace(a.chunk,w.chunk(a.chunk)).first;
+            it->second[index(a.x,a.y,a.z)]=air; ++count;
+        }
+        std::size_t new_chunks=0; for(const auto& [c,chunk]:changed) { (void)chunk; if(!w.has_chunk(c)) ++new_chunks; }
+        if(new_chunks>w.remaining_chunks()) return "ERR capacity\n";
+        for(const auto& [c,chunk]:changed) {
+            std::string error;
+            if(storage ? !storage->set_chunk(w,c,chunk,error) : !w.load_chunk(c,chunk))
+                return "ERR " + (error.empty() ? std::string("capacity") : error) + "\n";
+        }
+        return "OK " + std::to_string(count) + "\n";
+    }
     if (t[0] == "GET") return "OK " + std::to_string(w.get(p)) + "\n";
     if (material < 0 || material > stone) return "ERR material\n";
     if (storage) {

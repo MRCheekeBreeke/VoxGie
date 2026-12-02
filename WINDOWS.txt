@@ -7,11 +7,16 @@ VoxGie development build (prototype, Windows x64)
    Do not start the separate server and single-player on the same world at once.
 
 Controls: WASD move, mouse look, left click remove, F flight, Space up,
-Shift down while flying, Ctrl sprint, Esc pause, F3 debug, Q quit while paused.
-Graphics settings are in the pause menu. The scene is CPU raycast; the optional
+Shift down while flying, Shift + mouse wheel changes the break radius (0-5),
+Ctrl sprint, Esc pause, F3 debug, Q quit while paused.
+Graphics settings are in the pause menu. The distance slider requests up to 1024
+chunks but the current effective limit is 6. OpenGL and Vulkan scene rendering
+are not implemented. The scene is CPU raycast; the optional
 OpenGL display backend only presents the CPU image. Vulkan is not implemented.
 
-World saves: worlds\default beside voxgie_server.exe. Copy this folder to back up
+Newly generated ground has 15 dirt blocks under grass; previously saved chunks
+retain their old terrain. Multi-chunk breaks are not atomic on disk errors.
+World saves: worlds\default beside the game executable. Copy this folder to back up
 world changes. The 64 x 64 x 64 chunk boundary is temporary. Player positions
 are not saved. The server listens only on 127.0.0.1; this release supports
 multiple local clients, NOT multiplayer between computers or over the internet.

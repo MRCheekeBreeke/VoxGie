@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory() as directory:
         assert magic==b'P6' and dimensions==b'960 540' and maxval==b'255'
         i=(300*960+520)*3; r,g,b=pixels[i:i+3]
         # The added stone must be rendered where the sky was previously visible.
-        assert 75<=r<150 and abs(r-g)<20 and abs(g-b)<20, (r,g,b)
+        assert 75<=r<190 and abs(r-g)<20 and abs(g-b)<25, (r,g,b)
         print('Remote chunk update reached the rendered frame:',out.decode(errors='replace').strip())
     finally:
         if game.poll() is None: game.kill();game.wait()

@@ -1,9 +1,16 @@
 #pragma once
 #include <filesystem>
+#include <array>
+#include <algorithm>
 #include <string>
 namespace voxgie {
+inline constexpr std::array<int,26> distance_steps = {3,4,5,6,7,8,9,10,12,14,16,18,20,24,28,32,48,64,86,128,192,256,384,512,768,1024};
+// Until streaming/LOD are available, keep memory and work bounded.
+inline constexpr int max_effective_distance = 6;
+inline bool valid_distance(int n) { return std::find(distance_steps.begin(),distance_steps.end(),n)!=distance_steps.end(); }
+inline int effective_distance(int n) { return std::min(n,max_effective_distance); }
 struct GraphicsSettings {
-    int distance = 4; // chunk radius, 2..5
+    int distance = 4; // requested radius; the effective radius has a temporary safety cap
     int resolution = 320; // raycast width, 240/320/400
     bool fullscreen = false;
     bool opengl_present = false; // CPU raycast scene; OpenGL is only the SDL presentation backend.

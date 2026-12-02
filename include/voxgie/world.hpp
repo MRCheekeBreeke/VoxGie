@@ -38,6 +38,7 @@ public:
     bool set(Vec3 p, Voxel value);
     Chunk chunk(Vec3 c) const;
     std::size_t modified_chunks() const noexcept { return chunks_.size(); }
+    std::size_t remaining_chunks() const noexcept { return max_modified_chunks_ - chunks_.size(); }
     std::uint64_t revision(Vec3 c) const noexcept;
     std::uint64_t sequence() const noexcept { return sequence_; }
     // Returns false when since is ahead of the server or too old for the bounded journal.

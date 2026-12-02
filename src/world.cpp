@@ -51,24 +51,24 @@ std::size_t index(int x, int y, int z) noexcept {
 Voxel generated_voxel(Vec3 p) noexcept {
     // Terrain heights lie within [-16, 16]; skip hashing above and below its surface band.
     if (p.y > 16) return air;
-    if (p.y < -19) return stone;
+    if (p.y < -31) return stone;
     const auto h = height(p.x, p.z);
     if (p.y > h) return air;
     if (p.y == h) return grass;
-    if (p.y >= h - 3) return dirt;
+    if (p.y >= h - 15) return dirt;
     return stone;
 }
 Chunk World::generate_chunk(Vec3 c) const {
     Chunk out{};
     const auto base_y = c.y * chunk_edge;
     if (base_y > 16) { out.fill(air); return out; }
-    if (base_y + chunk_edge - 1 < -19) { out.fill(stone); return out; }
+    if (base_y + chunk_edge - 1 < -31) { out.fill(stone); return out; }
     // Height depends only on X/Z: compute it once per column, not once per voxel.
     for (int z=0; z<chunk_edge; ++z) for (int x=0; x<chunk_edge; ++x) {
         const auto h = height(c.x * chunk_edge + x, c.z * chunk_edge + z);
         for (int y=0; y<chunk_edge; ++y) {
             const auto wy=base_y+y;
-            out[index(x,y,z)] = wy>h ? air : wy==h ? grass : wy>=h-3 ? dirt : stone;
+            out[index(x,y,z)] = wy>h ? air : wy==h ? grass : wy>=h-15 ? dirt : stone;
         }
     }
     return out;

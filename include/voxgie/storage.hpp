@@ -13,6 +13,8 @@ public:
     void load(World& world) const;
     // Persist before updating memory; returns false on capacity or storage errors.
     bool set(World& world, Vec3 p, Voxel value, std::string& error);
+    // Atomically replace one chunk; a multi-chunk brush is not an atomic transaction.
+    bool set_chunk(World& world, Vec3 c, const Chunk& chunk, std::string& error);
     const std::filesystem::path& path() const { return directory_; }
 private:
     std::filesystem::path directory_;

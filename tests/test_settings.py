@@ -6,9 +6,9 @@ with tempfile.TemporaryDirectory() as directory:
     result=subprocess.run(args,env={**os.environ,'SDL_VIDEODRIVER':'dummy'},capture_output=True,timeout=30)
     assert result.returncode==0, result.stderr.decode(errors='replace')
     text=settings.read_text().splitlines()
-    assert 'distance 5' in text and 'resolution 400' in text and 'fullscreen 1' in text and 'opengl_present 0' in text, text
+    assert 'distance 1024' in text and 'resolution 400' in text and 'fullscreen 1' in text and 'opengl_present 0' in text, text
     assert image.stat().st_size>10000
     # Loading valid settings on next launch should not prevent the game starting.
     result=subprocess.run([sys.argv[1],'--world',str(world),'--settings',str(settings),'--smoke',str(image)],env={**os.environ,'SDL_VIDEODRIVER':'dummy'},capture_output=True,timeout=30)
     assert result.returncode==0,result.stderr.decode(errors='replace')
-    print('Graphics controls, unavailable OpenGL fallback and persisted settings passed')
+    print('Dummy fullscreen scaled click, slider, disabled Vulkan and persisted settings passed')

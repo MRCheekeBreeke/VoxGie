@@ -19,7 +19,7 @@ int main() {
     auto c = w.chunk(address_of(p).chunk); a = address_of(p); CHECK(c[index(a.x,a.y,a.z)] == stone);
     CHECK(!w.set({100, 100, 100}, stone)); CHECK(!w.set(p, 4));
     CHECK(!w.set({coordinate_limit + 1, 0, 0}, stone));
-    CHECK(handle_request(w, "HELLO") == "OK VOXGIE 2\n");
+    CHECK(handle_request(w, "HELLO") == "OK VOXGIE 3\n");
     CHECK(handle_request(w, "GET -17 100 32") == "OK 3\n");
     CHECK(handle_request(w, "SET 0 0 0 -1") == "ERR material\n");
     CHECK(handle_request(w, "GET 1x 2 3") == "ERR arguments\n");
@@ -48,5 +48,16 @@ int main() {
         for (int y = 0; y < chunk_edge; ++y) for (int z = 0; z < chunk_edge; ++z) for (int x = 0; x < chunk_edge; ++x)
             CHECK(data[index(x,y,z)] == generated_voxel({pos.x * chunk_edge + x, pos.y * chunk_edge + y, pos.z * chunk_edge + z}));
     }
+    for (int x=-8;x<=8;++x) for(int z=-8;z<=8;++z) {
+        int h=16; while(h>=-16 && generated_voxel({x,h,z})==air) --h;
+        CHECK(generated_voxel({x,h,z})==grass);
+        for(int d=1;d<=15;++d) CHECK(generated_voxel({x,h-d,z})==dirt);
+        CHECK(generated_voxel({x,h-16,z})==stone);
+    }
+    World brush; CHECK(handle_request(brush, "BREAK 15 -100 15 2") == "OK 33\n");
+    CHECK(brush.get({15,-100,15})==air); CHECK(brush.get({17,-100,15})==air);
+    CHECK(brush.get({18,-100,15})==stone); CHECK(handle_request(brush, "BREAK 0 0 0 6") == "ERR radius\n");
+    World limited(1); CHECK(handle_request(limited, "BREAK 15 -100 15 2") == "ERR capacity\n");
+    CHECK(limited.get({15,-100,15})==stone && limited.modified_chunks()==0);
     std::cout << "Core tests passed\n";
 }
