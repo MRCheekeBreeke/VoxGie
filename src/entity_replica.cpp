@@ -9,7 +9,7 @@ std::optional<EntityReplica> EntityReplica::create(std::uint64_t id,std::uint64_
     auto validated=VoxelBody::restore(origin,cells,offset_y,0);
     if(!validated)return std::nullopt;
     EntityReplica result;result.id_=id;result.revision_=revision;result.origin_=origin;result.offset_y_=offset_y;
-    result.cells_=validated->cells();result.min_=result.max_=cells.front().position;
+    result.cells_=std::make_shared<const VoxelBody::Cells>(validated->cells());result.min_=result.max_=cells.front().position;
     for(const auto& c:cells) {
         result.min_.x=std::min(result.min_.x,c.position.x);result.max_.x=std::max(result.max_.x,c.position.x);
         result.min_.y=std::min(result.min_.y,c.position.y);result.max_.y=std::max(result.max_.y,c.position.y);
@@ -29,8 +29,8 @@ bool EntityReplica::set_pose(Vec3 origin,double offset_y) {
 bool EntityReplica::intersects_cell(Vec3 p) const noexcept {
     if(!valid_voxel_position(p))return false;
     Vec3 local{p.x-origin_.x,p.y-origin_.y,p.z-origin_.z};
-    if(cells_.contains(local))return true;
-    if(offset_y_>0){--local.y;return cells_.contains(local);}
+    if(cells_->contains(local))return true;
+    if(offset_y_>0){--local.y;return cells_->contains(local);}
     return false;
 }
 std::optional<EntityRayHit> EntityReplica::trace(EntityPoint ray,EntityPoint dir,double max_distance) const {
@@ -61,8 +61,8 @@ std::optional<EntityRayHit> EntityReplica::trace(EntityPoint ray,EntityPoint dir
     double dx=delta(dir.x),dy=delta(dir.y),dz=delta(dir.z),distance=enter;
     int sx=dir.x>0?1:-1,sy=dir.y>0?1:-1,sz=dir.z>0?1:-1;
     for(std::size_t steps=0;steps<3*VoxelBody::max_voxels+3 && distance<=exit && distance<=max_distance;++steps) {
-        auto it=cells_.find(cell);
-        if(it!=cells_.end())return EntityRayHit{id_,revision_,cell,normal,it->second,distance};
+        auto it=cells_->find(cell);
+        if(it!=cells_->end())return EntityRayHit{id_,revision_,cell,normal,it->second,distance};
         if(tx<ty && tx<tz) {distance=tx;tx+=dx;cell.x+=sx;normal={-sx,0,0};}
         else if(ty<tz) {distance=ty;ty+=dy;cell.y+=sy;normal={0,-sy,0};}
         else {distance=tz;tz+=dz;cell.z+=sz;normal={0,0,-sz};}

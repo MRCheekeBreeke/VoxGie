@@ -1,6 +1,7 @@
 #pragma once
 #include "voxgie/rigid_body.hpp"
 #include <optional>
+#include <memory>
 #include <vector>
 
 namespace voxgie {
@@ -22,7 +23,7 @@ public:
     std::uint64_t revision() const noexcept {return revision_;}
     Vec3 origin() const noexcept {return origin_;}
     double offset_y() const noexcept {return offset_y_;}
-    const VoxelBody::Cells& cells() const noexcept {return cells_;}
+    const VoxelBody::Cells& cells() const noexcept {return *cells_;}
     // Conservative cell occupancy, covering both voxel rows for a fractional Y.
     bool intersects_cell(Vec3 world_cell) const noexcept;
     // Ray uses world coordinates and parametric distance: point=origin+t*dir.
@@ -31,6 +32,6 @@ private:
     std::uint64_t id_=0,revision_=0;
     Vec3 origin_{},min_{},max_{};
     double offset_y_=0;
-    VoxelBody::Cells cells_;
+    std::shared_ptr<const VoxelBody::Cells> cells_;
 };
 }

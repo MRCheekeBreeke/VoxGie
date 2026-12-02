@@ -1,0 +1,103 @@
+#include "voxgie/entity_stream.hpp"
+#include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <sstream>
+#include <unordered_set>
+
+namespace voxgie {
+namespace {
+template<class T> bool integer(const std::string& s,T& v) {
+    auto [p,e]=std::from_chars(s.data(),s.data()+s.size(),v);
+    return e==std::errc{} && p==s.data()+s.size();
+}
+bool number(const std::string& s,double& v) {
+    auto [p,e]=std::from_chars(s.data(),s.data()+s.size(),v);
+    return e==std::errc{} && p==s.data()+s.size() && std::isfinite(v);
+}
+std::vector<std::string> tokens(std::string_view s) {
+    std::istringstream in{std::string(s)};std::vector<std::string> result;
+    for(std::string token;in>>token;)result.push_back(std::move(token));
+    return result;
+}
+}
+bool EntityStream::apply_list(std::string_view response) {
+    if(response.size()>65536)return false;
+    auto t=tokens(response);std::size_t n=0;
+    if(t.size()<2 || t[0]!="OK" || !integer(t[1],n) || n>64 || t.size()!=2+8*n)return false;
+    std::vector<Record> next;next.reserve(n);std::unordered_set<std::uint64_t> ids;
+    for(std::size_t i=0;i<n;++i) {
+        const auto j=2+8*i;Record r;
+        if(!integer(t[j],r.id) || !r.id || !ids.insert(r.id).second ||
+           !integer(t[j+1],r.revision) || !r.revision ||
+           !integer(t[j+2],r.origin.x) || !integer(t[j+3],r.origin.y) || !integer(t[j+4],r.origin.z) ||
+           !valid_voxel_position(r.origin) || !number(t[j+5],r.offset) || r.offset<0 || r.offset>=1 ||
+           !number(t[j+6],r.velocity) || r.velocity < -100 || r.velocity>0 ||
+           !integer(t[j+7],r.count) || !r.count || r.count>VoxelBody::max_voxels)return false;
+        auto old=std::find_if(records_.begin(),records_.end(),[&](const auto& a){return a.id==r.id;});
+        if(old!=records_.end() && old->revision==r.revision) {
+            if(old->count!=r.count)return false;
+            if(old->ready) {
+                auto updated=std::make_shared<EntityReplica>(*old->ready);
+                if(!updated->set_pose(r.origin,r.offset))return false;
+                r.ready=std::move(updated);
+            }
+        }
+        next.push_back(std::move(r));
+    }
+    if(download_) {
+        auto it=std::find_if(next.begin(),next.end(),[&](const auto& r){return r.id==download_->id && r.revision==download_->revision && r.count==download_->total;});
+        if(it==next.end()) {
+            if(download_->outstanding)download_->cancelled=true;
+            else download_.reset();
+        }
+    }
+    records_=std::move(next);refresh_needed_=false;return true;
+}
+std::optional<std::string> EntityStream::next_page() {
+    if(refresh_needed_ || (download_ && download_->outstanding))return std::nullopt;
+    if(!download_) {
+        auto it=std::find_if(records_.begin(),records_.end(),[](const auto& r){return !r.ready;});
+        if(it==records_.end())return std::nullopt;
+        download_.emplace();download_->id=it->id;download_->revision=it->revision;download_->total=it->count;
+        download_->cells.reserve(it->count);
+    }
+    download_->outstanding=true;
+    return "ENTITY_PAGE "+std::to_string(download_->id)+" "+std::to_string(download_->revision)+" "+std::to_string(download_->cells.size())+" 128";
+}
+bool EntityStream::apply_page(std::string_view response) {
+    if(!download_ || !download_->outstanding || response.size()>65536)return false;
+    // Drain an already-sent request after its list entry was replaced/removed.
+    // No new request can be issued until this response has been consumed.
+    if(download_->cancelled) {download_.reset();return true;}
+    if(response=="ERR stale" || response=="ERR entity") {download_.reset();refresh_needed_=true;return true;}
+    auto t=tokens(response);std::uint64_t id=0,rev=0;std::size_t start=0,n=0,total=0;
+    if(t.size()<6 || t[0]!="OK" || !integer(t[1],id) || !integer(t[2],rev) || !integer(t[3],start) ||
+       !integer(t[4],n) || !integer(t[5],total) || id!=download_->id || rev!=download_->revision ||
+       start!=download_->cells.size() || total!=download_->total || !n || n>128 || n>total-start || t.size()!=6+4*n)return false;
+    std::vector<BodyCell> page;page.reserve(n);
+    for(std::size_t i=0;i<n;++i) {
+        BodyCell cell{};int material=0;auto j=6+4*i;
+        if(!integer(t[j],cell.position.x) || !integer(t[j+1],cell.position.y) || !integer(t[j+2],cell.position.z) ||
+           !integer(t[j+3],material) || material<=air || material>blue_lamp ||
+           cell.position.x < -2*coordinate_limit || cell.position.x >= 2*coordinate_limit ||
+           cell.position.z < -2*coordinate_limit || cell.position.z >= 2*coordinate_limit ||
+           cell.position.y < -2*vertical_coordinate_limit || cell.position.y >= 2*vertical_coordinate_limit)return false;
+        cell.material=static_cast<Voxel>(material);page.push_back(cell);
+    }
+    if(download_->cells.size()+page.size()==total) {
+        auto all=download_->cells;all.insert(all.end(),page.begin(),page.end());
+        auto it=std::find_if(records_.begin(),records_.end(),[&](const auto& r){return r.id==id && r.revision==rev;});
+        if(it==records_.end())return false;
+        auto object=EntityReplica::create(id,rev,it->origin,it->offset,all);
+        if(!object)return false;
+        it->ready=std::make_shared<const EntityReplica>(std::move(*object));download_.reset();
+    } else {download_->cells.insert(download_->cells.end(),page.begin(),page.end());download_->outstanding=false;}
+    return true;
+}
+std::vector<std::shared_ptr<const EntityReplica>> EntityStream::snapshot() const {
+    std::vector<std::shared_ptr<const EntityReplica>> result;result.reserve(records_.size());
+    for(const auto& r:records_)if(r.ready)result.push_back(r.ready);
+    return result;
+}
+}
