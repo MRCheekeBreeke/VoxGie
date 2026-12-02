@@ -171,17 +171,17 @@ Hit trace(const Cache& cache, Vector pos, Vector dir, double maxdist) {
 std::uint32_t rgb(int r,int g,int b) { return 0xff000000u|(std::uint32_t(std::clamp(r,0,255))<<16)|(std::uint32_t(std::clamp(g,0,255))<<8)|std::clamp(b,0,255); }
 // Axis-aligned avatar box, 0.6 x 1.8 x 0.6 metres, in voxel units.
 bool avatar_hit(Vector origin, Vector dir, Point feet, double limit, double& distance, Vector& normal) {
-    double near=0, far=limit; Vector n{};
+    double near_t=0, far_t=limit; Vector n{};
     auto slab=[&](double p,double d,double lo,double hi,Vector low_normal,Vector high_normal) {
         if (std::abs(d)<1e-12) return p>=lo && p<=hi;
         double a=(lo-p)/d, b=(hi-p)/d; Vector side=low_normal;
         if(a>b) { std::swap(a,b);side=high_normal; }
-        if(a>near) { near=a;n=side; } far=std::min(far,b); return near<=far;
+        if(a>near_t) { near_t=a;n=side; } far_t=std::min(far_t,b); return near_t<=far_t;
     };
     if (!slab(origin.x,dir.x,feet.x-3,feet.x+3,{-1,0,0},{1,0,0}) ||
         !slab(origin.y,dir.y,feet.y,feet.y+18,{0,-1,0},{0,1,0}) ||
         !slab(origin.z,dir.z,feet.z-3,feet.z+3,{0,0,-1},{0,0,1})) return false;
-    distance=near; normal=n; return near<=limit;
+    distance=near_t; normal=n; return near_t<=limit;
 }
 // Reuse three workers between frames instead of creating OS threads every frame.
 class RenderWorkers {
