@@ -13,13 +13,14 @@
 #include <cerrno>
 #include <cstring>
 #include <iostream>
+#include <iomanip>
 #include <string>
 #include <vector>
 
 namespace {
 struct Client {
     Socket fd; std::string input, output; bool alive = true; bool read_closed = false;
-    std::uint64_t id=0; bool joined=false; double x=0,y=0,z=0; bool lan_peer=false;
+    std::uint64_t id=0; bool joined=false; double x=0,y=0,z=0; bool lan_peer=false; bool entity_mode=false;
 };
 std::string player_request(Client& client, const std::vector<Client>& clients, const std::string& line, std::uint64_t& next_id, const voxgie::World& world) {
     std::istringstream in(line); std::string cmd,extra; in >> cmd;
@@ -50,6 +51,39 @@ std::string player_request(Client& client, const std::vector<Client>& clients, c
         body += " " + std::to_string(other.id) + " " + std::to_string(other.x) + " " + std::to_string(other.y) + " " + std::to_string(other.z);
     }
     return "OK " + std::to_string(count) + body + "\n";
+}
+std::string entity_request(voxgie::Scene& scene,const std::string& line,bool enabled) {
+    std::istringstream in(line);std::vector<std::string> t;for(std::string s;in>>s;)t.push_back(s);
+    if(t.empty() || !t[0].starts_with("ENTITY_"))return {};
+    if(!enabled)return "ERR protocol\n";
+    auto parse=[](const std::string& s,auto& n) {auto [end,ec]=std::from_chars(s.data(),s.data()+s.size(),n);return ec==std::errc{} && end==s.data()+s.size();};
+    if(t[0]=="ENTITY_LIST") {
+        if(t.size()!=1)return "ERR arguments\n";
+        std::ostringstream out;out<<std::setprecision(17)<<"OK "<<scene.bodies().size();
+        for(const auto& b:scene.bodies()) {
+            auto g=scene.entity_geometry(b.id);if(!g)return "ERR entity\n";
+            auto p=b.body.origin();out<<' '<<b.id<<' '<<g->revision<<' '<<p.x<<' '<<p.y<<' '<<p.z<<' '<<b.body.offset_y()<<' '<<b.body.velocity_y()<<' '<<g->cells.size();
+        }
+        return out.str()+"\n";
+    }
+    if(t[0]=="ENTITY_PAGE") {
+        std::uint64_t id=0,revision=0,start=0,limit=0;
+        if(t.size()!=5 || !parse(t[1],id) || !parse(t[2],revision) || !parse(t[3],start) || !parse(t[4],limit))return "ERR arguments\n";
+        auto g=scene.entity_geometry(id);if(!g)return "ERR entity\n";
+        if(g->revision!=revision)return "ERR stale\n";
+        if(start>g->cells.size() || limit==0 || limit>128)return "ERR range\n";
+        auto count=std::min<std::uint64_t>(limit,g->cells.size()-start);
+        std::ostringstream out;out<<"OK "<<id<<' '<<revision<<' '<<start<<' '<<count<<' '<<g->cells.size();
+        for(std::uint64_t i=start;i<start+count;++i) {const auto& c=g->cells[static_cast<std::size_t>(i)];out<<' '<<c.position.x<<' '<<c.position.y<<' '<<c.position.z<<' '<<unsigned(c.material);}
+        return out.str()+"\n";
+    }
+    if(t[0]=="ENTITY_BREAK") {
+        std::uint64_t id=0,revision=0;std::int64_t x=0,y=0,z=0,radius=0;
+        if(t.size()!=7 || !parse(t[1],id) || !parse(t[2],revision) || !parse(t[3],x) || !parse(t[4],y) || !parse(t[5],z) || !parse(t[6],radius))return "ERR arguments\n";
+        if(radius<0 || radius>5)return "ERR radius\n";
+        return scene.break_entity(id,revision,{x,y,z},static_cast<int>(radius));
+    }
+    return "ERR command\n";
 }
 constexpr std::size_t max_clients = 32, max_line = 256, max_output = 65536;
 }
@@ -130,12 +164,17 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                             if (!c.input.empty() && c.input.back() == '\r') c.input.pop_back();
                             auto response=player_request(c, clients, c.input, next_id, world);
                             if(response.empty()) {
+                                std::istringstream hello(c.input);std::string cmd,version,extra;
+                                if((hello>>cmd>>version) && cmd=="HELLO" && version=="9" && !(hello>>extra)) {c.entity_mode=true;response="OK VOXGIE 9\n";}
+                            }
+                            if(response.empty())response=entity_request(*scene,c.input,c.entity_mode);
+                            if(response.empty()) {
                                 std::istringstream input(c.input);std::string cmd,sx,sy,sz,sr,extra;
                                 input>>cmd;std::int64_t x=0,y=0,z=0,r=0;
                                 auto parse=[](const std::string& s,std::int64_t& value){auto [end,ec]=std::from_chars(s.data(),s.data()+s.size(),value);return ec==std::errc{} && end==s.data()+s.size();};
                                 if(cmd=="BREAK" && input>>sx>>sy>>sz>>sr && !(input>>extra) && parse(sx,x) && parse(sy,y) && parse(sz,z) && parse(sr,r)) {
                                     if(r<0 || r>5)response="ERR radius\n";
-                                    else response=scene->break_blocks({x,y,z},static_cast<int>(r));
+                                    else response=scene->break_blocks({x,y,z},static_cast<int>(r),!c.entity_mode);
                                 }
                             }
                             // Terrain writes must not be committed against an older
@@ -146,7 +185,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                                     std::string error;if(!scene->checkpoint(error))response="ERR storage\n";
                                 }
                             }
-                            c.output += response.empty() ? voxgie::handle_request(world, c.input, storage.get()) : response;
+                            c.output += response.empty() ? voxgie::handle_request(world, c.input, storage.get(),!c.entity_mode) : response;
                             c.input.clear();
                             // A published transaction can be partially applied only
                             // after an I/O failure. Stop before any other request can

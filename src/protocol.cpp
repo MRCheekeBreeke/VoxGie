@@ -12,19 +12,21 @@ bool number(const std::string& s, std::int64_t& n) {
     return ec == std::errc{} && end == s.data() + s.size();
 }
 }
-std::string handle_request(World& w, std::string_view line, Storage* storage) {
+std::string handle_request(World& w, std::string_view line, Storage* storage, bool include_body_view) {
     std::istringstream in{std::string(line)};
     std::vector<std::string> t;
     for (std::string s; in >> s;) t.push_back(s);
-    if (t.size() == 1 && t[0] == "HELLO") return "OK VOXGIE 8\n";
-    if (t.size() == 1 && t[0] == "REVISION") return "OK " + std::to_string(w.sequence()) + "\n";
+    if (t.size() == 1 && t[0] == "HELLO") return include_body_view?"OK VOXGIE 8\n":"OK VOXGIE 9\n";
+    const auto sequence=include_body_view?w.sequence():w.terrain_sequence();
+    if (t.size() == 1 && t[0] == "REVISION") return "OK " + std::to_string(sequence) + "\n";
     if (!t.empty() && t[0] == "CHANGES") {
         std::int64_t since=0;
         if(t.size()!=2 || !number(t[1],since) || since<0) return "ERR arguments\n";
-        if(static_cast<std::uint64_t>(since)>w.sequence()) return "ERR range\n";
+        if(static_cast<std::uint64_t>(since)>sequence) return "ERR range\n";
         std::vector<Vec3> changes;
-        if(!w.changes_since(static_cast<std::uint64_t>(since),changes)) return "RESET " + std::to_string(w.sequence()) + "\n";
-        std::string out="OK " + std::to_string(w.sequence()) + " " + std::to_string(changes.size());
+        bool ok=include_body_view?w.changes_since(static_cast<std::uint64_t>(since),changes):w.terrain_changes_since(static_cast<std::uint64_t>(since),changes);
+        if(!ok)return "RESET " + std::to_string(sequence) + "\n";
+        std::string out="OK " + std::to_string(sequence) + " " + std::to_string(changes.size());
         for(const auto& c:changes) out += " " + std::to_string(c.x) + " " + std::to_string(c.y) + " " + std::to_string(c.z);
         return out + "\n";
     }
@@ -37,9 +39,10 @@ std::string handle_request(World& w, std::string_view line, Storage* storage) {
     if (t[0] == "CHUNK" || t[0] == "CHUNK_IF" || t[0] == "CHUNK_PACK") {
         if (!valid_chunk_position(p)) return "ERR range\n";
         if (t[0] != "CHUNK" && material < -1) return "ERR arguments\n";
-        auto revision=w.revision(p);
+        auto revision=include_body_view?w.revision(p):w.terrain_revision(p);
         if (t[0] != "CHUNK" && material >= 0 && static_cast<std::uint64_t>(material) == revision) return "SAME\n";
-        auto chunk = w.view_chunk(p);
+        auto chunk = include_body_view?w.view_chunk(p):w.chunk(p);
+        if(!include_body_view)for(auto& v:chunk)v=material_of(v);
         if (t[0] == "CHUNK_PACK" && std::all_of(chunk.begin()+1,chunk.end(),[&](Voxel v){return v==chunk[0];}))
             return "OK " + std::to_string(revision) + " U " + std::to_string(chunk[0]) + "\n";
         constexpr char hex[] = "0123456789abcdef";
@@ -71,7 +74,7 @@ std::string handle_request(World& w, std::string_view line, Storage* storage) {
         } else for(const auto& [c,chunk]:changed) if(!w.load_chunk(c,chunk)) return "ERR capacity\n";
         return "OK " + std::to_string(count) + "\n";
     }
-    if (t[0] == "GET") return "OK " + std::to_string(w.view_get(p)) + "\n";
+    if (t[0] == "GET") return "OK " + std::to_string(include_body_view?w.view_get(p):material_of(w.get(p))) + "\n";
     if (t[0] == "WATER") return "OK " + std::to_string(water_amount(w.get(p))) + "\n";
     if (t[0] == "PLACE") {
         if(material < red_lamp || material > water) return "ERR material\n";

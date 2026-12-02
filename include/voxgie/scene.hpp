@@ -4,12 +4,18 @@
 #include <functional>
 #include <string>
 namespace voxgie {
-// Server-authoritative provisional scene. Terrain remains in World, while
-// bodies are saved separately and projected into a read-only chunk view.
+// Server-authoritative provisional scene. Bodies have their own saved geometry
+// and motion. The chunk overlay exists only for legacy v8 clients; v9 exposes
+// separate entity and terrain streams.
 class Scene {
 public:
     Scene(World& world,Storage& storage);
-    std::string break_blocks(Vec3 centre,int radius);
+    std::string break_blocks(Vec3 centre,int radius,bool include_bodies=true);
+    // Entity-local edit: id/revision guard against editing a stale or replaced
+    // geometry while it moves. Does not damage terrain or other entities.
+    std::string break_entity(std::uint64_t id,std::uint64_t revision,Vec3 local,int radius);
+    struct EntityGeometry {std::uint64_t revision=0;std::vector<BodyCell> cells;};
+    const EntityGeometry* entity_geometry(std::uint64_t id) const;
     bool tick(double dt,const std::function<bool(Vec3)>& external_blocked);
     bool checkpoint(std::string& error);
     bool has_bodies() const noexcept {return !bodies_.empty();}
@@ -22,6 +28,9 @@ private:
     bool dirty_=false;
     std::size_t grain_cursor_=0;
     std::uint64_t grain_tick_=0;
+    std::uint64_t next_geometry_revision_=1;
+    std::unordered_map<std::uint64_t,EntityGeometry> entity_geometry_;
+    void refresh_entities();
     void refresh_view();
 };
 }

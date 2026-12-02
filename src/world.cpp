@@ -507,7 +507,7 @@ bool World::set(Vec3 p, Voxel value) {
     if(is_grain(old))grains_.erase(p);
     if(is_water(old)){waters_.erase(p);water_units_-=water_amount(old);}
     old=value;
-    ++revisions_[a.chunk]; record_change(a.chunk);
+    ++revisions_[a.chunk]; record_change(a.chunk);record_terrain_change(a.chunk);
     return true;
 }
 bool World::load_chunk(Vec3 c, const Chunk& data) {
@@ -524,12 +524,24 @@ bool World::load_chunk(Vec3 c, const Chunk& data) {
         auto v=data[i];if(is_grain(v))grains_.insert(pos(i));
         if(is_water(v)){waters_.insert(pos(i));water_units_+=water_amount(v);}
     }
-    ++revisions_[c]; record_change(c);
+    ++revisions_[c]; record_change(c);record_terrain_change(c);
     return true;
 }
 void World::record_change(Vec3 c) {
     changes_.push_back({++sequence_,c});
     if (changes_.size()>change_history_limit) changes_.pop_front();
+}
+void World::record_terrain_change(Vec3 c) {
+    ++terrain_revisions_[c];terrain_changes_.push_back({++terrain_sequence_,c});
+    if(terrain_changes_.size()>change_history_limit)terrain_changes_.pop_front();
+}
+bool World::terrain_changes_since(std::uint64_t since,std::vector<Vec3>& out) const {
+    if(since>terrain_sequence_ || (!terrain_changes_.empty() && since<terrain_changes_.front().sequence-1))return false;
+    for(const auto& change:terrain_changes_)if(change.sequence>since)out.push_back(change.chunk);
+    return true;
+}
+std::uint64_t World::terrain_revision(Vec3 c) const noexcept {
+    auto it=terrain_revisions_.find(c);return it==terrain_revisions_.end()?0:it->second;
 }
 bool World::changes_since(std::uint64_t since, std::vector<Vec3>& out) const {
     if (since>sequence_ || (!changes_.empty() && since<changes_.front().sequence-1)) return false;

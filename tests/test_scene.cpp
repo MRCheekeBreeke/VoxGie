@@ -182,6 +182,24 @@ int main() {
     // the extended state as an ordinary chunk.
     {std::ofstream out(recovery/"generator.txt",std::ios::trunc);out<<"biomes-7+objects-1\n";}
     {bool failed=false;try {World w;Storage s(recovery);s.load(w);}catch(const std::exception&){failed=true;}CHECK(failed);}
+    // Entity-local edits are id/revision guarded, affect only the addressed
+    // object, and publish small pieces as chunk grains atomically.
+    auto entities=dir/"entities";fs::create_directories(entities);
+    {
+        World w;Storage s(entities);s.load(w);std::string error;std::vector<BodyCell> line;
+        for(int x=0;x<5;++x)line.push_back({{x,0,0},oak_wood});
+        auto a=VoxelBody::create({70,220,0},line),b=VoxelBody::create({70,220,1},line);
+        CHECK(a && b && s.set_scene(w,{},{{1,*a},{2,*b}},error));Scene scene(w,s);
+        auto rev_a=scene.entity_geometry(1)->revision,rev_b=scene.entity_geometry(2)->revision;
+        CHECK(scene.break_entity(1,rev_a+1,{2,0,0},0)=="ERR stale\n");
+        CHECK(scene.break_entity(1,rev_a,{2,0,0},0)=="OK 1\n");
+        CHECK(scene.entity_geometry(1)==nullptr && scene.entity_geometry(2)->revision==rev_b);
+        CHECK(scene.bodies().size()==1 && scene.bodies()[0].id==2 && scene.bodies()[0].body.cells().size()==5);
+        CHECK(w.grains().size()==4);
+        for(auto p:w.grains())CHECK(material_of(w.get(p))==oak_wood && p.z==0);
+        CHECK(w.get({72,220,1})==air && w.view_get({72,220,1})==oak_wood);
+    }
+    {World w;Storage s(entities);s.load(w);Scene scene(w,s);CHECK(scene.bodies().size()==1 && w.grains().size()==4);}
     // Exercise an actual generated voxel tree, not only an artificial column.
     auto natural=dir/"natural";fs::create_directories(natural);
     {

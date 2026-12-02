@@ -25,7 +25,31 @@ Scene::Scene(World& world,Storage& storage):world_(world),storage_(storage),bodi
         if(record.id==std::numeric_limits<std::uint64_t>::max())throw std::runtime_error("Body ID exhausted");
         next_id_=std::max(next_id_,record.id+1);
     }
-    refresh_view();
+    refresh_entities();refresh_view();
+}
+const Scene::EntityGeometry* Scene::entity_geometry(std::uint64_t id) const {
+    auto it=entity_geometry_.find(id);return it==entity_geometry_.end()?nullptr:&it->second;
+}
+void Scene::refresh_entities() {
+    std::unordered_map<std::uint64_t,EntityGeometry> next;
+    for(const auto& b:bodies_) {
+        std::vector<BodyCell> cells;cells.reserve(b.body.cells().size());
+        for(auto [p,v]:b.body.cells())cells.push_back({p,v});
+        std::sort(cells.begin(),cells.end(),[](const BodyCell& a,const BodyCell& b) {
+            if(a.position.y!=b.position.y)return a.position.y<b.position.y;
+            if(a.position.z!=b.position.z)return a.position.z<b.position.z;
+            return a.position.x<b.position.x;
+        });
+        auto old=entity_geometry_.find(b.id);
+        bool equal=old!=entity_geometry_.end() && old->second.cells.size()==cells.size() &&
+            std::equal(cells.begin(),cells.end(),old->second.cells.begin(),[](const BodyCell& a,const BodyCell& b){return a.position==b.position && a.material==b.material;});
+        if(equal)next.emplace(b.id,std::move(old->second));
+        else {
+            if(next_geometry_revision_==std::numeric_limits<std::uint64_t>::max())throw std::runtime_error("Entity geometry revision exhausted");
+            next.emplace(b.id,EntityGeometry{next_geometry_revision_++,std::move(cells)});
+        }
+    }
+    entity_geometry_=std::move(next);
 }
 void Scene::refresh_view() {
     std::unordered_map<Vec3,Voxel,Vec3Hash> overlay;
@@ -50,7 +74,7 @@ void Scene::refresh_view() {
     std::unordered_set<Vec3,Vec3Hash> occupancy;occupancy.reserve(occupied.size());for(auto [p,id]:occupied){(void)id;occupancy.insert(p);}
     world_.set_body_overlay(overlay,occupancy);
 }
-std::string Scene::break_blocks(Vec3 centre,int radius) {
+std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
     if(!valid_voxel_position(centre))return "ERR range\n";
     if(radius<0 || radius>5)return "ERR radius\n";
     std::unordered_map<Vec3,Chunk,Vec3Hash> changed,read_cache;
@@ -73,6 +97,7 @@ std::string Scene::break_blocks(Vec3 centre,int radius) {
     std::vector<StoredBody> next;next.reserve(bodies_.size());bool changed_bodies=false;std::uint64_t next_id=next_id_;
     std::vector<std::pair<Vec3,Voxel>> grain_cells;
     for(const auto& b:bodies_) {
+        if(!include_bodies){next.push_back(b);continue;}
         std::vector<BodyCell> edits;
         for(auto [p,v]:b.body.cells()) {(void)v;if(in_brush(world_pos(b.body,p,true),centre,radius))edits.push_back({p,air});}
         if(edits.empty()){next.push_back(b);continue;}
@@ -139,8 +164,53 @@ std::string Scene::break_blocks(Vec3 centre,int radius) {
     const bool snapshot=changed_bodies || (!bodies_.empty() && !updates.empty());
     if(snapshot ? !storage_.set_scene(world_,updates,next,error) : !storage_.set_chunks(world_,updates,error))return "ERR "+(error.empty()?std::string("storage"):error)+"\n";
     if(snapshot)dirty_=false;
-    if(changed_bodies){bodies_=std::move(next);next_id_=next_id;refresh_view();}
+    if(changed_bodies){bodies_=std::move(next);next_id_=next_id;refresh_entities();refresh_view();}
     return "OK "+std::to_string(removed)+"\n";
+}
+std::string Scene::break_entity(std::uint64_t id,std::uint64_t revision,Vec3 local,int radius) {
+    if(radius<0 || radius>5)return "ERR radius\n";
+    const auto* geometry=entity_geometry(id);if(!geometry)return "ERR entity\n";
+    if(geometry->revision!=revision)return "ERR stale\n";
+    auto it=std::find_if(bodies_.begin(),bodies_.end(),[&](const StoredBody& b){return b.id==id;});
+    if(it==bodies_.end())return "ERR entity\n";
+    auto origin=it->body.origin();
+    if(local.x < -coordinate_limit-origin.x || local.x >= coordinate_limit-origin.x ||
+       local.z < -coordinate_limit-origin.z || local.z >= coordinate_limit-origin.z ||
+       local.y < -vertical_coordinate_limit-origin.y || local.y >= vertical_coordinate_limit-origin.y)return "ERR range\n";
+    std::vector<BodyCell> edits;
+    for(auto [p,v]:it->body.cells()) {(void)v;if(in_brush(p,local,radius))edits.push_back({p,air});}
+    if(edits.empty())return "OK 0\n";
+    auto parts=it->body.edited(edits);if(!parts)return "ERR body\n";
+    std::vector<StoredBody> next;next.reserve(bodies_.size()+parts->size());
+    for(const auto& b:bodies_)if(b.id!=id)next.push_back(b);
+    std::uint64_t next_id=next_id_;bool kept_parent_id=false;
+    std::vector<std::pair<Vec3,Voxel>> grains;
+    for(auto& part:*parts) {
+        auto disposition=classify_fragment(part,FragmentPolicy{},default_voxel_mass_grams);
+        if(disposition==FragmentDisposition::invalid)return "ERR body\n";
+        if(disposition==FragmentDisposition::granular) {
+            for(auto [p,v]:part.cells())grains.emplace_back(world_pos(part,p,true),make_grain(v));
+        } else {
+            if(next.size()>=body_limit || (kept_parent_id && next_id==std::numeric_limits<std::uint64_t>::max()))return "ERR capacity\n";
+            next.push_back({kept_parent_id?next_id++:id,std::move(part)});kept_parent_id=true;
+        }
+    }
+    std::unordered_set<Vec3,Vec3Hash> occupied;
+    for(const auto& b:next)for(auto [p,v]:b.body.cells()) {
+        (void)v;auto q=world_pos(b.body,p,false);occupied.insert(q);
+        if(b.body.offset_y()>0){++q.y;occupied.insert(q);}
+    }
+    std::unordered_map<Vec3,Chunk,Vec3Hash> changed;
+    for(auto [p,v]:grains) {
+        if(!valid_voxel_position(p) || occupied.contains(p))return "ERR occupied\n";
+        auto a=address_of(p);auto chunk=changed.find(a.chunk);
+        if(chunk==changed.end())chunk=changed.emplace(a.chunk,world_.chunk(a.chunk)).first;
+        auto& dest=chunk->second[index(a.x,a.y,a.z)];if(dest!=air)return "ERR occupied\n";dest=v;
+    }
+    std::vector<std::pair<Vec3,Chunk>> updates;updates.reserve(changed.size());for(auto& entry:changed)updates.push_back(entry);
+    std::string error;if(!storage_.set_scene(world_,updates,next,error))return "ERR "+(error.empty()?std::string("storage"):error)+"\n";
+    bodies_=std::move(next);next_id_=next_id;dirty_=false;refresh_entities();refresh_view();
+    return "OK "+std::to_string(edits.size())+"\n";
 }
 bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked) {
     if(bodies_.empty() && world_.grains().empty() && world_.waters().empty())return false;

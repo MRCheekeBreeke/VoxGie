@@ -86,6 +86,10 @@ public:
     std::size_t remaining_chunks() const noexcept { return max_modified_chunks_ - chunks_.size(); }
     std::uint64_t revision(Vec3 c) const noexcept;
     std::uint64_t sequence() const noexcept { return sequence_; }
+    // Terrain-only revisions do not change when an independent entity moves.
+    std::uint64_t terrain_revision(Vec3 c) const noexcept;
+    std::uint64_t terrain_sequence() const noexcept {return terrain_sequence_;}
+    bool terrain_changes_since(std::uint64_t since,std::vector<Vec3>& out) const;
     // Returns false when since is ahead of the server or too old for the bounded journal.
     bool changes_since(std::uint64_t since, std::vector<Vec3>& out) const;
     bool has_chunk(Vec3 c) const { return chunks_.find(c) != chunks_.end(); }
@@ -99,11 +103,12 @@ private:
     std::unordered_map<Vec3,Voxel,Vec3Hash> overlay_;
     std::unordered_set<Vec3,Vec3Hash> body_occupancy_;
     std::unordered_map<Vec3,std::vector<std::pair<std::size_t,Voxel>>,Vec3Hash> overlay_chunks_;
-    std::unordered_map<Vec3, std::uint64_t, Vec3Hash> revisions_;
+    std::unordered_map<Vec3, std::uint64_t, Vec3Hash> revisions_,terrain_revisions_;
     struct Change { std::uint64_t sequence; Vec3 chunk; };
     void record_change(Vec3 c);
-    std::deque<Change> changes_;
-    std::uint64_t sequence_ = 0;
+    void record_terrain_change(Vec3 c);
+    std::deque<Change> changes_,terrain_changes_;
+    std::uint64_t sequence_ = 0,terrain_sequence_ = 0;
     std::size_t max_modified_chunks_;
     TerrainVersion terrain_ = TerrainVersion::legacy;
 };
