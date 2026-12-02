@@ -79,15 +79,29 @@ class Network {
         std::uint64_t world_revision=0; bool revision_seen=false;
         while (running_) {
             if (Clock::now()-last_revision_check >= std::chrono::milliseconds(500)) {
-                if (!request("REVISION",response) || !response.starts_with("OK ")) { fail("REVISION ERROR"); break; }
-                std::uint64_t revision=0;
-                auto [end,ec]=std::from_chars(response.data()+3,response.data()+response.size(),revision);
-                if(ec!=std::errc{} || end!=response.data()+response.size()) { fail("REVISION ERROR"); break; }
-                if(revision_seen && revision!=world_revision) {
-                    std::lock_guard lock(mutex_);
-                    for(auto& [coord,entry]:chunks_) entry.updated=Clock::time_point{};
+                if (!revision_seen) {
+                    if (!request("REVISION",response) || !response.starts_with("OK ")) { fail("REVISION ERROR"); break; }
+                    auto [end,ec]=std::from_chars(response.data()+3,response.data()+response.size(),world_revision);
+                    if(ec!=std::errc{} || end!=response.data()+response.size()) { fail("REVISION ERROR"); break; }
+                    revision_seen=true;
+                } else {
+                    if (!request("CHANGES "+std::to_string(world_revision),response)) { fail("REVISION ERROR"); break; }
+                    std::istringstream changes(response); std::string tag,extra; std::uint64_t next=0;
+                    if (!(changes>>tag>>next) || next<world_revision) { fail("REVISION ERROR"); break; }
+                    if(tag=="RESET") {
+                        if(changes>>extra) { fail("REVISION ERROR"); break; }
+                        std::lock_guard lock(mutex_); for(auto& [coord,entry]:chunks_) entry.updated=Clock::time_point{};
+                    } else if(tag=="OK") {
+                        unsigned count=0; if(!(changes>>count) || count>change_history_limit) { fail("REVISION ERROR"); break; }
+                        std::vector<Vec3> changed; changed.reserve(count); bool valid=true;
+                        for(unsigned i=0;i<count;++i) { Vec3 c; if(!(changes>>c.x>>c.y>>c.z) || !valid_chunk_position(c)) { valid=false; break; } changed.push_back(c); }
+                        if(!valid || (changes>>extra)) { fail("REVISION ERROR"); break; }
+                        std::lock_guard lock(mutex_);
+                        for(auto c:changed) { auto it=chunks_.find(c); if(it!=chunks_.end()) it->second.updated=Clock::time_point{}; }
+                    } else { fail("REVISION ERROR"); break; }
+                    world_revision=next;
                 }
-                world_revision=revision; revision_seen=true; last_revision_check=Clock::now();
+                last_revision_check=Clock::now();
                 { std::lock_guard lock(mutex_); ++stats_.revision_checks; }
             }
             if (Clock::now()-last_state >= std::chrono::milliseconds(100)) {

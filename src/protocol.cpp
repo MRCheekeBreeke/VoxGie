@@ -16,6 +16,16 @@ std::string handle_request(World& w, std::string_view line, Storage* storage) {
     for (std::string s; in >> s;) t.push_back(s);
     if (t.size() == 1 && t[0] == "HELLO") return "OK VOXGIE 2\n";
     if (t.size() == 1 && t[0] == "REVISION") return "OK " + std::to_string(w.sequence()) + "\n";
+    if (!t.empty() && t[0] == "CHANGES") {
+        std::int64_t since=0;
+        if(t.size()!=2 || !number(t[1],since) || since<0) return "ERR arguments\n";
+        if(static_cast<std::uint64_t>(since)>w.sequence()) return "ERR range\n";
+        std::vector<Vec3> changes;
+        if(!w.changes_since(static_cast<std::uint64_t>(since),changes)) return "RESET " + std::to_string(w.sequence()) + "\n";
+        std::string out="OK " + std::to_string(w.sequence()) + " " + std::to_string(changes.size());
+        for(const auto& c:changes) out += " " + std::to_string(c.x) + " " + std::to_string(c.y) + " " + std::to_string(c.z);
+        return out + "\n";
+    }
     if (t.size() == 1 && t[0] == "STATS") return "OK " + std::to_string(w.modified_chunks()) + "\n";
     if (t.empty() || (t[0] != "GET" && t[0] != "SET" && t[0] != "CHUNK" && t[0] != "CHUNK_IF")) return "ERR command\n";
     if (t.size() != ((t[0] == "SET" || t[0] == "CHUNK_IF") ? 5u : 4u)) return "ERR arguments\n";

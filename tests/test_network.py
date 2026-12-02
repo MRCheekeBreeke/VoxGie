@@ -43,7 +43,7 @@ with tempfile.TemporaryDirectory() as directory:
             assert chunk[3 + i*2:5 + i*2] == b'03'
             b.sendall(b'CHUNK_IF -2 6 2 1\n'); assert bf.readline()==b'SAME\n'
             a.sendall(b'SET -17 100 32 0\n'); assert af.readline()==b'OK\n'
-            b.sendall(b'CHUNK_IF -2 6 2 1\n'); assert bf.readline().startswith(b'OK 2 ')
+            b.sendall(b'CHUNK_IF -2 6 2 1\nCHANGES 1\n'); assert bf.readline().startswith(b'OK 2 '); assert bf.readline()==b'OK 2 1 -2 6 2\n'
             a.sendall(b'SET -17 100 32 3\n'); assert af.readline()==b'OK\n'
             b.sendall(b'GET 512 0 0\nGET -513 0 0\nCHUNK 32 0 0\nSET 0 0 0 300\n')
             assert bf.readline() == b'ERR range\n'

@@ -2,6 +2,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <vector>
 #include <unordered_map>
 
 namespace voxgie {
@@ -10,6 +12,7 @@ inline constexpr int chunk_edge = 16;
 inline constexpr double voxel_meters = 0.10;
 // Temporary test world: 64 chunks on each axis, centred at the origin.
 inline constexpr int world_chunks = 64;
+inline constexpr std::size_t change_history_limit = 1024;
 inline constexpr std::int64_t coordinate_limit = world_chunks * chunk_edge / 2;
 inline constexpr std::size_t chunk_volume = chunk_edge * chunk_edge * chunk_edge;
 using Voxel = std::uint8_t;
@@ -37,6 +40,8 @@ public:
     std::size_t modified_chunks() const noexcept { return chunks_.size(); }
     std::uint64_t revision(Vec3 c) const noexcept;
     std::uint64_t sequence() const noexcept { return sequence_; }
+    // Returns false when since is ahead of the server or too old for the bounded journal.
+    bool changes_since(std::uint64_t since, std::vector<Vec3>& out) const;
     bool has_chunk(Vec3 c) const { return chunks_.find(c) != chunks_.end(); }
     bool can_modify(Vec3 c) const { return has_chunk(c) || chunks_.size() < max_modified_chunks_; }
     bool load_chunk(Vec3 c, const Chunk& data);
@@ -44,6 +49,9 @@ private:
     Chunk generate_chunk(Vec3 c) const;
     std::unordered_map<Vec3, Chunk, Vec3Hash> chunks_;
     std::unordered_map<Vec3, std::uint64_t, Vec3Hash> revisions_;
+    struct Change { std::uint64_t sequence; Vec3 chunk; };
+    void record_change(Vec3 c);
+    std::deque<Change> changes_;
     std::uint64_t sequence_ = 0;
     std::size_t max_modified_chunks_;
 };

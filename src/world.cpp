@@ -89,14 +89,23 @@ bool World::set(Vec3 p, Voxel value) {
         it = chunks_.emplace(a.chunk, generate_chunk(a.chunk)).first;
     }
     it->second[index(a.x,a.y,a.z)] = value;
-    ++revisions_[a.chunk]; ++sequence_;
+    ++revisions_[a.chunk]; record_change(a.chunk);
     return true;
 }
 bool World::load_chunk(Vec3 c, const Chunk& data) {
     if (!valid_chunk_position(c) || !can_modify(c) ||
         std::any_of(data.begin(), data.end(), [](Voxel v) { return v > stone; })) return false;
     chunks_[c] = data;
-    ++revisions_[c]; ++sequence_;
+    ++revisions_[c]; record_change(c);
+    return true;
+}
+void World::record_change(Vec3 c) {
+    changes_.push_back({++sequence_,c});
+    if (changes_.size()>change_history_limit) changes_.pop_front();
+}
+bool World::changes_since(std::uint64_t since, std::vector<Vec3>& out) const {
+    if (since>sequence_ || (!changes_.empty() && since<changes_.front().sequence-1)) return false;
+    for (const auto& change:changes_) if (change.sequence>since) out.push_back(change.chunk);
     return true;
 }
 std::uint64_t World::revision(Vec3 c) const noexcept {

@@ -33,6 +33,12 @@ int main() {
     CHECK(w.set(p, stone)); CHECK(w.revision({-2,6,2}) == 1);
     CHECK(w.set(p, air)); CHECK(w.revision({-2,6,2}) == 2); CHECK(handle_request(w, "REVISION") == "OK 2\n");
     CHECK(handle_request(w, "CHUNK_IF -2 6 2 1").starts_with("OK 2 "));
+    CHECK(handle_request(w, "CHANGES 1") == "OK 2 1 -2 6 2\n");
+    CHECK(handle_request(w, "CHANGES 3") == "ERR range\n");
+    World journal;
+    for(std::size_t i=0;i<change_history_limit+2;++i) CHECK(journal.set({0,100,0}, i%2 ? stone : dirt));
+    CHECK(handle_request(journal, "CHANGES 0").starts_with("RESET "));
+    CHECK(handle_request(journal, "CHANGES 1025").starts_with("OK 1026 1 "));
     CHECK(handle_request(w, "CHUNK_IF -2 6 2 -2") == "ERR arguments\n");
     CHECK(valid_voxel_position({-coordinate_limit,0,0})); CHECK(!valid_voxel_position({coordinate_limit,0,0}));
     CHECK(valid_chunk_position({-32,0,0})); CHECK(!valid_chunk_position({32,0,0}));
