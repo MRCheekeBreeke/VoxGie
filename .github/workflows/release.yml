@@ -15,6 +15,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           $json = gh release view 0.0.2 --json isPrerelease,targetCommitish,assets 2>$null
           if ($LASTEXITCODE -ne 0) { Write-Output 'No prerelease; skipping.'; exit 0 }
