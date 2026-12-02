@@ -131,25 +131,33 @@ bool leaf_shape(Vec3 p) noexcept {
     int length=std::abs(coords[a]-centre_a),width=std::abs(coords[b]-centre_b);
     return coords[plane]==normal && length<=2 && width<=(length==2 ? 0 : 1);
 }
-std::shared_ptr<const OrganicTree> cached_organic(std::int64_t x,std::int64_t z,bool expanded) {
+std::shared_ptr<const OrganicTree> cached_organic(std::int64_t x,std::int64_t z,bool expanded,bool fuller) {
     static std::mutex mutex;
     static std::unordered_map<Vec3,std::shared_ptr<const OrganicTree>,Vec3Hash> cache;
     static std::deque<Vec3> insertion_order;
     // Bound retained geometry even if callers inspect many grid cells. Active
     // shared_ptrs remain valid when an entry is evicted.
     constexpr std::size_t cache_limit=96;
-    Vec3 key{x,expanded ? 1 : 0,z};
+    Vec3 key{x,fuller ? 2 : expanded ? 1 : 0,z};
     std::lock_guard lock(mutex);
     auto it=cache.find(key); if(it!=cache.end()) return it->second;
-    auto result=std::make_shared<const OrganicTree>(generate_organic_tree(x,z,expanded));
+    auto result=std::make_shared<const OrganicTree>(generate_organic_tree(x,z,expanded,fuller));
     if(cache.size()>=cache_limit) {cache.erase(insertion_order.front());insertion_order.pop_front();}
     cache.emplace(key,result);insertion_order.push_back(key);return result;
 }
-std::vector<std::shared_ptr<const OrganicTree>> organic_near(std::int64_t x,std::int64_t z,bool expanded) {
+std::vector<std::shared_ptr<const OrganicTree>> organic_near(std::int64_t x,std::int64_t z,bool expanded,bool fuller) {
     std::vector<std::shared_ptr<const OrganicTree>> trees;
     auto gx=floor_div(x,80),gz=floor_div(z,80);
     for(int dz=-1;dz<=1;++dz) for(int dx=-1;dx<=1;++dx) {
-        auto tree=cached_organic(gx+dx,gz+dz,expanded); if(!tree->blocks.empty()) trees.push_back(std::move(tree));
+        auto tx=gx+dx,tz=gz+dz;
+        // Reject distant trunk cells before generating their expensive geometry.
+        // A tree extends under 48 voxels from its trunk; 56 includes the
+        // eight-voxel half-chunk margin when x/z are a chunk centre.
+        auto seed=mix(std::uint64_t(tx)^mix(std::uint64_t(tz)+781));
+        seed=mix(seed);double px=double(tx*80)+12+double(seed%1000000)/1000000.0*56;
+        seed=mix(seed);double pz=double(tz*80)+12+double(seed%1000000)/1000000.0*56;
+        if(std::abs(double(x)-px)>56 || std::abs(double(z)-pz)>56) continue;
+        auto tree=cached_organic(tx,tz,expanded,fuller); if(!tree->blocks.empty()) trees.push_back(std::move(tree));
     }
     return trees;
 }
@@ -172,12 +180,15 @@ Voxel natural_voxel(Vec3 p,const std::vector<Tree>& trees,int h,TerrainVersion v
 }
 
 }
-OrganicTree generate_organic_tree(std::int64_t gx,std::int64_t gz,bool expanded) {
+OrganicTree generate_organic_tree(std::int64_t gx,std::int64_t gz,bool expanded,bool fuller) {
     OrganicTree tree;
     auto seed=mix(std::uint64_t(gx)^mix(std::uint64_t(gz)+781));
     auto rnd=[&] {seed=mix(seed);return double(seed%1000000)/1000000.0;};
     double xx=double(gx*80)+12+rnd()*56,zz=double(gz*80)+12+rnd()*56;
     if((std::abs(xx)<105 && std::abs(zz)<105) || (!expanded && (xx<-470 || xx>470 || zz<-470 || zz>470)) || rnd()<0.2) return tree;
+    // Do not clip a new crown at the world edge: a branch could leave and
+    // re-enter the domain, producing disconnected foliage or wood.
+    if(fuller && (xx<-coordinate_limit+56 || xx>=coordinate_limit-56 || zz<-coordinate_limit+56 || zz>=coordinate_limit-56)) return tree;
     const auto x=std::int64_t(std::floor(xx)),z=std::int64_t(std::floor(zz));
     int ground_y=natural_height(x,z);if(ground_y < -11 || ground_y >= 22) return tree;
     const int base=ground_y+1;
@@ -232,15 +243,15 @@ OrganicTree generate_organic_tree(std::int64_t gx,std::int64_t gz,bool expanded)
                 wood({cx+dx,base+y,cz+dz},d<r-1.0?Voxel(oak_wood):Voxel(oak_bark));
             }
         }
-        int branches=5+int(rnd()*4);
+        int branches=(fuller?9:5)+int(rnd()*4);
         for(int i=0;i<branches;++i) {
-            double fraction=.4+.48*(double(i)+rnd())/branches;
+            double fraction=fuller ? .43+.46*rnd() : .4+.48*(double(i)+rnd())/branches;
             int yy=base+int(h*fraction),cx=int(x+std::lround(leanx*fraction)),cz=int(z+std::lround(leanz*fraction));
-            double angle=tau*(double(i)/branches+rnd()*.16), len=9+rnd()*9;
+            double angle=tau*(fuller ? double(i)*.61803398875+rnd()*.13 : double(i)/branches+rnd()*.16), len=9+rnd()*9;
             Vec3 start{cx,yy,cz}; Vec3 end{cx+std::int64_t(std::lround(std::cos(angle)*len)),yy+4+int(rnd()*7),cz+std::int64_t(std::lround(std::sin(angle)*len))};
             line(start,end,2);tree.branch_levels=std::max(tree.branch_levels,1);
             // Two to four secondary branches, each with further twig forks.
-            int forks=2+int(rnd()*3);
+            int forks=(fuller?3:2)+int(rnd()*3);
             for(int j=0;j<forks;++j) {
                 double t=.38+.5*(double(j)+rnd())/forks;
                 Vec3 join{start.x+std::int64_t(std::lround((end.x-start.x)*t)),start.y+std::int64_t(std::lround((end.y-start.y)*t)),start.z+std::int64_t(std::lround((end.z-start.z)*t))};
@@ -255,7 +266,28 @@ OrganicTree generate_organic_tree(std::int64_t gx,std::int64_t gz,bool expanded)
                     Vec3 forward=(std::abs(std::cos(a2))>std::abs(std::sin(a2)))?Vec3{std::cos(a2)>0?1:-1,0,0}:Vec3{0,0,std::sin(a2)>0?1:-1};
                     Vec3 lateral=forward.x?Vec3{0,0,1}:Vec3{1,0,0};
                     leaf_blade(tip,forward,lateral);
+                    if(fuller) {
+                        // Individual leaves fan out from each fine twig in different
+                        // planes; every blade begins face-adjacent to the wood.
+                        leaf_blade(tip,lateral,Vec3{0,1,0});
+                        leaf_blade(tip,Vec3{-lateral.x,0,-lateral.z},Vec3{0,1,0});
+                        leaf_blade(tip,Vec3{0,1,0},forward);
+                        leaf_blade(twig_start,Vec3{-forward.x,0,-forward.z},lateral);
+                    }
                 }
+            }
+        }
+        if(fuller) {
+            // Cover the leader as well: short radial shoots fill the upper
+            // crown without replacing the foliage with a solid sphere.
+            Vec3 top{x+leanx,base+h-2,z+leanz};
+            for(int i=0;i<6;++i) {
+                double a=tau*(double(i)/6+.04*rnd());
+                Vec3 tip{top.x+std::int64_t(std::lround(std::cos(a)*4)),top.y+1+int(rnd()*3),top.z+std::int64_t(std::lround(std::sin(a)*4))};
+                line(top,tip,1);
+                Vec3 out=(std::abs(std::cos(a))>std::abs(std::sin(a)))?Vec3{std::cos(a)>0?1:-1,0,0}:Vec3{0,0,std::sin(a)>0?1:-1};
+                Vec3 side=out.x?Vec3{0,0,1}:Vec3{1,0,0};
+                leaf_blade(tip,out,side);leaf_blade(tip,Vec3{0,1,0},side);
             }
         }
     }
@@ -309,12 +341,12 @@ Chunk World::generate_chunk(Vec3 c) const {
     if(terrain_!=TerrainVersion::legacy) {
         if(base_y>160) { out.fill(air); return out; }
         if(base_y+chunk_edge-1 < -64) { out.fill(stone); return out; }
-        if(terrain_==TerrainVersion::organic || terrain_==TerrainVersion::expanded) {
+        if(terrain_==TerrainVersion::organic || terrain_==TerrainVersion::expanded || terrain_==TerrainVersion::canopy) {
             for(int z=0;z<chunk_edge;++z) for(int x=0;x<chunk_edge;++x) {
                 auto wx=c.x*chunk_edge+x,wz=c.z*chunk_edge+z;int h=natural_height(wx,wz);
                 for(int y=0;y<chunk_edge;++y) out[index(x,y,z)]=ground(base_y+y,h);
             }
-            for(const auto& tree:organic_near(c.x*chunk_edge+8,c.z*chunk_edge+8,terrain_==TerrainVersion::expanded)) {
+            for(const auto& tree:organic_near(c.x*chunk_edge+8,c.z*chunk_edge+8,terrain_!=TerrainVersion::organic,terrain_==TerrainVersion::canopy)) {
                 auto it=tree->by_chunk.find(c);if(it==tree->by_chunk.end())continue;
                 for(auto [i,v]:it->second) out[i]=overlay_tree(out[i],v);
             }
@@ -346,9 +378,9 @@ Voxel World::get(Vec3 p) const {
     if(terrain_==TerrainVersion::legacy) return generated_voxel(p);
     if(p.y>160) return air;
     if(p.y<-64) return stone;
-    if(terrain_==TerrainVersion::organic || terrain_==TerrainVersion::expanded) {
+    if(terrain_==TerrainVersion::organic || terrain_==TerrainVersion::expanded || terrain_==TerrainVersion::canopy) {
         Voxel v=ground(p.y,natural_height(p.x,p.z));
-        for(const auto& tree:organic_near(p.x,p.z,terrain_==TerrainVersion::expanded)) {auto it=tree->blocks.find(p);if(it!=tree->blocks.end()) v=overlay_tree(v,it->second);}
+        for(const auto& tree:organic_near(p.x,p.z,terrain_!=TerrainVersion::organic,terrain_==TerrainVersion::canopy)) {auto it=tree->blocks.find(p);if(it!=tree->blocks.end()) v=overlay_tree(v,it->second);}
         return v;
     }
     return natural_voxel(p,nearby_trees(p.x,p.z),natural_height(p.x,p.z),terrain_);

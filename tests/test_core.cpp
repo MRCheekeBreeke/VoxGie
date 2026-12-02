@@ -1,6 +1,7 @@
 #include "voxgie/world.hpp"
 #include "voxgie/protocol.hpp"
 #include "voxgie/chunk_order.hpp"
+#include "voxgie/cache_prune.hpp"
 #include <cstdlib>
 #include <iostream>
 #include <unordered_set>
@@ -67,6 +68,31 @@ int main() {
     auto edge_order=chunk_order({-world_chunks/2,0,world_chunks/2-1},3);
     CHECK(edge_order.size()==4u*7u*4u);
     auto small=chunk_order({0,0,0},3); CHECK(small.size()==343 && (small.front()==Vec3{0,0,0}));
+    // Counting-sort cache must preserve the original exact distance and tie
+    // ordering, including clipped regions and negative/large coordinates.
+    for(Vec3 centre : {Vec3{0,0,0},Vec3{-world_chunks/2,0,world_chunks/2-1},Vec3{321,-5000,-123}}) for(int radius=0;radius<=6;++radius) {
+        std::vector<Vec3> reference;
+        for(int y=-radius;y<=radius;++y) for(int z=-radius;z<=radius;++z) for(int x=-radius;x<=radius;++x) {
+            Vec3 p{centre.x+x,centre.y+y,centre.z+z}; if(valid_chunk_position(p))reference.push_back(p);
+        }
+        auto distance=[&](Vec3 p){auto x=p.x-centre.x,y=p.y-centre.y,z=p.z-centre.z;return x*x+y*y+z*z;};
+        std::sort(reference.begin(),reference.end(),[&](Vec3 a,Vec3 b){auto da=distance(a),db=distance(b);if(da!=db)return da<db;if(a.y!=b.y)return a.y<b.y;if(a.z!=b.z)return a.z<b.z;return a.x<b.x;});
+        CHECK(reference==chunk_order(centre,radius));
+    }
+    // Evict the same keys as a brute-force filter for single-axis and diagonal
+    // slab movement, clipped boundaries, teleports and radius changes.
+    for(Vec3 origin : {Vec3{0,0,0},Vec3{-world_chunks/2,0,world_chunks/2-1}}) for(Vec3 shift : {Vec3{1,0,0},Vec3{-1,1,-1},Vec3{30,0,0},Vec3{0,0,0}}) {
+        constexpr int radius=8;std::unordered_map<Vec3,int,Vec3Hash> cache;
+        for(int y=-radius-1;y<=radius+1;++y) for(int z=-radius-1;z<=radius+1;++z) for(int x=-radius-1;x<=radius+1;++x) {
+            Vec3 p{origin.x+x,origin.y+y,origin.z+z};if(valid_chunk_position(p))cache[p]=1;
+        }
+        Vec3 centre{origin.x+shift.x,origin.y+shift.y,origin.z+shift.z};
+        auto expected=cache;int new_radius=shift==Vec3{0,0,0} ? 3 : radius;
+        std::size_t removed=0;
+        for(auto it=expected.begin();it!=expected.end();) {auto p=it->first;if(std::abs(p.x-centre.x)>new_radius+1 || std::abs(p.y-centre.y)>new_radius+1 || std::abs(p.z-centre.z)>new_radius+1)it=expected.erase(it);else ++it;}
+        auto before=cache.size();prune_cached_chunks(cache,origin,radius,centre,new_radius,[&](Vec3){++removed;});
+        CHECK(cache==expected && removed==before-cache.size());
+    }
     CHECK(valid_voxel_position({0,1000000,0})); CHECK(valid_voxel_position({0,-1000000,0}));
     CHECK(!valid_voxel_position({0,vertical_coordinate_limit,0}));
     CHECK(valid_chunk_position({0,1000000,0}) && valid_chunk_position({0,-1000000,0}));
@@ -162,6 +188,51 @@ int main() {
         CHECK(generate_organic_tree(gx,gz,false).blocks.empty());
     }
     CHECK(far_trees>0);
+    // New canopy trees must remain connected and denser than the pinned
+    // expanded-5 trees; their foliage is still discrete voxel geometry.
+    std::size_t old_count=0,full_count=0;int full_trees=0;
+    World canopy;canopy.set_terrain_version(TerrainVersion::canopy);
+    for(int gz=-5;gz<=5;++gz) for(int gx=-5;gx<=5;++gx) {
+        auto old_tree=generate_organic_tree(gx,gz,true,false);
+        auto tree=generate_organic_tree(gx,gz,true,true);if(tree.blocks.empty())continue;
+        ++full_trees;for(auto& [p,v]:old_tree.blocks) if(v==oak_leaves) ++old_count;
+        std::unordered_set<Vec3,Vec3Hash> reached;std::deque<Vec3> pending;
+        for(auto& [p,v]:tree.blocks) if(v==oak_bark || v==oak_wood) {reached.insert(p);pending.push_back(p);}
+        constexpr Vec3 dirs[]={{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
+        while(!pending.empty()) {auto p=pending.front();pending.pop_front();for(auto d:dirs) {
+            Vec3 q{p.x+d.x,p.y+d.y,p.z+d.z};auto it=tree.blocks.find(q);
+            if(it!=tree.blocks.end() && it->second==oak_leaves && reached.insert(q).second)pending.push_back(q);
+        }}
+        CHECK(reached.size()==tree.blocks.size());
+        reached.clear();pending.clear();
+        Vec3 seed{};bool have_seed=false;std::size_t wood_count=0;
+        for(auto& [p,v]:tree.blocks) if(v==oak_bark || v==oak_wood) {++wood_count;if(!have_seed) {seed=p;have_seed=true;}}
+        CHECK(have_seed);reached.insert(seed);pending.push_back(seed);
+        while(!pending.empty()) {auto p=pending.front();pending.pop_front();for(auto d:dirs) {
+            Vec3 q{p.x+d.x,p.y+d.y,p.z+d.z};auto it=tree.blocks.find(q);
+            if(it!=tree.blocks.end() && it->second!=oak_leaves && reached.insert(q).second)pending.push_back(q);
+        }}
+        CHECK(reached.size()==wood_count);
+        for(auto& [p,v]:tree.blocks) {if(v==oak_leaves) ++full_count;if(full_trees<=10) CHECK(canopy.get(p)!=air);}
+        int tested=0;
+        for(auto& [cp,entries]:tree.by_chunk) {
+            auto data=canopy.chunk(cp);
+            for(std::size_t k=0;k<entries.size();k+=std::max<std::size_t>(1,entries.size()/4)) {
+                auto i=entries[k].first;int x=int(i%16),z=int((i/16)%16),y=int(i/256);
+                Vec3 p{cp.x*16+x,cp.y*16+y,cp.z*16+z};CHECK(data[i]!=air);CHECK(data[i]==canopy.get(p));
+            }
+            if(++tested==5)break;
+        }
+    }
+    CHECK(full_trees>20 && full_count>old_count*2);
+    // Canopies crossing the horizontal boundary are skipped instead of being
+    // clipped into disconnected floating fragments.
+    int edge_trees=0;
+    for(int gz : {-104858,-104857,104856,104857}) for(int gx : {-104858,-104857,104856,104857}) {
+        auto t=generate_organic_tree(gx,gz,true,true);if(t.blocks.empty())continue;++edge_trees;
+        for(const auto& [p,v]:t.blocks) { (void)v; CHECK(p.x>-coordinate_limit+2 && p.x<coordinate_limit-3 && p.z>-coordinate_limit+2 && p.z<coordinate_limit-3); }
+    }
+    CHECK(edge_trees>0);
     World brush; CHECK(handle_request(brush, "BREAK 15 -100 15 2") == "OK 33\n");
     CHECK(brush.get({15,-100,15})==air); CHECK(brush.get({17,-100,15})==air);
     CHECK(brush.get({18,-100,15})==stone); CHECK(handle_request(brush, "BREAK 0 0 0 6") == "ERR radius\n");

@@ -1,31 +1,51 @@
 #pragma once
 #include "voxgie/world.hpp"
 #include <algorithm>
+#include <memory>
+#include <mutex>
 #include <vector>
 namespace voxgie {
-// Clamp to the finite test world's bounds, enumerate once in near-first order.
+namespace detail {
+struct ChunkOffset { std::int8_t x,y,z; };
+// Offset order is translation invariant. Counting-sort squared distances once
+// per radius instead of sorting two million absolute positions at every step.
+inline std::shared_ptr<const std::vector<ChunkOffset>> ordered_offsets(int radius) {
+    static std::mutex mutex;
+    static int cached_radius=-1;
+    static std::shared_ptr<const std::vector<ChunkOffset>> cached;
+    std::lock_guard lock(mutex);
+    if(cached_radius==radius && cached) return cached;
+    auto offsets=std::make_shared<std::vector<ChunkOffset>>();
+    const int diameter=2*radius+1, max_distance=3*radius*radius;
+    offsets->resize(std::size_t(diameter)*diameter*diameter);
+    std::vector<std::size_t> buckets(std::size_t(max_distance)+1,0);
+    for(int y=-radius;y<=radius;++y) for(int z=-radius;z<=radius;++z) for(int x=-radius;x<=radius;++x)
+        ++buckets[std::size_t(x*x+y*y+z*z)];
+    std::size_t sum=0;
+    for(auto& n:buckets) {auto count=n;n=sum;sum+=count;}
+    for(int y=-radius;y<=radius;++y) for(int z=-radius;z<=radius;++z) for(int x=-radius;x<=radius;++x)
+        (*offsets)[buckets[std::size_t(x*x+y*y+z*z)]++]={std::int8_t(x),std::int8_t(y),std::int8_t(z)};
+    cached_radius=radius;cached=offsets;return cached;
+}
+}
+// Near-first order for a bounded streaming cube, clipped at world limits.
 inline std::vector<Vec3> chunk_order(Vec3 centre, int radius) {
-    const int half=world_chunks/2;
-    // Bound allocation: the world size must not become the streaming radius.
+    constexpr std::int64_t half=world_chunks/2;
     radius=std::clamp(radius,0,63);
-    auto low=[&](std::int64_t c) { return std::max<std::int64_t>(-half,c-radius); };
-    auto high=[&](std::int64_t c) { return std::min<std::int64_t>(half-1,c+radius); };
+    auto low=[&](std::int64_t c) {return std::max(-half,c-radius);};
+    auto high=[&](std::int64_t c) {return std::min(half-1,c+radius);};
+    auto y_low=std::max(-vertical_chunk_limit,centre.y-radius);
+    auto y_high=std::min(vertical_chunk_limit-1,centre.y+radius);
+    auto x_low=low(centre.x),x_high=high(centre.x),z_low=low(centre.z),z_high=high(centre.z);
+    if(x_low>x_high || y_low>y_high || z_low>z_high) return {};
     std::vector<Vec3> out;
-    auto y_low=std::max<std::int64_t>(-vertical_chunk_limit,centre.y-radius);
-    auto y_high=std::min<std::int64_t>(vertical_chunk_limit-1,centre.y+radius);
-    if(low(centre.x)>high(centre.x) || y_low>y_high || low(centre.z)>high(centre.z)) return out;
-    out.reserve(static_cast<std::size_t>((high(centre.x)-low(centre.x)+1)*(y_high-y_low+1)*(high(centre.z)-low(centre.z)+1)));
-    for(auto y=y_low;y<=y_high;++y)
-        for(auto z=low(centre.z);z<=high(centre.z);++z)
-            for(auto x=low(centre.x);x<=high(centre.x);++x) out.push_back({x,y,z});
-    auto dist=[&](Vec3 p){ auto x=p.x-centre.x,y=p.y-centre.y,z=p.z-centre.z; return x*x+y*y+z*z; };
-    std::sort(out.begin(),out.end(),[&](Vec3 a,Vec3 b) {
-        auto da=dist(a),db=dist(b);
-        if(da!=db) return da<db;
-        if(a.y!=b.y) return a.y<b.y;
-        if(a.z!=b.z) return a.z<b.z;
-        return a.x<b.x;
-    });
+    out.reserve(std::size_t(x_high-x_low+1)*std::size_t(y_high-y_low+1)*std::size_t(z_high-z_low+1));
+    auto offsets=detail::ordered_offsets(radius);
+    bool clipped=x_low!=centre.x-radius || x_high!=centre.x+radius || y_low!=centre.y-radius || y_high!=centre.y+radius || z_low!=centre.z-radius || z_high!=centre.z+radius;
+    for(auto p:*offsets) {
+        Vec3 c{centre.x+p.x,centre.y+p.y,centre.z+p.z};
+        if(!clipped || (c.x>=x_low && c.x<=x_high && c.y>=y_low && c.y<=y_high && c.z>=z_low && c.z<=z_high)) out.push_back(c);
+    }
     return out;
 }
 }

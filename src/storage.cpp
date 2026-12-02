@@ -93,13 +93,14 @@ void Storage::load(World& world) const {
         else if(version=="leafy-3") world.set_terrain_version(TerrainVersion::leafy);
         else if(version=="organic-4") world.set_terrain_version(TerrainVersion::organic);
         else if(version=="expanded-5") world.set_terrain_version(TerrainVersion::expanded);
+        else if(version=="canopy-6") world.set_terrain_version(TerrainVersion::canopy);
         else throw std::runtime_error("Unknown generator version: "+version);
     } else {
         bool old=preexisting_world_;
         for(const auto& entry:std::filesystem::directory_iterator(directory_)) if(entry.path().extension()==".vgc") old=true;
-        world.set_terrain_version(old?TerrainVersion::legacy:TerrainVersion::expanded);
+        world.set_terrain_version(old?TerrainVersion::legacy:TerrainVersion::canopy);
         std::ofstream output(metadata,std::ios::binary|std::ios::trunc);
-        output<<(old?"legacy-1\n":"expanded-5\n"); output.flush();
+        output<<(old?"legacy-1\n":"canopy-6\n"); output.flush();
         if(!output) throw std::runtime_error("Cannot write generator metadata");
     }
     for (const auto& entry : std::filesystem::directory_iterator(directory_)) {

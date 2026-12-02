@@ -33,14 +33,14 @@ bool valid_chunk_position(Vec3 p) noexcept;
 using Chunk = std::array<Voxel, chunk_volume>;
 std::size_t index(int x, int y, int z) noexcept;
 Voxel generated_voxel(Vec3 p) noexcept;
-enum class TerrainVersion { legacy = 1, natural = 2, leafy = 3, organic = 4, expanded = 5 };
+enum class TerrainVersion { legacy = 1, natural = 2, leafy = 3, organic = 4, expanded = 5, canopy = 6 };
 // Deterministic, unedited geometry of a tree in one 80-voxel world grid cell.
 struct OrganicTree {
     std::unordered_map<Vec3,Voxel,Vec3Hash> blocks;
     std::unordered_map<Vec3,std::vector<std::pair<std::size_t,Voxel>>,Vec3Hash> by_chunk;
     int trunks=0, hollows=0, branch_levels=0;
 };
-OrganicTree generate_organic_tree(std::int64_t grid_x,std::int64_t grid_z, bool expanded = false);
+OrganicTree generate_organic_tree(std::int64_t grid_x,std::int64_t grid_z, bool expanded = false, bool fuller = false);
 class World {
 public:
     explicit World(std::size_t max_modified_chunks = 4096) : max_modified_chunks_(max_modified_chunks) {}

@@ -83,6 +83,26 @@ int main(int argc, char** argv) {
         }
         SDL_Quit(); std::cout<<"Vulkan large positive/negative height and material coordinates verified\n";return 0;
     }
+    if(argc==3 && std::string(argv[2])=="--moving-stream") {
+        NetRuntime net;if(!net.ok)return 1;
+        Network client(static_cast<unsigned>(std::stoul(argv[1])));
+        // Repeatedly move at the maximum effective radius, then shrink and
+        // teleport. A stale long-running scan must not starve the new centre.
+        for(int x=0;x<18;++x) {
+            client.update({x,10,0},{x*16.0+8,160,8},63);
+            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        }
+        client.update({80,10,0},{1288,160,8},3);
+        auto deadline=Clock::now()+std::chrono::seconds(20);
+        while(Clock::now()<deadline) {
+            std::string status;auto snapshot=client.snapshot(status);
+            if(snapshot->get({80,10,0}) && !snapshot->get({0,10,0})) {
+                std::cout<<"Moving and teleporting stream remains responsive\n";return 0;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        std::cerr<<"Moved centre did not load or old cache was not evicted\n";return 1;
+    }
     if(argc==2) {
         NetRuntime net; if(!net.ok) return 1;
         unsigned port=static_cast<unsigned>(std::stoul(argv[1]));

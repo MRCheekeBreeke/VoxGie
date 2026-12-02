@@ -3,6 +3,7 @@
 #include "voxgie/server.hpp"
 #include "voxgie/settings.hpp"
 #include "voxgie/chunk_order.hpp"
+#include "voxgie/cache_prune.hpp"
 #include "voxgie/mesh.hpp"
 #include "voxgie/ambient.hpp"
 #include "voxgie/storage.hpp"
@@ -196,17 +197,13 @@ class Network {
             Vec3 current_centre; int current_radius;
             { std::lock_guard lock(mutex_); current_centre=centre_; current_radius=radius_; }
             if (!(scan_centre==current_centre) || scan_radius!=current_radius) {
+                auto old_centre=scan_centre; int old_radius=scan_radius;
                 scan_centre=current_centre; scan_radius=current_radius;
                 order=std::make_shared<const std::vector<Vec3>>(chunk_order(scan_centre,scan_radius)); cursor=0;
                 std::lock_guard lock(mutex_); order_snapshot_=order;
-                for(auto it=chunks_.begin();it!=chunks_.end();) {
-                    auto c=it->first;
-                    if(std::abs(c.x-scan_centre.x)>scan_radius+1 || std::abs(c.y-scan_centre.y)>scan_radius+1 || std::abs(c.z-scan_centre.z)>scan_radius+1) {
-                        live_cache_.set(c,{}); it=chunks_.erase(it); ++cache_generation_;
-                    } else ++it;
-                }
+                prune_cached_chunks(chunks_,old_centre,old_radius,scan_centre,scan_radius,[&](Vec3 c) {live_cache_.set(c,{});++cache_generation_;});
             }
-            Vec3 target{}; int edit_radius=0; bool have=false, editing=false;
+            Vec3 target{}; int edit_radius=0; bool have=false, editing=false, scan_pending=false;
             {
                 std::lock_guard lock(mutex_);
                 if (!edits_.empty()) { target=edits_.front().position; edit_radius=edits_.front().radius; edits_.pop_front(); have=true; editing=true; }
@@ -215,13 +212,15 @@ class Network {
                         target=refresh.front(); refresh.pop_front();
                         auto it=chunks_.find(target); have=it!=chunks_.end() && it->second.updated==Clock::time_point{};
                     }
-                    while (!have && cursor<order->size()) {
+                    int scanned=0;
+                    while (!have && cursor<order->size() && scanned++<4096) {
                         target=(*order)[cursor++]; auto it=chunks_.find(target);
                         have=it==chunks_.end() || it->second.updated==Clock::time_point{};
                     }
+                    scan_pending=cursor<order->size();
                 }
             }
-            if (!have) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
+            if (!have) { if(!scan_pending) std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
             if (editing) {
                 auto cmd="BREAK "+std::to_string(target.x)+" "+std::to_string(target.y)+" "+std::to_string(target.z)+" "+std::to_string(edit_radius);
                 if (!request(cmd,response)) { fail("CONNECTION LOST"); break; }

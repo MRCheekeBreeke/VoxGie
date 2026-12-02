@@ -82,7 +82,7 @@ with tempfile.TemporaryDirectory() as directory:
             assert client.stdout.replace(b'\r\n', b'\n') == b'OK VOXGIE 5\nOK 3\n'
     finally: stop(p)
     assert list(Path(directory).glob('*.vgc'))
-    assert (Path(directory)/'generator.txt').read_text().strip()=='expanded-5'
+    assert (Path(directory)/'generator.txt').read_text().strip()=='canopy-6'
     p, c = start(directory, pn)
     try:
         with c:
@@ -168,3 +168,11 @@ with tempfile.TemporaryDirectory() as directory:
         c.sendall(b'GET 1 100 1\n'); assert c.makefile('rb').readline().startswith(b'OK ')
     stop(p); assert metadata.read_text().strip()=='organic-4'
 print('Organic-4 world version remains pinned')
+
+with tempfile.TemporaryDirectory() as directory:
+    metadata=Path(directory)/'generator.txt'; metadata.write_text('expanded-5\n')
+    pn=port(); p,c=start(directory,pn)
+    with c:
+        c.sendall(b'GET 1 100 1\n'); assert c.makefile('rb').readline().startswith(b'OK ')
+    stop(p); assert metadata.read_text().strip()=='expanded-5'
+print('Expanded-5 world version remains pinned')
