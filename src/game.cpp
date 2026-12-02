@@ -93,7 +93,7 @@ public:
         slice_index_.clear();group_index_.clear();
         auto it=slices_.find(c.y);
         if(it==slices_.end()) { if(!p) return; it=slices_.emplace(c.y,std::make_shared<Slice>()).first; }
-        else if(!it->second.unique()) it->second=std::make_shared<Slice>(*it->second);
+        else if(it->second.use_count()!=1) it->second=std::make_shared<Slice>(*it->second);
         auto& entry=it->second->chunks[slot(c)];
         if(!entry && p) {++count_;++it->second->used;} else if(entry && !p) {--count_;--it->second->used;}
         auto g=group(c);
