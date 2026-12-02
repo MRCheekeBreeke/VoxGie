@@ -77,4 +77,29 @@ with tempfile.TemporaryDirectory() as directory:
             pieces=entities(client,stream);assert len(pieces)==2 and sum(int(p[7]) for p in pieces)==11,pieces
             assert all(int(p[8])==0 and float(p[13])<0 for p in pieces),pieces
     finally:stop(proc)
+# A connected v9 client holds the scene in the old representation; once it
+# disconnects, a tall balanced body may start its deterministic v10 lean.
+with tempfile.TemporaryDirectory() as directory:
+    with socket.socket() as p: p.bind(('127.0.0.1',0));port=p.getsockname()[1]
+    proc,client=start(directory,port)
+    try:
+        with client, client.makefile('rb') as stream:
+            assert req(client,stream,'HELLO 10')=='OK VOXGIE 10'
+            with socket.create_connection(('127.0.0.1',port),timeout=2) as legacy, legacy.makefile('rb') as old:
+                legacy.settimeout(4);assert req(legacy,old,'HELLO 9')=='OK VOXGIE 9'
+                assert req(client,stream,'SET 350 199 0 3')=='OK'
+                for y in range(200,214):assert req(client,stream,f'SET 350 {y} 0 7')=='OK'
+                assert req(client,stream,'BREAK 350 200 0 0')=='OK 1'
+                deadline=time.monotonic()+1.0
+                while time.monotonic()<deadline:
+                    for item in entities(client,stream):assert int(item[8])==-1,item
+                    time.sleep(.04)
+                assert req(legacy,old,'ENTITY_LIST').startswith('OK 1 ')
+            deadline=time.monotonic()+6;angles=[]
+            while time.monotonic()<deadline:
+                angles=[float(item[13]) for item in entities(client,stream) if int(item[8])!=-1]
+                if angles:break
+                time.sleep(.04)
+            assert angles, 'body did not resume angular simulation after legacy disconnect'
+    finally:stop(proc)
 print('Server rotation, v10 streaming, legacy gating, oriented edits and restart verified')
