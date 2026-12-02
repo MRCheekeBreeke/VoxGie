@@ -64,11 +64,11 @@ std::string handle_request(World& w, std::string_view line, Storage* storage) {
         }
         std::size_t new_chunks=0; for(const auto& [c,chunk]:changed) { (void)chunk; if(!w.has_chunk(c)) ++new_chunks; }
         if(new_chunks>w.remaining_chunks()) return "ERR capacity\n";
-        for(const auto& [c,chunk]:changed) {
-            std::string error;
-            if(storage ? !storage->set_chunk(w,c,chunk,error) : !w.load_chunk(c,chunk))
-                return "ERR " + (error.empty() ? std::string("capacity") : error) + "\n";
-        }
+        if(storage) {
+            std::vector<std::pair<Vec3,Chunk>> updates;updates.reserve(changed.size());
+            for(const auto& item:changed)updates.push_back(item);
+            std::string error;if(!storage->set_chunks(w,updates,error))return "ERR " + (error.empty()?std::string("capacity"):error) + "\n";
+        } else for(const auto& [c,chunk]:changed) if(!w.load_chunk(c,chunk)) return "ERR capacity\n";
         return "OK " + std::to_string(count) + "\n";
     }
     if (t[0] == "PLACE") {

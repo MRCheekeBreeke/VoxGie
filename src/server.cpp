@@ -125,6 +125,10 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                             auto response=player_request(c, clients, c.input, next_id, world);
                             c.output += response.empty() ? voxgie::handle_request(world, c.input, storage.get()) : response;
                             c.input.clear();
+                            // A published transaction can be partially applied only
+                            // after an I/O failure. Stop before any other request can
+                            // observe it; startup recovery finishes the transaction.
+                            if(storage->poisoned()) { result=1; c.alive=false; break; }
                             if (c.output.size() > max_output) c.alive = false;
                         } else {
                             c.input += buf[j];
@@ -140,6 +144,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             }
             if (c.read_closed && c.output.empty()) c.alive = false;
         }
+        if(storage->poisoned()) {std::cerr<<"Stopping server; transaction recovery required"<<std::endl;break;}
         for (auto it = clients.begin(); it != clients.end();) {
             if (!it->alive) { net_close(it->fd); it = clients.erase(it); } else ++it;
         }
