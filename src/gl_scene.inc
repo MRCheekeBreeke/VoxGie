@@ -39,10 +39,16 @@ class GLScene {
     GLint x_phase_=-1, y_phase_=-1, z_phase_=-1, max_distance_=-1;
     SDL_Window* window_;
     std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
+    struct EntityGpu {std::uint64_t revision=0;Vec3 anchor{};GLuint buffer=0;int count=0;};
+    std::unordered_map<std::uint64_t,EntityGpu> entity_meshes_;
+    void erase_entity(decltype(entity_meshes_)::iterator it) {
+        if(it->second.buffer) {del_(1,&it->second.buffer);gpu_bytes_-=std::size_t(it->second.count)*sizeof(Vertex);}
+        entity_meshes_.erase(it);
+    }
     std::shared_ptr<const std::vector<Vec3>> order_;
     std::shared_ptr<const Cache> previous_cache_;
     std::size_t cursor_=0, gpu_bytes_=0;
-    bool budget_hit_=false;
+    bool budget_hit_=false,entity_budget_hit_=false;
     static constexpr std::size_t budget=256u*1024u*1024u;
     static constexpr std::array<Vec3,6> neighbors={Vec3{-1,0,0},Vec3{1,0,0},Vec3{0,-1,0},Vec3{0,1,0},Vec3{0,0,-1},Vec3{0,0,1}};
     static Vec3 add(Vec3 a, Vec3 b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
@@ -155,12 +161,14 @@ public:
     }
     ~GLScene() {
         if(del_) for(auto& [_,mesh]:meshes_) if(mesh.buffer) del_(1,&mesh.buffer);
+        if(del_) for(auto& [_,mesh]:entity_meshes_) if(mesh.buffer) del_(1,&mesh.buffer);
         if(material_texture_ && glDeleteTextures_) glDeleteTextures_(1,&material_texture_);
         if(program_ && delete_program_) delete_program_(program_);
     }
     std::size_t mesh_count() const { return meshes_.size(); }
     bool budget_hit() const { return budget_hit_; }
-    void render(const std::shared_ptr<const Cache>& cache_snapshot, const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist, Hit selected,int brush, const std::shared_ptr<const std::vector<Vec3>>& order) {
+    bool entity_budget_hit() const {return entity_budget_hit_;}
+    void render(const std::shared_ptr<const Cache>& cache_snapshot, const EntitySnapshot& entities,const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist, Hit selected,int brush, const std::shared_ptr<const std::vector<Vec3>>& order) {
         const Cache& cache=*cache_snapshot;
         // SDL's renderer state is restored exactly so its HUD can be queued afterward.
         glPushAttrib_(GL_ALL_ATTRIB_BITS); glPushClientAttrib_(GL_CLIENT_ALL_ATTRIB_BITS);
@@ -225,6 +233,37 @@ public:
             uniform1f_(z_phase_,float(static_cast<std::uint64_t>(c.z*16)&63u));
             glPushMatrix_(); glTranslated_(double(c.x*16)-x_origin,double(c.y*16)-y_origin,double(c.z*16)-z_origin); draw_vertices(m.buffer,m.count); glPopMatrix_();
         }
+        // Entity VBOs are keyed by immutable geometry revision and never enter
+        // terrain mesh caches. Pose changes only update the model transform.
+        for(auto it=entity_meshes_.begin();it!=entity_meshes_.end();) {
+            auto found=std::find_if(entities.begin(),entities.end(),[&](const auto& e){return e->id()==it->first && e->revision()==it->second.revision;});
+            if(found==entities.end()) {auto old=it++;erase_entity(old);} else ++it;
+        }
+        bool built_entity=false;
+        for(const auto& e:entities) {
+            auto it=entity_meshes_.find(e->id());
+            if(it==entity_meshes_.end() && !built_entity) {
+                built_entity=true;auto mesh=mesh_entity(*e);std::size_t bytes=mesh.quads.size()*6*sizeof(Vertex);
+                EntityGpu gpu{e->revision(),mesh.anchor,0,0};
+                if(bytes<=budget-gpu_bytes_) {
+                    std::vector<Vertex> vertices;vertices.reserve(mesh.quads.size()*6);
+                    for(const auto& q:mesh.quads)quad(vertices,q,{});
+                    for(int i=0;i<16 && glGetError_()!=GL_NO_ERROR;++i) {}
+                    gen_(1,&gpu.buffer);bind_(GL_ARRAY_BUFFER,gpu.buffer);
+                    data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(bytes),vertices.data(),GL_STATIC_DRAW);
+                    if(gpu.buffer && glGetError_()==GL_NO_ERROR) {gpu.count=static_cast<int>(vertices.size());gpu_bytes_+=bytes;}
+                    else {if(gpu.buffer)del_(1,&gpu.buffer);gpu.buffer=0;budget_hit_=true;entity_budget_hit_=true;}
+                } else {budget_hit_=true;entity_budget_hit_=true;}
+                it=entity_meshes_.emplace(e->id(),gpu).first;
+            }
+            if(it==entity_meshes_.end() || !it->second.buffer)continue;
+            const auto& m=it->second;auto o=e->origin();
+            auto x=o.x+m.anchor.x,y=o.y+m.anchor.y,z=o.z+m.anchor.z;
+            uniform1f_(x_phase_,float(static_cast<std::uint64_t>(x)&63u));
+            uniform1f_(y_phase_,float(static_cast<std::uint64_t>(y)&63u)+float(e->offset_y()));
+            uniform1f_(z_phase_,float(static_cast<std::uint64_t>(z)&63u));
+            glPushMatrix_();glTranslated_(double(x)-x_origin,double(y)-y_origin+e->offset_y(),double(z)-z_origin);draw_vertices(m.buffer,m.count);glPopMatrix_();
+        }
         // Player boxes and brush overlay use the compatibility path.
         use_(0);glDisableClientState_(GL_NORMAL_ARRAY);glDisableClientState_(GL_TEXTURE_COORD_ARRAY);
         std::vector<Vertex> extra;
@@ -238,8 +277,12 @@ public:
             for(int y=-brush;y<=brush;++y) for(int z=-brush;z<=brush;++z) for(int x=-brush;x<=brush;++x) {
                 if(x*x+y*y+z*z>brush*brush) continue;
                 Vec3 p{selected.cell.x+x,selected.cell.y+y,selected.cell.z+z};
-                if(sample(cache,p,false)==air) continue;
-                box(p.x-x_origin,p.y-y_origin,p.z-z_origin,p.x-x_origin+1,p.y-y_origin+1,p.z-z_origin+1,1,.88f,.59f,.4f);
+                if(selected.entity) {
+                    Vec3 local{selected.local.x+x,selected.local.y+y,selected.local.z+z};
+                    if(!selected.entity->cells().contains(local))continue;
+                } else if(sample(cache,p,false)==air) continue;
+                double offset=selected.entity?selected.entity->offset_y():0;
+                box(p.x-x_origin,p.y-y_origin+offset,p.z-z_origin,p.x-x_origin+1,p.y-y_origin+offset+1,p.z-z_origin+1,1,.88f,.59f,.4f);
             }
             glEnable_(GL_BLEND); glBlendFunc_(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA); glDepthMask_(GL_FALSE);
             glEnable_(GL_POLYGON_OFFSET_FILL); glPolygonOffset_(-1,-1); temp_draw(extra);

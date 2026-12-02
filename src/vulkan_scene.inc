@@ -46,6 +46,9 @@ class VulkanScene {
     struct Vertex { float x,y,z,r,g,b,nx,ny,nz,lr,lg,lb; };
     struct Mesh { std::array<std::uint64_t,27> signature{}; std::vector<Vertex> vertices; };
     std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
+    struct EntityMeshCache {std::uint64_t revision{};Vec3 anchor{};std::vector<Vertex> vertices;};
+    std::unordered_map<std::uint64_t,EntityMeshCache> entity_meshes_;
+    std::vector<Vertex> entity_frame_;
     std::shared_ptr<const std::vector<Vec3>> order_;
     std::shared_ptr<const Cache> previous_cache_;
     std::size_t cursor_=0, mesh_bytes_=0;
@@ -54,7 +57,7 @@ class VulkanScene {
     std::vector<Vec3> cached_visible_;
     std::vector<Point> cached_players_;
     std::vector<Vertex> geometry_cache_, avatar_cache_;
-    bool budget_hit_=false;
+    bool budget_hit_=false,entity_budget_hit_=false;
     static constexpr std::array<Vec3,6> neighbors={Vec3{-1,0,0},Vec3{1,0,0},Vec3{0,-1,0},Vec3{0,1,0},Vec3{0,0,-1},Vec3{0,0,1}};
     static Vec3 add(Vec3 a,Vec3 b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
     static std::array<std::uint64_t,27> signature(const Cache& cache,Vec3 c) {
@@ -229,6 +232,7 @@ public:
     const std::string& error() const { return error_; }
     std::size_t mesh_count() const { return meshes_.size(); }
     bool budget_hit() const { return budget_hit_; }
+    bool entity_budget_hit() const {return entity_budget_hit_;}
     std::uint64_t geometry_uploads() const { return geometry_uploads_; }
     std::uint64_t upload_bytes() const { return upload_bytes_; }
     ~VulkanScene() {
@@ -261,7 +265,7 @@ public:
         if(instance_ && vkDestroyInstance_) vkDestroyInstance_(instance_,nullptr);
         if(loader_) SDL_UnloadObject(loader_);
     }
-    const void* render(const std::shared_ptr<const Cache>& snapshot,const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist,Hit selected,int brush,const std::shared_ptr<const std::vector<Vec3>>& order) {
+    const void* render(const std::shared_ptr<const Cache>& snapshot,const EntitySnapshot& entities,const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist,Hit selected,int brush,const std::shared_ptr<const std::vector<Vec3>>& order) {
         try {
             const Cache& cache=*snapshot;
             if(order_!=order) {order_=order;cursor_=0;}
@@ -309,6 +313,33 @@ public:
                 }
                 cached_visible_=std::move(visible);cached_generation_=mesh_generation_;
             }
+            for(auto it=entity_meshes_.begin();it!=entity_meshes_.end();) {
+                auto found=std::find_if(entities.begin(),entities.end(),[&](const auto& e){return e->id()==it->first && e->revision()==it->second.revision;});
+                if(found==entities.end()) {mesh_bytes_-=it->second.vertices.size()*sizeof(Vertex);it=entity_meshes_.erase(it);}else ++it;
+            }
+            entity_frame_.clear();bool built_entity=false;
+            for(const auto& e:entities) {
+                auto it=entity_meshes_.find(e->id());
+                if(it==entity_meshes_.end() && !built_entity) {
+                    built_entity=true;auto mesh=mesh_entity(*e);EntityMeshCache out{e->revision(),mesh.anchor,{}};
+                    auto bytes=mesh.quads.size()*6*sizeof(Vertex);
+                    if(bytes<=max_mesh_bytes-mesh_bytes_) {
+                        out.vertices.reserve(mesh.quads.size()*6);
+                        for(const auto& q:mesh.quads) {
+                            constexpr std::array<int,6> standard={0,1,2,0,2,3},flipped={1,2,3,1,3,0};
+                            const auto& triangles=q.ambient[0]+q.ambient[2]>q.ambient[1]+q.ambient[3]?flipped:standard;
+                            for(int i:triangles) {auto p=q.corners[i];out.vertices.push_back({float(p.x),float(p.y),float(p.z),float(q.material),ambient_factor(q.ambient[i]),0,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0),0,0,0});}
+                        }
+                        mesh_bytes_+=bytes;
+                    } else {budget_hit_=true;entity_budget_hit_=true;}
+                    it=entity_meshes_.emplace(e->id(),std::move(out)).first;
+                }
+                if(it==entity_meshes_.end())continue;
+                const auto& m=it->second;auto o=e->origin();auto first=entity_frame_.size();
+                entity_frame_.insert(entity_frame_.end(),m.vertices.begin(),m.vertices.end());
+                float dx=float(double(o.x+m.anchor.x)-x_origin),dy=float(double(o.y+m.anchor.y)-y_origin+e->offset_y()),dz=float(double(o.z+m.anchor.z)-z_origin);
+                for(std::size_t i=first;i<entity_frame_.size();++i) {entity_frame_[i].x+=dx;entity_frame_[i].y+=dy;entity_frame_[i].z+=dz;}
+            }
             bool players_changed=origin_changed || players.size()!=cached_players_.size();
             if(!players_changed) for(std::size_t i=0;i<players.size();++i)
                 if(players[i].x!=cached_players_[i].x || players[i].y!=cached_players_[i].y || players[i].z!=cached_players_[i].z) {players_changed=true;break;}
@@ -323,8 +354,8 @@ public:
             }
             cached_origin_=origin;
             require(vkWaitForFences_(device_,1,&fence_,VK_TRUE,UINT64_MAX),"wait for frame");
-            const std::size_t geometry_size=geometry_cache_.size()*sizeof(Vertex), avatar_size=avatar_cache_.size()*sizeof(Vertex);
-            VkDeviceSize size=geometry_size+avatar_size; bool reallocated=false;
+            const std::size_t geometry_size=geometry_cache_.size()*sizeof(Vertex), entity_size=entity_frame_.size()*sizeof(Vertex), avatar_size=avatar_cache_.size()*sizeof(Vertex);
+            VkDeviceSize size=geometry_size+entity_size+avatar_size; bool reallocated=false;
             if(size>vertex_capacity_) {
                 if(vertex_data_) {vkUnmapMemory_(device_,vertex_memory_);vertex_data_=nullptr;}
                 if(vertices_) {vkDestroyBuffer_(device_,vertices_,nullptr);vertices_=VK_NULL_HANDLE;}
@@ -337,10 +368,12 @@ public:
             if(geometry_size && (geometry_changed || reallocated)) {
                 std::memcpy(vertex_data_,geometry_cache_.data(),geometry_size); ++geometry_uploads_;upload_bytes_+=geometry_size;
             }
-            if(avatar_size && (geometry_changed || players_changed || reallocated)) {
-                std::memcpy(static_cast<char*>(vertex_data_)+geometry_size,avatar_cache_.data(),avatar_size);upload_bytes_+=avatar_size;
+            if(entity_size) {std::memcpy(static_cast<char*>(vertex_data_)+geometry_size,entity_frame_.data(),entity_size);upload_bytes_+=entity_size;}
+            // Entity size can change each frame, shifting the avatar range.
+            if(avatar_size) {
+                std::memcpy(static_cast<char*>(vertex_data_)+geometry_size+entity_size,avatar_cache_.data(),avatar_size);upload_bytes_+=avatar_size;
             }
-            const auto vertex_count=geometry_cache_.size()+avatar_cache_.size();
+            const auto vertex_count=geometry_cache_.size()+entity_frame_.size()+avatar_cache_.size();
             struct Push { float matrix[16],eye_distance[4];int32_t selection[4],origin[4]; } push{};
             static_assert(sizeof(Push)==112);
             push.origin[0]=static_cast<int32_t>(static_cast<std::uint64_t>(origin.x)&63u);

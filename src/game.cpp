@@ -5,6 +5,8 @@
 #include "voxgie/chunk_order.hpp"
 #include "voxgie/cache_prune.hpp"
 #include "voxgie/mesh.hpp"
+#include "voxgie/entity_stream.hpp"
+#include "voxgie/entity_mesh.hpp"
 #include "voxgie/ambient.hpp"
 #include "voxgie/light.hpp"
 #include "voxgie/storage.hpp"
@@ -50,6 +52,7 @@ struct CachedChunk {
         for(std::size_t i=0;i<blocks.size();++i) if(blocks[i]>=red_lamp && blocks[i]<=blue_lamp) lamps.push_back({i,blocks[i]});
     }
 };
+using EntitySnapshot = std::vector<std::shared_ptr<const EntityReplica>>;
 struct NetworkStats { std::uint64_t revision_checks=0, full_chunks=0, unchanged_chunks=0; };
 class Cache {
     struct LightEntry {std::array<std::uint64_t,27> signature{};std::shared_ptr<const LightCells> value;};
@@ -165,13 +168,15 @@ class Network {
     std::shared_ptr<const Cache> snapshot_ = std::make_shared<Cache>();
     std::uint64_t cache_generation_=0, snapshot_generation_=0;
     Clock::time_point last_snapshot_{};
-    struct Edit { Vec3 position; int radius; Voxel material; };
+    struct Edit { Vec3 position; int radius; Voxel material; std::uint64_t entity_id=0,entity_revision=0; };
     std::deque<Edit> edits_;
     Vec3 centre_{0,2,0};
     int radius_=4;
     Point position_{8,40,8}, spawn_{};
     bool spawn_ready_=false;
     std::vector<Point> players_;
+    std::shared_ptr<const EntitySnapshot> entities_=std::make_shared<EntitySnapshot>();
+    bool entities_ready_=false;
     NetworkStats stats_;
     std::atomic<bool> running_{true}, connected_{false};
     std::thread thread_;
@@ -206,18 +211,36 @@ class Network {
             auto end=pending.find('\n'); response=pending.substr(0,end); pending.erase(0,end+1); return true;
         };
         std::string response;
-        if (!request("HELLO",response) || response!="OK VOXGIE 8") { net_close(fd); fail("PROTOCOL ERROR"); return; }
+        if (!request("HELLO 9",response)) { net_close(fd); fail("PROTOCOL ERROR"); return; }
+        const bool entity_mode=response=="OK VOXGIE 9";
+        if(!entity_mode && response!="OK VOXGIE 8") {
+            if(!request("HELLO",response) || response!="OK VOXGIE 8") { net_close(fd); fail("PROTOCOL ERROR"); return; }
+        }
+        {std::lock_guard lock(mutex_); entities_ready_=!entity_mode;}
         if (!request("JOIN",response)) { net_close(fd); fail("JOIN FAILED"); return; }
         std::istringstream join(response); std::string ok; std::uint64_t id; Point spawn;
         if (!(join>>ok>>id>>spawn.x>>spawn.y>>spawn.z) || ok!="OK") { net_close(fd); fail("JOIN FAILED"); return; }
         { std::lock_guard lock(mutex_); spawn_=position_=spawn; spawn_ready_=true; connected_=true; message_="CONNECTED"; }
-        auto last_state=Clock::time_point{}, last_revision_check=Clock::time_point{};
+        auto last_state=Clock::time_point{}, last_revision_check=Clock::time_point{},last_entities=Clock::time_point{};
+        EntityStream entity_stream;
+        auto publish_entities=[&] {
+            auto snapshot=std::make_shared<const EntitySnapshot>(entity_stream.snapshot());
+            std::lock_guard lock(mutex_);entities_=std::move(snapshot);entities_ready_=entity_stream.complete();
+        };
         std::uint64_t world_revision=0; bool revision_seen=false;
         Vec3 scan_centre{10000,10000,10000}; int scan_radius=-1; std::shared_ptr<const std::vector<Vec3>> order;
         std::size_t cursor=0; std::deque<Vec3> refresh;
         std::array<std::shared_ptr<const CachedChunk>,max_material+1> uniform;
         for (int i=0;i<=max_material;++i) { auto c=std::make_shared<CachedChunk>(); c->blocks.fill(static_cast<Voxel>(i)); c->empty=(i==0); c->uniform=i; if(i>=red_lamp) c->index_lamps(); uniform[i]=c; }
         while (running_) {
+            if(entity_mode && (entity_stream.refresh_needed() || Clock::now()-last_entities>=std::chrono::milliseconds(100))) {
+                if(!request("ENTITY_LIST",response) || !entity_stream.apply_list(response)) {fail("ENTITY LIST ERROR");break;}
+                publish_entities();last_entities=Clock::now();
+            }
+            if(entity_mode) if(auto cmd=entity_stream.next_page()) {
+                if(!request(*cmd,response) || !entity_stream.apply_page(response)) {fail("ENTITY PAGE ERROR");break;}
+                publish_entities();
+            }
             if (Clock::now()-last_revision_check >= std::chrono::milliseconds(500)) {
                 if (!revision_seen) {
                     if (!request("REVISION",response) || !response.starts_with("OK ")) { fail("REVISION ERROR"); break; }
@@ -265,10 +288,10 @@ class Network {
                 std::lock_guard lock(mutex_); order_snapshot_=order;
                 prune_cached_chunks(chunks_,old_centre,old_radius,scan_centre,scan_radius,[&](Vec3 c) {live_cache_.set(c,{});++cache_generation_;});
             }
-            Vec3 target{}; int edit_radius=0; Voxel edit_material=air; bool have=false, editing=false, scan_pending=false;
+            Vec3 target{}; int edit_radius=0; Voxel edit_material=air; std::uint64_t edit_entity=0,edit_revision=0; bool have=false, editing=false, scan_pending=false;
             {
                 std::lock_guard lock(mutex_);
-                if (!edits_.empty()) { target=edits_.front().position; edit_radius=edits_.front().radius; edit_material=edits_.front().material; edits_.pop_front(); have=true; editing=true; }
+                if (!edits_.empty()) { target=edits_.front().position; edit_radius=edits_.front().radius; edit_material=edits_.front().material; edit_entity=edits_.front().entity_id; edit_revision=edits_.front().entity_revision; edits_.pop_front(); have=true; editing=true; }
                 else {
                     while (!refresh.empty() && !have) {
                         target=refresh.front(); refresh.pop_front();
@@ -284,8 +307,9 @@ class Network {
             }
             if (!have) { if(!scan_pending) std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
             if (editing) {
-                auto cmd=std::string(edit_material==air?"BREAK ":"PLACE ")+std::to_string(target.x)+" "+std::to_string(target.y)+" "+std::to_string(target.z)+" "+std::to_string(edit_material==air?edit_radius:int(edit_material));
+                auto cmd=edit_entity ? "ENTITY_BREAK "+std::to_string(edit_entity)+" "+std::to_string(edit_revision)+" "+std::to_string(target.x)+" "+std::to_string(target.y)+" "+std::to_string(target.z)+" "+std::to_string(edit_radius) : std::string(edit_material==air?"BREAK ":"PLACE ")+std::to_string(target.x)+" "+std::to_string(target.y)+" "+std::to_string(target.z)+" "+std::to_string(edit_material==air?edit_radius:int(edit_material));
                 if (!request(cmd,response)) { fail("CONNECTION LOST"); break; }
+                if(edit_entity) last_entities=Clock::time_point{};
                 if (response!="OK" && !response.starts_with("OK ")) {
                     std::lock_guard lock(mutex_);
                     if(response=="ERR capacity") message_="EDIT BLOCKED - WORLD OR BODY LIMIT";
@@ -293,6 +317,7 @@ class Network {
                     continue;
                 }
                 { std::lock_guard lock(mutex_); message_="CONNECTED"; }
+                if(edit_entity)continue;
                 target=address_of(target).chunk;
             }
             std::int64_t known=-1;
@@ -346,6 +371,8 @@ public:
         }
         message=message_; if(players) *players=players_; if(stats) *stats=stats_; return snapshot_;
     }
+    std::shared_ptr<const EntitySnapshot> entity_snapshot(bool& ready) {std::lock_guard lock(mutex_);ready=entities_ready_;return entities_;}
+    void remove_entity(std::uint64_t id,std::uint64_t revision,Vec3 p,int radius) {std::lock_guard lock(mutex_);if(edits_.size()<16)edits_.push_back({p,radius,air,id,revision});else message_="EDIT QUEUE FULL";}
     std::shared_ptr<const std::vector<Vec3>> order_snapshot() { std::lock_guard lock(mutex_); return order_snapshot_; }
     void remove(Vec3 p, int radius) { std::lock_guard lock(mutex_); if (edits_.size()<16) edits_.push_back({p,radius,air}); else message_="EDIT QUEUE FULL"; }
     void place(Vec3 p,Voxel material) { std::lock_guard lock(mutex_); if(edits_.size()<16) edits_.push_back({p,0,material}); else message_="EDIT QUEUE FULL"; }
@@ -357,7 +384,7 @@ Voxel sample(const Cache& cache, Vec3 p, bool unknown_solid) {
     if (!chunk) return unknown_solid ? stone : air;
     return chunk->blocks[index(a.x,a.y,a.z)];
 }
-struct Hit { Voxel voxel=air; Vec3 cell{}; Vector normal{}; double dist=0; };
+struct Hit { Voxel voxel=air; Vec3 cell{}; Vector normal{}; double dist=0; const EntityReplica* entity=nullptr; Vec3 local{}; };
 Hit trace(const Cache& cache, Vector pos, Vector dir, double maxdist) {
     std::int64_t x=std::floor(pos.x),y=std::floor(pos.y),z=std::floor(pos.z);
     auto initial=[](double p,double d,std::int64_t c) { return d==0 ? 1e30 : ((d>0 ? c+1.0 : double(c))-p)/d; };
@@ -414,6 +441,22 @@ Hit trace(const Cache& cache, Vector pos, Vector dir, double maxdist) {
     }
     return {air,{}, {}, std::min(distance,maxdist)};
 }
+Hit trace_scene(const Cache& cache,const EntitySnapshot& entities,Vector pos,Vector dir,double maxdist) {
+    auto hit=trace(cache,pos,dir,maxdist);
+    for(const auto& entity:entities) {
+        auto result=entity->trace({pos.x,pos.y,pos.z},{dir.x,dir.y,dir.z},hit.dist);
+        if(result && result->distance<hit.dist) {
+            auto o=entity->origin(); auto p=result->local_cell;
+            hit={result->material,{o.x+p.x,o.y+p.y,o.z+p.z},
+                 {double(result->normal.x),double(result->normal.y),double(result->normal.z)},result->distance,entity.get(),p};
+        }
+    }
+    return hit;
+}
+bool entity_solid(const EntitySnapshot& entities,Vec3 p) {
+    for(const auto& entity:entities)if(entity->intersects_cell(p))return true;
+    return false;
+}
 std::uint32_t rgb(int r,int g,int b) { return 0xff000000u|(std::uint32_t(std::clamp(r,0,255))<<16)|(std::uint32_t(std::clamp(g,0,255))<<8)|std::clamp(b,0,255); }
 #include "gl_scene.inc"
 #include "vulkan_scene.inc"
@@ -464,14 +507,14 @@ public:
         std::unique_lock lock(mutex_); done_.wait(lock,[&]{ return finished_==3; });
     }
 };
-void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& cache,const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist,Hit selected,int brush_radius) {
+void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& cache,const EntitySnapshot& entities,const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist,Hit selected,int brush_radius) {
     Vector f=look(yaw,pitch),right{std::cos(yaw),0,-std::sin(yaw)};
     Vector up{-std::sin(yaw)*std::sin(pitch),std::cos(pitch),-std::cos(yaw)*std::sin(pitch)};
     auto stripe = [&](int first, int last) {
     std::unordered_map<Vec3,std::shared_ptr<const LightCells>,Vec3Hash> light_chunks;
     for(int y=first;y<last;++y) for(int x=0;x<w;++x) {
         double px=(2.0*(x+0.5)/w-1)*(double(w)/h)*0.65,py=(1-2.0*(y+0.5)/h)*0.65;
-        Vector d=normalize(f+right*px+up*py); auto hit=trace(cache,eye,d,maxdist);
+        Vector d=normalize(f+right*px+up*py); auto hit=trace_scene(cache,entities,eye,d,maxdist);
         for (const auto& p:players) {
             double distance; Vector normal;
             if (avatar_hit(eye,d,p,hit.dist,distance,normal)) { hit.voxel=255;hit.dist=distance;hit.normal=normal; }
@@ -491,15 +534,15 @@ void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& ca
             }
             double shade=hit.normal.y>0.5?1.0:hit.normal.x!=0?0.72:0.84;
             if(hit.voxel!=255) {
-                auto ao=ambient_corners(hit.cell,axis,direction,[&](Vec3 p){return sample(cache,p,false);});
+                auto ao=hit.entity ? ambient_corners(hit.local,axis,direction,[&](Vec3 p){auto i=hit.entity->cells().find(p);return i==hit.entity->cells().end()?Voxel(air):i->second;}) : ambient_corners(hit.cell,axis,direction,[&](Vec3 p){return sample(cache,p,false);});
                 Vector q=eye+d*hit.dist;
-                double coords[]={q.x,q.y,q.z};int u=(axis+1)%3,v=(axis+2)%3;
+                double coords[]={q.x,q.y-(hit.entity?hit.entity->offset_y():0),q.z};int u=(axis+1)%3,v=(axis+2)%3;
                 double a=std::clamp(coords[u]-std::floor(coords[u]),0.0,1.0), b=std::clamp(coords[v]-std::floor(coords[v]),0.0,1.0);
                 shade*=ambient_factor(ao[0])*(1-a)*(1-b)+ambient_factor(ao[1])*a*(1-b)+ambient_factor(ao[2])*a*b+ambient_factor(ao[3])*(1-a)*b;
             }
             double fog=std::clamp((hit.dist-maxdist*0.5)/(maxdist*0.5),0.0,1.0)*0.8;
             br=r*shade*(1-fog)+br*fog; bg=g*shade*(1-fog)+bg*fog; bb=b*shade*(1-fog)+bb*fog;
-            if (selected.voxel && hit.voxel!=255) {
+            if (selected.voxel && hit.voxel!=255 && hit.entity==selected.entity) {
                 auto dx=hit.cell.x-selected.cell.x,dy=hit.cell.y-selected.cell.y,dz=hit.cell.z-selected.cell.z;
                 if (dx*dx+dy*dy+dz*dz<=brush_radius*brush_radius) {
                     // Highlight the actual block faces under the spherical brush.
@@ -992,14 +1035,18 @@ int main(int argc,char** argv) {
                 brush_radius=std::clamp(brush_radius+dy,0,5); continue;
             }
             if(!paused && e.type==SDL_MOUSEBUTTONDOWN && (e.button.button==SDL_BUTTON_LEFT || e.button.button==SDL_BUTTON_RIGHT) && network.connected()) {
-                std::string status; auto cache=network.snapshot(status);
-                Vector eye{player.feet.x,player.feet.y+16.2,player.feet.z}; auto hit=trace(*cache,eye,look(yaw,pitch),50);
+                std::string status; auto cache=network.snapshot(status);bool entities_ready=false;auto entities=network.entity_snapshot(entities_ready);
+                if(!entities_ready)continue;
+                Vector eye{player.feet.x,player.feet.y+16.2,player.feet.z}; auto hit=trace_scene(*cache,*entities,eye,look(yaw,pitch),50);
                 if(hit.voxel && hit.voxel!=255) {
-                    if(e.button.button==SDL_BUTTON_LEFT) network.remove(hit.cell,brush_radius);
+                    if(e.button.button==SDL_BUTTON_LEFT) {
+                        if(hit.entity)network.remove_entity(hit.entity->id(),hit.entity->revision(),hit.local,brush_radius);
+                        else network.remove(hit.cell,brush_radius);
+                    }
                     else {
                         Vec3 place{hit.cell.x+std::int64_t(hit.normal.x),hit.cell.y+std::int64_t(hit.normal.y),hit.cell.z+std::int64_t(hit.normal.z)};
                         auto a=address_of(place);
-                        if(valid_voxel_position(place) && cache->get(a.chunk) && sample(*cache,place,false)==air && !player_collides(player.feet,[&](Vec3 p){return p==place;})) network.place(place,selected_lamp);
+                        if(valid_voxel_position(place) && cache->get(a.chunk) && sample(*cache,place,false)==air && !entity_solid(*entities,place) && !player_collides(player.feet,[&](Vec3 p){return p==place;})) network.place(place,selected_lamp);
                     }
                 }
             }
@@ -1010,6 +1057,8 @@ int main(int argc,char** argv) {
         Vec3 pos{static_cast<std::int64_t>(std::floor(player.feet.x)),static_cast<std::int64_t>(std::floor(player.feet.y)),static_cast<std::int64_t>(std::floor(player.feet.z))};
         network.update(address_of(pos).chunk, player.feet, effective_distance(settings.distance));
         std::string status; std::vector<Point> others; NetworkStats net_stats; auto cache_snapshot=network.snapshot(status,&others,&net_stats); const Cache& cache=*cache_snapshot;
+        bool entities_ready=false;auto entities=network.entity_snapshot(entities_ready);
+        if(!entities_ready)status="SYNCING ENTITIES";
         if(loading) {
             loading_count=loading_total=0;
             if(have_spawn) {
@@ -1018,13 +1067,13 @@ int main(int argc,char** argv) {
                     Vec3 c{centre.x+x,centre.y+y,centre.z+z};if(!valid_chunk_position(c)) continue;
                     ++loading_total;if(cache.get(c)) ++loading_count;
                 }
-                if(network.connected() && loading_total>0 && loading_count==loading_total) {
+                if(network.connected() && entities_ready && loading_total>0 && loading_count==loading_total) {
                     loading=false;std::cout<<"LOADING READY "<<loading_count<<"/"<<loading_total<<std::endl;
                 }
             }
         }
-        if(!paused && !loading && network.connected()) {
-            if(jump_requested) player_jump(player,[&](Vec3 p){auto v=sample(cache,p,true);return v!=air && v!=water;});
+        if(!paused && !loading && network.connected() && entities_ready) {
+            if(jump_requested) player_jump(player,[&](Vec3 p){auto v=sample(cache,p,true);return (v!=air && v!=water) || entity_solid(*entities,p);});
             const Uint8* keys=SDL_GetKeyboardState(nullptr);
             double forward=double(keys[SDL_SCANCODE_W])-double(keys[SDL_SCANCODE_S]);
             double strafe=double(keys[SDL_SCANCODE_D])-double(keys[SDL_SCANCODE_A]);
@@ -1033,26 +1082,33 @@ int main(int argc,char** argv) {
             double speed=35.0*(sprint?2.0:1.0)*std::min(dt,0.05);
             double vertical=double(keys[SDL_SCANCODE_SPACE])-double(keys[SDL_SCANCODE_LSHIFT]||keys[SDL_SCANCODE_RSHIFT]);
             if(sprint) vertical*=2.0;
-            move_player(player,(std::sin(yaw)*forward+std::cos(yaw)*strafe)*speed,(std::cos(yaw)*forward-std::sin(yaw)*strafe)*speed,vertical,dt,[&](Vec3 p){auto v=sample(cache,p,true);return v!=air && v!=water;});
+            move_player(player,(std::sin(yaw)*forward+std::cos(yaw)*strafe)*speed,(std::cos(yaw)*forward-std::sin(yaw)*strafe)*speed,vertical,dt,[&](Vec3 p){auto v=sample(cache,p,true);return (v!=air && v!=water) || entity_solid(*entities,p);});
         }
         jump_requested=false;
         if(jump_stage) jump_peak=std::max(jump_peak,player.feet.y);
         Vector eye{player.feet.x,player.feet.y+16.2,player.feet.z};
         Hit selected;
-        if(!paused && !loading && network.connected()) selected=trace(cache,eye,look(yaw,pitch),50);
+        if(!paused && !loading && network.connected() && entities_ready) selected=trace_scene(cache,*entities,eye,look(yaw,pitch),50);
         auto render_start=Clock::now();
         SDL_SetRenderDrawColor(renderer,0,0,0,255); SDL_RenderClear(renderer);
         if(gl_scene) {
             SDL_RenderFlush(renderer);
-            gl_scene->render(cache_snapshot,others,eye,yaw,pitch,settings.distance*double(chunk_edge),selected,brush_radius,network.order_snapshot());
-        } else {
-            if(vk_scene) {
-                auto frame=vk_scene->render(cache_snapshot,others,eye,yaw,pitch,settings.distance*double(chunk_edge),selected,brush_radius,network.order_snapshot());
-                if(frame) SDL_UpdateTexture(tex,nullptr,frame,VulkanScene::frame_width()*4);
-                else { std::cerr<<"Vulkan frame: "<<vk_scene->error()<<'\n';set_backend(0);graphics_message="VULKAN FRAME FAILED"; }
+            gl_scene->render(cache_snapshot,*entities,others,eye,yaw,pitch,settings.distance*double(chunk_edge),selected,brush_radius,network.order_snapshot());
+            if(gl_scene->entity_budget_hit()) {
+                std::cerr<<"OpenGL entity mesh limit; switching to raycast\n";
+                set_backend(0);graphics_message="ENTITY MESH LIMIT - RAYCAST";
             }
-            if(!running) break;
-            if(!vk_scene) { render_scene(pixels,rw,rh,cache,others,eye,yaw,pitch,settings.distance*double(chunk_edge),selected,brush_radius); SDL_UpdateTexture(tex,nullptr,pixels.data(),rw*4); }
+        } else if(vk_scene) {
+            auto frame=vk_scene->render(cache_snapshot,*entities,others,eye,yaw,pitch,settings.distance*double(chunk_edge),selected,brush_radius,network.order_snapshot());
+            if(vk_scene->entity_budget_hit()) {
+                std::cerr<<"Vulkan entity mesh limit; switching to raycast\n";
+                set_backend(0);graphics_message="ENTITY MESH LIMIT - RAYCAST";
+            } else if(frame) SDL_UpdateTexture(tex,nullptr,frame,VulkanScene::frame_width()*4);
+            else { std::cerr<<"Vulkan frame: "<<vk_scene->error()<<'\n';set_backend(0);graphics_message="VULKAN FRAME FAILED"; }
+        }
+        if(!running) break;
+        if(!gl_scene) {
+            if(!vk_scene) {render_scene(pixels,rw,rh,cache,*entities,others,eye,yaw,pitch,settings.distance*double(chunk_edge),selected,brush_radius);SDL_UpdateTexture(tex,nullptr,pixels.data(),rw*4);}
             SDL_RenderCopy(renderer,tex,nullptr,nullptr);
         }
         render_ms=std::chrono::duration<double,std::milli>(Clock::now()-render_start).count();

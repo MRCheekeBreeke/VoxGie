@@ -27,6 +27,28 @@ static Hit reference(const Cache& cache, Vector p, Vector d, double limit) {
     return {air,{},{},std::min(distance,limit)};
 }
 int main(int argc, char** argv) {
+    if(argc==2 && std::string(argv[1])=="--entity-render") {
+        Cache cache;auto empty=std::make_shared<CachedChunk>();cache.set({0,0,0},empty);
+        std::vector<BodyCell> body;for(int y=6;y<=10;++y)for(int x=7;x<=10;++x)body.push_back({{x,y,12},oak_wood});
+        auto object=EntityReplica::create(42,1,{0,0,0},.25,body);if(!object)return 1;
+        EntitySnapshot entities{std::make_shared<const EntityReplica>(*object)};
+        Vector eye{8.5,8.5,8.5},dir{0,0,1};
+        auto hit=trace_scene(cache,entities,eye,dir,20);
+        if(!hit.entity || hit.entity->id()!=42 || hit.local!=Vec3{8,8,12} || hit.cell!=Vec3{8,8,12} || std::abs(hit.dist-3.5)>1e-9)return 2;
+        if(!entity_solid(entities,{8,8,12}) || !entity_solid(entities,{8,11,12}) || entity_solid(entities,{8,12,12}))return 3;
+        std::vector<std::uint32_t> sky(1),solid(1),selected(1);
+        render_scene(sky,1,1,cache,{},{},eye,0,0,20,{},0);
+        render_scene(solid,1,1,cache,entities,{},eye,0,0,20,{},0);
+        render_scene(selected,1,1,cache,entities,{},eye,0,0,20,hit,0);
+        if(sky==solid || selected==solid)return 4;
+        auto blocked=std::make_shared<CachedChunk>();blocked->empty=false;blocked->blocks[index(8,8,10)]=stone;cache.set({0,0,0},blocked);
+        auto before=trace_scene(cache,entities,eye,dir,20);
+        if(before.entity || before.voxel!=stone || before.cell!=Vec3{8,8,10})return 5;
+        auto moved=*object;if(!moved.set_pose({100,0,0},.5))return 6;
+        entities={std::make_shared<const EntityReplica>(moved)};cache.set({0,0,0},empty);
+        if(trace_scene(cache,entities,eye,dir,20).voxel || entity_solid(entities,{8,8,12}))return 7;
+        std::cout<<"Separate entity CPU render, depth, pose, collision and local picking verified\n";return 0;
+    }
     if(argc==2 && std::string(argv[1])=="--rgb-cache") {
         auto make=[](Voxel block=air) {auto c=std::make_shared<CachedChunk>();c->blocks.fill(block);c->empty=block==air;c->uniform=block;return c;};
         Cache scene;
@@ -56,7 +78,7 @@ int main(int argc, char** argv) {
         auto colored=std::make_shared<CachedChunk>(); colored->blocks=plane->blocks; colored->blocks[index(11,8,10)]=red_lamp;colored->empty=false;colored->uniform=-1;colored->index_lamps();
         unlit.set({0,0,0},plane);lit.set({0,0,0},colored);
         std::vector<std::uint32_t> a(1),b(1);Vector eye{8.5,8.5,8};
-        render_scene(a,1,1,unlit,{},eye,0,0,64,{},0);render_scene(b,1,1,lit,{},eye,0,0,64,{},0);
+        render_scene(a,1,1,unlit,{},{},eye,0,0,64,{},0);render_scene(b,1,1,lit,{},{},eye,0,0,64,{},0);
         if(((b[0]>>16)&255)<=((a[0]>>16)&255) || (b[0]&0xffff)!=(a[0]&0xffff))return 9;
         std::cout<<"RGB loaded chunks, occlusion, mixing, faces, snapshot, invalidation and CPU rendering verified\n";return 0;
     }
@@ -84,7 +106,7 @@ int main(int argc, char** argv) {
                 auto scene=std::make_shared<Cache>();scene->set({bx/16,base/16,bz/16},chunk);
                 auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{bx/16,base/16,bz/16}});
                 SDL_SetRenderDrawColor(renderer,0,0,0,255);SDL_RenderClear(renderer);SDL_RenderFlush(renderer);
-                gpu.render(scene,{},Vector{double(bx)+8.0,double(base)+8.2,double(bz)+8.0},0,0,64,Hit{},0,order);
+                gpu.render(scene,{},{},Vector{double(bx)+8.0,double(base)+8.2,double(bz)+8.0},0,0,64,Hit{},0,order);
                 SDL_Rect rect{520,300,1,1};std::uint32_t pixel=0;
                 if(SDL_RenderReadPixels(renderer,&rect,SDL_PIXELFORMAT_ARGB8888,&pixel,4)!=0) {std::cerr<<SDL_GetError()<<"\n";return 1;}
                 auto expected_color=material_pixel(material,{bx+8,base+7,bz+12},2,-1);
@@ -92,8 +114,21 @@ int main(int argc, char** argv) {
                 else for(int i=0;i<3;++i) if(std::abs(int((pixel>>(16-8*i))&255)-int(((expected_color>>(8*i))&255)*0.84))>4) {std::cerr<<"OpenGL large-Y world texture mismatch\n";return 1;}
                 if(run==6 && (lit_pixel[0]<=int((pixel>>16)&255)+5 || std::abs(lit_pixel[1]-int((pixel>>8)&255))>2 || std::abs(lit_pixel[2]-int(pixel&255))>2)) {std::cerr<<"OpenGL RGB rendering/removal mismatch\n";return 1;}
             }
+            auto scene=std::make_shared<Cache>();scene->set({0,0,0},std::make_shared<CachedChunk>());
+            auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+            std::vector<BodyCell> body;for(int y=6;y<=10;++y)for(int x=7;x<=10;++x)body.push_back({{x,y,12},stone});
+            auto obj=EntityReplica::create(42,1,{0,0,0},.25,body);if(!obj)return 1;
+            EntitySnapshot objects{std::make_shared<const EntityReplica>(*obj)};
+            auto pixel=[&](const EntitySnapshot& es) {
+                SDL_RenderFlush(renderer);gpu.render(scene,es,{},Vector{8,8.2,8},0,0,64,Hit{},0,order);
+                SDL_Rect rect{520,300,1,1};std::uint32_t value=0;
+                if(SDL_RenderReadPixels(renderer,&rect,SDL_PIXELFORMAT_ARGB8888,&value,4)!=0)std::abort();return value;
+            };
+            auto sky=pixel({}),solid=pixel(objects);if(sky==solid){std::cerr<<"OpenGL entity not drawn\n";return 1;}
+            auto moved=*obj;if(!moved.set_pose({100,0,0},.25))return 1;
+            if(pixel({std::make_shared<const EntityReplica>(moved)})!=sky || pixel({})!=sky) {std::cerr<<"OpenGL entity pose/removal failed\n";return 1;}
         }
-        SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();std::cout<<"OpenGL large positive/negative height and material coordinates verified\n";return 0;
+        SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();std::cout<<"OpenGL large positive/negative height, material and separate entity rendering verified\n";return 0;
     }
     if(argc==2 && std::string(argv[1])=="--vulkan-height") {
         if(SDL_Init(SDL_INIT_VIDEO)!=0) return 1;
@@ -111,7 +146,7 @@ int main(int argc, char** argv) {
                 if(run==5) {chunk->blocks[index(11,8,10)]=red_lamp;chunk->index_lamps();}
                 auto scene=std::make_shared<Cache>();scene->set({bx/16,base/16,bz/16},chunk);
                 auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{bx/16,base/16,bz/16}});
-                auto frame=static_cast<const unsigned char*>(gpu.render(scene,{},Vector{double(bx)+8.0,double(base)+8.2,double(bz)+8.0},0,0,64,Hit{},0,order));
+                auto frame=static_cast<const unsigned char*>(gpu.render(scene,{},{},Vector{double(bx)+8.0,double(base)+8.2,double(bz)+8.0},0,0,64,Hit{},0,order));
                 if(!frame) {std::cerr<<gpu.error()<<"\n";return 1;}
                 auto pixel=frame+(300*960+520)*4;
                 auto expected_color=material_pixel(material,{bx+8,base+7,bz+12},2,-1);
@@ -120,11 +155,23 @@ int main(int argc, char** argv) {
                 if(run==6 && (lit_pixel[0]<=int(pixel[0])+5 || std::abs(lit_pixel[1]-int(pixel[1]))>2 || std::abs(lit_pixel[2]-int(pixel[2]))>2)) {std::cerr<<"Vulkan RGB rendering/removal mismatch\n";return 1;}
                 if(run==0) {
                     auto uploads=gpu.geometry_uploads();
-                    if(!uploads || !gpu.render(scene,{},Vector{double(bx)+8.0,double(base)+8.2,double(bz)+8.0},0,0,64,Hit{},0,order) || gpu.geometry_uploads()!=uploads) {std::cerr<<"Static Vulkan geometry uploaded twice\n";return 1;}
+                    if(!uploads || !gpu.render(scene,{},{},Vector{double(bx)+8.0,double(base)+8.2,double(bz)+8.0},0,0,64,Hit{},0,order) || gpu.geometry_uploads()!=uploads) {std::cerr<<"Static Vulkan geometry uploaded twice\n";return 1;}
                 }
             }
+            auto scene=std::make_shared<Cache>();scene->set({0,0,0},std::make_shared<CachedChunk>());
+            auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+            std::vector<BodyCell> body;for(int y=6;y<=10;++y)for(int x=7;x<=10;++x)body.push_back({{x,y,12},stone});
+            auto obj=EntityReplica::create(42,1,{0,0,0},.25,body);if(!obj)return 1;
+            EntitySnapshot objects{std::make_shared<const EntityReplica>(*obj)};
+            auto pixel=[&](const EntitySnapshot& es) {
+                auto frame=static_cast<const unsigned char*>(gpu.render(scene,es,{},Vector{8,8.2,8},0,0,64,Hit{},0,order));
+                if(!frame)std::abort();auto p=frame+(300*960+520)*4;return std::array<unsigned char,3>{p[0],p[1],p[2]};
+            };
+            auto sky=pixel({}),solid=pixel(objects);if(sky==solid){std::cerr<<"Vulkan entity not drawn\n";return 1;}
+            auto moved=*obj;if(!moved.set_pose({100,0,0},.25))return 1;
+            if(pixel({std::make_shared<const EntityReplica>(moved)})!=sky || pixel({})!=sky) {std::cerr<<"Vulkan entity pose/removal failed\n";return 1;}
         }
-        SDL_Quit(); std::cout<<"Vulkan large positive/negative height and material coordinates verified\n";return 0;
+        SDL_Quit(); std::cout<<"Vulkan large positive/negative height, material and separate entity rendering verified\n";return 0;
     }
     if(argc==3 && std::string(argv[2])=="--water-network") {
         NetRuntime net;if(!net.ok)return 1;
@@ -141,27 +188,60 @@ int main(int argc, char** argv) {
         }
         return 1;
     }
-    if(argc==3 && std::string(argv[2])=="--scene-network") {
+    if(argc==3 && std::string(argv[2])=="--entity-motion") {
         NetRuntime net;if(!net.ok)return 1;
         Network client(static_cast<unsigned>(std::stoul(argv[1])));
-        client.update({0,12,0},{15,192,0},3);
+        client.update({0,12,0},{15,195,-5},3);
+        auto deadline=Clock::now()+std::chrono::seconds(8);double first=0;std::uint64_t revision=0;bool seen=false;
+        while(Clock::now()<deadline) {
+            std::string status;auto cache=client.snapshot(status);bool ready=false;auto entities=client.entity_snapshot(ready);
+            if(ready && entities->size()==1 && cache->get({0,12,0})) {
+                auto& e=*(*entities)[0];double y=e.origin().y+e.offset_y();
+                if(!seen){seen=true;first=y;revision=e.revision();}
+                else if(y<first-.25) {
+                    if(e.revision()!=revision || sample(*cache,{15,205,0},false)!=air || !entity_solid(*entities,{e.origin().x,e.origin().y,e.origin().z}))return 2;
+                    std::cout<<"Client observes independent moving pose without terrain geometry\n";return 0;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        std::cerr<<"Entity movement not received\n";return 1;
+    }
+    if(argc==3 && std::string(argv[2])=="--scene-network") {
+        NetRuntime net;if(!net.ok)return 1;
+        Network one(static_cast<unsigned>(std::stoul(argv[1]))),two(static_cast<unsigned>(std::stoul(argv[1])));
+        one.update({0,12,0},{15,192,0},3);two.update({0,12,0},{15,192,0},3);
         auto await=[&](auto condition) {
             auto deadline=Clock::now()+std::chrono::seconds(15);
             while(Clock::now()<deadline) {
-                std::string status;auto cache=client.snapshot(status);
-                if(condition(*cache))return true;
+                std::string status;auto cache=one.snapshot(status);bool ready_a=false,ready_b=false;
+                auto a=one.entity_snapshot(ready_a),b=two.entity_snapshot(ready_b);
+                if(ready_a && ready_b && condition(*cache,*a,*b))return true;
                 std::this_thread::sleep_for(std::chrono::milliseconds(25));
             }
             return false;
         };
-        if(!await([](const Cache& cache){
-            if(!cache.get({0,12,0}) || !cache.get({0,12,-1}))return false;
-            auto hit=trace(cache,Vector{15.5,195.5,-5},Vector{0,0,1},30);
-            return hit.voxel==oak_wood && hit.cell==Vec3{15,195,0};
+        std::uint64_t old_id=0,old_rev=0;Vec3 selected_local{};std::shared_ptr<const EntitySnapshot> picked_snapshot;
+        if(!await([&](const Cache& cache,const EntitySnapshot& a,const EntitySnapshot& b){
+            if(!cache.get({0,12,0}) || !cache.get({0,12,-1}) || a.size()!=1 || b.size()!=1)return false;
+            // The loaded terrain remains empty; the separate object is picked first.
+            if(sample(cache,{15,195,0},false)!=air)return false;
+            auto hit=trace_scene(cache,a,{15.5,199.5,-5},{0,0,1},30);
+            if(hit.voxel!=oak_wood || !hit.entity || hit.cell!=Vec3{15,199,0})return false;
+            old_id=hit.entity->id();old_rev=hit.entity->revision();selected_local=hit.local;
+            picked_snapshot=std::make_shared<const EntitySnapshot>(a);return true;
         }))return 1;
-        client.remove({15,199,0},0);
-        if(!await([](const Cache& cache){return sample(cache,{15,207,0},false)==air && sample(cache,{15,191,0},false)==oak_wood;}))return 2;
-        std::cout<<"Interactive client cache traces and edits a server body\n";return 0;
+        one.remove_entity(old_id,old_rev,selected_local,0);
+        if(!await([&](const Cache& cache,const EntitySnapshot& a,const EntitySnapshot& b){
+            if(a.size()!=2 || b.size()!=2 || sample(cache,{15,199,0},false)!=air)return false;
+            auto first=trace_scene(cache,a,{15.5,199.5,-5},{0,0,1},30);
+            auto lower=trace_scene(cache,a,{15.5,195.5,-5},{0,0,1},30);
+            return !first.voxel && lower.voxel==oak_wood && lower.entity &&
+                   std::none_of(b.begin(),b.end(),[&](const auto& e){return e->id()==old_id && e->revision()==old_rev;});
+        }))return 2;
+        // A snapshot held by a render thread remains valid across geometry replacement.
+        if(picked_snapshot->size()!=1 || (*picked_snapshot)[0]->revision()!=old_rev)return 3;
+        std::cout<<"Two clients synchronize, pick and edit separate entity geometry without chunk overlays\n";return 0;
     }
     if(argc==3 && std::string(argv[2])=="--rgb-network") {
         NetRuntime net;if(!net.ok)return 1;

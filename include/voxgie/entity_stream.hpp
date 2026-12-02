@@ -19,6 +19,7 @@ public:
     std::optional<std::string> next_page();
     bool apply_page(std::string_view response);
     bool refresh_needed() const noexcept { return refresh_needed_; }
+    bool complete() const noexcept;
     std::vector<std::shared_ptr<const EntityReplica>> snapshot() const;
 private:
     struct Record {

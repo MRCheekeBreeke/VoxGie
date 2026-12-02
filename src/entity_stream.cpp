@@ -95,6 +95,10 @@ bool EntityStream::apply_page(std::string_view response) {
     } else {download_->cells.insert(download_->cells.end(),page.begin(),page.end());download_->outstanding=false;}
     return true;
 }
+bool EntityStream::complete() const noexcept {
+    if(refresh_needed_ || download_)return false;
+    return std::all_of(records_.begin(),records_.end(),[](const auto& r){return bool(r.ready);});
+}
 std::vector<std::shared_ptr<const EntityReplica>> EntityStream::snapshot() const {
     std::vector<std::shared_ptr<const EntityReplica>> result;result.reserve(records_.size());
     for(const auto& r:records_)if(r.ready)result.push_back(r.ready);

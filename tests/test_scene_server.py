@@ -58,10 +58,13 @@ if len(sys.argv)>2:
         try:
             with client:
                 f=client.makefile('rb');client.sendall(b'SET 15 190 0 3\n');assert f.readline()==b'OK\n'
-                for y in range(191,209):
+                for y in range(700,718):
                     client.sendall(f'SET 15 {y} 0 7\n'.encode());assert f.readline()==b'OK\n'
-                client.sendall(b'BREAK 15 191 0 0\n');assert f.readline()==b'OK 1\n'
-                deadline=time.monotonic()+6
+                client.sendall(b'BREAK 15 700 0 0\n');assert f.readline()==b'OK 1\n'
+                moving=subprocess.run([sys.argv[2],str(port),'--entity-motion'],capture_output=True,timeout=15)
+                assert moving.returncode==0,(moving.stdout.decode(errors='replace'),moving.stderr.decode(errors='replace'))
+                print(moving.stdout.decode(errors='replace').strip())
+                deadline=time.monotonic()+10
                 while time.monotonic()<deadline:
                     client.sendall(b'GET 15 191 0\n')
                     if f.readline()==b'OK 7\n':break
