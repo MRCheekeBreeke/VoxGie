@@ -18,8 +18,7 @@ class GLScene {
     PFNGLUSEPROGRAMPROC use_=nullptr;
     SDL_Window* window_;
     std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
-    std::vector<Vec3> order_;
-    Vec3 centre_{10000,10000,10000}; int radius_=-1;
+    std::shared_ptr<const std::vector<Vec3>> order_;
     std::size_t cursor_=0, gpu_bytes_=0;
     bool budget_hit_=false;
     static constexpr std::size_t budget=256u*1024u*1024u;
@@ -103,7 +102,7 @@ public:
     ~GLScene() { if(del_) for(auto& [_,mesh]:meshes_) if(mesh.buffer) del_(1,&mesh.buffer); }
     std::size_t mesh_count() const { return meshes_.size(); }
     bool budget_hit() const { return budget_hit_; }
-    void render(const Cache& cache, const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist, Hit selected,int brush, Vec3 centre,int radius) {
+    void render(const Cache& cache, const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist, Hit selected,int brush, const std::shared_ptr<const std::vector<Vec3>>& order) {
         // SDL's renderer state is restored exactly so its HUD can be queued afterward.
         glPushAttrib_(GL_ALL_ATTRIB_BITS); glPushClientAttrib_(GL_CLIENT_ALL_ATTRIB_BITS);
         GLint old_program=0; glGetIntegerv_(GL_CURRENT_PROGRAM,&old_program); use_(0);
@@ -125,19 +124,21 @@ public:
         glEnable_(GL_FOG); glFogi_(GL_FOG_MODE,GL_LINEAR); GLfloat fog[]={.59f,.72f,.80f,1}; glFogfv_(GL_FOG_COLOR,fog);
         glFogf_(GL_FOG_START,float(maxdist*.5)); glFogf_(GL_FOG_END,float(maxdist));
         glEnableClientState_(GL_VERTEX_ARRAY); glEnableClientState_(GL_COLOR_ARRAY); glDisableClientState_(GL_TEXTURE_COORD_ARRAY);
-        if(!(centre_==centre) || radius_!=radius) { centre_=centre;radius_=radius;order_=chunk_order(centre,radius);cursor_=0; }
+        if(order_!=order) { order_=order; cursor_=0; }
+        static const std::vector<Vec3> empty_order;
+        const auto& ordered=order_ ? *order_ : empty_order;
         // Bounded work per frame; near chunks are reconsidered every frame for edits.
         auto start=Clock::now(); int built=0;
-        for(std::size_t i=0;i<std::min<std::size_t>(343,order_.size()) && built<8;++i) {
-            auto sig=signature(cache,order_[i]); auto it=meshes_.find(order_[i]);
-            auto c=cache.get(order_[i]);
+        for(std::size_t i=0;i<std::min<std::size_t>(343,ordered.size()) && built<8;++i) {
+            auto sig=signature(cache,ordered[i]); auto it=meshes_.find(ordered[i]);
+            auto c=cache.get(ordered[i]);
             if(!c || c->empty) { if(it!=meshes_.end()) erase(it); }
-            else if(it==meshes_.end() || it->second.signature!=sig) { update_one(cache,order_[i]); ++built; }
+            else if(it==meshes_.end() || it->second.signature!=sig) { update_one(cache,ordered[i]); ++built; }
         }
         std::size_t scanned=0;
-        while(!order_.empty() && scanned<4096 && built<8 && Clock::now()-start<std::chrono::milliseconds(4)) {
-            if(cursor_>=order_.size()) cursor_=0;
-            Vec3 c=order_[cursor_++]; ++scanned;
+        while(!ordered.empty() && scanned<4096 && built<8 && Clock::now()-start<std::chrono::milliseconds(4)) {
+            if(cursor_>=ordered.size()) cursor_=0;
+            Vec3 c=ordered[cursor_++]; ++scanned;
             auto current=cache.get(c); auto it=meshes_.find(c);
             if(!current || current->empty) { if(it!=meshes_.end()) erase(it); continue; }
             auto sig=signature(cache,c);

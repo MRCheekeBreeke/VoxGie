@@ -78,6 +78,7 @@ class Network {
     std::mutex mutex_;
     std::unordered_map<Vec3,Entry,Vec3Hash> chunks_;
     Cache live_cache_;
+    std::shared_ptr<const std::vector<Vec3>> order_snapshot_;
     std::shared_ptr<const Cache> snapshot_ = std::make_shared<Cache>();
     std::uint64_t cache_generation_=0, snapshot_generation_=0;
     Clock::time_point last_snapshot_{};
@@ -118,7 +119,7 @@ class Network {
         { std::lock_guard lock(mutex_); spawn_=position_=spawn; spawn_ready_=true; connected_=true; message_="CONNECTED"; }
         auto last_state=Clock::time_point{}, last_revision_check=Clock::time_point{};
         std::uint64_t world_revision=0; bool revision_seen=false;
-        Vec3 scan_centre{10000,10000,10000}; int scan_radius=-1; std::vector<Vec3> order;
+        Vec3 scan_centre{10000,10000,10000}; int scan_radius=-1; std::shared_ptr<const std::vector<Vec3>> order;
         std::size_t cursor=0; std::deque<Vec3> refresh;
         std::array<std::shared_ptr<const CachedChunk>,4> uniform;
         for (int i=0;i<4;++i) { auto c=std::make_shared<CachedChunk>(); c->blocks.fill(static_cast<Voxel>(i)); c->empty=(i==0); c->uniform=i; uniform[i]=c; }
@@ -165,8 +166,8 @@ class Network {
             { std::lock_guard lock(mutex_); current_centre=centre_; current_radius=radius_; }
             if (!(scan_centre==current_centre) || scan_radius!=current_radius) {
                 scan_centre=current_centre; scan_radius=current_radius;
-                order=chunk_order(scan_centre,scan_radius); cursor=0;
-                std::lock_guard lock(mutex_);
+                order=std::make_shared<const std::vector<Vec3>>(chunk_order(scan_centre,scan_radius)); cursor=0;
+                std::lock_guard lock(mutex_); order_snapshot_=order;
                 for(auto it=chunks_.begin();it!=chunks_.end();) {
                     auto c=it->first;
                     if(std::abs(c.x-scan_centre.x)>scan_radius+1 || std::abs(c.y-scan_centre.y)>scan_radius+1 || std::abs(c.z-scan_centre.z)>scan_radius+1) {
@@ -183,8 +184,8 @@ class Network {
                         target=refresh.front(); refresh.pop_front();
                         auto it=chunks_.find(target); have=it!=chunks_.end() && it->second.updated==Clock::time_point{};
                     }
-                    while (!have && cursor<order.size()) {
-                        target=order[cursor++]; auto it=chunks_.find(target);
+                    while (!have && cursor<order->size()) {
+                        target=(*order)[cursor++]; auto it=chunks_.find(target);
                         have=it==chunks_.end() || it->second.updated==Clock::time_point{};
                     }
                 }
@@ -243,6 +244,7 @@ public:
         }
         message=message_; if(players) *players=players_; if(stats) *stats=stats_; return snapshot_;
     }
+    std::shared_ptr<const std::vector<Vec3>> order_snapshot() { std::lock_guard lock(mutex_); return order_snapshot_; }
     void remove(Vec3 p, int radius) { std::lock_guard lock(mutex_); if (edits_.size()<16) edits_.push_back({p,radius}); else message_="EDIT QUEUE FULL"; }
     bool connected() const { return connected_; }
 };
@@ -444,7 +446,7 @@ bool save_screenshot(SDL_Renderer* renderer, const char* path) {
 }
 }
 int main(int argc,char** argv) {
-    unsigned port=0, smoke_seconds=3; std::string screenshot; bool exercise=false, fly_smoke=false, graphics_smoke=false, debug_smoke=false, brush_smoke=false, jump_smoke=false, gl_smoke=false, external=false;
+    unsigned port=0, smoke_seconds=3; std::string screenshot, early_screenshot; bool exercise=false, fly_smoke=false, graphics_smoke=false, debug_smoke=false, brush_smoke=false, jump_smoke=false, gl_smoke=false, external=false;
     std::filesystem::path world_path, settings_path;
     for(int i=1;i<argc;++i) {
         std::string arg=argv[i];
@@ -456,6 +458,7 @@ int main(int argc,char** argv) {
             try { auto n=std::stoul(argv[++i]); if(n<1 || n>60) throw std::out_of_range("duration"); smoke_seconds=static_cast<unsigned>(n); }
             catch(...) { std::cerr<<"Invalid smoke duration\n";return 1; }
         }
+        else if(arg=="--early-smoke" && i+1<argc) early_screenshot=argv[++i];
         else if(arg=="--exercise") exercise=true;
         else if(arg=="--fly-smoke") fly_smoke=true;
         else if(arg=="--graphics-smoke") graphics_smoke=true;
@@ -465,7 +468,7 @@ int main(int argc,char** argv) {
         else if(arg=="--gl-smoke") gl_smoke=true;
         else { std::cerr<<"Usage: voxgie_game [--port PORT] [--smoke screenshot.ppm]\n";return 1; }
     }
-    if ((exercise || fly_smoke || graphics_smoke || debug_smoke || brush_smoke || jump_smoke || gl_smoke) && screenshot.empty()) { std::cerr << "--exercise requires --smoke\n"; return 1; }
+    if ((exercise || fly_smoke || graphics_smoke || debug_smoke || brush_smoke || jump_smoke || gl_smoke || !early_screenshot.empty()) && screenshot.empty()) { std::cerr << "--exercise requires --smoke\n"; return 1; }
     if (external && !world_path.empty()) { std::cerr << "--world cannot be used with --port\n"; return 1; }
     if (settings_path.empty()) {
         try { settings_path=executable_directory(argv[0])/"settings.cfg"; }
@@ -574,6 +577,7 @@ int main(int argc,char** argv) {
     bool sent_click=false, sent_pause=false, sent_resume=false, sent_second_pause=false;
     int graphics_stage=0, brush_stage=0, jump_stage=0, gl_stage=0;
     double jump_start=0, jump_peak=-10000;
+    bool early_saved=false;
     if (exercise || fly_smoke || brush_smoke || gl_smoke) { SDL_Event key{}; key.type=SDL_KEYDOWN; key.key.keysym.sym=SDLK_f; SDL_PushEvent(&key); }
     if (debug_smoke) { SDL_Event key{}; key.type=SDL_KEYDOWN; key.key.keysym.sym=SDLK_F3; SDL_PushEvent(&key); }
     while(running) {
@@ -718,7 +722,7 @@ int main(int argc,char** argv) {
         SDL_SetRenderDrawColor(renderer,0,0,0,255); SDL_RenderClear(renderer);
         if(gl_scene) {
             SDL_RenderFlush(renderer);
-            gl_scene->render(cache,others,eye,yaw,pitch,settings.distance*double(chunk_edge),selected,brush_radius,address_of(pos).chunk,effective_distance(settings.distance));
+            gl_scene->render(cache,others,eye,yaw,pitch,settings.distance*double(chunk_edge),selected,brush_radius,network.order_snapshot());
         } else {
             render_scene(pixels,rw,rh,cache,others,eye,yaw,pitch,settings.distance*double(chunk_edge),selected,brush_radius);
             SDL_UpdateTexture(tex,nullptr,pixels.data(),rw*4);
@@ -789,6 +793,10 @@ int main(int argc,char** argv) {
             }
         }
         ++frames;
+        if(!early_screenshot.empty() && !early_saved && Clock::now()-started>std::chrono::seconds(3)) {
+            if(!save_screenshot(renderer,early_screenshot.c_str())) { std::cerr<<"Early screenshot failed\n"; result=1; running=false; }
+            early_saved=true;
+        }
         if(!screenshot.empty() && Clock::now()-started>std::chrono::seconds(smoke_seconds)) {
             if(!network.connected() || cache.empty() || (exercise && (!player.flying || !paused || !sent_resume || !sent_second_pause)) || (graphics_smoke && (!debug || !graphics || settings.distance!=1024 || graphics_stage!=10 || graphics_message!="VULKAN SCENE NOT IMPLEMENTED" || settings.resolution!=400 || !settings.fullscreen || settings.opengl_present)) || (debug_smoke && !debug) || (brush_smoke && (!player.flying || brush_radius!=2 || brush_stage!=3)) || (jump_smoke && (jump_stage!=1 || jump_peak<jump_start+5 || std::abs(player.feet.y-jump_start)>0.1)) || (gl_smoke && (!gl_scene || gl_stage!=6 || gl_scene->mesh_count()==0)) || !save_screenshot(renderer,screenshot.c_str())) { std::cerr<<"Smoke test failed: "<<status<<'\n';result=1; }
             std::cout << "Frames: " << frames << " in " << std::chrono::duration<double>(Clock::now()-started).count() << " seconds; loaded chunks: " << cache.size() << "; full chunks: " << net_stats.full_chunks << "; same chunks: " << net_stats.unchanged_chunks << "; backend: " << (gl_scene?"OPENGL":"RAYCAST") << "; max frame ms: " << max_frame_ms << "; frames over 100ms: " << slow_frames << "\n";

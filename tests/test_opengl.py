@@ -4,6 +4,7 @@ from pathlib import Path
 with tempfile.TemporaryDirectory() as directory:
     with socket.socket() as s: s.bind(('127.0.0.1',0)); port=s.getsockname()[1]
     server=subprocess.Popen([sys.argv[1],str(port),directory],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    game=None
     try:
         for _ in range(150):
             try: client=socket.create_connection(('127.0.0.1',port),timeout=.2);break
@@ -17,26 +18,36 @@ with tempfile.TemporaryDirectory() as directory:
                 for x in range(7,11):
                     for y in range(54,58):
                         client.sendall(f'SET {x} {y} 12 {value}\n'.encode()); assert f.readline()==b'OK\n'
-            edit(3)
-            image=Path(directory)/'gl.ppm'; settings=Path(directory)/'settings'
-            env={**os.environ,'SDL_VIDEODRIVER':'x11','LIBGL_ALWAYS_SOFTWARE':'1'}
-            def run(switch):
-                args=[sys.argv[2],'--port',str(port),'--settings',str(settings),'--smoke',str(image),'--smoke-seconds','5']
-                args+=['--gl-smoke'] if switch else ['--fly-smoke']
-                p=subprocess.run(args,env=env,capture_output=True,timeout=40)
-                assert p.returncode==0,(p.stdout.decode(errors='replace'),p.stderr.decode(errors='replace'))
-                assert b'backend: OPENGL' in p.stdout,p.stdout
-                data=image.read_bytes(); magic, dimensions, maxval, pixels=data.split(b'\n',3)
+            def pixel(path):
+                data=path.read_bytes(); magic, dimensions, maxval, pixels=data.split(b'\n',3)
                 assert (magic,dimensions,maxval)==(b'P6',b'960 540',b'255')
                 i=(300*960+520)*3
                 return tuple(pixels[i:i+3])
-            before=run(True)
-            assert 'renderer 1' in settings.read_text().splitlines()
+            edit(3)
+            image=Path(directory)/'gl.ppm'; early=Path(directory)/'early.ppm'; settings=Path(directory)/'settings'
+            env={**os.environ,'SDL_VIDEODRIVER':'x11','LIBGL_ALWAYS_SOFTWARE':'1'}
+            args=[sys.argv[2],'--port',str(port),'--settings',str(settings),'--smoke',str(image),
+                  '--smoke-seconds','9','--gl-smoke','--early-smoke',str(early)]
+            game=subprocess.Popen(args,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+            for _ in range(120):
+                if early.exists() and early.stat().st_size>=960*540*3: break
+                if game.poll() is not None: raise RuntimeError(game.stderr.read().decode(errors='replace'))
+                time.sleep(.1)
+            else: raise RuntimeError('early frame was not produced')
             edit(0)
-            after=run(False)
+            out,err=game.communicate(timeout=30)
+            assert game.returncode==0,(out.decode(errors='replace'),err.decode(errors='replace'))
+            assert b'backend: OPENGL' in out,out
+            assert 'renderer 1' in settings.read_text().splitlines()
+            before,after=pixel(early),pixel(image)
             assert sum(abs(a-b) for a,b in zip(before,after))>30,(before,after)
-            print('OpenGL scene switch, depth-buffered geometry, persistence and block edit:',before,after)
+            assert after[2]>after[0]+15,(before,after) # sky is bluer than the grey stone
+            # A new launch must restore OpenGL rather than silently reverting to raycast.
+            p=subprocess.run([sys.argv[2],'--port',str(port),'--settings',str(settings),'--smoke',str(image),'--fly-smoke'],env=env,capture_output=True,timeout=30)
+            assert p.returncode==0 and b'backend: OPENGL' in p.stdout,(p.stdout,p.stderr)
+            print('OpenGL switch, GPU geometry, live block update and persistence:',before,after)
     finally:
+        if game and game.poll() is None: game.kill();game.wait()
         server.terminate()
         try: server.wait(timeout=3)
         except subprocess.TimeoutExpired: server.kill();server.wait()
