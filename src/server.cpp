@@ -1,0 +1,167 @@
+#include "voxgie/protocol.hpp"
+#include "voxgie/storage.hpp"
+#include "voxgie/server.hpp"
+#include <memory>
+#include <algorithm>
+#include <cmath>
+#include <sstream>
+#include <cstdint>
+#include "voxgie/net.hpp"
+#include <charconv>
+#include <cerrno>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+struct Client {
+    Socket fd; std::string input, output; bool alive = true; bool read_closed = false;
+    std::uint64_t id=0; bool joined=false; double x=0,y=0,z=0; bool lan_peer=false;
+};
+std::string player_request(Client& client, const std::vector<Client>& clients, const std::string& line, std::uint64_t& next_id, const voxgie::World& world) {
+    std::istringstream in(line); std::string cmd,extra; in >> cmd;
+    if (cmd=="JOIN") {
+        if (in >> extra) return "ERR arguments\n";
+        if (client.joined) return "ERR joined\n";
+        client.joined=true; client.id=next_id++;
+        client.x=8.0+double((client.id % 8)*10); client.z=8.0+double(((client.id / 8)%8)*10);
+        client.y=40.0;
+        if(world.terrain_version()!=voxgie::TerrainVersion::legacy) {
+            // Place the entire player footprint above terrain, including edits.
+            int top=-64;
+            for(int z=int(client.z)-3;z<int(client.z)+3;++z) for(int x=int(client.x)-3;x<int(client.x)+3;++x)
+                for(int y=160;y>=-64;--y) if(world.get({x,y,z})!=voxgie::air) {top=std::max(top,y);break;}
+            client.y=std::max(40.0,top+1.0);
+        }
+        return "OK " + std::to_string(client.id) + " " + std::to_string(client.x) + " " + std::to_string(client.y) + " " + std::to_string(client.z) + "\n";
+    }
+    if (cmd!="STATE") return {};
+    double x,y,z;
+    if (!(in>>x>>y>>z) || (in>>extra) || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return "ERR arguments\n";
+    if (!client.joined) return "ERR join\n";
+    if (x < -512 || x >= 512 || z < -512 || z >= 512 || y < -double(voxgie::vertical_coordinate_limit) || y >= double(voxgie::vertical_coordinate_limit)) return "ERR range\n";
+    client.x=x; client.y=y; client.z=z;
+    std::string body; unsigned count=0;
+    for (const auto& other:clients) if (other.joined && other.alive && !other.read_closed && other.id!=client.id) {
+        ++count;
+        body += " " + std::to_string(other.id) + " " + std::to_string(other.x) + " " + std::to_string(other.y) + " " + std::to_string(other.z);
+    }
+    return "OK " + std::to_string(count) + body + "\n";
+}
+constexpr std::size_t max_clients = 32, max_line = 256, max_output = 65536;
+}
+int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
+                       const std::function<bool()>& should_run, std::promise<ServerStart>* ready, LanControl* lan) {
+    auto fail = [&](const std::string& message) {
+        std::cerr << message << std::endl;
+        if (ready) { ready->set_value({0,message}); ready=nullptr; }
+        return 1;
+    };
+    voxgie::World world;
+    std::unique_ptr<voxgie::Storage> storage;
+    try {
+        storage = std::make_unique<voxgie::Storage>(world_path);
+        storage->load(world);
+    } catch (const std::exception& e) { return fail(std::string("World load failed: ")+e.what()); }
+    NetRuntime net; if (!net.ok) return fail("Socket initialization failed");
+    Socket listener = socket(AF_INET, SOCK_STREAM, 0);
+    if (listener == invalid_socket) return fail("Socket creation failed");
+    int yes = 1; setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
+    sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_port = htons(static_cast<uint16_t>(port));
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); // Prototype has no authentication: local access only.
+    if (bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 || listen(listener, 32) < 0 || !net_nonblocking(listener)) {
+        net_close(listener); return fail("Server bind/listen failed");
+    }
+    NetSockLen addrlen=sizeof(addr);
+    if (getsockname(listener,reinterpret_cast<sockaddr*>(&addr),&addrlen)!=0) { net_close(listener); return fail("Server address query failed"); }
+    port=ntohs(addr.sin_port);
+    std::cout << "VoxGie server on 127.0.0.1:" << port << " world: " << storage->path() << std::endl;
+    if (ready) { ready->set_value({port,{}}); ready=nullptr; }
+    std::vector<Client> clients;
+    std::uint64_t next_id=0;
+    int result=0;
+    Socket lan_listener=invalid_socket, discovery=invalid_socket;
+    auto close_lan=[&] { if(lan_listener!=invalid_socket) net_close(lan_listener); if(discovery!=invalid_socket) net_close(discovery); lan_listener=discovery=invalid_socket; };
+    while (should_run()) {
+        if(lan && lan->requested && lan_listener==invalid_socket) {
+            lan_listener=socket(AF_INET,SOCK_STREAM,0); discovery=socket(AF_INET,SOCK_DGRAM,0);
+            if(lan_listener!=invalid_socket) {
+#ifdef _WIN32
+                int exclusive=1;setsockopt(lan_listener,SOL_SOCKET,SO_EXCLUSIVEADDRUSE,reinterpret_cast<const char*>(&exclusive),sizeof(exclusive));
+#else
+                int reuse=1;setsockopt(lan_listener,SOL_SOCKET,SO_REUSEADDR,reinterpret_cast<const char*>(&reuse),sizeof(reuse));
+#endif
+            }
+            sockaddr_in tcp{};tcp.sin_family=AF_INET;tcp.sin_addr.s_addr=htonl(INADDR_ANY);tcp.sin_port=htons(static_cast<uint16_t>(lan->tcp_port));
+            sockaddr_in udp=tcp;udp.sin_port=htons(27021);
+            bool ok=lan_listener!=invalid_socket && discovery!=invalid_socket &&
+                bind(lan_listener,reinterpret_cast<sockaddr*>(&tcp),sizeof(tcp))==0 && listen(lan_listener,32)==0 && net_nonblocking(lan_listener) &&
+                bind(discovery,reinterpret_cast<sockaddr*>(&udp),sizeof(udp))==0 && net_nonblocking(discovery);
+            if(!ok) {close_lan();lan->status=-1;lan->requested=false;std::cerr<<"LAN bind failed: TCP "<<lan->tcp_port<<" or UDP 27021 unavailable"<<std::endl;}
+            else {lan->status=1;std::cout<<"LAN OPEN TCP "<<lan->tcp_port<<" UDP 27021 (NO AUTHENTICATION)"<<std::endl;}
+        } else if(lan && !lan->requested && lan_listener!=invalid_socket) {
+            close_lan();lan->status=0;
+            for(auto& c:clients) if(c.lan_peer) c.alive=false;
+        }
+        std::vector<NetPoll> fds{{listener, POLLIN, 0}};
+        if(lan_listener!=invalid_socket) {fds.push_back({lan_listener,POLLIN,0});fds.push_back({discovery,POLLIN,0});}
+        const std::size_t client_offset=fds.size();
+        for (const auto& c : clients) fds.push_back({c.fd, static_cast<short>((c.read_closed ? 0 : POLLIN) | (!c.output.empty() ? POLLOUT : 0)), 0});
+        int ready = net_poll(fds.data(), fds.size(), 250);
+        if (ready < 0) { if (net_retry(net_error())) continue; std::perror("poll"); result=1; break; }
+        const auto existing = clients.size();
+        for (std::size_t i = 0; i < existing; ++i) {
+            auto& c = clients[i]; auto events = fds[i + client_offset].revents;
+            if (events & (POLLERR | POLLNVAL)) { c.alive = false; continue; }
+            if (!c.read_closed && (events & (POLLIN | POLLHUP))) {
+                char buf[4096]; auto n = recv(c.fd, buf, sizeof(buf), 0);
+                if (n == 0) c.read_closed = true;
+                else if (n < 0 && !net_retry(net_error())) c.alive = false;
+                else if (n > 0) {
+                    for (decltype(n) j = 0; j < n && c.alive; ++j) {
+                        if (buf[j] == '\n') {
+                            if (!c.input.empty() && c.input.back() == '\r') c.input.pop_back();
+                            auto response=player_request(c, clients, c.input, next_id, world);
+                            c.output += response.empty() ? voxgie::handle_request(world, c.input, storage.get()) : response;
+                            c.input.clear();
+                            if (c.output.size() > max_output) c.alive = false;
+                        } else {
+                            c.input += buf[j];
+                            if (c.input.size() > max_line) c.alive = false;
+                        }
+                    }
+                }
+            }
+            if (c.alive && (events & POLLOUT) && !c.output.empty()) {
+                auto n = send(c.fd, c.output.data(), c.output.size(), 0);
+                if (n > 0) c.output.erase(0, static_cast<std::size_t>(n));
+                else if (n < 0 && !net_retry(net_error())) c.alive = false;
+            }
+            if (c.read_closed && c.output.empty()) c.alive = false;
+        }
+        for (auto it = clients.begin(); it != clients.end();) {
+            if (!it->alive) { net_close(it->fd); it = clients.erase(it); } else ++it;
+        }
+        if(lan_listener!=invalid_socket && (fds[2].revents & POLLIN)) {
+            char query[64];sockaddr_in peer{};NetSockLen size=sizeof(peer);
+            auto n=recvfrom(discovery,query,sizeof(query),0,reinterpret_cast<sockaddr*>(&peer),&size);
+            const std::string expected="VOXGIE_DISCOVER_5";
+            if(n==static_cast<decltype(n)>(expected.size()) && std::memcmp(query,expected.data(),expected.size())==0) {
+                const std::string response="VOXGIE_SERVER_5 "+std::to_string(lan->tcp_port);
+                sendto(discovery,response.data(),static_cast<int>(response.size()),0,reinterpret_cast<sockaddr*>(&peer),size);
+            }
+        }
+        for(std::size_t k=0;k<(lan_listener==invalid_socket?1u:2u);++k) if (fds[k].revents & POLLIN) {
+            Socket fd = accept(k==0?listener:lan_listener, nullptr, nullptr);
+            if (fd != invalid_socket) {
+                if (clients.size() >= max_clients || !net_nonblocking(fd)) net_close(fd);
+                else { clients.push_back({fd, {}, {}, true, false}); clients.back().lan_peer=(k==1); }
+            }
+        }
+    }
+    for (auto& c : clients) net_close(c.fd);
+    close_lan(); if(lan) lan->status=0;
+    net_close(listener);
+    return result;
+}

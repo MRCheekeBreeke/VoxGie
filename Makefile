@@ -1,0 +1,27 @@
+CXX ?= c++
+CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Wpedantic
+CPPFLAGS += -Iinclude
+CORE = src/world.cpp src/protocol.cpp src/storage.cpp
+.PHONY: all test clean
+all: build/voxgie_server build/voxgie_client build/voxgie_viewer
+build:
+	mkdir -p build
+build/voxgie_server: src/server_main.cpp src/server.cpp $(CORE) include/voxgie/server.hpp include/voxgie/net.hpp include/voxgie/world.hpp include/voxgie/protocol.hpp include/voxgie/storage.hpp | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/server_main.cpp src/server.cpp $(CORE) -o $@
+build/voxgie_client: src/client.cpp include/voxgie/net.hpp | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
+build/voxgie_viewer: src/viewer.cpp src/world.cpp include/voxgie/world.hpp | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/viewer.cpp src/world.cpp -o $@
+build/voxgie_tests: tests/test_core.cpp $(CORE) include/voxgie/world.hpp include/voxgie/protocol.hpp include/voxgie/storage.hpp include/voxgie/chunk_order.hpp | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_core.cpp $(CORE) -o $@
+build/voxgie_mesh_tests: tests/test_mesh.cpp src/mesh.cpp include/voxgie/mesh.hpp include/voxgie/world.hpp | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_mesh.cpp src/mesh.cpp src/world.cpp -o $@
+build/voxgie_player_tests: tests/test_player.cpp src/player.cpp include/voxgie/player.hpp include/voxgie/world.hpp | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_player.cpp src/player.cpp -o $@
+test: all build/voxgie_tests build/voxgie_player_tests build/voxgie_mesh_tests
+	./build/voxgie_tests
+	./build/voxgie_player_tests
+	./build/voxgie_mesh_tests
+	python3 tests/test_network.py ./build/voxgie_server ./build/voxgie_client
+clean:
+	rm -rf build

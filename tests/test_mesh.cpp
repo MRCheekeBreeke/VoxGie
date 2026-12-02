@@ -1,0 +1,57 @@
+#include "voxgie/mesh.hpp"
+#include <algorithm>
+#include <cstdlib>
+#include <iostream>
+#include <random>
+#define CHECK(x) do { if (!(x)) { std::cerr << "FAIL " << __LINE__ << " " << #x << '\n'; std::exit(1); } } while (0)
+using namespace voxgie;
+int component(MeshPoint p,int axis) { return axis==0?p.x:axis==1?p.y:p.z; }
+int main() {
+    auto air_outside=[](Vec3) {return Voxel(air);};
+    Chunk c{}; CHECK(mesh_chunk(c,air_outside).empty());
+    c.fill(stone); auto solid=mesh_chunk(c,air_outside); CHECK(solid.size()==6);
+    auto neighbor=[](Vec3 p) { return p.x==16 ? Voxel(stone) : Voxel(air); };
+    CHECK(mesh_chunk(c,neighbor).size()==5);
+    c.fill(air); c[index(0,0,0)]=grass;c[index(1,0,0)]=dirt;
+    CHECK(mesh_chunk(c,air_outside).size()==10);
+    std::mt19937 random(1451);
+    for(int pass=0;pass<30;++pass) {
+        for(auto& block:c) block=random()%4;
+        auto quads=mesh_chunk(c,air_outside);
+        int actual[4][3][2]{}; int expected[4][3][2]{};
+        std::array<std::array<Voxel,chunk_volume>,6> coverage{};
+        for(auto q:quads) {
+            CHECK(q.material>=grass && q.material<=stone && q.axis>=0 && q.axis<3 && (q.direction==1 || q.direction==-1));
+            int u=(q.axis+1)%3,v=(q.axis+2)%3;
+            int du=component(q.corners[1],u)-component(q.corners[0],u);
+            int dv=component(q.corners[1],v)-component(q.corners[0],v);
+            int eu=component(q.corners[2],u)-component(q.corners[0],u);
+            int ev=component(q.corners[2],v)-component(q.corners[0],v);
+            int cross=du*ev-dv*eu;
+            CHECK(cross*q.direction>0);
+            for(auto p:q.corners) CHECK(p.x>=0 && p.x<=16 && p.y>=0 && p.y<=16 && p.z>=0 && p.z<=16);
+            actual[q.material][q.axis][q.direction>0]+=std::abs(cross);
+            int min_u=16,max_u=0,min_v=16,max_v=0;
+            for(auto p:q.corners) { min_u=std::min(min_u,component(p,u)); max_u=std::max(max_u,component(p,u)); min_v=std::min(min_v,component(p,v)); max_v=std::max(max_v,component(p,v)); }
+            int slice=component(q.corners[0],q.axis)-(q.direction>0);
+            CHECK(slice>=0 && slice<16);
+            for(int b=min_v;b<max_v;++b) for(int a=min_u;a<max_u;++a) {
+                int p[3]{}; p[q.axis]=slice;p[u]=a;p[v]=b;
+                auto& face=coverage[q.axis*2+(q.direction>0)][index(p[0],p[1],p[2])];
+                CHECK(face==air); face=q.material;
+            }
+        }
+        for(int y=0;y<16;++y) for(int z=0;z<16;++z) for(int x=0;x<16;++x) {
+            auto material=c[index(x,y,z)]; if(!material) continue;
+            for(int axis=0;axis<3;++axis) for(int dir : {-1,1}) {
+                int p[3]={x,y,z}; p[axis]+=dir;
+                bool exposed=p[axis]<0 || p[axis]>=16 || c[index(p[0],p[1],p[2])]==air;
+                if(exposed) ++expected[material][axis][dir>0];
+                CHECK(coverage[axis*2+(dir>0)][index(x,y,z)]==(exposed?material:Voxel(air)));
+            }
+        }
+        for(int material=1;material<=3;++material) for(int axis=0;axis<3;++axis) for(int sign=0;sign<2;++sign)
+            CHECK(actual[material][axis][sign]==expected[material][axis][sign]);
+    }
+    std::cout<<"Greedy chunk meshes match exposed voxel faces and winding\n";
+}

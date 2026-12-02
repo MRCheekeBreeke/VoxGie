@@ -1,0 +1,55 @@
+name: Publish 0.0.3 prerelease Windows package
+on:
+  push:
+    branches: [arena/c9f0882b-voxgie]
+permissions:
+  contents: write
+jobs:
+  windows-package:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      # Only attach a build to the explicitly created prerelease and exact source.
+      - name: Check prerelease target
+        id: check
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $json = gh release view 0.0.3 --json isPrerelease,targetCommitish,assets 2>$null
+          if ($LASTEXITCODE -ne 0) { Write-Output 'No prerelease; skipping.'; exit 0 }
+          $release = $json | ConvertFrom-Json
+          $asset = $release.assets | Where-Object { $_.name -eq 'VoxGie-0.0.3-windows-x64.zip' }
+          if (-not $release.isPrerelease -or $release.targetCommitish -ne '022c8f84f7066ef78ddb883afcfbe3c97e51c319' -or $asset) { Write-Output 'Not the expected prerelease, or asset already present; skipping.'; exit 0 }
+          'publish=true' >> $env:GITHUB_OUTPUT
+      - uses: actions/checkout@v4
+        if: steps.check.outputs.publish == 'true'
+        with:
+          ref: 0.0.3
+      - name: Verify tag commit
+        if: steps.check.outputs.publish == 'true'
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne '022c8f84f7066ef78ddb883afcfbe3c97e51c319') { throw 'Tag does not match the tested release commit' }
+      - name: Configure
+        if: steps.check.outputs.publish == 'true'
+        run: cmake -S . -B build -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+      - name: Build
+        if: steps.check.outputs.publish == 'true'
+        run: cmake --build build --config Release --parallel 4
+      - name: Test
+        if: steps.check.outputs.publish == 'true'
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Package and attach to prerelease
+        if: steps.check.outputs.publish == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Path package | Out-Null
+          Copy-Item build/Release/voxgie_game.exe,build/Release/voxgie_server.exe,build/Release/voxgie_client.exe,build/Release/voxgie_viewer.exe -Destination package/
+          Copy-Item PLAY.bat,SERVER.bat,WINDOWS.txt -Destination package/
+          Compress-Archive -Path package/* -DestinationPath VoxGie-0.0.3-windows-x64.zip
+          gh release upload 0.0.3 VoxGie-0.0.3-windows-x64.zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
