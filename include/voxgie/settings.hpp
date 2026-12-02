@@ -14,7 +14,7 @@ struct GraphicsSettings {
     int resolution = 320; // raycast width, 240/320/400
     bool fullscreen = false;
     bool opengl_present = false; // legacy SDL presentation preference
-    int renderer = 0; // 0=CPU raycast, 1=OpenGL scene
+    int renderer = 0; // 0=CPU raycast, 1=OpenGL, 2=Vulkan
 };
 GraphicsSettings load_settings(const std::filesystem::path& path);
 bool save_settings(const std::filesystem::path& path, const GraphicsSettings& value, std::string& error);

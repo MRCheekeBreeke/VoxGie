@@ -11,4 +11,4 @@ with tempfile.TemporaryDirectory() as directory:
     # Loading valid settings on next launch should not prevent the game starting.
     result=subprocess.run([sys.argv[1],'--world',str(world),'--settings',str(settings),'--smoke',str(image)],env={**os.environ,'SDL_VIDEODRIVER':'dummy'},capture_output=True,timeout=30)
     assert result.returncode==0,result.stderr.decode(errors='replace')
-    print('Dummy fullscreen scaled click, slider, disabled Vulkan and persisted settings passed')
+    print('Dummy fullscreen scaled click, slider, renderer selection and persisted settings passed')

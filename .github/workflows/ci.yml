@@ -8,12 +8,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install SDL2
-        run: sudo apt-get update && sudo apt-get install -y libsdl2-dev xvfb xauth libgl1-mesa-dri
+        run: sudo apt-get update && sudo apt-get install -y libsdl2-dev xvfb xauth libgl1-mesa-dri mesa-vulkan-drivers vulkan-validationlayers
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
       - run: cmake --build build --parallel
       - run: ctest --test-dir build --output-on-failure
       - name: OpenGL scene on Mesa software rasterizer
         run: xvfb-run -a -s '-screen 0 1024x768x24' python3 tests/test_opengl.py build/voxgie_server build/voxgie_game
+      - name: Vulkan scene on Mesa lavapipe with validation
+        shell: bash
+        run: |
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name '*lvp*.json' | head -1)"
+          test -n "$VK_ICD_FILENAMES"
+          export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+          xvfb-run -a -s '-screen 0 1024x768x24' python3 tests/test_vulkan.py build/voxgie_server build/voxgie_game >vk-test-log.txt 2>&1 || { cat vk-test-log.txt; while IFS= read -r line; do echo "::error::$line"; done < vk-test-log.txt; exit 1; }
+          cat vk-test-log.txt
   windows:
     needs: linux
     runs-on: windows-latest
