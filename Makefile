@@ -15,6 +15,8 @@ build/voxgie_viewer: src/viewer.cpp src/world.cpp include/voxgie/world.hpp | bui
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/viewer.cpp src/world.cpp -o $@
 build/voxgie_tests: tests/test_core.cpp $(CORE) $(CORE_HEADERS) include/voxgie/world.hpp include/voxgie/protocol.hpp include/voxgie/storage.hpp include/voxgie/chunk_order.hpp include/voxgie/cache_prune.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_core.cpp $(CORE) -o $@
+build/voxgie_fragment_tests: tests/test_fragments.cpp src/fragments.cpp src/rigid_body.cpp src/world.cpp include/voxgie/fragments.hpp include/voxgie/rigid_body.hpp include/voxgie/world.hpp | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_fragments.cpp src/fragments.cpp src/rigid_body.cpp src/world.cpp -o $@
 build/voxgie_body_storage_tests: tests/test_body_storage.cpp $(CORE) include/voxgie/body_storage.hpp include/voxgie/rigid_body.hpp include/voxgie/storage.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_body_storage.cpp $(CORE) -o $@
 build/voxgie_transaction_tests: tests/test_transaction.cpp $(CORE) $(CORE_HEADERS) include/voxgie/storage.hpp include/voxgie/world.hpp | build
@@ -31,8 +33,9 @@ build/voxgie_mesh_tests: tests/test_mesh.cpp src/mesh.cpp src/world.cpp include/
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_mesh.cpp src/mesh.cpp src/world.cpp -o $@
 build/voxgie_player_tests: tests/test_player.cpp src/player.cpp include/voxgie/player.hpp include/voxgie/world.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_player.cpp src/player.cpp -o $@
-test: all build/voxgie_body_storage_tests build/voxgie_rigid_body_tests build/voxgie_transaction_tests build/voxgie_tests build/voxgie_player_tests build/voxgie_mesh_tests build/voxgie_biome_tests build/voxgie_water_tests build/voxgie_light_tests
+test: all build/voxgie_fragment_tests build/voxgie_body_storage_tests build/voxgie_rigid_body_tests build/voxgie_transaction_tests build/voxgie_tests build/voxgie_player_tests build/voxgie_mesh_tests build/voxgie_biome_tests build/voxgie_water_tests build/voxgie_light_tests
 	./build/voxgie_tests
+	./build/voxgie_fragment_tests
 	./build/voxgie_body_storage_tests
 	./build/voxgie_rigid_body_tests
 	./build/voxgie_transaction_tests
