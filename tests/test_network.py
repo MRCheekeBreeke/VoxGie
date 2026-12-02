@@ -139,3 +139,20 @@ with tempfile.TemporaryDirectory() as directory:
     bad=subprocess.run([sys.argv[1],str(pn),directory],capture_output=True,timeout=5)
     assert bad.returncode!=0 and b'generator' in bad.stderr.lower()
 print('Generator version migration and rejection passed')
+
+# Worlds created by 0.0.3 keep their natural-2 foliage; new worlds use leafy-3.
+with tempfile.TemporaryDirectory() as directory:
+    metadata=Path(directory)/'generator.txt'
+    metadata.write_text('natural-2\n')
+    pn=port(); p,c=start(directory,pn)
+    with c:
+        c.sendall(b'GET 96 51 207\n'); assert c.makefile('rb').readline()==b'OK 8\n'
+    stop(p)
+    assert metadata.read_text().strip()=='natural-2'
+with tempfile.TemporaryDirectory() as directory:
+    pn=port(); p,c=start(directory,pn)
+    with c:
+        c.sendall(b'GET 96 51 207\n'); assert c.makefile('rb').readline()==b'OK 0\n'
+    stop(p)
+    assert (Path(directory)/'generator.txt').read_text().strip()=='leafy-3'
+print('Existing 0.0.3 and new foliage generators remain distinct')
