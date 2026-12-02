@@ -1,0 +1,15 @@
+VoxGie 0.0.1 (prototype, Windows x64)
+
+1. Extract the ENTIRE archive to a folder you can write to (not Program Files).
+2. Run SERVER.bat. Keep its window open.
+3. Run PLAY.bat. A second instance of PLAY.bat acts as a second player.
+4. Close game windows and then the server window when finished.
+
+Controls: WASD move, mouse look, left click remove, F flight, Space up,
+Shift down while flying, Esc pause, Q quit while paused.
+
+World saves: worlds\default beside voxgie_server.exe. Copy this folder to back up
+world changes. The 64 x 64 x 64 chunk boundary is temporary. Player positions
+are not saved. The server listens only on 127.0.0.1; this release supports
+multiple local clients, NOT multiplayer between computers or over the internet.
+The renderer is a CPU prototype, not a final performance target.

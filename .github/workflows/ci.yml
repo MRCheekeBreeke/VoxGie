@@ -1,0 +1,35 @@
+name: Build and test
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install SDL2
+        run: sudo apt-get update && sudo apt-get install -y libsdl2-dev
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build --parallel
+      - run: ctest --test-dir build --output-on-failure
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY="MultiThreaded$<$<CONFIG:Debug>:Debug>"
+      - name: Build
+        run: cmake --build build --config Release --parallel 4
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path package | Out-Null
+          Copy-Item build/Release/voxgie_game.exe,build/Release/voxgie_server.exe,build/Release/voxgie_client.exe,build/Release/voxgie_viewer.exe -Destination package/
+          Copy-Item PLAY.bat,SERVER.bat,WINDOWS.txt -Destination package/
+          Compress-Archive -Path package/* -DestinationPath VoxGie-0.0.1-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VoxGie-0.0.1-windows-x64
+          path: VoxGie-0.0.1-windows-x64.zip
+          if-no-files-found: error

@@ -1,0 +1,46 @@
+#pragma once
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <unordered_map>
+
+namespace voxgie {
+// Positions are measured in voxels; conversions use mathematical floor, including negatives.
+inline constexpr int chunk_edge = 16;
+inline constexpr double voxel_meters = 0.10;
+// Temporary test world: 64 chunks on each axis, centred at the origin.
+inline constexpr int world_chunks = 64;
+inline constexpr std::int64_t coordinate_limit = world_chunks * chunk_edge / 2;
+inline constexpr std::size_t chunk_volume = chunk_edge * chunk_edge * chunk_edge;
+using Voxel = std::uint8_t;
+enum : Voxel { air = 0, grass = 1, dirt = 2, stone = 3 };
+struct Vec3 {
+    std::int64_t x{}, y{}, z{};
+    bool operator==(const Vec3&) const = default;
+};
+struct Vec3Hash { std::size_t operator()(const Vec3& p) const noexcept; };
+struct Address { Vec3 chunk; int x, y, z; };
+Address address_of(Vec3 p) noexcept;
+bool valid_voxel_position(Vec3 p) noexcept;
+bool valid_chunk_position(Vec3 p) noexcept;
+using Chunk = std::array<Voxel, chunk_volume>;
+std::size_t index(int x, int y, int z) noexcept;
+Voxel generated_voxel(Vec3 p) noexcept;
+class World {
+public:
+    explicit World(std::size_t max_modified_chunks = 4096) : max_modified_chunks_(max_modified_chunks) {}
+    // get/chunk require valid_voxel_position/valid_chunk_position respectively.
+    Voxel get(Vec3 p) const;
+    // False means invalid coordinates/material or the edited-chunk budget was reached.
+    bool set(Vec3 p, Voxel value);
+    Chunk chunk(Vec3 c) const;
+    std::size_t modified_chunks() const noexcept { return chunks_.size(); }
+    bool has_chunk(Vec3 c) const { return chunks_.find(c) != chunks_.end(); }
+    bool can_modify(Vec3 c) const { return has_chunk(c) || chunks_.size() < max_modified_chunks_; }
+    bool load_chunk(Vec3 c, const Chunk& data);
+private:
+    Chunk generate_chunk(Vec3 c) const;
+    std::unordered_map<Vec3, Chunk, Vec3Hash> chunks_;
+    std::size_t max_modified_chunks_;
+};
+}

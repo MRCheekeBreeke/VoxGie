@@ -1,0 +1,41 @@
+#include "voxgie/protocol.hpp"
+#include "voxgie/storage.hpp"
+#include <charconv>
+#include <sstream>
+#include <vector>
+namespace voxgie {
+namespace {
+bool number(const std::string& s, std::int64_t& n) {
+    auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), n);
+    return ec == std::errc{} && end == s.data() + s.size();
+}
+}
+std::string handle_request(World& w, std::string_view line, Storage* storage) {
+    std::istringstream in{std::string(line)};
+    std::vector<std::string> t;
+    for (std::string s; in >> s;) t.push_back(s);
+    if (t.size() == 1 && t[0] == "HELLO") return "OK VOXGIE 1\n";
+    if (t.size() == 1 && t[0] == "STATS") return "OK " + std::to_string(w.modified_chunks()) + "\n";
+    if (t.empty() || (t[0] != "GET" && t[0] != "SET" && t[0] != "CHUNK")) return "ERR command\n";
+    if (t.size() != (t[0] == "SET" ? 5u : 4u)) return "ERR arguments\n";
+    Vec3 p; std::int64_t material = 0;
+    if (!number(t[1], p.x) || !number(t[2], p.y) || !number(t[3], p.z) ||
+        (t[0] == "SET" && !number(t[4], material))) return "ERR arguments\n";
+    if (t[0] == "CHUNK") {
+        if (!valid_chunk_position(p)) return "ERR range\n";
+        auto chunk = w.chunk(p);
+        constexpr char hex[] = "0123456789abcdef";
+        std::string out = "OK "; out.reserve(3 + chunk_volume * 2 + 1);
+        for (auto v : chunk) { out += hex[v >> 4]; out += hex[v & 15]; }
+        return out + '\n';
+    }
+    if (!valid_voxel_position(p)) return "ERR range\n";
+    if (t[0] == "GET") return "OK " + std::to_string(w.get(p)) + "\n";
+    if (material < 0 || material > stone) return "ERR material\n";
+    if (storage) {
+        std::string error;
+        return storage->set(w, p, static_cast<Voxel>(material), error) ? "OK\n" : "ERR " + error + "\n";
+    }
+    return w.set(p, static_cast<Voxel>(material)) ? "OK\n" : "ERR capacity\n";
+}
+}
