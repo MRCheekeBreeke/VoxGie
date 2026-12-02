@@ -6,11 +6,12 @@ VoxGie development build (prototype, Windows x64)
    PLAY.bat --port 27020 from a terminal. Close the server after clients exit.
    Do not start the separate server and single-player on the same world at once.
 
-Controls: WASD move, mouse look, left click remove, F flight, Space up,
+Controls: WASD move, mouse look, left click remove, Space jump, F flight, Space up,
 Shift down while flying, Shift + mouse wheel changes the break radius (0-5),
 Ctrl sprint, Esc pause, F3 debug, Q quit while paused.
 Graphics settings are in the pause menu. The distance slider requests up to 1024
-chunks but the current effective limit is 6. OpenGL and Vulkan scene rendering
+chunks, bounded by the finite world; chunks stream in gradually. Large distances
+can be slow on the CPU renderer. OpenGL and Vulkan scene rendering
 are not implemented. The scene is CPU raycast; the optional
 OpenGL display backend only presents the CPU image. Vulkan is not implemented.
 

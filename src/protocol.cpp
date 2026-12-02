@@ -4,6 +4,7 @@
 #include <sstream>
 #include <vector>
 #include <unordered_map>
+#include <algorithm>
 namespace voxgie {
 namespace {
 bool number(const std::string& s, std::int64_t& n) {
@@ -15,7 +16,7 @@ std::string handle_request(World& w, std::string_view line, Storage* storage) {
     std::istringstream in{std::string(line)};
     std::vector<std::string> t;
     for (std::string s; in >> s;) t.push_back(s);
-    if (t.size() == 1 && t[0] == "HELLO") return "OK VOXGIE 3\n";
+    if (t.size() == 1 && t[0] == "HELLO") return "OK VOXGIE 4\n";
     if (t.size() == 1 && t[0] == "REVISION") return "OK " + std::to_string(w.sequence()) + "\n";
     if (!t.empty() && t[0] == "CHANGES") {
         std::int64_t since=0;
@@ -28,20 +29,22 @@ std::string handle_request(World& w, std::string_view line, Storage* storage) {
         return out + "\n";
     }
     if (t.size() == 1 && t[0] == "STATS") return "OK " + std::to_string(w.modified_chunks()) + "\n";
-    if (t.empty() || (t[0] != "GET" && t[0] != "SET" && t[0] != "CHUNK" && t[0] != "CHUNK_IF" && t[0] != "BREAK")) return "ERR command\n";
-    if (t.size() != ((t[0] == "SET" || t[0] == "CHUNK_IF" || t[0] == "BREAK") ? 5u : 4u)) return "ERR arguments\n";
+    if (t.empty() || (t[0] != "GET" && t[0] != "SET" && t[0] != "CHUNK" && t[0] != "CHUNK_IF" && t[0] != "CHUNK_PACK" && t[0] != "BREAK")) return "ERR command\n";
+    if (t.size() != ((t[0] == "SET" || t[0] == "CHUNK_IF" || t[0] == "CHUNK_PACK" || t[0] == "BREAK") ? 5u : 4u)) return "ERR arguments\n";
     Vec3 p; std::int64_t material = 0;
     if (!number(t[1], p.x) || !number(t[2], p.y) || !number(t[3], p.z) ||
-        ((t[0] == "SET" || t[0] == "CHUNK_IF" || t[0] == "BREAK") && !number(t[4], material))) return "ERR arguments\n";
-    if (t[0] == "CHUNK" || t[0] == "CHUNK_IF") {
+        ((t[0] == "SET" || t[0] == "CHUNK_IF" || t[0] == "CHUNK_PACK" || t[0] == "BREAK") && !number(t[4], material))) return "ERR arguments\n";
+    if (t[0] == "CHUNK" || t[0] == "CHUNK_IF" || t[0] == "CHUNK_PACK") {
         if (!valid_chunk_position(p)) return "ERR range\n";
-        if (t[0] == "CHUNK_IF" && material < -1) return "ERR arguments\n";
+        if (t[0] != "CHUNK" && material < -1) return "ERR arguments\n";
         auto revision=w.revision(p);
-        if (t[0] == "CHUNK_IF" && material >= 0 && static_cast<std::uint64_t>(material) == revision) return "SAME\n";
+        if (t[0] != "CHUNK" && material >= 0 && static_cast<std::uint64_t>(material) == revision) return "SAME\n";
         auto chunk = w.chunk(p);
+        if (t[0] == "CHUNK_PACK" && std::all_of(chunk.begin()+1,chunk.end(),[&](Voxel v){return v==chunk[0];}))
+            return "OK " + std::to_string(revision) + " U " + std::to_string(chunk[0]) + "\n";
         constexpr char hex[] = "0123456789abcdef";
         std::string out = "OK ";
-        if (t[0] == "CHUNK_IF") out += std::to_string(revision) + " ";
+        if (t[0] != "CHUNK") out += std::to_string(revision) + " ";
         out.reserve(out.size() + chunk_volume * 2 + 1);
         for (auto v : chunk) { out += hex[v >> 4]; out += hex[v & 15]; }
         return out + '\n';

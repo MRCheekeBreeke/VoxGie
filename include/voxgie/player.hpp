@@ -11,5 +11,7 @@ struct Player {
     bool flying = false;
 };
 bool player_collides(Point feet, const SolidQuery& solid);
+// Edge-triggered jump; false in flight or without support under the feet.
+bool player_jump(Player& player, const SolidQuery& solid);
 void move_player(Player& player, double dx, double dz, double vertical, double dt, const SolidQuery& solid);
 }

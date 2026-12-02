@@ -16,6 +16,13 @@ bool player_collides(Point p, const SolidQuery& solid) {
         if (solid({x,y,z})) return true;
     return false;
 }
+bool player_jump(Player& p, const SolidQuery& solid) {
+    if (p.flying || p.velocity_y > 0) return false;
+    Point below=p.feet; below.y-=0.02;
+    if (!player_collides(below,solid)) return false;
+    p.velocity_y=40.0; // 4 m/s; approximately 0.8 m maximum height under gravity
+    return true;
+}
 void move_player(Player& p, double dx, double dz, double vertical, double dt, const SolidQuery& solid) {
     dt = std::clamp(dt, 0.0, 0.05);
     auto horizontal = [&](double x, double z) {
@@ -41,7 +48,15 @@ void move_player(Player& p, double dx, double dz, double vertical, double dt, co
     int steps=std::max(1,static_cast<int>(std::ceil(std::abs(dy)/0.4)));
     for (int i=0; i<steps; ++i) {
         Point next=p.feet; next.y+=dy/steps;
-        if (player_collides(next,solid)) { p.velocity_y=0; break; }
+        if (player_collides(next,solid)) {
+            // Resolve to the contact surface, rather than leaving up to 0.4 voxels of air.
+            double low=0, high=1;
+            for (int j=0;j<16;++j) {
+                double mid=(low+high)*0.5; Point probe=p.feet; probe.y+=dy/steps*mid;
+                if (player_collides(probe,solid)) high=mid; else low=mid;
+            }
+            p.feet.y+=dy/steps*low; p.velocity_y=0; break;
+        }
         p.feet=next;
     }
 }
