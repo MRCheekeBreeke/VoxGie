@@ -33,11 +33,15 @@ bool valid_chunk_position(Vec3 p) noexcept;
 using Chunk = std::array<Voxel, chunk_volume>;
 std::size_t index(int x, int y, int z) noexcept;
 Voxel generated_voxel(Vec3 p) noexcept;
+enum class TerrainVersion { legacy = 1, natural = 2 };
 class World {
 public:
     explicit World(std::size_t max_modified_chunks = 4096) : max_modified_chunks_(max_modified_chunks) {}
     // get/chunk require valid_voxel_position/valid_chunk_position respectively.
     Voxel get(Vec3 p) const;
+    // Set before loading any chunks; saved worlds pin their generator version.
+    void set_terrain_version(TerrainVersion v) { terrain_=v; }
+    TerrainVersion terrain_version() const noexcept { return terrain_; }
     // False means invalid coordinates/material or the edited-chunk budget was reached.
     bool set(Vec3 p, Voxel value);
     Chunk chunk(Vec3 c) const;
@@ -59,5 +63,6 @@ private:
     std::deque<Change> changes_;
     std::uint64_t sequence_ = 0;
     std::size_t max_modified_chunks_;
+    TerrainVersion terrain_ = TerrainVersion::legacy;
 };
 }

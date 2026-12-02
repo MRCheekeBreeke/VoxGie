@@ -61,6 +61,7 @@ std::filesystem::path executable_directory(const char* argv0) {
     return std::filesystem::canonical(argv0).parent_path();
 }
 Storage::Storage(std::filesystem::path directory) : directory_(std::move(directory)) {
+    preexisting_world_=std::filesystem::exists(directory_/".lock");
     std::filesystem::create_directories(directory_);
 #ifdef _WIN32
     HANDLE h=CreateFileW((directory_/L".lock").c_str(), GENERIC_READ|GENERIC_WRITE, FILE_SHARE_READ|FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -82,6 +83,22 @@ Storage::~Storage() {
 #endif
 }
 void Storage::load(World& world) const {
+    // Pin generator before reading chunks. Worlds predating metadata keep legacy terrain.
+    auto metadata=directory_/"generator.txt";
+    if(std::filesystem::exists(metadata)) {
+        std::ifstream input(metadata); std::string version,extra;
+        if(!(input>>version) || (input>>extra)) throw std::runtime_error("Invalid generator metadata");
+        if(version=="legacy-1") world.set_terrain_version(TerrainVersion::legacy);
+        else if(version=="natural-2") world.set_terrain_version(TerrainVersion::natural);
+        else throw std::runtime_error("Unknown generator version: "+version);
+    } else {
+        bool old=preexisting_world_;
+        for(const auto& entry:std::filesystem::directory_iterator(directory_)) if(entry.path().extension()==".vgc") old=true;
+        world.set_terrain_version(old?TerrainVersion::legacy:TerrainVersion::natural);
+        std::ofstream output(metadata,std::ios::binary|std::ios::trunc);
+        output<<(old?"legacy-1\n":"natural-2\n"); output.flush();
+        if(!output) throw std::runtime_error("Cannot write generator metadata");
+    }
     for (const auto& entry : std::filesystem::directory_iterator(directory_)) {
         if (entry.path().extension() != ".vgc") continue;
         Vec3 c; if (!entry.is_regular_file() || !parse_name(entry.path().filename().string(), c)) throw std::runtime_error("Invalid chunk file: " + entry.path().string());

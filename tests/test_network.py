@@ -80,6 +80,7 @@ with tempfile.TemporaryDirectory() as directory:
             assert client.stdout.replace(b'\r\n', b'\n') == b'OK VOXGIE 5\nOK 3\n'
     finally: stop(p)
     assert list(Path(directory).glob('*.vgc'))
+    assert (Path(directory)/'generator.txt').read_text().strip()=='natural-2'
     p, c = start(directory, pn)
     try:
         with c:
@@ -121,3 +122,20 @@ with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() a
             c.sendall(b'GET 1 100 1\n'); assert c.makefile('rb').readline() == b'OK 3\n'
     finally: stop(process)
 print('Executable-relative save and abrupt restart tests passed')
+
+# A pre-metadata world stays on the old generator after upgrade.
+with tempfile.TemporaryDirectory() as directory:
+    pn=port(); p,c=start(directory,pn)
+    with c:
+        c.sendall(b'SET 1 100 1 3\n'); assert c.makefile('rb').readline()==b'OK\n'
+    stop(p)
+    (Path(directory)/'generator.txt').unlink()
+    p,c=start(directory,pn)
+    with c:
+        c.sendall(b'GET 1 100 1\n'); assert c.makefile('rb').readline()==b'OK 3\n'
+    stop(p)
+    assert (Path(directory)/'generator.txt').read_text().strip()=='legacy-1'
+    (Path(directory)/'generator.txt').write_text('unknown\n')
+    bad=subprocess.run([sys.argv[1],str(pn),directory],capture_output=True,timeout=5)
+    assert bad.returncode!=0 and b'generator' in bad.stderr.lower()
+print('Generator version migration and rejection passed')

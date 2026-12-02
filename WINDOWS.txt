@@ -1,10 +1,17 @@
 VoxGie development build (prototype, Windows x64)
 
 1. Extract the ENTIRE archive to a folder you can write to (not Program Files).
-2. Run PLAY.bat for single-player. The server runs inside the game process.
-3. For multiple local clients, run SERVER.bat, then launch each client using
-   PLAY.bat --port 27020 from a terminal. Close the server after clients exit.
-   Do not start the separate server and single-player on the same world at once.
+2. Run PLAY.bat and choose Singleplayer, Servers, Settings or Quit.
+   Singleplayer runs a local server inside the game process.
+3. In a singleplayer world press Esc, click Open to LAN twice to confirm.
+   Other players choose Servers; local games are discovered automatically, or
+   enter the host IPv4 address and port manually. LAN TCP 27022, UDP 27021.
+   Your firewall may need permission. Close LAN disconnects LAN clients.
+   LAN HAS NO PASSWORD, AUTHENTICATION OR ENCRYPTION. Any client can edit the
+   world. Use trusted networks only, restrict firewall access, and do not expose
+   these ports to the internet. There is no public server directory.
+4. To run a separate local server use SERVER.bat, then PLAY.bat --port 27020.
+   Do not open the same save simultaneously in singleplayer and a server.
 
 Controls: WASD move, mouse look, left click remove, Space jump, F flight, Space up,
 Shift down while flying, Shift + mouse wheel changes the break radius (0-5),
@@ -16,11 +23,10 @@ and experimental Vulkan scene rendering are selectable. Vulkan renders offscreen
 at 960x540 and reads back through CPU for SDL presentation; it is not a swapchain.
 It is tested with software Vulkan, not yet validated on real Windows GPUs.
 
-Newly generated ground has 15 dirt blocks under grass; previously saved chunks
-retain their old terrain. Multi-chunk breaks are not atomic on disk errors.
+New worlds contain rolling terrain, sand, gravel and procedural oak trees.
+Existing worlds retain their legacy generator; create a new world directory for
+new terrain. Keep generator.txt with the saved world and make backups. Multi-chunk breaks are not atomic on disk errors.
 World saves: worlds\default beside the game executable. Copy this folder to back up
 world changes. The X/Z boundary is 1024 x 1024 blocks; Y has a distant numeric
-guard. New block IDs do not yet occur in generated terrain. Player positions
-are not saved. The server listens only on 127.0.0.1; this release supports
-multiple local clients, NOT multiplayer between computers or over the internet.
-Both renderers are prototypes, not a final performance target.
+guard. Player positions are not saved. The local server only exposes LAN after
+explicit confirmation. All renderers are prototypes, not a final performance target.

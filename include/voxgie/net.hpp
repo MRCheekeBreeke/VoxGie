@@ -17,6 +17,8 @@ inline void net_close(Socket s) { closesocket(s); }
 inline int net_error() { return WSAGetLastError(); }
 inline bool net_retry(int e) { return e == WSAEWOULDBLOCK || e == WSAEINTR; }
 inline bool net_nonblocking(Socket s) { u_long on=1; return ioctlsocket(s,FIONBIO,&on)==0; }
+inline bool net_blocking(Socket s) { u_long off=0; return ioctlsocket(s,FIONBIO,&off)==0; }
+inline bool net_connect_pending(int e) { return e==WSAEWOULDBLOCK || e==WSAEINPROGRESS || e==WSAEINVAL; }
 inline int net_poll(NetPoll* p, std::size_t n, int ms) { return WSAPoll(p,static_cast<ULONG>(n),ms); }
 inline void net_timeout(Socket s, int ms) { DWORD timeout=static_cast<DWORD>(ms); setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<const char*>(&timeout),sizeof(timeout)); setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,reinterpret_cast<const char*>(&timeout),sizeof(timeout)); }
 #else
@@ -38,6 +40,8 @@ inline void net_close(Socket s) { close(s); }
 inline int net_error() { return errno; }
 inline bool net_retry(int e) { return e == EAGAIN || e == EWOULDBLOCK || e == EINTR; }
 inline bool net_nonblocking(Socket s) { int f=fcntl(s,F_GETFL,0); return f!=-1 && fcntl(s,F_SETFL,f|O_NONBLOCK)!=-1; }
+inline bool net_blocking(Socket s) { int f=fcntl(s,F_GETFL,0); return f!=-1 && fcntl(s,F_SETFL,f&~O_NONBLOCK)!=-1; }
+inline bool net_connect_pending(int e) { return e==EINPROGRESS || e==EWOULDBLOCK; }
 inline int net_poll(NetPoll* p, std::size_t n, int ms) { return poll(p,n,ms); }
 inline void net_timeout(Socket s, int ms) { timeval t{ms/1000,(ms%1000)*1000}; setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,&t,sizeof(t)); setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,&t,sizeof(t)); }
 #endif

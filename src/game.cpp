@@ -143,14 +143,25 @@ class Network {
     std::atomic<bool> running_{true}, connected_{false};
     std::thread thread_;
     unsigned port_;
+    std::string host_;
     std::string message_ = "CONNECTING";
     void fail(const std::string& m) { std::lock_guard lock(mutex_); message_=m; connected_=false; }
     void run() {
         Socket fd=socket(AF_INET,SOCK_STREAM,0);
         if (fd == invalid_socket) { fail("SOCKET ERROR"); return; }
         net_timeout(fd,2000);
-        sockaddr_in a{}; a.sin_family=AF_INET; a.sin_port=htons(static_cast<uint16_t>(port_)); a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
-        if (connect(fd,reinterpret_cast<sockaddr*>(&a),sizeof(a)) != 0) { net_close(fd); fail("SERVER UNAVAILABLE"); return; }
+        sockaddr_in a{}; a.sin_family=AF_INET; a.sin_port=htons(static_cast<uint16_t>(port_));
+        if(inet_pton(AF_INET,host_.c_str(),&a.sin_addr)!=1 || !net_nonblocking(fd)) {net_close(fd);fail("INVALID IPV4 ADDRESS");return;}
+        int rc=connect(fd,reinterpret_cast<sockaddr*>(&a),sizeof(a));
+        if(rc!=0 && net_connect_pending(net_error())) {
+            auto deadline=Clock::now()+std::chrono::seconds(5); rc=-1;
+            while(running_ && Clock::now()<deadline) {
+                NetPoll pollfd{fd,POLLOUT,0}; int n=net_poll(&pollfd,1,100);
+                if(n>0) {int error=0;NetSockLen len=sizeof(error); if(getsockopt(fd,SOL_SOCKET,SO_ERROR,reinterpret_cast<char*>(&error),&len)==0 && error==0) rc=0; break;}
+                if(n<0 && !net_retry(net_error())) break;
+            }
+        }
+        if(rc!=0 || !net_blocking(fd)) { net_close(fd); fail("SERVER UNAVAILABLE"); return; }
         std::string pending;
         auto request=[&](const std::string& cmd, std::string& response) {
             std::string s=cmd+"\n"; std::size_t sent=0;
@@ -283,7 +294,7 @@ class Network {
         net_close(fd); connected_=false;
     }
 public:
-    explicit Network(unsigned port) : port_(port) { thread_=std::thread(&Network::run,this); }
+    explicit Network(unsigned port,std::string host="127.0.0.1") : port_(port),host_(std::move(host)) { thread_=std::thread(&Network::run,this); }
     ~Network() { running_=false; if (thread_.joinable()) thread_.join(); }
     void update(Vec3 c, Point p, int radius) { std::lock_guard lock(mutex_); centre_=c; position_=p; radius_=radius; }
     bool take_spawn(Point& p) { std::lock_guard lock(mutex_); if(!spawn_ready_) return false; p=spawn_; spawn_ready_=false; return true; }
@@ -495,11 +506,12 @@ bool save_screenshot(SDL_Renderer* renderer, const char* path) {
 }
 }
 int main(int argc,char** argv) {
-    unsigned port=0, smoke_seconds=3; std::string screenshot, early_screenshot; bool exercise=false, fly_smoke=false, graphics_smoke=false, debug_smoke=false, brush_smoke=false, jump_smoke=false, gl_smoke=false, vk_smoke=false, external=false;
+    unsigned port=0, smoke_seconds=3; std::string screenshot, early_screenshot, host="127.0.0.1"; bool exercise=false, fly_smoke=false, graphics_smoke=false, debug_smoke=false, brush_smoke=false, jump_smoke=false, gl_smoke=false, vk_smoke=false, external=false, menu_smoke=false, loading_smoke=false, lan_smoke=false, discover_smoke=false;
     std::filesystem::path world_path, settings_path;
     for(int i=1;i<argc;++i) {
         std::string arg=argv[i];
         if(arg=="--port" && i+1<argc) { try { auto s=std::string(argv[++i]); std::size_t n; auto p=std::stoul(s,&n); if(n!=s.size()||p==0||p>65535) throw std::out_of_range("port"); port=static_cast<unsigned>(p); external=true; } catch(...) { std::cerr<<"Invalid port\n";return 1; } }
+        else if(arg=="--host" && i+1<argc) host=argv[++i];
         else if(arg=="--world" && i+1<argc) world_path=argv[++i];
         else if(arg=="--settings" && i+1<argc) settings_path=argv[++i];
         else if(arg=="--smoke" && i+1<argc) screenshot=argv[++i];
@@ -516,9 +528,14 @@ int main(int argc,char** argv) {
         else if(arg=="--jump-smoke") jump_smoke=true;
         else if(arg=="--gl-smoke") gl_smoke=true;
         else if(arg=="--vk-smoke") vk_smoke=true;
+        else if(arg=="--menu-smoke") menu_smoke=true;
+        else if(arg=="--loading-smoke") loading_smoke=true;
+        else if(arg=="--lan-smoke") lan_smoke=true;
+        else if(arg=="--discover-smoke") discover_smoke=true;
         else { std::cerr<<"Usage: voxgie_game [--port PORT] [--smoke screenshot.ppm]\n";return 1; }
     }
-    if ((exercise || fly_smoke || graphics_smoke || debug_smoke || brush_smoke || jump_smoke || gl_smoke || vk_smoke || !early_screenshot.empty()) && screenshot.empty()) { std::cerr << "--exercise requires --smoke\n"; return 1; }
+    if ((exercise || fly_smoke || graphics_smoke || debug_smoke || brush_smoke || jump_smoke || gl_smoke || vk_smoke || menu_smoke || loading_smoke || lan_smoke || discover_smoke || !early_screenshot.empty()) && screenshot.empty()) { std::cerr << "--exercise requires --smoke\n"; return 1; }
+    if(host!="127.0.0.1" && !external) { std::cerr<<"--host requires --port\n";return 1; }
     if (external && !world_path.empty()) { std::cerr << "--world cannot be used with --port\n"; return 1; }
     if (settings_path.empty()) {
         try { settings_path=executable_directory(argv[0])/"settings.cfg"; }
@@ -612,15 +629,158 @@ int main(int argc,char** argv) {
         settings.distance=(it==distance_steps.end() || ++it==distance_steps.end()) ? distance_steps.front() : *it;
         save_config();
     };
+    // Interactive front end. CLI --port and automated smoke runs retain direct launch.
+    if((screenshot.empty() && !external) || menu_smoke || discover_smoke) {
+        enum class Menu { main, servers, settings }; Menu page=Menu::main;
+        bool chosen=false; int menu_stage=0; auto menu_start=Clock::now();
+        std::string address="127.0.0.1:27022", menu_message;
+        struct FoundServer { std::string ip; unsigned port; Clock::time_point seen; };
+        std::vector<FoundServer> found;
+        Socket scan=socket(AF_INET,SOCK_DGRAM,0);
+        if(scan!=invalid_socket) {
+            int yes=1; setsockopt(scan,SOL_SOCKET,SO_BROADCAST,reinterpret_cast<const char*>(&yes),sizeof(yes));
+            if(!net_nonblocking(scan)) {net_close(scan);scan=invalid_socket;}
+        }
+        auto last_scan=Clock::time_point{};
+        SDL_SetRelativeMouseMode(SDL_FALSE);
+        auto select_address=[&](std::string value) {
+            auto colon=value.rfind(':'); std::string ip=value.substr(0,colon);
+            unsigned p=27022; in_addr parsed{};
+            if(colon==std::string::npos) ip=value;
+            else {auto [end,ec]=std::from_chars(value.data()+colon+1,value.data()+value.size(),p);if(ec!=std::errc{} || end!=value.data()+value.size()) p=0;}
+            if(inet_pton(AF_INET,ip.c_str(),&parsed)!=1 || p==0 || p>65535) {menu_message="ENTER IPV4 ADDRESS AND PORT";return;}
+            host=ip;port=p;external=true;chosen=true;
+            std::cout<<"CONNECTING TO "<<host<<":"<<port<<std::endl;
+        };
+        while(running && !chosen) {
+            auto now=Clock::now();
+            if(menu_smoke || discover_smoke) {
+                auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(now-menu_start).count();
+                auto click=[&](int x,int y){SDL_Event ev{};ev.type=SDL_MOUSEBUTTONDOWN;ev.button.button=SDL_BUTTON_LEFT;ev.button.windowID=SDL_GetWindowID(win);SDL_RenderLogicalToWindow(renderer,float(x),float(y),&ev.button.x,&ev.button.y);SDL_PushEvent(&ev);};
+                if(menu_smoke) {
+                    if(menu_stage==0 && elapsed>200) {click(480,360);++menu_stage;}
+                    else if(menu_stage==1 && elapsed>400) {click(480,450);++menu_stage;}
+                    else if(menu_stage==2 && elapsed>600) {click(480,240);++menu_stage;}
+                } else {
+                    if(menu_stage==0 && elapsed>200) {click(480,300);++menu_stage;}
+                    else if(menu_stage==1 && !found.empty()) {click(480,268);++menu_stage;}
+                    else if(elapsed>8000) {std::cerr<<"Discovery smoke timed out\n";running=false;}
+                }
+            }
+            if(page==Menu::servers && scan!=invalid_socket) {
+                if(now-last_scan>std::chrono::seconds(2)) {
+                    const std::string query="VOXGIE_DISCOVER_5"; sockaddr_in dest{}; dest.sin_family=AF_INET;dest.sin_port=htons(27021);
+                    dest.sin_addr.s_addr=htonl(INADDR_BROADCAST);sendto(scan,query.data(),static_cast<int>(query.size()),0,reinterpret_cast<sockaddr*>(&dest),sizeof(dest));
+                    dest.sin_addr.s_addr=htonl(INADDR_LOOPBACK);sendto(scan,query.data(),static_cast<int>(query.size()),0,reinterpret_cast<sockaddr*>(&dest),sizeof(dest));
+                    last_scan=now;
+                }
+                char buf[128]; sockaddr_in peer{};NetSockLen len=sizeof(peer); int n;
+                while((n=static_cast<int>(recvfrom(scan,buf,sizeof(buf),0,reinterpret_cast<sockaddr*>(&peer),&len)))>0) {
+                    std::string reply(buf,static_cast<std::size_t>(n));const std::string prefix="VOXGIE_SERVER_5 ";
+                    if(!reply.starts_with(prefix) || ntohs(peer.sin_port)!=27021) continue;
+                    unsigned advertised=0;auto [end,ec]=std::from_chars(reply.data()+prefix.size(),reply.data()+reply.size(),advertised);
+                    if(ec!=std::errc{} || end!=reply.data()+reply.size() || advertised==0 || advertised>65535) continue;
+                    char ip[INET_ADDRSTRLEN]{}; if(!inet_ntop(AF_INET,&peer.sin_addr,ip,sizeof(ip))) continue;
+                    auto it=std::find_if(found.begin(),found.end(),[&](const FoundServer& s){return s.ip==ip && s.port==advertised;});
+                    if(it!=found.end()) it->seen=now; else if(found.size()<6) found.push_back({ip,advertised,now});
+                }
+                found.erase(std::remove_if(found.begin(),found.end(),[&](const FoundServer& f){return now-f.seen>std::chrono::seconds(6);}),found.end());
+            }
+            SDL_Event e;while(SDL_PollEvent(&e)) {
+                if(e.type==SDL_QUIT) running=false;
+                if(e.type==SDL_TEXTINPUT && page==Menu::servers) for(char c:std::string(e.text.text)) if((std::isdigit(static_cast<unsigned char>(c)) || c=='.' || c==':') && address.size()<21) address+=c;
+                if(e.type==SDL_KEYDOWN && !e.key.repeat) {
+                    auto key=e.key.keysym.sym;
+                    if(key==SDLK_ESCAPE) { if(page==Menu::main) running=false; else {page=Menu::main;SDL_StopTextInput();} }
+                    else if(page==Menu::servers && key==SDLK_BACKSPACE && !address.empty()) address.pop_back();
+                    else if(page==Menu::servers && key==SDLK_RETURN) select_address(address);
+                    else if(page==Menu::settings && key==SDLK_d) step_distance();
+                    else if(page==Menu::settings && key==SDLK_r) set_quality();
+                    else if(page==Menu::settings && key==SDLK_f) set_fullscreen();
+                    else if(page==Menu::settings && key==SDLK_v) set_backend((settings.renderer+1)%3);
+                }
+                if(e.type==SDL_MOUSEBUTTONDOWN && e.button.button==SDL_BUTTON_LEFT) {
+                    int x=e.button.x,y=e.button.y;
+                    if(page==Menu::main && x>=300 && x<=660) {
+                        if(y>=220 && y<260) chosen=true;
+                        else if(y>=280 && y<320) {page=Menu::servers;SDL_StartTextInput();last_scan=Clock::time_point{};}
+                        else if(y>=340 && y<380) page=Menu::settings;
+                        else if(y>=400 && y<440) running=false;
+                    } else if(page==Menu::servers && x>=220 && x<=740) {
+                        if(y>=143 && y<183) address.clear();
+                        else if(y>=195 && y<235) select_address(address);
+                        else if(y>=260 && y<404) {auto i=std::size_t((y-260)/24);if(i<found.size()) select_address(found[i].ip+":"+std::to_string(found[i].port));}
+                        else if(y>=430 && y<470) {page=Menu::main;SDL_StopTextInput();}
+                    } else if(page==Menu::settings && x>=260 && x<=700) {
+                        if(y>=145 && y<185) step_distance(); else if(y>=200 && y<240) set_quality();
+                        else if(y>=255 && y<295) set_fullscreen(); else if(y>=310 && y<350) set_backend((settings.renderer+1)%3);
+                        else if(y>=430 && y<470) page=Menu::main;
+                    }
+                }
+            }
+            SDL_SetRenderDrawColor(renderer,12,28,31,255);SDL_RenderClear(renderer);
+            text(renderer,330,52,"VOXGIE",6,{160,235,194,255});
+            if(page==Menu::main) {
+                text(renderer,337,140,"CREATE AND EXPLORE",2,{210,230,214,255});
+                for(int y:{220,280,340,400}) rect(renderer,300,y,360,40,{53,95,77,255});
+                text(renderer,390,233,"SINGLEPLAYER",2,{235,245,237,255});text(renderer,426,293,"SERVERS",2,{235,245,237,255});
+                text(renderer,420,353,"SETTINGS",2,{235,245,237,255});text(renderer,456,413,"QUIT",2,{235,245,237,255});
+            } else if(page==Menu::settings) {
+                text(renderer,390,112,"SETTINGS",2,{225,240,226,255});
+                for(int y:{145,200,255,310,430}) rect(renderer,260,y,440,40,{53,95,77,255});
+                text(renderer,275,157,"D  DISTANCE " + std::to_string(settings.distance),2,{235,245,237,255});
+                text(renderer,275,212,"R  RESOLUTION " + std::to_string(settings.resolution),2,{235,245,237,255});
+                text(renderer,275,267,settings.fullscreen?"F  FULLSCREEN ON":"F  FULLSCREEN OFF",2,{235,245,237,255});
+                text(renderer,275,322,std::string("V  RENDERER ")+(settings.renderer==2?"VULKAN":settings.renderer==1?"OPENGL":"RAYCAST"),2,{235,245,237,255});
+                text(renderer,445,442,"BACK",2,{235,245,237,255});
+                if(!graphics_message.empty()) text(renderer,260,490,graphics_message,1,{255,190,170,255});
+            } else {
+                text(renderer,220,116,"IPV4 ADDRESS AND PORT  CLICK TO CLEAR",1,{190,220,200,255});
+                rect(renderer,220,143,520,40,{40,68,61,255});text(renderer,232,155,address,2,{235,245,237,255});
+                rect(renderer,220,195,520,40,{83,150,110,255});text(renderer,404,207,"CONNECT",2,{12,35,25,255});
+                text(renderer,220,245,"LOCAL SERVERS  AUTOMATIC DISCOVERY",1,{190,220,200,255});
+                for(std::size_t i=0;i<found.size();++i) text(renderer,230,260+int(i)*24,found[i].ip+":"+std::to_string(found[i].port),2,{235,245,237,255});
+                if(found.empty()) text(renderer,230,275,"SEARCHING LOCAL NETWORK",1,{170,195,180,255});
+                rect(renderer,220,430,520,40,{53,95,77,255});text(renderer,445,442,"BACK",2,{235,245,237,255});
+                text(renderer,220,490,menu_message,1,{255,190,170,255});
+            }
+            SDL_RenderPresent(renderer);SDL_Delay(16);
+        }
+        SDL_StopTextInput();if(scan!=invalid_socket) net_close(scan);
+        if(!running) { vk_scene.reset();gl_scene.reset();SDL_DestroyTexture(tex);SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();return 0; }
+        SDL_SetRelativeMouseMode(SDL_TRUE);
+    }
+    LanControl lan; if(lan_smoke) lan.tcp_port=27023;
     std::atomic<bool> server_running{true};
     std::thread local_server;
     if (!external) {
         try {
             if (world_path.empty()) world_path=executable_directory(argv[0])/"worlds"/"default";
             std::promise<ServerStart> ready; auto future=ready.get_future();
-            local_server=std::thread([&] { run_server(0,world_path,[&]{return server_running.load();},&ready); });
+            local_server=std::thread([&] { run_server(0,world_path,[&]{return server_running.load();},&ready,&lan); });
+            while(future.wait_for(std::chrono::milliseconds(16))!=std::future_status::ready) {
+                SDL_Event event;while(SDL_PollEvent(&event)) if(event.type==SDL_QUIT || (event.type==SDL_KEYDOWN && event.key.keysym.sym==SDLK_ESCAPE)) {running=false;server_running=false;}
+                SDL_SetRenderDrawColor(renderer,12,28,31,255);SDL_RenderClear(renderer);
+                text(renderer,265,210,"LOADING WORLD",4,{160,235,194,255});
+                text(renderer,275,285,"OPENING SAVE AND STARTING LOCAL SERVER",2,{225,240,226,255});
+                text(renderer,275,320,"ESC CANCEL",1,{180,205,190,255});SDL_RenderPresent(renderer);
+            }
             auto started=future.get();
+            if(!running) {server_running=false; if(local_server.joinable()) local_server.join();vk_scene.reset();gl_scene.reset();SDL_DestroyTexture(tex);SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();return 0;}
             if (!started.error.empty()) {
+                if(screenshot.empty()) {
+                    SDL_SetRelativeMouseMode(SDL_FALSE);
+                    bool waiting=true;
+                    while(waiting) {
+                        SDL_Event event;while(SDL_PollEvent(&event)) if(event.type==SDL_QUIT || event.type==SDL_KEYDOWN || event.type==SDL_MOUSEBUTTONDOWN) waiting=false;
+                        SDL_SetRenderDrawColor(renderer,25,17,18,255);SDL_RenderClear(renderer);
+                        text(renderer,220,190,"WORLD COULD NOT START",3,{255,185,165,255});
+                        std::string error=started.error;for(char& c:error)c=static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                        text(renderer,110,265,error.substr(0,115),1,{240,220,210,255});
+                        text(renderer,265,315,"CHECK SAVE LOCK OR CONSOLE / PRESS ANY KEY",1,{220,195,180,255});
+                        SDL_RenderPresent(renderer);SDL_Delay(16);
+                    }
+                }
                 local_server.join(); vk_scene.reset(); gl_scene.reset(); SDL_DestroyTexture(tex);SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();
                 std::cerr << "Could not start local world: " << started.error << '\n'; return 1;
             }
@@ -634,13 +794,15 @@ int main(int argc,char** argv) {
     }
     int result=0;
     {
-    Network network(port); auto last=Clock::now(), started=last; int frames=0;
+    Network network(port,host); auto last=Clock::now(), started=last; int frames=0;
     double fps=0, frame_ms=0, render_ms=0, max_frame_ms=0;
     int slow_frames=0;
     bool sent_click=false, sent_pause=false, sent_resume=false, sent_second_pause=false;
-    int graphics_stage=0, brush_stage=0, jump_stage=0, gl_stage=0;
+    int graphics_stage=0, brush_stage=0, jump_stage=0, gl_stage=0, lan_stage=0;
     double jump_start=0, jump_peak=-10000;
-    bool early_saved=false;
+    bool early_saved=false, lan_confirm=false;
+    bool loading=screenshot.empty() || loading_smoke;
+    bool have_spawn=false; int loading_count=0,loading_total=0;
     if (exercise || fly_smoke || brush_smoke || gl_smoke || vk_smoke) { SDL_Event key{}; key.type=SDL_KEYDOWN; key.key.keysym.sym=SDLK_f; SDL_PushEvent(&key); }
     if (debug_smoke) { SDL_Event key{}; key.type=SDL_KEYDOWN; key.key.keysym.sym=SDLK_F3; SDL_PushEvent(&key); }
     while(running) {
@@ -692,6 +854,14 @@ int main(int argc,char** argv) {
             jump_start=player.feet.y; jump_peak=jump_start;
             SDL_Event e{}; e.type=SDL_KEYDOWN; e.key.keysym.sym=SDLK_SPACE; SDL_PushEvent(&e); ++jump_stage;
         }
+        if(lan_smoke) {
+            auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(now-started).count();
+            auto click=[&](float x,float y){SDL_Event e{};e.type=SDL_MOUSEBUTTONDOWN;e.button.button=SDL_BUTTON_LEFT;e.button.windowID=SDL_GetWindowID(win);SDL_RenderLogicalToWindow(renderer,x,y,&e.button.x,&e.button.y);SDL_PushEvent(&e);};
+            if(lan_stage==0 && elapsed>300) {SDL_Event e{};e.type=SDL_KEYDOWN;e.key.keysym.sym=SDLK_ESCAPE;SDL_PushEvent(&e);++lan_stage;}
+            else if(lan_stage==1 && elapsed>600) {click(480,440);++lan_stage;}
+            else if(lan_stage==2 && elapsed>900) {click(480,440);++lan_stage;}
+            else if(lan_stage==3 && elapsed>5000) {click(480,440);++lan_stage;}
+        }
         if (brush_smoke) {
             auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(now-started).count();
             if(brush_stage==0 && elapsed>900) {
@@ -703,6 +873,10 @@ int main(int argc,char** argv) {
         SDL_Event e;
         while(SDL_PollEvent(&e)) {
             if(e.type==SDL_QUIT) running=false;
+            if(loading) {
+                if(e.type==SDL_KEYDOWN && e.key.keysym.sym==SDLK_ESCAPE) running=false;
+                continue;
+            }
             if(e.type==SDL_KEYDOWN && !e.key.repeat) {
                 auto key=e.key.keysym.sym;
                 if(key==SDLK_F3) { debug=!debug; continue; }
@@ -746,6 +920,11 @@ int main(int argc,char** argv) {
                     if(my>=260 && my<=300) { paused=false;SDL_SetRelativeMouseMode(SDL_TRUE); }
                     else if(my>=316 && my<=356) graphics=true;
                     else if(my>=372 && my<=412) running=false;
+                    else if(my>=422 && my<=462 && !external) {
+                        if(lan.status==1 || lan.requested) {lan.requested=false;lan_confirm=false;}
+                        else if(lan_confirm) {lan.requested=true;lan_confirm=false;}
+                        else lan_confirm=true;
+                    }
                 }
                 continue;
             }
@@ -761,11 +940,24 @@ int main(int argc,char** argv) {
         }
         if (!running) break;
         Point spawn;
-        if (network.take_spawn(spawn)) { player.feet=spawn; player.velocity_y=0; }
+        if (network.take_spawn(spawn)) { player.feet=spawn; player.velocity_y=0; have_spawn=true; }
         Vec3 pos{static_cast<std::int64_t>(std::floor(player.feet.x)),static_cast<std::int64_t>(std::floor(player.feet.y)),static_cast<std::int64_t>(std::floor(player.feet.z))};
         network.update(address_of(pos).chunk, player.feet, effective_distance(settings.distance));
         std::string status; std::vector<Point> others; NetworkStats net_stats; auto cache_snapshot=network.snapshot(status,&others,&net_stats); const Cache& cache=*cache_snapshot;
-        if(!paused && network.connected()) {
+        if(loading) {
+            loading_count=loading_total=0;
+            if(have_spawn) {
+                auto centre=address_of(pos).chunk;
+                for(int y=-1;y<=2;++y) for(int z=-1;z<=1;++z) for(int x=-1;x<=1;++x) {
+                    Vec3 c{centre.x+x,centre.y+y,centre.z+z};if(!valid_chunk_position(c)) continue;
+                    ++loading_total;if(cache.get(c)) ++loading_count;
+                }
+                if(network.connected() && loading_total>0 && loading_count==loading_total) {
+                    loading=false;std::cout<<"LOADING READY "<<loading_count<<"/"<<loading_total<<std::endl;
+                }
+            }
+        }
+        if(!paused && !loading && network.connected()) {
             if(jump_requested) player_jump(player,[&](Vec3 p){return sample(cache,p,true)!=air;});
             const Uint8* keys=SDL_GetKeyboardState(nullptr);
             double forward=double(keys[SDL_SCANCODE_W])-double(keys[SDL_SCANCODE_S]);
@@ -781,7 +973,7 @@ int main(int argc,char** argv) {
         if(jump_stage) jump_peak=std::max(jump_peak,player.feet.y);
         Vector eye{player.feet.x,player.feet.y+16.2,player.feet.z};
         Hit selected;
-        if(!paused && network.connected()) selected=trace(cache,eye,look(yaw,pitch),50);
+        if(!paused && !loading && network.connected()) selected=trace(cache,eye,look(yaw,pitch),50);
         auto render_start=Clock::now();
         SDL_SetRenderDrawColor(renderer,0,0,0,255); SDL_RenderClear(renderer);
         if(gl_scene) {
@@ -819,11 +1011,20 @@ int main(int argc,char** argv) {
             text(renderer,18,138,"DIST " + std::to_string(settings.distance) + " / Y LOAD " + std::to_string(effective_distance(settings.distance)) + " / LOADED " + std::to_string(cache.size()),1,{235,244,236,255});
             text(renderer,18,156,"PLAYERS " + std::to_string(others.size()+1),1,{235,244,236,255});
             text(renderer,18,174,(gl_scene ? "OPENGL SCENE  MESHES " + std::to_string(gl_scene->mesh_count()) : vk_scene ? "VULKAN SCENE  MESHES " + std::to_string(vk_scene->mesh_count()) : "CPU RAYCAST " + std::to_string(rw) + " X " + std::to_string(rh)) + "  SDL " + driver,1,{235,244,236,255});
-            text(renderer,18,192,external?"SERVER EXTERNAL LOCALHOST":"SERVER EMBEDDED LOCALHOST",1,{235,244,236,255});
+            text(renderer,18,192,external?"SERVER " + host : "SERVER EMBEDDED LOCALHOST",1,{235,244,236,255});
             text(renderer,18,210,gl_scene && gl_scene->budget_hit()?"OPENGL MESH BUDGET HIT":vk_scene && vk_scene->budget_hit()?"VULKAN MESH BUDGET HIT":"NETWORK " + status,1,{235,244,236,255});
             text(renderer,18,228,"REV CHECKS " + std::to_string(net_stats.revision_checks) + " / FULL " + std::to_string(net_stats.full_chunks) + " / SAME " + std::to_string(net_stats.unchanged_chunks),1,{235,244,236,255});
         }
-        if(paused) {
+        if(loading) {
+            rect(renderer,0,0,960,540,{7,22,25,255});
+            text(renderer,265,155,"LOADING WORLD",4,{160,235,194,255});
+            text(renderer,265,235,have_spawn?"LOADING NEARBY CHUNKS":"CONNECTING AND JOINING SERVER",2,{225,240,226,255});
+            text(renderer,265,280,"CHUNKS " + std::to_string(loading_count) + " / " + std::to_string(loading_total),2,{225,240,226,255});
+            rect(renderer,265,320,430,18,{40,68,61,255});
+            if(loading_total) rect(renderer,265,320,430*loading_count/loading_total,18,{93,166,127,255});
+            text(renderer,265,365,"STATUS " + status + " / ESC CANCEL",1,{180,205,190,255});
+        }
+        if(paused && !loading) {
             rect(renderer,0,0,960,540,{4,12,15,170});
             if(graphics) {
                 rect(renderer,225,85,510,440,{20,39,40,245});
@@ -852,13 +1053,17 @@ int main(int argc,char** argv) {
                     text(renderer,270,414,"RAYCAST",2,{230,244,233,255});
                 }
             } else {
-                rect(renderer,310,155,340,290,{20,39,40,245});
+                rect(renderer,310,125,340,390,{20,39,40,245});
                 text(renderer,415,185,"PAUSED",3,{237,248,239,255});
                 text(renderer,343,228,"SERVER KEEPS RUNNING",1,{164,199,181,255});
                 rect(renderer,350,260,260,40,{93,166,127,255}); text(renderer,420,273,"RESUME",2,{12,35,25,255});
                 rect(renderer,350,316,260,40,{47,72,67,255}); text(renderer,400,329,"GRAPHICS",2,{230,244,233,255});
                 rect(renderer,350,372,260,40,{47,72,67,255}); text(renderer,438,385,"QUIT",2,{230,244,233,255});
-                text(renderer,380,425,"ESC RESUME / Q QUIT",1,{180,205,190,255});
+                if(!external) {
+                    rect(renderer,350,422,260,40,{47,72,67,255});
+                    text(renderer,365,435,lan.status==1?"CLOSE LAN":lan_confirm?"CONFIRM OPEN LAN":"OPEN TO LAN",2,{230,244,233,255});
+                    text(renderer,320,478,lan.status==-1?"LAN PORT BUSY":lan.status==1?"LAN OPEN TCP 27022 / NO AUTH":"LAN HAS NO AUTH / TRUSTED NETWORK ONLY",1,{255,190,170,255});
+                } else text(renderer,380,478,"ESC RESUME / Q QUIT",1,{180,205,190,255});
             }
         }
         ++frames;
@@ -867,7 +1072,7 @@ int main(int argc,char** argv) {
             early_saved=true;
         }
         if(!screenshot.empty() && Clock::now()-started>std::chrono::seconds(smoke_seconds)) {
-            if(!network.connected() || cache.empty() || (exercise && (!player.flying || !paused || !sent_resume || !sent_second_pause)) || (graphics_smoke && (!debug || !graphics || settings.distance!=1024 || graphics_stage!=10 || !graphics_message.empty() || settings.resolution!=400 || !settings.fullscreen || settings.opengl_present)) || (debug_smoke && !debug) || (brush_smoke && (!player.flying || brush_radius!=2 || brush_stage!=3)) || (jump_smoke && (jump_stage!=1 || jump_peak<jump_start+5 || std::abs(player.feet.y-jump_start)>0.1)) || (gl_smoke && (!gl_scene || gl_stage!=7 || !settings.fullscreen || paused || gl_scene->mesh_count()==0)) || (vk_smoke && (!vk_scene || gl_stage!=7 || !settings.fullscreen || paused || vk_scene->mesh_count()==0)) || !save_screenshot(renderer,screenshot.c_str())) { std::cerr<<"Smoke test failed: "<<status<<'\n';result=1; }
+            if(!network.connected() || cache.empty() || (exercise && (!player.flying || !paused || !sent_resume || !sent_second_pause)) || (graphics_smoke && (!debug || !graphics || settings.distance!=1024 || graphics_stage!=10 || !graphics_message.empty() || settings.resolution!=400 || !settings.fullscreen || settings.opengl_present)) || (debug_smoke && !debug) || (brush_smoke && (!player.flying || brush_radius!=2 || brush_stage!=3)) || (loading_smoke && loading) || (lan_smoke && (lan_stage!=4 || lan.status!=0)) || (discover_smoke && !external) || (jump_smoke && (jump_stage!=1 || jump_peak<jump_start+5 || std::abs(player.feet.y-jump_start)>0.1)) || (gl_smoke && (!gl_scene || gl_stage!=7 || !settings.fullscreen || paused || gl_scene->mesh_count()==0)) || (vk_smoke && (!vk_scene || gl_stage!=7 || !settings.fullscreen || paused || vk_scene->mesh_count()==0)) || !save_screenshot(renderer,screenshot.c_str())) { std::cerr<<"Smoke test failed: "<<status<<'\n';result=1; }
             std::cout << "Frames: " << frames << " in " << std::chrono::duration<double>(Clock::now()-started).count() << " seconds; loaded chunks: " << cache.size() << "; full chunks: " << net_stats.full_chunks << "; same chunks: " << net_stats.unchanged_chunks << "; backend: " << (gl_scene?"OPENGL":vk_scene?"VULKAN":"RAYCAST") << "; max frame ms: " << max_frame_ms << "; frames over 100ms: " << slow_frames << "\n";
             running=false;
         }

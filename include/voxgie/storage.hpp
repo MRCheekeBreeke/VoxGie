@@ -18,6 +18,7 @@ public:
     const std::filesystem::path& path() const { return directory_; }
 private:
     std::filesystem::path directory_;
+    bool preexisting_world_=false;
 #ifdef _WIN32
     void* lock_handle_ = nullptr;
 #else

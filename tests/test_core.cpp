@@ -78,6 +78,18 @@ int main() {
         auto packet=handle_request(palette,"CHUNK_PACK 0 6 0 -1");
         CHECK(packet.starts_with("OK 1 ") && packet.size()==5+chunk_volume*2+1);
     }
+    World natural; natural.set_terrain_version(TerrainVersion::natural);
+    std::array<std::size_t,9> generated_counts{};
+    for(int cx=-30;cx<30;cx+=3) for(int cz=-30;cz<30;cz+=3) for(int cy=-1;cy<8;++cy) {
+        Vec3 cp{cx,cy,cz}; auto chunk=natural.chunk(cp);
+        for(auto v:chunk) ++generated_counts[v];
+        for(int i=0;i<12;++i) {
+            int x=(i*7)%16,y=(i*11)%16,z=(i*13)%16;
+            CHECK(chunk[index(x,y,z)]==natural.get({cx*16+x,cy*16+y,cz*16+z}));
+        }
+    }
+    for(int material=0;material<=max_material;++material) CHECK(generated_counts[material]>0);
+    CHECK(natural.chunk({-20,2,10})==natural.chunk({-20,2,10}));
     World brush; CHECK(handle_request(brush, "BREAK 15 -100 15 2") == "OK 33\n");
     CHECK(brush.get({15,-100,15})==air); CHECK(brush.get({17,-100,15})==air);
     CHECK(brush.get({18,-100,15})==stone); CHECK(handle_request(brush, "BREAK 0 0 0 6") == "ERR radius\n");
