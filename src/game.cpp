@@ -4,6 +4,7 @@
 #include "voxgie/settings.hpp"
 #include "voxgie/chunk_order.hpp"
 #include "voxgie/mesh.hpp"
+#include "voxgie/ambient.hpp"
 #include "voxgie/storage.hpp"
 #include "materials.hpp"
 #include <SDL.h>
@@ -431,6 +432,13 @@ void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& ca
             auto pixel=material_pixel(hit.voxel,hit.cell,axis,direction);
             double r=double(pixel&255),g=double((pixel>>8)&255),b=double((pixel>>16)&255);
             double shade=hit.normal.y>0.5?1.0:hit.normal.x!=0?0.72:0.84;
+            if(hit.voxel!=255) {
+                auto ao=ambient_corners(hit.cell,axis,direction,[&](Vec3 p){return sample(cache,p,false);});
+                Vector q=eye+d*hit.dist;
+                double coords[]={q.x,q.y,q.z};int u=(axis+1)%3,v=(axis+2)%3;
+                double a=std::clamp(coords[u]-std::floor(coords[u]),0.0,1.0), b=std::clamp(coords[v]-std::floor(coords[v]),0.0,1.0);
+                shade*=ambient_factor(ao[0])*(1-a)*(1-b)+ambient_factor(ao[1])*a*(1-b)+ambient_factor(ao[2])*a*b+ambient_factor(ao[3])*(1-a)*b;
+            }
             double fog=std::clamp((hit.dist-maxdist*0.5)/(maxdist*0.5),0.0,1.0)*0.8;
             br=r*shade*(1-fog)+br*fog; bg=g*shade*(1-fog)+bg*fog; bb=b*shade*(1-fog)+bb*fog;
             if (selected.voxel && hit.voxel!=255) {

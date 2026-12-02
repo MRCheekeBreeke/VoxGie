@@ -44,7 +44,7 @@ class VulkanScene {
     static constexpr int width=960, height=540;
     static constexpr std::size_t max_mesh_bytes=128u*1024u*1024u;
     struct Vertex { float x,y,z,r,g,b,nx,ny,nz; };
-    struct Mesh { std::array<std::uint64_t,7> signature{}; std::vector<Vertex> vertices; };
+    struct Mesh { std::array<std::uint64_t,27> signature{}; std::vector<Vertex> vertices; };
     std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
     std::shared_ptr<const std::vector<Vec3>> order_;
     std::shared_ptr<const Cache> previous_cache_;
@@ -57,10 +57,13 @@ class VulkanScene {
     bool budget_hit_=false;
     static constexpr std::array<Vec3,6> neighbors={Vec3{-1,0,0},Vec3{1,0,0},Vec3{0,-1,0},Vec3{0,1,0},Vec3{0,0,-1},Vec3{0,0,1}};
     static Vec3 add(Vec3 a,Vec3 b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
-    static std::array<std::uint64_t,7> signature(const Cache& cache,Vec3 c) {
-        std::array<std::uint64_t,7> s{};
-        if(auto p=cache.get(c)) s[0]=p->identity;
-        for(int i=0;i<6;++i) if(auto p=cache.get(add(c,neighbors[i]))) s[i+1]=p->identity;
+    static std::array<std::uint64_t,27> signature(const Cache& cache,Vec3 c) {
+        std::array<std::uint64_t,27> s{};
+        int i=0;
+        for(int y=-1;y<=1;++y) for(int z=-1;z<=1;++z) for(int x=-1;x<=1;++x) {
+            if(auto p=cache.get(add(c,Vec3{x,y,z}))) s[i]=p->identity;
+            ++i;
+        }
         return s;
     }
     void erase(typename std::unordered_map<Vec3,Mesh,Vec3Hash>::iterator it) { mesh_bytes_-=it->second.vertices.size()*sizeof(Vertex); meshes_.erase(it);++mesh_generation_; }
@@ -79,7 +82,9 @@ class VulkanScene {
         if(bytes>max_mesh_bytes-mesh_bytes_) { budget_hit_=true; return true; }
         std::vector<Vertex> out; out.reserve(faces.size()*6);
         for(auto& q:faces) {
-            for(int i : {0,1,2,0,2,3}) { auto p=q.corners[i]; out.push_back({float(c.x*16+p.x),float(p.y),float(c.z*16+p.z),float(q.material),0,0,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0)}); }
+            constexpr std::array<int,6> standard={0,1,2,0,2,3}, flipped={1,2,3,1,3,0};
+            const auto& triangles=q.ambient[0]+q.ambient[2]>q.ambient[1]+q.ambient[3] ? flipped : standard;
+            for(int i : triangles) { auto p=q.corners[i]; out.push_back({float(c.x*16+p.x),float(p.y),float(c.z*16+p.z),float(q.material),ambient_factor(q.ambient[i]),0,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0)}); }
         }
         mesh_bytes_+=bytes; meshes_.emplace(c,Mesh{sig,std::move(out)}); ++mesh_generation_; return true;
     }

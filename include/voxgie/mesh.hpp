@@ -8,12 +8,13 @@ namespace voxgie {
 struct MeshPoint { int x, y, z; };
 struct MeshQuad {
     std::array<MeshPoint,4> corners;
+    std::array<unsigned char,4> ambient; // 0 (occluded) to 3 (open), matching corners
     Voxel material;
     int axis;       // 0=x, 1=y, 2=z
     int direction;  // -1 or +1
 };
 using NeighborQuery = std::function<Voxel(Vec3)>;
-// outside() receives chunk-local coordinates just outside [0,16); unloaded
+// outside() receives coordinates outside [0,16), including diagonal neighbours; unloaded
 // neighbours should return air, and a newly loaded neighbour requires remeshing.
 std::vector<MeshQuad> mesh_chunk(const Chunk& chunk, const NeighborQuery& outside);
 }

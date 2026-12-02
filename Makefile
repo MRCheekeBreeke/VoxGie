@@ -14,7 +14,7 @@ build/voxgie_viewer: src/viewer.cpp src/world.cpp include/voxgie/world.hpp | bui
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/viewer.cpp src/world.cpp -o $@
 build/voxgie_tests: tests/test_core.cpp $(CORE) include/voxgie/world.hpp include/voxgie/protocol.hpp include/voxgie/storage.hpp include/voxgie/chunk_order.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_core.cpp $(CORE) -o $@
-build/voxgie_mesh_tests: tests/test_mesh.cpp src/mesh.cpp include/voxgie/mesh.hpp include/voxgie/world.hpp | build
+build/voxgie_mesh_tests: tests/test_mesh.cpp src/mesh.cpp src/world.cpp include/voxgie/mesh.hpp include/voxgie/ambient.hpp include/voxgie/world.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_mesh.cpp src/mesh.cpp src/world.cpp -o $@
 build/voxgie_player_tests: tests/test_player.cpp src/player.cpp include/voxgie/player.hpp include/voxgie/world.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_player.cpp src/player.cpp -o $@

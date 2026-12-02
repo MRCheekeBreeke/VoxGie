@@ -3,7 +3,7 @@
 #include "gl_shaders.hpp"
 class GLScene {
     struct Vertex { float x,y,z,r,g,b,a,nx,ny,nz; };
-    struct Mesh { GLuint buffer=0; int count=0; std::array<std::uint64_t,7> signature{}; };
+    struct Mesh { GLuint buffer=0; int count=0; std::array<std::uint64_t,27> signature{}; };
 #define GL_BASE_LIST(X) \
     X(glGetIntegerv) X(glGetError) X(glPushAttrib) X(glPopAttrib) X(glPushClientAttrib) X(glPopClientAttrib) \
     X(glMatrixMode) X(glPushMatrix) X(glPopMatrix) X(glLoadIdentity) X(glLoadMatrixd) X(glTranslated) X(glFrustum) X(glViewport) \
@@ -45,10 +45,13 @@ class GLScene {
     static constexpr std::size_t budget=256u*1024u*1024u;
     static constexpr std::array<Vec3,6> neighbors={Vec3{-1,0,0},Vec3{1,0,0},Vec3{0,-1,0},Vec3{0,1,0},Vec3{0,0,-1},Vec3{0,0,1}};
     static Vec3 add(Vec3 a, Vec3 b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
-    static std::array<std::uint64_t,7> signature(const Cache& cache,Vec3 c) {
-        std::array<std::uint64_t,7> out{};
-        if(auto p=cache.get(c)) out[0]=p->identity;
-        for(int i=0;i<6;++i) if(auto p=cache.get(add(c,neighbors[i]))) out[i+1]=p->identity;
+    static std::array<std::uint64_t,27> signature(const Cache& cache,Vec3 c) {
+        std::array<std::uint64_t,27> out{};
+        int i=0;
+        for(int y=-1;y<=1;++y) for(int z=-1;z<=1;++z) for(int x=-1;x<=1;++x) {
+            if(auto p=cache.get(add(c,Vec3{x,y,z}))) out[i]=p->identity;
+            ++i;
+        }
         return out;
     }
     void erase(typename std::unordered_map<Vec3,Mesh,Vec3Hash>::iterator it) {
@@ -56,8 +59,10 @@ class GLScene {
         meshes_.erase(it);
     }
     static void quad(std::vector<Vertex>& vertices,const MeshQuad& q, Vec3 c) {
-        for(int i : {0,1,2,0,2,3}) {
-            auto p=q.corners[i]; vertices.push_back({float(c.x*16+p.x),float(p.y),float(c.z*16+p.z),1,1,1,float(q.material)/16.0f,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0)});
+        constexpr std::array<int,6> standard={0,1,2,0,2,3}, flipped={1,2,3,1,3,0};
+        const auto& triangles=q.ambient[0]+q.ambient[2]>q.ambient[1]+q.ambient[3] ? flipped : standard;
+        for(int i : triangles) {
+            auto p=q.corners[i]; vertices.push_back({float(c.x*16+p.x),float(p.y),float(c.z*16+p.z),ambient_factor(q.ambient[i]),1,1,float(q.material)/16.0f,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0)});
         }
     }
     // Returns true if the relatively expensive mesher ran.

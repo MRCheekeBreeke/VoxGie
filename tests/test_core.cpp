@@ -3,6 +3,8 @@
 #include "voxgie/chunk_order.hpp"
 #include <cstdlib>
 #include <iostream>
+#include <unordered_set>
+#include <deque>
 #define CHECK(x) do { if (!(x)) { std::cerr << "FAIL " << __FILE__ << ':' << __LINE__ << " " << #x << '\n'; std::exit(1); } } while (0)
 int main() {
     using namespace voxgie;
@@ -104,6 +106,49 @@ int main() {
         for(int i=0;i<4;++i) {int x=(i*5)%16,y=(i*7)%16,z=(i*11)%16;CHECK(changed[index(x,y,z)]==leafy.get({cx*16+x,cy*16+y,cz*16+z}));}
     }
     CHECK(new_leaves>0 && adjacent_leaves>0 && old_leaves>new_leaves*5);
+    // Every generated leaf voxel must reach actual bark or wood through face-connected
+    // foliage; this also checks canopy connectivity across chunk boundaries.
+    World organic;organic.set_terrain_version(TerrainVersion::organic);
+    int trees=0,multi=0,hollows=0;std::size_t leaf_total=0;
+    for(int gz=-7;gz<=6;++gz) for(int gx=-7;gx<=6;++gx) {
+        auto tree=generate_organic_tree(gx,gz);if(tree.blocks.empty()) continue;
+        ++trees;multi+=tree.trunks>1;hollows+=tree.hollows>0;CHECK(tree.branch_levels==3);
+        std::unordered_set<Vec3,Vec3Hash> reached;std::deque<Vec3> pending;
+        for(const auto& [p,v]:tree.blocks) if(v==oak_bark || v==oak_wood) {reached.insert(p);pending.push_back(p);}
+        constexpr Vec3 dirs[]={{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
+        while(!pending.empty()) {auto p=pending.front();pending.pop_front();for(auto d:dirs) {
+            Vec3 q{p.x+d.x,p.y+d.y,p.z+d.z};auto it=tree.blocks.find(q);
+            if(it!=tree.blocks.end() && it->second==oak_leaves && reached.insert(q).second)pending.push_back(q);
+        }}
+        for(const auto& [p,v]:tree.blocks) if(v==oak_leaves) {++leaf_total;CHECK(reached.contains(p));}
+        // All branch skeletons and leaves form one face-connected structure.
+        reached.clear();pending.clear();
+        auto lowest=tree.blocks.begin()->first;
+        for(const auto& [p,v]:tree.blocks) if((v==oak_bark || v==oak_wood) && p.y<lowest.y) lowest=p;
+        reached.insert(lowest);pending.push_back(lowest);
+        while(!pending.empty()) {auto p=pending.front();pending.pop_front();for(auto d:dirs) {
+            Vec3 q{p.x+d.x,p.y+d.y,p.z+d.z};if(tree.blocks.contains(q) && reached.insert(q).second)pending.push_back(q);
+        }}
+        CHECK(reached.size()==tree.blocks.size());
+        // Check overlay and get/chunk agreement at real canopy voxels, including
+        // trees which extend beyond the chunk or grid cell containing the trunk.
+        int tested=0;
+        for(const auto& [cp,entries]:tree.by_chunk) {
+            if(entries.empty()) continue;
+            auto generated=organic.chunk(cp);
+            for(std::size_t k=0;k<entries.size();k+=std::max<std::size_t>(1,entries.size()/4)) {
+                auto i=entries[k].first;int xx=int(i%16), zz=int((i/16)%16), yy=int(i/256);
+                Vec3 world{cp.x*16+xx,cp.y*16+yy,cp.z*16+zz};
+                CHECK(generated[i]!=air); CHECK(generated[i]==organic.get(world));
+            }
+            if(++tested==8) break;
+        }
+    }
+    CHECK(trees>30 && multi>0 && hollows>0 && leaf_total>1000);
+    for(int cx=-25;cx<25;cx+=7) for(int cz=-25;cz<25;cz+=7) for(int cy=0;cy<8;++cy) {
+        auto chunk=organic.chunk({cx,cy,cz});
+        for(int i=0;i<12;++i) {int x=(i*5)%16,y=(i*7)%16,z=(i*11)%16;CHECK(chunk[index(x,y,z)]==organic.get({cx*16+x,cy*16+y,cz*16+z}));}
+    }
     World brush; CHECK(handle_request(brush, "BREAK 15 -100 15 2") == "OK 33\n");
     CHECK(brush.get({15,-100,15})==air); CHECK(brush.get({17,-100,15})==air);
     CHECK(brush.get({18,-100,15})==stone); CHECK(handle_request(brush, "BREAK 0 0 0 6") == "ERR radius\n");

@@ -2,6 +2,7 @@
 layout(location=0) in vec3 world_position;
 layout(location=1) flat in vec3 color;
 layout(location=2) flat in vec3 normal;
+layout(location=3) in float ambient;
 layout(location=0) out vec4 output_color;
 layout(push_constant) uniform Scene { mat4 matrix; vec4 eye_distance; ivec4 selection; ivec4 origin; } scene;
 layout(std430,set=0,binding=0) readonly buffer Materials { uint pixels[]; } atlas;
@@ -26,7 +27,7 @@ void main() {
         int layer=layer_for(int(color.r+0.5),normal);
         uint packed=atlas.pixels[layer*4096+(v&63)*64+(u&63)];
         base=vec3(packed&255u,(packed>>8)&255u,(packed>>16)&255u)/255.0;
-        base*=normal.y>0.5?1.0:abs(normal.x)>0.5?0.72:0.84;
+        base*=(normal.y>0.5?1.0:abs(normal.x)>0.5?0.72:0.84)*ambient;
     }
     float d=distance(world_position,scene.eye_distance.xyz);
     float fog=clamp((d-scene.eye_distance.w*0.5)/(scene.eye_distance.w*0.5),0.0,1.0)*0.8;

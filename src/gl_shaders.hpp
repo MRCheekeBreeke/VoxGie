@@ -6,10 +6,12 @@ varying vec3 position;
 varying vec3 normal;
 varying float material;
 varying float distance_to_eye;
+varying float ambient;
 void main() {
     gl_Position=ftransform();
     position=vec3(gl_Vertex.x,gl_Vertex.y+y_phase,gl_Vertex.z);
     normal=gl_Normal;
+    ambient=gl_Color.r;
     material=gl_Color.a*16.0;
     distance_to_eye=length((gl_ModelViewMatrix*gl_Vertex).xyz);
 }
@@ -22,6 +24,7 @@ varying vec3 position;
 varying vec3 normal;
 varying float material;
 varying float distance_to_eye;
+varying float ambient;
 void main() {
     int id=int(floor(material+0.5));
     float layer=7.0;
@@ -37,7 +40,7 @@ void main() {
     float v=abs(normal.y)>0.5?cell.z:cell.y;
     vec2 uv=vec2((mod(u,64.0)+0.5)/64.0,(mod(v,64.0)+layer*64.0+0.5)/512.0);
     vec3 color=texture2D(atlas,uv).rgb;
-    color*=normal.y>0.5?1.0:abs(normal.x)>0.5?0.72:0.84;
+    color*=(normal.y>0.5?1.0:abs(normal.x)>0.5?0.72:0.84)*ambient;
     float fog=clamp((distance_to_eye-max_distance*0.5)/(max_distance*0.5),0.0,1.0)*0.8;
     gl_FragColor=vec4(mix(color,vec3(.59,.72,.80),fog),1.0);
 }

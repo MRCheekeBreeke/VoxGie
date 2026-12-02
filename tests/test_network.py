@@ -80,7 +80,7 @@ with tempfile.TemporaryDirectory() as directory:
             assert client.stdout.replace(b'\r\n', b'\n') == b'OK VOXGIE 5\nOK 3\n'
     finally: stop(p)
     assert list(Path(directory).glob('*.vgc'))
-    assert (Path(directory)/'generator.txt').read_text().strip()=='leafy-3'
+    assert (Path(directory)/'generator.txt').read_text().strip()=='organic-4'
     p, c = start(directory, pn)
     try:
         with c:
@@ -140,7 +140,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert bad.returncode!=0 and b'generator' in bad.stderr.lower()
 print('Generator version migration and rejection passed')
 
-# Worlds created by 0.0.3 keep their natural-2 foliage; new worlds use leafy-3.
+# Previously saved worlds keep their natural-2 or leafy-3 generators.
 with tempfile.TemporaryDirectory() as directory:
     metadata=Path(directory)/'generator.txt'
     metadata.write_text('natural-2\n')
@@ -150,9 +150,10 @@ with tempfile.TemporaryDirectory() as directory:
     stop(p)
     assert metadata.read_text().strip()=='natural-2'
 with tempfile.TemporaryDirectory() as directory:
+    (Path(directory)/'generator.txt').write_text('leafy-3\n')
     pn=port(); p,c=start(directory,pn)
     with c:
         c.sendall(b'GET 96 51 207\n'); assert c.makefile('rb').readline()==b'OK 0\n'
     stop(p)
     assert (Path(directory)/'generator.txt').read_text().strip()=='leafy-3'
-print('Existing 0.0.3 and new foliage generators remain distinct')
+print('Existing natural-2 and leafy-3 generators remain distinct')
