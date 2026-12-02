@@ -1,4 +1,5 @@
 #include "voxgie/scene.hpp"
+#include "voxgie/rotation_motion.hpp"
 #include "voxgie/protocol.hpp"
 #include <chrono>
 #include <algorithm>
@@ -273,6 +274,15 @@ int main() {
             CHECK(result==RotationCheck::clear);++clear_intervals;
         }
         CHECK(clear_intervals>0 && reached_obstacle && fixture.cells()==original);
+        auto falling=RotationMotion::begin(fixture,pivot,ground,250000);CHECK(falling);
+        auto status=RotationMotion::Step::moved;int ticks=0;
+        while(status==RotationMotion::Step::moved && ticks++<40)
+            status=falling->advance(.05,1.0,ground,250000);
+        CHECK(status==RotationMotion::Step::stopped && ticks>1 && falling->angle()<0);
+        std::vector<Vec3> occupied;
+        CHECK(falling->body().sweep_rotation(pivot,falling->angle(),falling->angle(),ground,250000,&occupied)==RotationCheck::clear);
+        for(auto p:occupied)CHECK(!ground(p));
+        CHECK(falling->body().cells()==original);
         for(int i=0;i<40;++i)scene.tick(.05,[](Vec3){return false;});
         CHECK(scene.bodies()[0].body.cells().size()==mass);
         std::string error;CHECK(scene.checkpoint(error));
