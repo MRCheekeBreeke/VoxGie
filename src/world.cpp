@@ -108,14 +108,28 @@ std::vector<Tree> nearby_trees(std::int64_t x,std::int64_t z) {
     }
     return trees;
 }
-Voxel natural_voxel(Vec3 p,const std::vector<Tree>& trees,int h) {
+// Lobed leaves made of actual 10 cm voxels. Each 6x6x6 cell contains at
+// most one flat, variably oriented leaf with a five-voxel long axis.
+bool leaf_shape(Vec3 p) noexcept {
+    constexpr std::int64_t spacing=6;
+    auto gx=floor_div(p.x,spacing),gy=floor_div(p.y,spacing),gz=floor_div(p.z,spacing);
+    auto hash=mix(std::uint64_t(gx)^mix(std::uint64_t(gy)+81)^mix(std::uint64_t(gz)+741));
+    if(hash%9==0) return false;
+    int coords[]={int(p.x-gx*spacing),int(p.y-gy*spacing),int(p.z-gz*spacing)};
+    int plane=int((hash>>8)%3), a=(plane+1)%3,b=(plane+2)%3;
+    if((hash>>12)&1) std::swap(a,b);
+    int normal=2+int((hash>>13)&1), centre_a=2+int((hash>>14)&1),centre_b=2+int((hash>>15)&1);
+    int length=std::abs(coords[a]-centre_a),width=std::abs(coords[b]-centre_b);
+    return coords[plane]==normal && length<=2 && width<=(length==2 ? 0 : 1);
+}
+Voxel natural_voxel(Vec3 p,const std::vector<Tree>& trees,int h,TerrainVersion version) {
     auto v=ground(p.y,h); if(v!=air) return v;
     Voxel result=air;
     for(const auto& t:trees) {
         // Tree fits within 42 blocks of its trunk.
         if(std::abs(double(p.x)-t.segments[0].ax)>42 || std::abs(double(p.z)-t.segments[0].az)>42 || double(p.y)>t.segments[0].by+20 || double(p.y)<t.segments[0].ay-2) continue;
         auto v2=tree_sample(t,p); if(v2==oak_wood || v2==oak_bark) return v2;
-        if(v2==oak_leaves) result=v2;
+        if(v2==oak_leaves && (version==TerrainVersion::natural || leaf_shape(p))) result=v2;
     }
     return result;
 }
@@ -155,13 +169,13 @@ Voxel generated_voxel(Vec3 p) noexcept {
 Chunk World::generate_chunk(Vec3 c) const {
     Chunk out{};
     const auto base_y = c.y * chunk_edge;
-    if(terrain_==TerrainVersion::natural) {
+    if(terrain_!=TerrainVersion::legacy) {
         if(base_y>160) { out.fill(air); return out; }
         if(base_y+chunk_edge-1 < -64) { out.fill(stone); return out; }
         auto trees=nearby_trees(c.x*chunk_edge+8,c.z*chunk_edge+8);
         for(int z=0;z<chunk_edge;++z) for(int x=0;x<chunk_edge;++x) {
             auto wx=c.x*chunk_edge+x,wz=c.z*chunk_edge+z; int h=natural_height(wx,wz);
-            for(int y=0;y<chunk_edge;++y) out[index(x,y,z)]=natural_voxel({wx,base_y+y,wz},trees,h);
+            for(int y=0;y<chunk_edge;++y) out[index(x,y,z)]=natural_voxel({wx,base_y+y,wz},trees,h,terrain_);
         }
         return out;
     }
@@ -184,7 +198,7 @@ Voxel World::get(Vec3 p) const {
     if(terrain_==TerrainVersion::legacy) return generated_voxel(p);
     if(p.y>160) return air;
     if(p.y<-64) return stone;
-    return natural_voxel(p,nearby_trees(p.x,p.z),natural_height(p.x,p.z));
+    return natural_voxel(p,nearby_trees(p.x,p.z),natural_height(p.x,p.z),terrain_);
 }
 bool World::set(Vec3 p, Voxel value) {
     if (!valid_voxel_position(p) || value > max_material) return false;

@@ -50,7 +50,11 @@ int main(int argc, char** argv) {
                 gpu.render(scene,{},Vector{8.0,double(base)+8.2,8.0},0,0,64,Hit{},0,order);
                 SDL_Rect rect{520,300,1,1};std::uint32_t pixel=0;
                 if(SDL_RenderReadPixels(renderer,&rect,SDL_PIXELFORMAT_ARGB8888,&pixel,4)!=0) {std::cerr<<SDL_GetError()<<"\n";return 1;}
-                if(run==0) {expected=pixel; if(int(pixel&255)>int((pixel>>16)&255)+40) {std::cerr<<"OpenGL wall not rendered\n";return 1;} }
+                if(run==0) {
+                    expected=pixel; if(int(pixel&255)>int((pixel>>16)&255)+40) {std::cerr<<"OpenGL wall not rendered\n";return 1;}
+                    auto expected_color=material_pixel(stone,{8,7,12},2,-1);
+                    for(int i=0;i<3;++i) if(std::abs(int((pixel>>(16-8*i))&255)-int(((expected_color>>(8*i))&255)*0.84))>4) {std::cerr<<"OpenGL world texture mismatch\n";return 1;}
+                }
                 else for(int shift : {0,8,16}) if(std::abs(int((pixel>>shift)&255)-int((expected>>shift)&255))>2) {std::cerr<<"OpenGL large-Y rendering differs\n";return 1;}
             }
         }
@@ -71,7 +75,13 @@ int main(int argc, char** argv) {
                 auto frame=static_cast<const unsigned char*>(gpu.render(scene,{},Vector{8.0,double(base)+8.2,8.0},0,0,64,Hit{},0,order));
                 if(!frame) {std::cerr<<gpu.error()<<"\n";return 1;}
                 auto pixel=frame+(300*960+520)*4;
-                if(run==0) {std::copy(pixel,pixel+4,expected.begin()); if(pixel[2]>pixel[0]+40) {std::cerr<<"Wall not rendered\n";return 1;} }
+                if(run==0) {
+                    std::copy(pixel,pixel+4,expected.begin()); if(pixel[2]>pixel[0]+40) {std::cerr<<"Wall not rendered\n";return 1;}
+                    auto expected_color=material_pixel(stone,{8,7,12},2,-1);
+                    for(int i=0;i<3;++i) if(std::abs(int(pixel[i])-int(((expected_color>>(8*i))&255)*0.84))>4) {std::cerr<<"Vulkan world texture mismatch\n";return 1;}
+                    auto uploads=gpu.geometry_uploads();
+                    if(!uploads || !gpu.render(scene,{},Vector{8.0,double(base)+8.2,8.0},0,0,64,Hit{},0,order) || gpu.geometry_uploads()!=uploads) {std::cerr<<"Static Vulkan geometry uploaded twice\n";return 1;}
+                }
                 else for(int i=0;i<4;++i) if(std::abs(int(pixel[i])-int(expected[i]))>2) {std::cerr<<"Vulkan large-Y rendering differs\n";return 1;}
             }
         }
@@ -101,6 +111,12 @@ int main(int argc, char** argv) {
         if(!wait_for(air)) { std::cerr<<"Far chunk update not loaded\n"; return 1; }
         std::cout<<"Far chunk loaded and updated\n"; return 0;
     }
+    // Material maps are sampled by world voxel, repeat every 64 and wrap negatives.
+    for(int id=1;id<=max_material;++id) for(int axis=0;axis<3;++axis) {
+        auto original=material_pixel(Voxel(id),{-1,-65,-129},axis,1);
+        if(original!=material_pixel(Voxel(id),{63,-1,-65},axis,1)) {std::cerr<<"Texture wrap mismatch\n";return 1;}
+    }
+    if(material_layer(grass,1,1)==material_layer(grass,0,1)) return 1;
     Cache cache; std::mt19937 rng(723);
     for(int cy=-3;cy<=3;++cy) for(int cz=-3;cz<=3;++cz) for(int cx=-3;cx<=3;++cx) {
         auto chunk=std::make_shared<CachedChunk>();

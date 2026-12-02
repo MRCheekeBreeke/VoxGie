@@ -9,7 +9,7 @@ static constexpr std::uint32_t scene_frag_spv[]={
 class VulkanScene {
 #define VK_GLOBAL(X) X(vkCreateInstance)
 #define VK_INSTANCE(X) X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceFormatProperties) X(vkCreateDevice) X(vkGetDeviceProcAddr)
-#define VK_DEVICE(X) X(vkDestroyDevice) X(vkGetDeviceQueue) X(vkDeviceWaitIdle) X(vkCreateCommandPool) X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) X(vkResetCommandBuffer) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences) X(vkQueueSubmit) X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkAllocateMemory) X(vkFreeMemory) X(vkBindImageMemory) X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) X(vkMapMemory) X(vkUnmapMemory) X(vkCreateRenderPass) X(vkDestroyRenderPass) X(vkCreateFramebuffer) X(vkDestroyFramebuffer) X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreateGraphicsPipelines) X(vkDestroyPipeline) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBindPipeline) X(vkCmdBindVertexBuffers) X(vkCmdPushConstants) X(vkCmdDraw) X(vkCmdCopyImageToBuffer) X(vkCmdPipelineBarrier)
+#define VK_DEVICE(X) X(vkDestroyDevice) X(vkGetDeviceQueue) X(vkDeviceWaitIdle) X(vkCreateCommandPool) X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) X(vkResetCommandBuffer) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences) X(vkQueueSubmit) X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkAllocateMemory) X(vkFreeMemory) X(vkBindImageMemory) X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) X(vkMapMemory) X(vkUnmapMemory) X(vkCreateRenderPass) X(vkDestroyRenderPass) X(vkCreateFramebuffer) X(vkDestroyFramebuffer) X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBindDescriptorSets) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreateGraphicsPipelines) X(vkDestroyPipeline) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBindPipeline) X(vkCmdBindVertexBuffers) X(vkCmdPushConstants) X(vkCmdDraw) X(vkCmdCopyImageToBuffer) X(vkCmdPipelineBarrier)
 #define VK_DECLARE(name) PFN_##name name##_ = nullptr;
     VK_GLOBAL(VK_DECLARE) VK_INSTANCE(VK_DECLARE) VK_DEVICE(VK_DECLARE)
 #undef VK_DECLARE
@@ -24,6 +24,11 @@ class VulkanScene {
     VkFence fence_=VK_NULL_HANDLE;
     VkRenderPass pass_=VK_NULL_HANDLE;
     VkFramebuffer framebuffer_=VK_NULL_HANDLE;
+    VkDescriptorSetLayout material_layout_=VK_NULL_HANDLE;
+    VkDescriptorPool material_pool_=VK_NULL_HANDLE;
+    VkDescriptorSet material_set_=VK_NULL_HANDLE;
+    VkBuffer material_buffer_=VK_NULL_HANDLE;
+    VkDeviceMemory material_memory_=VK_NULL_HANDLE;
     VkPipelineLayout layout_=VK_NULL_HANDLE;
     VkPipeline pipeline_=VK_NULL_HANDLE;
     VkImage color_=VK_NULL_HANDLE,depth_=VK_NULL_HANDLE;
@@ -32,6 +37,7 @@ class VulkanScene {
     VkBuffer readback_=VK_NULL_HANDLE,vertices_=VK_NULL_HANDLE;
     VkDeviceMemory readback_memory_=VK_NULL_HANDLE,vertex_memory_=VK_NULL_HANDLE;
     void* readback_data_=nullptr;
+    void* vertex_data_=nullptr;
     VkDeviceSize vertex_capacity_=0;
     VkPhysicalDeviceMemoryProperties memory_properties_{};
     std::string error_;
@@ -43,6 +49,11 @@ class VulkanScene {
     std::shared_ptr<const std::vector<Vec3>> order_;
     std::shared_ptr<const Cache> previous_cache_;
     std::size_t cursor_=0, mesh_bytes_=0;
+    std::uint64_t mesh_generation_=0, cached_generation_=~std::uint64_t{0}, geometry_uploads_=0, upload_bytes_=0;
+    std::int64_t cached_y_origin_=std::numeric_limits<std::int64_t>::min();
+    std::vector<Vec3> cached_visible_;
+    std::vector<Point> cached_players_;
+    std::vector<Vertex> geometry_cache_, avatar_cache_;
     bool budget_hit_=false;
     static constexpr std::array<Vec3,6> neighbors={Vec3{-1,0,0},Vec3{1,0,0},Vec3{0,-1,0},Vec3{0,1,0},Vec3{0,0,-1},Vec3{0,0,1}};
     static Vec3 add(Vec3 a,Vec3 b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
@@ -52,7 +63,7 @@ class VulkanScene {
         for(int i=0;i<6;++i) if(auto p=cache.get(add(c,neighbors[i]))) s[i+1]=p->identity;
         return s;
     }
-    void erase(typename std::unordered_map<Vec3,Mesh,Vec3Hash>::iterator it) { mesh_bytes_-=it->second.vertices.size()*sizeof(Vertex); meshes_.erase(it); }
+    void erase(typename std::unordered_map<Vec3,Mesh,Vec3Hash>::iterator it) { mesh_bytes_-=it->second.vertices.size()*sizeof(Vertex); meshes_.erase(it);++mesh_generation_; }
     bool update_one(const Cache& cache,Vec3 c) {
         auto current=cache.get(c); auto it=meshes_.find(c);
         if(!current || current->empty) { if(it!=meshes_.end()) erase(it); return false; }
@@ -61,19 +72,16 @@ class VulkanScene {
         if(it!=meshes_.end()) erase(it);
         if(current->uniform==stone) {
             bool enclosed=true; for(auto d:neighbors) { auto p=cache.get(add(c,d)); if(!p || p->uniform!=stone) { enclosed=false;break; } }
-            if(enclosed) { meshes_.emplace(c,Mesh{sig,{}}); return false; }
+            if(enclosed) { meshes_.emplace(c,Mesh{sig,{}}); ++mesh_generation_; return false; }
         }
         auto faces=mesh_chunk(current->blocks,[&](Vec3 p){ return sample(cache,{c.x*16+p.x,c.y*16+p.y,c.z*16+p.z},false); });
         std::size_t bytes=faces.size()*6*sizeof(Vertex);
         if(bytes>max_mesh_bytes-mesh_bytes_) { budget_hit_=true; return true; }
         std::vector<Vertex> out; out.reserve(faces.size()*6);
         for(auto& q:faces) {
-            auto color=material_color(q.material,q.axis==1 && q.direction==1);
-            float r=float(color.r),g=float(color.g),b=float(color.b);
-            float shade=q.axis==1 && q.direction==1?1.f:q.axis==0?.72f:.84f;
-            for(int i : {0,1,2,0,2,3}) { auto p=q.corners[i]; out.push_back({float(c.x*16+p.x),float(p.y),float(c.z*16+p.z),r*shade/255,g*shade/255,b*shade/255,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0)}); }
+            for(int i : {0,1,2,0,2,3}) { auto p=q.corners[i]; out.push_back({float(c.x*16+p.x),float(p.y),float(c.z*16+p.z),float(q.material),0,0,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0)}); }
         }
-        mesh_bytes_+=bytes; meshes_.emplace(c,Mesh{sig,std::move(out)}); return true;
+        mesh_bytes_+=bytes; meshes_.emplace(c,Mesh{sig,std::move(out)}); ++mesh_generation_; return true;
     }
     void require(VkResult r,const char* what) { if(r!=VK_SUCCESS) throw std::runtime_error(std::string(what)+" ("+std::to_string(r)+")"); }
     uint32_t memory_type(uint32_t bits,VkMemoryPropertyFlags flags) {
@@ -116,8 +124,22 @@ class VulkanScene {
         image(depth_format,VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,VK_IMAGE_ASPECT_DEPTH_BIT,depth_,depth_memory_,depth_view_);
         VkImageView attachments[]={color_view_,depth_view_}; VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};fb.renderPass=pass_;fb.attachmentCount=2;fb.pAttachments=attachments;fb.width=width;fb.height=height;fb.layers=1;
         require(vkCreateFramebuffer_(device_,&fb,nullptr,&framebuffer_),"create framebuffer");
-        VkPushConstantRange range{};range.stageFlags=VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT;range.size=96;
-        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pl.pushConstantRangeCount=1;pl.pPushConstantRanges=&range;
+        VkDescriptorSetLayoutBinding binding{};binding.binding=0;binding.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;binding.descriptorCount=1;binding.stageFlags=VK_SHADER_STAGE_FRAGMENT_BIT;
+        VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};dl.bindingCount=1;dl.pBindings=&binding;
+        require(vkCreateDescriptorSetLayout_(device_,&dl,nullptr,&material_layout_),"create material layout");
+        VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1};
+        VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};dp.maxSets=1;dp.poolSizeCount=1;dp.pPoolSizes=&pool_size;
+        require(vkCreateDescriptorPool_(device_,&dp,nullptr,&material_pool_),"create material pool");
+        VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};da.descriptorPool=material_pool_;da.descriptorSetCount=1;da.pSetLayouts=&material_layout_;
+        require(vkAllocateDescriptorSets_(device_,&da,&material_set_),"allocate material set");
+        buffer(sizeof(material_pixels),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,material_buffer_,material_memory_);
+        void* mapped=nullptr;require(vkMapMemory_(device_,material_memory_,0,sizeof(material_pixels),0,&mapped),"map material atlas");
+        std::memcpy(mapped,material_pixels.data(),sizeof(material_pixels));vkUnmapMemory_(device_,material_memory_);
+        VkDescriptorBufferInfo bi{material_buffer_,0,sizeof(material_pixels)};
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};write.dstSet=material_set_;write.dstBinding=0;write.descriptorCount=1;write.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;write.pBufferInfo=&bi;
+        vkUpdateDescriptorSets_(device_,1,&write,0,nullptr);
+        VkPushConstantRange range{};range.stageFlags=VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT;range.size=112;
+        VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pl.pushConstantRangeCount=1;pl.pPushConstantRanges=&range;pl.setLayoutCount=1;pl.pSetLayouts=&material_layout_;
         require(vkCreatePipelineLayout_(device_,&pl,nullptr,&layout_),"create pipeline layout");
         VkShaderModule vert=VK_NULL_HANDLE,frag=VK_NULL_HANDLE;
         try {
@@ -200,12 +222,19 @@ public:
     const std::string& error() const { return error_; }
     std::size_t mesh_count() const { return meshes_.size(); }
     bool budget_hit() const { return budget_hit_; }
+    std::uint64_t geometry_uploads() const { return geometry_uploads_; }
+    std::uint64_t upload_bytes() const { return upload_bytes_; }
     ~VulkanScene() {
         if(device_ && vkDeviceWaitIdle_) vkDeviceWaitIdle_(device_);
         if(device_) {
             if(readback_data_ && vkUnmapMemory_) vkUnmapMemory_(device_,readback_memory_);
+            if(vertex_data_ && vkUnmapMemory_) vkUnmapMemory_(device_,vertex_memory_);
             if(pipeline_ && vkDestroyPipeline_) vkDestroyPipeline_(device_,pipeline_,nullptr);
             if(layout_ && vkDestroyPipelineLayout_) vkDestroyPipelineLayout_(device_,layout_,nullptr);
+            if(material_pool_ && vkDestroyDescriptorPool_) vkDestroyDescriptorPool_(device_,material_pool_,nullptr);
+            if(material_layout_ && vkDestroyDescriptorSetLayout_) vkDestroyDescriptorSetLayout_(device_,material_layout_,nullptr);
+            if(material_buffer_ && vkDestroyBuffer_) vkDestroyBuffer_(device_,material_buffer_,nullptr);
+            if(material_memory_ && vkFreeMemory_) vkFreeMemory_(device_,material_memory_,nullptr);
             if(framebuffer_ && vkDestroyFramebuffer_) vkDestroyFramebuffer_(device_,framebuffer_,nullptr);
             if(pass_ && vkDestroyRenderPass_) vkDestroyRenderPass_(device_,pass_,nullptr);
             if(color_view_ && vkDestroyImageView_) vkDestroyImageView_(device_,color_view_,nullptr);
@@ -252,36 +281,62 @@ public:
             auto dot=[](Vector a,Vector b){return a.x*b.x+a.y*b.y+a.z*b.z;};
             const double aspect=double(width)/height;
             const double y_origin=std::floor(eye.y/16.0)*16.0;
-            std::vector<Vertex> stream;
+            std::vector<Vec3> visible;
             for(auto& [c,m]:meshes_) {
                 if(m.vertices.empty()) continue;
                 Vector offset{c.x*16.0+8-eye.x,c.y*16.0+8-eye.y,c.z*16.0+8-eye.z};
                 double z=dot(offset,f),x=dot(offset,right),y=dot(offset,up),bound=14;
                 if(z < -bound || z>maxdist+bound || std::abs(x)>std::max(0.0,z)*aspect*.65+bound*2 || std::abs(y)>std::max(0.0,z)*.65+bound*2) continue;
-                auto first=stream.size(); stream.insert(stream.end(),m.vertices.begin(),m.vertices.end());
-                float y_offset=float(double(c.y*16)-y_origin);
-                for(std::size_t i=first;i<stream.size();++i) stream[i].y+=y_offset;
+                visible.push_back(c);
             }
-            auto box=[&](Point p) {
-                float x0=float(p.x-3),x1=float(p.x+3),y0=float(p.y-y_origin),y1=float(p.y-y_origin+18),z0=float(p.z-3),z1=float(p.z+3);
-                const float points[8][3]={{x0,y0,z0},{x1,y0,z0},{x1,y1,z0},{x0,y1,z0},{x0,y0,z1},{x1,y0,z1},{x1,y1,z1},{x0,y1,z1}};
-                for(int i : {0,1,2,0,2,3,4,6,5,4,7,6,0,4,5,0,5,1,3,2,6,3,6,7,0,3,7,0,7,4,1,5,6,1,6,2}) stream.push_back({points[i][0],points[i][1],points[i][2],.88f,.47f,.33f,0,0,0});
-            };
-            for(auto p:players) box(p);
+            auto origin=static_cast<std::int64_t>(y_origin);
+            bool origin_changed=origin!=cached_y_origin_;
+            bool geometry_changed=origin_changed || mesh_generation_!=cached_generation_ || visible!=cached_visible_;
+            if(geometry_changed) {
+                geometry_cache_.clear();
+                for(auto c:visible) {
+                    const auto& mesh=meshes_.at(c);
+                    auto first=geometry_cache_.size();geometry_cache_.insert(geometry_cache_.end(),mesh.vertices.begin(),mesh.vertices.end());
+                    float y_offset=float(double(c.y*16)-y_origin);
+                    for(std::size_t i=first;i<geometry_cache_.size();++i) geometry_cache_[i].y+=y_offset;
+                }
+                cached_visible_=std::move(visible);cached_generation_=mesh_generation_;
+            }
+            bool players_changed=origin_changed || players.size()!=cached_players_.size();
+            if(!players_changed) for(std::size_t i=0;i<players.size();++i)
+                if(players[i].x!=cached_players_[i].x || players[i].y!=cached_players_[i].y || players[i].z!=cached_players_[i].z) {players_changed=true;break;}
+            if(players_changed) {
+                avatar_cache_.clear();
+                for(auto p:players) {
+                    float x0=float(p.x-3),x1=float(p.x+3),y0=float(p.y-y_origin),y1=float(p.y-y_origin+18),z0=float(p.z-3),z1=float(p.z+3);
+                    const float points[8][3]={{x0,y0,z0},{x1,y0,z0},{x1,y1,z0},{x0,y1,z0},{x0,y0,z1},{x1,y0,z1},{x1,y1,z1},{x0,y1,z1}};
+                    for(int i : {0,1,2,0,2,3,4,6,5,4,7,6,0,4,5,0,5,1,3,2,6,3,6,7,0,3,7,0,7,4,1,5,6,1,6,2}) avatar_cache_.push_back({points[i][0],points[i][1],points[i][2],.88f,.47f,.33f,0,0,0});
+                }
+                cached_players_=players;
+            }
+            cached_y_origin_=origin;
             require(vkWaitForFences_(device_,1,&fence_,VK_TRUE,UINT64_MAX),"wait for frame");
-            VkDeviceSize size=stream.size()*sizeof(Vertex);
+            const std::size_t geometry_size=geometry_cache_.size()*sizeof(Vertex), avatar_size=avatar_cache_.size()*sizeof(Vertex);
+            VkDeviceSize size=geometry_size+avatar_size; bool reallocated=false;
             if(size>vertex_capacity_) {
+                if(vertex_data_) {vkUnmapMemory_(device_,vertex_memory_);vertex_data_=nullptr;}
                 if(vertices_) {vkDestroyBuffer_(device_,vertices_,nullptr);vertices_=VK_NULL_HANDLE;}
                 if(vertex_memory_) {vkFreeMemory_(device_,vertex_memory_,nullptr);vertex_memory_=VK_NULL_HANDLE;}
                 vertex_capacity_=4096;while(vertex_capacity_<size) vertex_capacity_*=2;
                 buffer(vertex_capacity_,VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,vertices_,vertex_memory_);
+                require(vkMapMemory_(device_,vertex_memory_,0,vertex_capacity_,0,&vertex_data_),"map vertices");
+                reallocated=true;
             }
-            if(size) {
-                void* dest=nullptr;require(vkMapMemory_(device_,vertex_memory_,0,size,0,&dest),"map vertices");
-                std::memcpy(dest,stream.data(),static_cast<std::size_t>(size));vkUnmapMemory_(device_,vertex_memory_);
+            if(geometry_size && (geometry_changed || reallocated)) {
+                std::memcpy(vertex_data_,geometry_cache_.data(),geometry_size); ++geometry_uploads_;upload_bytes_+=geometry_size;
             }
-            struct Push { float matrix[16],eye_distance[4];int32_t selection[4]; } push{};
-            static_assert(sizeof(Push)==96);
+            if(avatar_size && (geometry_changed || players_changed || reallocated)) {
+                std::memcpy(static_cast<char*>(vertex_data_)+geometry_size,avatar_cache_.data(),avatar_size);upload_bytes_+=avatar_size;
+            }
+            const auto vertex_count=geometry_cache_.size()+avatar_cache_.size();
+            struct Push { float matrix[16],eye_distance[4];int32_t selection[4],origin[4]; } push{};
+            static_assert(sizeof(Push)==112);
+            push.origin[1]=static_cast<int32_t>(static_cast<std::uint64_t>(static_cast<std::int64_t>(y_origin))&63u);
             double near_plane=.2,far_plane=std::max(maxdist+32,256.0),k=far_plane/(far_plane-near_plane),sx=1/(aspect*.65),sy=1/.65;
             Vector rebased_eye=eye; rebased_eye.y-=y_origin;
             double m[]={sx*right.x,-sy*up.x,k*f.x,f.x,sx*right.y,-sy*up.y,k*f.y,f.y,sx*right.z,-sy*up.z,k*f.z,f.z,-sx*dot(right,rebased_eye),sy*dot(up,rebased_eye),-k*dot(f,rebased_eye)-near_plane*k,-dot(f,rebased_eye)};
@@ -295,8 +350,9 @@ public:
             VkRenderPassBeginInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};rp.renderPass=pass_;rp.framebuffer=framebuffer_;rp.renderArea={{0,0},{width,height}};rp.clearValueCount=2;rp.pClearValues=clear;
             vkCmdBeginRenderPass_(command_,&rp,VK_SUBPASS_CONTENTS_INLINE);
             vkCmdBindPipeline_(command_,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline_);
+            vkCmdBindDescriptorSets_(command_,VK_PIPELINE_BIND_POINT_GRAPHICS,layout_,0,1,&material_set_,0,nullptr);
             vkCmdPushConstants_(command_,layout_,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(push),&push);
-            if(size) {VkDeviceSize offset=0;vkCmdBindVertexBuffers_(command_,0,1,&vertices_,&offset);vkCmdDraw_(command_,static_cast<uint32_t>(stream.size()),1,0,0);}
+            if(size) {VkDeviceSize offset=0;vkCmdBindVertexBuffers_(command_,0,1,&vertices_,&offset);vkCmdDraw_(command_,static_cast<uint32_t>(vertex_count),1,0,0);}
             vkCmdEndRenderPass_(command_);
             VkBufferImageCopy copy{};copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.imageExtent={width,height,1};
             vkCmdCopyImageToBuffer_(command_,color_,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,readback_,1,&copy);

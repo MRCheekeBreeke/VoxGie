@@ -1,4 +1,4 @@
-VoxGie 0.0.3 prerelease (prototype, Windows x64)
+VoxGie 0.0.3a prerelease (prototype, Windows x64)
 
 1. Extract the ENTIRE archive to a folder you can write to (not Program Files).
 2. Run PLAY.bat and choose Singleplayer, Servers, Settings or Quit.
@@ -23,9 +23,11 @@ and experimental Vulkan scene rendering are selectable. Vulkan renders offscreen
 at 960x540 and reads back through CPU for SDL presentation; it is not a swapchain.
 It is tested with software Vulkan, not yet validated on real Windows GPUs.
 
-New worlds contain rolling terrain, sand, gravel and procedural oak trees.
-Existing worlds retain their legacy generator; create a new world directory for
-new terrain. Keep generator.txt with the saved world and make backups. Multi-chunk breaks are not atomic on disk errors.
+New worlds contain rolling terrain, sand, gravel and oak trees with separate
+voxel-built leaves. Existing 0.0.3 worlds keep their old dense foliage generator.
+World-aligned pixel art materials use one color pixel per voxel face.
+Existing worlds retain their generator; create a new world directory for
+new terrain and leaves, for example: PLAY.bat --world worlds\new Keep generator.txt with the saved world and make backups. Multi-chunk breaks are not atomic on disk errors.
 World saves: worlds\default beside the game executable. Copy this folder to back up
 world changes. The X/Z boundary is 1024 x 1024 blocks; Y has a distant numeric
 guard. Player positions are not saved. The local server only exposes LAN after

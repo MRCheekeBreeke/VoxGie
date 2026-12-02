@@ -90,6 +90,20 @@ int main() {
     }
     for(int material=0;material<=max_material;++material) CHECK(generated_counts[material]>0);
     CHECK(natural.chunk({-20,2,10})==natural.chunk({-20,2,10}));
+    World leafy;leafy.set_terrain_version(TerrainVersion::leafy);
+    std::size_t old_leaves=0,new_leaves=0,adjacent_leaves=0;
+    for(int cx=-30;cx<30;cx+=2) for(int cz=-30;cz<30;cz+=2) for(int cy=0;cy<8;++cy) {
+        auto original=natural.chunk({cx,cy,cz}), changed=leafy.chunk({cx,cy,cz});
+        for(int y=0;y<16;++y) for(int z=0;z<16;++z) for(int x=0;x<16;++x) {
+            auto i=index(x,y,z);auto old=original[i],v=changed[i];
+            if(old==oak_leaves) ++old_leaves;
+            if(v==oak_leaves) {++new_leaves; if(x<15 && changed[index(x+1,y,z)]==oak_leaves) ++adjacent_leaves;}
+            if(old!=oak_leaves) CHECK(v==old);
+            else CHECK(v==air || v==oak_leaves);
+        }
+        for(int i=0;i<4;++i) {int x=(i*5)%16,y=(i*7)%16,z=(i*11)%16;CHECK(changed[index(x,y,z)]==leafy.get({cx*16+x,cy*16+y,cz*16+z}));}
+    }
+    CHECK(new_leaves>0 && adjacent_leaves>0 && old_leaves>new_leaves*5);
     World brush; CHECK(handle_request(brush, "BREAK 15 -100 15 2") == "OK 33\n");
     CHECK(brush.get({15,-100,15})==air); CHECK(brush.get({17,-100,15})==air);
     CHECK(brush.get({18,-100,15})==stone); CHECK(handle_request(brush, "BREAK 0 0 0 6") == "ERR radius\n");

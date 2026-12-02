@@ -80,7 +80,7 @@ with tempfile.TemporaryDirectory() as directory:
             assert client.stdout.replace(b'\r\n', b'\n') == b'OK VOXGIE 5\nOK 3\n'
     finally: stop(p)
     assert list(Path(directory).glob('*.vgc'))
-    assert (Path(directory)/'generator.txt').read_text().strip()=='natural-2'
+    assert (Path(directory)/'generator.txt').read_text().strip()=='leafy-3'
     p, c = start(directory, pn)
     try:
         with c:

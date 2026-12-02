@@ -33,7 +33,7 @@ bool valid_chunk_position(Vec3 p) noexcept;
 using Chunk = std::array<Voxel, chunk_volume>;
 std::size_t index(int x, int y, int z) noexcept;
 Voxel generated_voxel(Vec3 p) noexcept;
-enum class TerrainVersion { legacy = 1, natural = 2 };
+enum class TerrainVersion { legacy = 1, natural = 2, leafy = 3 };
 class World {
 public:
     explicit World(std::size_t max_modified_chunks = 4096) : max_modified_chunks_(max_modified_chunks) {}

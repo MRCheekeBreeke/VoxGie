@@ -2,9 +2,9 @@
 layout(location=0) in vec3 in_position;
 layout(location=1) in vec3 in_color;
 layout(location=2) in vec3 in_normal;
-layout(push_constant) uniform Scene { mat4 matrix; vec4 eye_distance; ivec4 selection; } scene;
+layout(push_constant) uniform Scene { mat4 matrix; vec4 eye_distance; ivec4 selection; ivec4 origin; } scene;
 layout(location=0) out vec3 world_position;
-layout(location=1) out vec3 color;
+layout(location=1) flat out vec3 color;
 layout(location=2) flat out vec3 normal;
 void main() {
     gl_Position=scene.matrix*vec4(in_position,1.0);

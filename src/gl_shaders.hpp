@@ -1,0 +1,44 @@
+#pragma once
+static constexpr const char* gl_scene_vert=R"GLSL(
+#version 120
+uniform float y_phase;
+varying vec3 position;
+varying vec3 normal;
+varying float material;
+varying float distance_to_eye;
+void main() {
+    gl_Position=ftransform();
+    position=vec3(gl_Vertex.x,gl_Vertex.y+y_phase,gl_Vertex.z);
+    normal=gl_Normal;
+    material=gl_Color.a*16.0;
+    distance_to_eye=length((gl_ModelViewMatrix*gl_Vertex).xyz);
+}
+)GLSL";
+static constexpr const char* gl_scene_frag=R"GLSL(
+#version 120
+uniform sampler2D atlas;
+uniform float max_distance;
+varying vec3 position;
+varying vec3 normal;
+varying float material;
+varying float distance_to_eye;
+void main() {
+    int id=int(floor(material+0.5));
+    float layer=7.0;
+    if(id==1) layer=normal.y>0.5?0.0:1.0;
+    else if(id==2) layer=1.0;
+    else if(id==3) layer=2.0;
+    else if(id==4) layer=3.0;
+    else if(id==5) layer=4.0;
+    else if(id==6) layer=5.0;
+    else if(id==7) layer=6.0;
+    vec3 cell=floor(position-normal*0.001);
+    float u=abs(normal.x)>0.5?cell.z:cell.x;
+    float v=abs(normal.y)>0.5?cell.z:cell.y;
+    vec2 uv=vec2((mod(u,64.0)+0.5)/64.0,(mod(v,64.0)+layer*64.0+0.5)/512.0);
+    vec3 color=texture2D(atlas,uv).rgb;
+    color*=normal.y>0.5?1.0:abs(normal.x)>0.5?0.72:0.84;
+    float fog=clamp((distance_to_eye-max_distance*0.5)/(max_distance*0.5),0.0,1.0)*0.8;
+    gl_FragColor=vec4(mix(color,vec3(.59,.72,.80),fog),1.0);
+}
+)GLSL";

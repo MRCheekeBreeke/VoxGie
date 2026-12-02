@@ -1,13 +1,15 @@
 // OpenGL 2.1 compatibility backend. Included here to share Cache/Hit without
 // exposing client-side networking types to the engine.
+#include "gl_shaders.hpp"
 class GLScene {
-    struct Vertex { float x,y,z,r,g,b,a; };
+    struct Vertex { float x,y,z,r,g,b,a,nx,ny,nz; };
     struct Mesh { GLuint buffer=0; int count=0; std::array<std::uint64_t,7> signature{}; };
 #define GL_BASE_LIST(X) \
     X(glGetIntegerv) X(glGetError) X(glPushAttrib) X(glPopAttrib) X(glPushClientAttrib) X(glPopClientAttrib) \
     X(glMatrixMode) X(glPushMatrix) X(glPopMatrix) X(glLoadIdentity) X(glLoadMatrixd) X(glTranslated) X(glFrustum) X(glViewport) \
     X(glClear) X(glClearColor) X(glEnable) X(glDisable) X(glDepthFunc) X(glDepthMask) X(glBlendFunc) \
-    X(glFogf) X(glFogi) X(glFogfv) X(glPolygonOffset) X(glEnableClientState) X(glDisableClientState) X(glVertexPointer) X(glColorPointer) X(glDrawArrays)
+    X(glFogf) X(glFogi) X(glFogfv) X(glPolygonOffset) X(glEnableClientState) X(glDisableClientState) X(glVertexPointer) X(glColorPointer) X(glNormalPointer) X(glDrawArrays) \
+    X(glGenTextures) X(glDeleteTextures) X(glBindTexture) X(glTexParameteri) X(glTexImage2D)
 #define DECLARE_GL(name) decltype(&::name) name##_ = nullptr;
     GL_BASE_LIST(DECLARE_GL)
 #undef DECLARE_GL
@@ -16,6 +18,24 @@ class GLScene {
     PFNGLBUFFERDATAPROC data_=nullptr;
     PFNGLDELETEBUFFERSPROC del_=nullptr;
     PFNGLUSEPROGRAMPROC use_=nullptr;
+    PFNGLCREATESHADERPROC create_shader_=nullptr;
+    PFNGLSHADERSOURCEPROC shader_source_=nullptr;
+    PFNGLCOMPILESHADERPROC compile_shader_=nullptr;
+    PFNGLGETSHADERIVPROC get_shader_=nullptr;
+    PFNGLGETSHADERINFOLOGPROC shader_log_=nullptr;
+    PFNGLDELETESHADERPROC delete_shader_=nullptr;
+    PFNGLCREATEPROGRAMPROC create_program_=nullptr;
+    PFNGLATTACHSHADERPROC attach_shader_=nullptr;
+    PFNGLLINKPROGRAMPROC link_program_=nullptr;
+    PFNGLGETPROGRAMIVPROC get_program_=nullptr;
+    PFNGLGETPROGRAMINFOLOGPROC program_log_=nullptr;
+    PFNGLDELETEPROGRAMPROC delete_program_=nullptr;
+    PFNGLGETUNIFORMLOCATIONPROC uniform_location_=nullptr;
+    PFNGLUNIFORM1IPROC uniform1i_=nullptr;
+    PFNGLUNIFORM1FPROC uniform1f_=nullptr;
+    PFNGLACTIVETEXTUREPROC active_texture_=nullptr;
+    GLuint program_=0, material_texture_=0;
+    GLint y_phase_=-1, max_distance_=-1;
     SDL_Window* window_;
     std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
     std::shared_ptr<const std::vector<Vec3>> order_;
@@ -36,11 +56,8 @@ class GLScene {
         meshes_.erase(it);
     }
     static void quad(std::vector<Vertex>& vertices,const MeshQuad& q, Vec3 c) {
-        auto color=material_color(q.material,q.axis==1 && q.direction==1);
-        float r=float(color.r),g=float(color.g),b=float(color.b);
-        float shade=q.axis==1 && q.direction==1?1.0f:q.axis==0?0.72f:0.84f;
         for(int i : {0,1,2,0,2,3}) {
-            auto p=q.corners[i]; vertices.push_back({float(c.x*16+p.x),float(p.y),float(c.z*16+p.z),r*shade/255,g*shade/255,b*shade/255,1});
+            auto p=q.corners[i]; vertices.push_back({float(c.x*16+p.x),float(p.y),float(c.z*16+p.z),1,1,1,float(q.material)/16.0f,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0)});
         }
     }
     // Returns true if the relatively expensive mesher ran.
@@ -77,6 +94,7 @@ class GLScene {
         bind_(GL_ARRAY_BUFFER,buffer);
         glVertexPointer_(3,GL_FLOAT,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,x)));
         glColorPointer_(4,GL_FLOAT,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,r)));
+        glNormalPointer_(GL_FLOAT,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,nx)));
         glDrawArrays_(GL_TRIANGLES,0,count);
     }
     void temp_draw(const std::vector<Vertex>& vertices) {
@@ -97,10 +115,40 @@ public:
         del_=reinterpret_cast<PFNGLDELETEBUFFERSPROC>(SDL_GL_GetProcAddress("glDeleteBuffers"));
         use_=reinterpret_cast<PFNGLUSEPROGRAMPROC>(SDL_GL_GetProcAddress("glUseProgram"));
         if(!gen_ || !bind_ || !data_ || !del_ || !use_) return false;
-        GLint depth=0; glGetIntegerv_(GL_DEPTH_BITS,&depth);
-        return depth>=16;
+#define GL_PROC(field,type,name) field=reinterpret_cast<type>(SDL_GL_GetProcAddress(name));if(!field) return false;
+        GL_PROC(create_shader_,PFNGLCREATESHADERPROC,"glCreateShader") GL_PROC(shader_source_,PFNGLSHADERSOURCEPROC,"glShaderSource")
+        GL_PROC(compile_shader_,PFNGLCOMPILESHADERPROC,"glCompileShader") GL_PROC(get_shader_,PFNGLGETSHADERIVPROC,"glGetShaderiv")
+        GL_PROC(shader_log_,PFNGLGETSHADERINFOLOGPROC,"glGetShaderInfoLog") GL_PROC(delete_shader_,PFNGLDELETESHADERPROC,"glDeleteShader")
+        GL_PROC(create_program_,PFNGLCREATEPROGRAMPROC,"glCreateProgram") GL_PROC(attach_shader_,PFNGLATTACHSHADERPROC,"glAttachShader")
+        GL_PROC(link_program_,PFNGLLINKPROGRAMPROC,"glLinkProgram") GL_PROC(get_program_,PFNGLGETPROGRAMIVPROC,"glGetProgramiv")
+        GL_PROC(program_log_,PFNGLGETPROGRAMINFOLOGPROC,"glGetProgramInfoLog") GL_PROC(delete_program_,PFNGLDELETEPROGRAMPROC,"glDeleteProgram")
+        GL_PROC(uniform_location_,PFNGLGETUNIFORMLOCATIONPROC,"glGetUniformLocation") GL_PROC(uniform1i_,PFNGLUNIFORM1IPROC,"glUniform1i")
+        GL_PROC(uniform1f_,PFNGLUNIFORM1FPROC,"glUniform1f") GL_PROC(active_texture_,PFNGLACTIVETEXTUREPROC,"glActiveTexture")
+#undef GL_PROC
+        GLint depth=0; glGetIntegerv_(GL_DEPTH_BITS,&depth); if(depth<16) return false;
+        auto shader=[&](GLenum type,const char* source)->GLuint {
+            GLuint id=create_shader_(type);if(!id) return 0; shader_source_(id,1,&source,nullptr);compile_shader_(id);
+            GLint ok=0;get_shader_(id,GL_COMPILE_STATUS,&ok);if(!ok) {char log[2048]{};shader_log_(id,sizeof(log),nullptr,log);std::cerr<<"OpenGL shader: "<<log<<'\n';delete_shader_(id);return 0;} return id;
+        };
+        GLuint vs=shader(GL_VERTEX_SHADER,gl_scene_vert),fs=shader(GL_FRAGMENT_SHADER,gl_scene_frag);
+        if(!vs || !fs) {if(vs) delete_shader_(vs);if(fs) delete_shader_(fs);return false;}
+        program_=create_program_();if(program_) {attach_shader_(program_,vs);attach_shader_(program_,fs);link_program_(program_);}
+        delete_shader_(vs);delete_shader_(fs);
+        GLint linked=0;if(program_) get_program_(program_,GL_LINK_STATUS,&linked);
+        if(!linked) {char log[2048]{};if(program_)program_log_(program_,sizeof(log),nullptr,log);std::cerr<<"OpenGL shader link: "<<log<<'\n';return false;}
+        y_phase_=uniform_location_(program_,"y_phase");max_distance_=uniform_location_(program_,"max_distance");
+        glGenTextures_(1,&material_texture_);if(!material_texture_) return false;
+        active_texture_(GL_TEXTURE0);glBindTexture_(GL_TEXTURE_2D,material_texture_);
+        glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+        glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+        glTexImage2D_(GL_TEXTURE_2D,0,GL_RGBA,texture_size,texture_size*texture_layers,0,GL_RGBA,GL_UNSIGNED_BYTE,material_pixels.data());
+        return glGetError_()==GL_NO_ERROR;
     }
-    ~GLScene() { if(del_) for(auto& [_,mesh]:meshes_) if(mesh.buffer) del_(1,&mesh.buffer); }
+    ~GLScene() {
+        if(del_) for(auto& [_,mesh]:meshes_) if(mesh.buffer) del_(1,&mesh.buffer);
+        if(material_texture_ && glDeleteTextures_) glDeleteTextures_(1,&material_texture_);
+        if(program_ && delete_program_) delete_program_(program_);
+    }
     std::size_t mesh_count() const { return meshes_.size(); }
     bool budget_hit() const { return budget_hit_; }
     void render(const std::shared_ptr<const Cache>& cache_snapshot, const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist, Hit selected,int brush, const std::shared_ptr<const std::vector<Vec3>>& order) {
@@ -127,7 +175,9 @@ public:
         glDepthMask_(GL_TRUE); glDepthFunc_(GL_LEQUAL); glClearColor_(0.59f,0.72f,0.80f,1); glClear_(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
         glEnable_(GL_FOG); glFogi_(GL_FOG_MODE,GL_LINEAR); GLfloat fog[]={.59f,.72f,.80f,1}; glFogfv_(GL_FOG_COLOR,fog);
         glFogf_(GL_FOG_START,float(maxdist*.5)); glFogf_(GL_FOG_END,float(maxdist));
-        glEnableClientState_(GL_VERTEX_ARRAY); glEnableClientState_(GL_COLOR_ARRAY); glDisableClientState_(GL_TEXTURE_COORD_ARRAY);
+        glEnableClientState_(GL_VERTEX_ARRAY); glEnableClientState_(GL_COLOR_ARRAY);glEnableClientState_(GL_NORMAL_ARRAY);glDisableClientState_(GL_TEXTURE_COORD_ARRAY);
+        active_texture_(GL_TEXTURE0);glBindTexture_(GL_TEXTURE_2D,material_texture_);use_(program_);
+        uniform1i_(uniform_location_(program_,"atlas"),0);uniform1f_(max_distance_,float(maxdist));
         if(order_!=order) { order_=order; cursor_=0; }
         static const std::vector<Vec3> empty_order;
         const auto& ordered=order_ ? *order_ : empty_order;
@@ -160,13 +210,15 @@ public:
             Vector offset{c.x*16.0+8-eye.x,c.y*16.0+8-eye.y,c.z*16.0+8-eye.z};
             double z=dot(offset,forward),x=dot(offset,right),y=dot(offset,up),bound=14;
             if(z < -bound || z > maxdist+bound || std::abs(x)>std::max(0.0,z)*aspect*.65+bound*2 || std::abs(y)>std::max(0.0,z)*.65+bound*2) continue;
+            uniform1f_(y_phase_,float(static_cast<std::uint64_t>(c.y*16)&63u));
             glPushMatrix_(); glTranslated_(0,double(c.y*16)-y_origin,0); draw_vertices(m.buffer,m.count); glPopMatrix_();
         }
-        // Player boxes and brush overlay share the same GPU depth buffer.
+        // Player boxes and brush overlay use the compatibility path.
+        use_(0);glDisableClientState_(GL_NORMAL_ARRAY);
         std::vector<Vertex> extra;
         auto box=[&](double x0,double y0,double z0,double x1,double y1,double z1,float r,float g,float b,float a) {
             const float p[8][3]={{float(x0),float(y0),float(z0)},{float(x1),float(y0),float(z0)},{float(x1),float(y1),float(z0)},{float(x0),float(y1),float(z0)},{float(x0),float(y0),float(z1)},{float(x1),float(y0),float(z1)},{float(x1),float(y1),float(z1)},{float(x0),float(y1),float(z1)}};
-            for(int i : {0,1,2,0,2,3,4,6,5,4,7,6,0,4,5,0,5,1,3,2,6,3,6,7,0,3,7,0,7,4,1,5,6,1,6,2}) extra.push_back({p[i][0],p[i][1],p[i][2],r,g,b,a});
+            for(int i : {0,1,2,0,2,3,4,6,5,4,7,6,0,4,5,0,5,1,3,2,6,3,6,7,0,3,7,0,7,4,1,5,6,1,6,2}) extra.push_back({p[i][0],p[i][1],p[i][2],r,g,b,a,0,0,0});
         };
         for(auto p:players) box(p.x-3,p.y-y_origin,p.z-3,p.x+3,p.y-y_origin+18,p.z+3,.88f,.47f,.33f,1);
         temp_draw(extra); extra.clear();

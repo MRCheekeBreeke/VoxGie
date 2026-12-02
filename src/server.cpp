@@ -27,7 +27,7 @@ std::string player_request(Client& client, const std::vector<Client>& clients, c
         client.joined=true; client.id=next_id++;
         client.x=8.0+double((client.id % 8)*10); client.z=8.0+double(((client.id / 8)%8)*10);
         client.y=40.0;
-        if(world.terrain_version()==voxgie::TerrainVersion::natural) {
+        if(world.terrain_version()!=voxgie::TerrainVersion::legacy) {
             // Place the entire player footprint above terrain, including edits.
             int top=-64;
             for(int z=int(client.z)-3;z<int(client.z)+3;++z) for(int x=int(client.x)-3;x<int(client.x)+3;++x)

@@ -5,6 +5,7 @@
 #include "voxgie/chunk_order.hpp"
 #include "voxgie/mesh.hpp"
 #include "voxgie/storage.hpp"
+#include "materials.hpp"
 #include <SDL.h>
 #include <SDL_opengl.h>
 #define VK_NO_PROTOTYPES
@@ -24,6 +25,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -111,18 +113,6 @@ Vector operator+(Vector a, Vector b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
 Vector operator*(Vector a, double k) { return {a.x*k,a.y*k,a.z*k}; }
 Vector normalize(Vector a) { auto l=std::sqrt(a.x*a.x+a.y*a.y+a.z*a.z); return a*(1.0/l); }
 Vector look(double yaw, double pitch) { return {std::sin(yaw)*std::cos(pitch),std::sin(pitch),std::cos(yaw)*std::cos(pitch)}; }
-struct Color3 { double r,g,b; };
-Color3 material_color(Voxel material,bool top) {
-    switch(material) {
-        case grass: return top ? Color3{103,160,103} : Color3{124,139,94};
-        case dirt: return {144,112,83}; case stone: return {130,138,143};
-        case sand: return {205,192,142}; case gravel: return {124,121,116};
-        case oak_bark: return {89,65,44}; case oak_wood: return {171,135,83};
-        case oak_leaves: return {64,126,57};
-        default: return {224,120,85}; // player avatar, not a world material
-    }
-}
-
 class Network {
     struct Entry { std::shared_ptr<const CachedChunk> chunk; Clock::time_point updated; std::int64_t revision; };
     std::mutex mutex_;
@@ -436,8 +426,10 @@ void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& ca
         double sky=std::clamp(d.y*0.5+0.5,0.0,1.0);
         double br=175-48*sky,bg=205-40*sky,bb=220-25*sky;
         if(hit.voxel) {
-            auto material=material_color(hit.voxel,hit.normal.y>0.5);
-            double r=material.r,g=material.g,b=material.b;
+            int axis=hit.normal.x!=0 ? 0 : hit.normal.y!=0 ? 1 : 2;
+            int direction=axis==0 ? (hit.normal.x>0?1:-1) : axis==1 ? (hit.normal.y>0?1:-1) : (hit.normal.z>0?1:-1);
+            auto pixel=material_pixel(hit.voxel,hit.cell,axis,direction);
+            double r=double(pixel&255),g=double((pixel>>8)&255),b=double((pixel>>16)&255);
             double shade=hit.normal.y>0.5?1.0:hit.normal.x!=0?0.72:0.84;
             double fog=std::clamp((hit.dist-maxdist*0.5)/(maxdist*0.5),0.0,1.0)*0.8;
             br=r*shade*(1-fog)+br*fog; bg=g*shade*(1-fog)+bg*fog; bb=b*shade*(1-fog)+bb*fog;
