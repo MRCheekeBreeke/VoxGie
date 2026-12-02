@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory() as directory:
         with a, socket.create_connection(('127.0.0.1', pn), timeout=2) as b:
             b.settimeout(3); af = a.makefile('rb'); bf = b.makefile('rb')
             a.sendall(b'HELLO\nSET -17 100 32 3\n')
-            assert af.readline() == b'OK VOXGIE 7\n'
+            assert af.readline() == b'OK VOXGIE 8\n'
             assert af.readline() == b'OK\n'
             b.sendall(b'GET -17 100 32\nCHUNK -2 6 2\n')
             assert bf.readline() == b'OK 3\n'
@@ -80,10 +80,10 @@ with tempfile.TemporaryDirectory() as directory:
             one.sendall(b'STATE 8 40 8\n'); assert first.readline()==b'OK 0\n'
         with socket.create_connection(('127.0.0.1', pn), timeout=2) as half:
             half.settimeout(3); half.sendall(b'HELLO\n'); half.shutdown(socket.SHUT_WR)
-            assert half.makefile('rb').readline() == b'OK VOXGIE 7\n'
+            assert half.makefile('rb').readline() == b'OK VOXGIE 8\n'
         if len(sys.argv) > 2:
             client = subprocess.run([sys.argv[2], '127.0.0.1', str(pn)], input=b'HELLO\nGET -17 100 32\n', stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5, check=True)
-            assert client.stdout.replace(b'\r\n', b'\n') == b'OK VOXGIE 7\nOK 3\n'
+            assert client.stdout.replace(b'\r\n', b'\n') == b'OK VOXGIE 8\nOK 3\n'
     finally: stop(p)
     assert list(Path(directory).glob('*.vgc'))
     assert (Path(directory)/'generator.txt').read_text().strip()=='biomes-7'

@@ -16,7 +16,7 @@ std::string handle_request(World& w, std::string_view line, Storage* storage) {
     std::istringstream in{std::string(line)};
     std::vector<std::string> t;
     for (std::string s; in >> s;) t.push_back(s);
-    if (t.size() == 1 && t[0] == "HELLO") return "OK VOXGIE 7\n";
+    if (t.size() == 1 && t[0] == "HELLO") return "OK VOXGIE 8\n";
     if (t.size() == 1 && t[0] == "REVISION") return "OK " + std::to_string(w.sequence()) + "\n";
     if (!t.empty() && t[0] == "CHANGES") {
         std::int64_t since=0;
@@ -29,7 +29,7 @@ std::string handle_request(World& w, std::string_view line, Storage* storage) {
         return out + "\n";
     }
     if (t.size() == 1 && t[0] == "STATS") return "OK " + std::to_string(w.modified_chunks()) + "\n";
-    if (t.empty() || (t[0] != "GET" && t[0] != "SET" && t[0] != "CHUNK" && t[0] != "CHUNK_IF" && t[0] != "CHUNK_PACK" && t[0] != "BREAK" && t[0] != "PLACE")) return "ERR command\n";
+    if (t.empty() || (t[0] != "GET" && t[0] != "WATER" && t[0] != "SET" && t[0] != "CHUNK" && t[0] != "CHUNK_IF" && t[0] != "CHUNK_PACK" && t[0] != "BREAK" && t[0] != "PLACE")) return "ERR command\n";
     if (t.size() != ((t[0] == "SET" || t[0] == "CHUNK_IF" || t[0] == "CHUNK_PACK" || t[0] == "BREAK" || t[0] == "PLACE") ? 5u : 4u)) return "ERR arguments\n";
     Vec3 p; std::int64_t material = 0;
     if (!number(t[1], p.x) || !number(t[2], p.y) || !number(t[3], p.z) ||
@@ -71,15 +71,21 @@ std::string handle_request(World& w, std::string_view line, Storage* storage) {
         } else for(const auto& [c,chunk]:changed) if(!w.load_chunk(c,chunk)) return "ERR capacity\n";
         return "OK " + std::to_string(count) + "\n";
     }
-    if (t[0] == "PLACE") {
-        if(material < red_lamp || material > blue_lamp) return "ERR material\n";
-        if(w.view_get(p)!=air || w.has_body_voxel(p)) return "ERR occupied\n";
-        if(storage) { std::string error; return storage->set(w,p,static_cast<Voxel>(material),error) ? "OK\n" : "ERR " + error + "\n"; }
-        return w.set(p,static_cast<Voxel>(material)) ? "OK\n" : "ERR capacity\n";
-    }
     if (t[0] == "GET") return "OK " + std::to_string(w.view_get(p)) + "\n";
-    if (material < 0 || material > max_material) return "ERR material\n";
-    if (w.has_body_voxel(p)) return "ERR occupied\n";
+    if (t[0] == "WATER") return "OK " + std::to_string(water_amount(w.get(p))) + "\n";
+    if (t[0] == "PLACE") {
+        if(material < red_lamp || material > water) return "ERR material\n";
+        if(w.view_get(p)!=air || w.has_body_voxel(p)) return "ERR occupied\n";
+    } else {
+        if (material < 0 || material > max_material) return "ERR material\n";
+        if (w.has_body_voxel(p)) return "ERR occupied\n";
+    }
+    if(material==water) {
+        if(w.water_units()-water_amount(w.get(p))+8>max_water_units)return "ERR capacity\n";
+        auto a=address_of(p);auto chunk=w.chunk(a.chunk);chunk[index(a.x,a.y,a.z)]=make_water(8);
+        if(storage) {std::string error;return storage->set_chunks(w,{{a.chunk,chunk}},error)?"OK\n":"ERR "+error+"\n";}
+        return w.load_chunk(a.chunk,chunk)?"OK\n":"ERR capacity\n";
+    }
     if (storage) {
         std::string error;
         return storage->set(w, p, static_cast<Voxel>(material), error) ? "OK\n" : "ERR " + error + "\n";

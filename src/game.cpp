@@ -206,7 +206,7 @@ class Network {
             auto end=pending.find('\n'); response=pending.substr(0,end); pending.erase(0,end+1); return true;
         };
         std::string response;
-        if (!request("HELLO",response) || response!="OK VOXGIE 7") { net_close(fd); fail("PROTOCOL ERROR"); return; }
+        if (!request("HELLO",response) || response!="OK VOXGIE 8") { net_close(fd); fail("PROTOCOL ERROR"); return; }
         if (!request("JOIN",response)) { net_close(fd); fail("JOIN FAILED"); return; }
         std::istringstream join(response); std::string ok; std::uint64_t id; Point spawn;
         if (!(join>>ok>>id>>spawn.x>>spawn.y>>spawn.z) || ok!="OK") { net_close(fd); fail("JOIN FAILED"); return; }
@@ -288,8 +288,7 @@ class Network {
                 if (!request(cmd,response)) { fail("CONNECTION LOST"); break; }
                 if (response!="OK" && !response.starts_with("OK ")) {
                     std::lock_guard lock(mutex_);
-                    if(response=="ERR fragment_pending") message_="EDIT BLOCKED - SMALL FRAGMENTS NOT SUPPORTED";
-                    else if(response=="ERR capacity") message_="EDIT BLOCKED - WORLD OR BODY LIMIT";
+                    if(response=="ERR capacity") message_="EDIT BLOCKED - WORLD OR BODY LIMIT";
                     else message_="EDIT FAILED - SERVER ERROR";
                     continue;
                 }
@@ -728,14 +727,14 @@ int main(int argc,char** argv) {
             }
             if(page==Menu::servers && scan!=invalid_socket) {
                 if(now-last_scan>std::chrono::seconds(2)) {
-                    const std::string query="VOXGIE_DISCOVER_7"; sockaddr_in dest{}; dest.sin_family=AF_INET;dest.sin_port=htons(27021);
+                    const std::string query="VOXGIE_DISCOVER_8"; sockaddr_in dest{}; dest.sin_family=AF_INET;dest.sin_port=htons(27021);
                     dest.sin_addr.s_addr=htonl(INADDR_BROADCAST);sendto(scan,query.data(),static_cast<int>(query.size()),0,reinterpret_cast<sockaddr*>(&dest),sizeof(dest));
                     dest.sin_addr.s_addr=htonl(INADDR_LOOPBACK);sendto(scan,query.data(),static_cast<int>(query.size()),0,reinterpret_cast<sockaddr*>(&dest),sizeof(dest));
                     last_scan=now;
                 }
                 char buf[128]; sockaddr_in peer{};NetSockLen len=sizeof(peer); int n;
                 while((n=static_cast<int>(recvfrom(scan,buf,sizeof(buf),0,reinterpret_cast<sockaddr*>(&peer),&len)))>0) {
-                    std::string reply(buf,static_cast<std::size_t>(n));const std::string prefix="VOXGIE_SERVER_7 ";
+                    std::string reply(buf,static_cast<std::size_t>(n));const std::string prefix="VOXGIE_SERVER_8 ";
                     if(!reply.starts_with(prefix) || ntohs(peer.sin_port)!=27021) continue;
                     unsigned advertised=0;auto [end,ec]=std::from_chars(reply.data()+prefix.size(),reply.data()+reply.size(),advertised);
                     if(ec!=std::errc{} || end!=reply.data()+reply.size() || advertised==0 || advertised>65535) continue;
@@ -952,7 +951,7 @@ int main(int argc,char** argv) {
                     else if(key==SDLK_f) set_fullscreen();
                     continue;
                 }
-                if(!paused && key>=SDLK_1 && key<=SDLK_3) { selected_lamp=static_cast<Voxel>(red_lamp+(key-SDLK_1)); continue; }
+                if(!paused && key>=SDLK_1 && key<=SDLK_4) { selected_lamp=static_cast<Voxel>(red_lamp+(key-SDLK_1)); continue; }
                 if(!paused && key==SDLK_SPACE && !player.flying) { jump_requested=true; continue; }
                 if(!paused && key==SDLK_f) { player.flying=!player.flying; player.velocity_y=0; }
                 else if(paused && key==SDLK_q) running=false;
@@ -1025,7 +1024,7 @@ int main(int argc,char** argv) {
             }
         }
         if(!paused && !loading && network.connected()) {
-            if(jump_requested) player_jump(player,[&](Vec3 p){return sample(cache,p,true)!=air;});
+            if(jump_requested) player_jump(player,[&](Vec3 p){auto v=sample(cache,p,true);return v!=air && v!=water;});
             const Uint8* keys=SDL_GetKeyboardState(nullptr);
             double forward=double(keys[SDL_SCANCODE_W])-double(keys[SDL_SCANCODE_S]);
             double strafe=double(keys[SDL_SCANCODE_D])-double(keys[SDL_SCANCODE_A]);
@@ -1034,7 +1033,7 @@ int main(int argc,char** argv) {
             double speed=35.0*(sprint?2.0:1.0)*std::min(dt,0.05);
             double vertical=double(keys[SDL_SCANCODE_SPACE])-double(keys[SDL_SCANCODE_LSHIFT]||keys[SDL_SCANCODE_RSHIFT]);
             if(sprint) vertical*=2.0;
-            move_player(player,(std::sin(yaw)*forward+std::cos(yaw)*strafe)*speed,(std::cos(yaw)*forward-std::sin(yaw)*strafe)*speed,vertical,dt,[&](Vec3 p){return sample(cache,p,true)!=air;});
+            move_player(player,(std::sin(yaw)*forward+std::cos(yaw)*strafe)*speed,(std::cos(yaw)*forward-std::sin(yaw)*strafe)*speed,vertical,dt,[&](Vec3 p){auto v=sample(cache,p,true);return v!=air && v!=water;});
         }
         jump_requested=false;
         if(jump_stage) jump_peak=std::max(jump_peak,player.feet.y);
@@ -1062,7 +1061,7 @@ int main(int argc,char** argv) {
         text(renderer,650,12,player.flying?"MODE FLIGHT":"MODE WALK",2,{160,235,194,255});
         rect(renderer,8,490,825,42,{13,27,31,190});
         text(renderer,18,502,"WASD MOVE / CTRL SPRINT / SPACE JUMP / F FLY / SHIFT WHEEL BRUSH / LMB BREAK / ESC PAUSE / F3",1,{225,239,230,255});
-        text(renderer,18,516,status + "  /  BRUSH RADIUS " + std::to_string(brush_radius) + " BLOCKS" + " / LAMP " + (selected_lamp==red_lamp?"RED":selected_lamp==green_lamp?"GREEN":"BLUE") + " [1-3]" + (gl_scene && gl_scene->budget_hit() ? " / OPENGL MESH LIMIT" : vk_scene && vk_scene->budget_hit()? " / VULKAN MESH LIMIT":""),1,{175,220,190,255});
+        text(renderer,18,516,status + "  /  BRUSH RADIUS " + std::to_string(brush_radius) + " BLOCKS" + " / PLACE " + (selected_lamp==red_lamp?"RED LAMP":selected_lamp==green_lamp?"GREEN LAMP":selected_lamp==blue_lamp?"BLUE LAMP":"WATER") + " [1-4]" + (gl_scene && gl_scene->budget_hit() ? " / OPENGL MESH LIMIT" : vk_scene && vk_scene->budget_hit()? " / VULKAN MESH LIMIT":""),1,{175,220,190,255});
         rect(renderer,477,261,6,18,{255,255,255,220}); rect(renderer,471,267,18,6,{255,255,255,220});
         if(debug) {
             SDL_RendererInfo info{}; SDL_GetRendererInfo(renderer,&info);

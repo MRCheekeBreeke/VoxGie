@@ -126,6 +126,21 @@ int main(int argc, char** argv) {
         }
         SDL_Quit(); std::cout<<"Vulkan large positive/negative height and material coordinates verified\n";return 0;
     }
+    if(argc==3 && std::string(argv[2])=="--water-network") {
+        NetRuntime net;if(!net.ok)return 1;
+        Network client(static_cast<unsigned>(std::stoul(argv[1])));
+        client.update({6,13,0},{100,220,-5},3);
+        auto deadline=Clock::now()+std::chrono::seconds(15);
+        while(Clock::now()<deadline) {
+            std::string status;auto cache=client.snapshot(status);
+            if(sample(*cache,{100,220,0},false)==water) {
+                if(material_layer(water,1,1)!=24)return 2;
+                std::cout<<"Interactive client receives and renders the water material\n";return 0;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        return 1;
+    }
     if(argc==3 && std::string(argv[2])=="--scene-network") {
         NetRuntime net;if(!net.ok)return 1;
         Network client(static_cast<unsigned>(std::stoul(argv[1])));

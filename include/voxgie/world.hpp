@@ -25,8 +25,20 @@ enum : Voxel { air = 0, grass = 1, dirt = 2, stone = 3, sand = 4, gravel = 5, oa
     pine_bark = 12, pine_wood = 13, pine_leaves = 14,
     birch_bark = 15, birch_wood = 16, birch_leaves = 17,
     maple_bark = 18, maple_wood = 19, maple_leaves = 20, snow = 21,
-    red_lamp = 22, green_lamp = 23, blue_lamp = 24 };
-inline constexpr Voxel max_material = blue_lamp;
+    red_lamp = 22, green_lamp = 23, blue_lamp = 24, water = 25 };
+inline constexpr Voxel max_material = water;
+inline constexpr Voxel water_base = 0x40; // eight stored values encode 1..8 units
+inline constexpr std::uint64_t max_water_units = 65536;
+constexpr bool is_water(Voxel v) noexcept {return v>=water_base && v<water_base+8;}
+constexpr unsigned water_amount(Voxel v) noexcept {return is_water(v)?unsigned(v-water_base)+1:0;}
+constexpr Voxel make_water(unsigned amount) noexcept {return static_cast<Voxel>(water_base+amount-1);}
+// High bit is an internal chunk-state flag, not a new material. The underlying
+// ID is retained and is what existing clients receive over the protocol.
+inline constexpr Voxel grain_flag = 0x80;
+constexpr bool is_grain(Voxel v) noexcept {return v>grain_flag && v<=grain_flag+blue_lamp;}
+constexpr bool valid_stored_voxel(Voxel v) noexcept {return v<=blue_lamp || is_grain(v) || is_water(v);}
+constexpr Voxel material_of(Voxel v) noexcept {return is_grain(v)?static_cast<Voxel>(v-grain_flag):is_water(v)?Voxel(water):v;}
+constexpr Voxel make_grain(Voxel v) noexcept {return static_cast<Voxel>(grain_flag+v);}
 struct Vec3 {
     std::int64_t x{}, y{}, z{};
     bool operator==(const Vec3&) const = default;
@@ -61,6 +73,9 @@ public:
     Chunk view_chunk(Vec3 c) const;
     void set_body_overlay(const std::unordered_map<Vec3,Voxel,Vec3Hash>& cells,const std::unordered_set<Vec3,Vec3Hash>& occupancy);
     bool has_body_voxel(Vec3 p) const { return body_occupancy_.contains(p); }
+    const std::unordered_set<Vec3,Vec3Hash>& grains() const noexcept {return grains_;}
+    const std::unordered_set<Vec3,Vec3Hash>& waters() const noexcept {return waters_;}
+    std::uint64_t water_units() const noexcept {return water_units_;}
     // Set before loading any chunks; saved worlds pin their generator version.
     void set_terrain_version(TerrainVersion v) { terrain_=v; }
     TerrainVersion terrain_version() const noexcept { return terrain_; }
@@ -79,6 +94,8 @@ public:
 private:
     Chunk generate_chunk(Vec3 c) const;
     std::unordered_map<Vec3, Chunk, Vec3Hash> chunks_;
+    std::unordered_set<Vec3,Vec3Hash> grains_,waters_;
+    std::uint64_t water_units_=0;
     std::unordered_map<Vec3,Voxel,Vec3Hash> overlay_;
     std::unordered_set<Vec3,Vec3Hash> body_occupancy_;
     std::unordered_map<Vec3,std::vector<std::pair<std::size_t,Voxel>>,Vec3Hash> overlay_chunks_;

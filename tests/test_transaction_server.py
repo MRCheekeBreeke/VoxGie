@@ -52,7 +52,7 @@ with tempfile.TemporaryDirectory() as directory:
     process,client=start(directory,port)
     try:
         with client:
-            client.sendall(b'HELLO\n'); assert client.makefile('rb').readline()==b'OK VOXGIE 7\n'
+            client.sendall(b'HELLO\n'); assert client.makefile('rb').readline()==b'OK VOXGIE 8\n'
     finally: stop(process)
     # Missing marker must not let a body snapshot be mistaken for a legacy world.
     Path(directory,'generator.txt').write_text('biomes-7\n')

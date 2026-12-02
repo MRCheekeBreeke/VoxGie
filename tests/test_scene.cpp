@@ -1,9 +1,11 @@
 #include "voxgie/scene.hpp"
 #include "voxgie/protocol.hpp"
 #include <chrono>
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <fstream>
 #define CHECK(x) do{if(!(x)){std::cerr<<"FAIL "<<__LINE__<<" "<<#x<<'\n';std::exit(1);}}while(0)
 using namespace voxgie;
 namespace fs=std::filesystem;
@@ -48,14 +50,138 @@ int main() {
         CHECK(scene.bodies()[0].body.origin().y==194);
         CHECK(scene.bodies()[1].body.origin().y>=199);
         CHECK(scene.bodies()[0].body.cells().size()+scene.bodies()[1].body.cells().size()==10);
-        // An unsupported tiny split is rejected atomically rather than silently
-        // losing material while the durable granular layer does not exist.
-        auto before=w.sequence();CHECK(scene.break_blocks({50,196,0},0)=="ERR fragment_pending\n");
-        CHECK(w.sequence()==before && w.view_get({50,196,0})==oak_wood);
-        CHECK(scene.bodies().size()==2 && scene.bodies()[0].body.cells().size()==5);
+        // A small, light cut becomes chunk state, not more rigid bodies.
+        CHECK(scene.break_blocks({50,196,0},0)=="OK 1\n");
+        CHECK(w.view_get({50,196,0})==air && scene.bodies().size()==1);
+        CHECK(w.grains().size()==4 && is_grain(w.get({50,194,0})));
+        CHECK(w.view_get({50,194,0})==oak_wood);
+        CHECK(handle_request(w,"GET 50 194 0",&s)=="OK 7\n");
         CHECK(scene.checkpoint(error));
     }
-    {World w;Storage s(collision);s.load(w);Scene scene(w,s);CHECK(scene.bodies().size()==2);}
+    {World w;Storage s(collision);s.load(w);Scene scene(w,s);CHECK(scene.bodies().size()==1 && w.grains().size()==4);
+        for(int i=0;i<8;++i)scene.tick(.05,[](Vec3){return false;});
+        CHECK(w.grains().size()==4);for(auto p:w.grains())CHECK(material_of(w.get(p))==oak_wood);
+        std::string error;CHECK(scene.checkpoint(error));
+    }
+    {World w;Storage s(collision);s.load(w);Scene scene(w,s);CHECK(scene.bodies().size()==1 && w.grains().size()==4);}
+    // A small unsupported piece detached directly from the terrain follows the
+    // same path and retains multiple original material IDs after restart.
+    auto tiny=dir/"tiny";fs::create_directories(tiny);
+    {
+        World w;Storage s(tiny);s.load(w);std::string error;
+        CHECK(s.set(w,{30,200,0},stone,error));
+        CHECK(s.set(w,{30,201,0},oak_wood,error));CHECK(s.set(w,{30,202,0},oak_wood,error));
+        CHECK(s.set(w,{30,203,0},oak_leaves,error));CHECK(s.set(w,{30,204,0},birch_leaves,error));
+        Scene scene(w,s);CHECK(scene.break_blocks({30,201,0},0)=="OK 1\n");
+        CHECK(!scene.has_bodies() && w.grains().size()==3);
+        CHECK(w.get({30,202,0})==make_grain(oak_wood));
+        CHECK(w.get({30,203,0})==make_grain(oak_leaves));
+        CHECK(w.get({30,204,0})==make_grain(birch_leaves));
+        auto view=w.view_chunk(address_of({30,202,0}).chunk);
+        CHECK(std::none_of(view.begin(),view.end(),is_grain));
+        CHECK(scene.tick(.05,[](Vec3){return false;}));
+        CHECK(w.grains().size()==3);
+    }
+    {World w;Storage s(tiny);s.load(w);Scene scene(w,s);CHECK(w.grains().size()==3);
+        int wood=0,leaves=0,birch=0;for(auto p:w.grains()) {auto v=material_of(w.get(p));wood+=v==oak_wood;leaves+=v==oak_leaves;birch+=v==birch_leaves;}
+        CHECK(wood==1 && leaves==1 && birch==1);
+    }
+    // Removing support activates sand; when it moves it uncovers and
+    // activates the next layer, without changing either material.
+    auto sandworld=dir/"sand";fs::create_directories(sandworld);
+    {
+        World w;Storage s(sandworld);s.load(w);std::string error;
+        CHECK(s.set(w,{60,199,0},stone,error));
+        CHECK(s.set(w,{60,200,0},sand,error));CHECK(s.set(w,{60,201,0},gravel,error));
+        CHECK(s.set(w,{60,202,0},sand,error));
+        Scene scene(w,s);CHECK(scene.break_blocks({60,199,0},0)=="OK 1\n");
+        CHECK(w.grains().size()==1 && is_grain(w.get({60,200,0})));
+        CHECK(scene.tick(.05,[](Vec3){return false;}));CHECK(w.grains().size()==2);
+        CHECK(scene.tick(.05,[](Vec3){return false;}));CHECK(w.grains().size()==3);
+        int sands=0,gravels=0;for(auto p:w.grains()){auto v=material_of(w.get(p));sands+=v==sand;gravels+=v==gravel;}
+        CHECK(sands==2 && gravels==1);
+    }
+    {World w;Storage s(sandworld);s.load(w);CHECK(w.grains().size()==3);}
+    // Server water is finite, encoded as eighths in chunks, and does not
+    // continuously regenerate at the placement cell.
+    auto wet=dir/"water";fs::create_directories(wet);
+    {
+        World w;Storage s(wet);s.load(w);Scene scene(w,s);
+        CHECK(handle_request(w,"PLACE 100 220 0 25",&s)=="OK\n");
+        CHECK(handle_request(w,"GET 100 220 0",&s)=="OK 25\n");
+        CHECK(handle_request(w,"WATER 100 220 0",&s)=="OK 8\n");
+        CHECK(w.water_units()==8 && w.waters().size()==1);
+        for(int i=0;i<20;++i)scene.tick(.05,[](Vec3){return false;});
+        CHECK(w.water_units()==8 && water_amount(w.get({100,220,0}))==0);
+        CHECK(!w.waters().empty());
+        for(auto p:w.waters())CHECK(w.view_get(p)==water && water_amount(w.get(p))>=1);
+    }
+    {
+        World w;Storage s(wet);s.load(w);Scene scene(w,s);CHECK(w.water_units()==8 && !w.waters().empty());
+        for(int i=0;i<20;++i)scene.tick(.05,[](Vec3){return false;});
+        CHECK(w.water_units()==8);
+    }
+    // Global water budget is enforced before publishing a placement or batch.
+    auto wet_limit=dir/"water-limit";fs::create_directories(wet_limit);
+    {
+        World w;Storage s(wet_limit);s.load(w);std::string error;
+        auto a=w.chunk({10,20,0}),b=w.chunk({11,20,0});a.fill(make_water(8));b.fill(make_water(8));
+        CHECK(s.set_scene(w,{{{10,20,0},a},{{11,20,0},b}},{},error));CHECK(w.water_units()==max_water_units);
+        CHECK(handle_request(w,"PLACE 200 320 0 25",&s)=="ERR capacity\n");
+        auto c=w.chunk({12,20,0});c[0]=make_water(1);CHECK(!s.set_chunks(w,{{{12,20,0},c}},error) && error=="capacity");
+        CHECK(w.water_units()==max_water_units);
+    }
+    // A cut while moving uses the current visible grid position; no voxel is
+    // duplicated or dropped, even though sub-voxel momentum is approximate.
+    auto moving_cut=dir/"moving-cut";fs::create_directories(moving_cut);
+    {
+        World w;Storage s(moving_cut);s.load(w);std::string error;std::vector<BodyCell> cells;
+        for(int x=0;x<9;++x)cells.push_back({{x,0,0},oak_wood});
+        auto body=VoxelBody::create({80,220,0},cells);CHECK(body && s.set_scene(w,{},{{1,*body}},error));
+        Scene scene(w,s);CHECK(scene.tick(.05,[](Vec3){return false;}));
+        CHECK(scene.bodies()[0].body.offset_y()>0);
+        CHECK(scene.break_blocks({84,220,0},0)=="OK 1\n");
+        CHECK(!scene.has_bodies() && w.grains().size()==8);
+        for(auto p:w.grains())CHECK(p.y==220 && material_of(w.get(p))==oak_wood);
+    }
+    {World w;Storage s(moving_cut);s.load(w);CHECK(w.grains().size()==8);}
+    // A water transaction interrupted after publication recovers both cells
+    // and the body snapshot, with exactly the original finite quantity.
+    auto wet_recovery=dir/"water-recovery";fs::create_directories(wet_recovery);
+    {
+        World w;Storage s(wet_recovery);s.load(w);std::string error;
+        auto a=w.chunk({0,12,0}),b=w.chunk({1,12,0});a[index(15,8,0)]=make_water(3);b[index(0,8,0)]=make_water(5);
+        fs::create_directory(wet_recovery/"1_12_0.vgc");
+        CHECK(!s.set_scene(w,{{{0,12,0},a},{{1,12,0},b}},{},error));
+        CHECK(s.poisoned() && fs::exists(wet_recovery/".transaction.vgj"));
+    }
+    fs::remove(wet_recovery/"1_12_0.vgc");
+    {World w;Storage s(wet_recovery);s.load(w);CHECK(w.water_units()==8 && water_amount(w.get({15,200,0}))==3 && water_amount(w.get({16,200,0}))==5);}
+    {std::ofstream out(wet_recovery/"generator.txt",std::ios::trunc);out<<"biomes-7+objects-1+grains-1\n";}
+    {bool failed=false;try{World w;Storage s(wet_recovery);s.load(w);}catch(const std::exception&){failed=true;}CHECK(failed);}
+    // Fail a cross-chunk body-to-grain transaction after journal publication;
+    // recovery must complete both chunk writes and the body replacement.
+    auto recovery=dir/"grain-recovery";fs::create_directories(recovery);
+    {
+        World w;Storage s(recovery);s.load(w);std::string error;
+        auto body=VoxelBody::create({15,200,0},{{{0,0,0},oak_wood},{{1,0,0},oak_wood},{{2,0,0},oak_wood},{{3,0,0},oak_leaves}});
+        CHECK(body && s.set_scene(w,{},{{1,*body}},error));Scene scene(w,s);
+        fs::create_directory(recovery/"1_12_0.vgc");
+        CHECK(scene.break_blocks({16,200,0},0)=="ERR storage\n");
+        CHECK(s.poisoned() && fs::exists(recovery/".transaction.vgj"));
+    }
+    fs::remove(recovery/"1_12_0.vgc");
+    {
+        World w;Storage s(recovery);s.load(w);Scene scene(w,s);
+        CHECK(!s.poisoned() && !scene.has_bodies() && w.grains().size()==3);
+        CHECK(material_of(w.get({15,200,0}))==oak_wood);
+        CHECK(material_of(w.get({17,200,0}))==oak_wood);
+        CHECK(material_of(w.get({18,200,0}))==oak_leaves);
+    }
+    // The marker is mandatory: a prior server must never silently interpret
+    // the extended state as an ordinary chunk.
+    {std::ofstream out(recovery/"generator.txt",std::ios::trunc);out<<"biomes-7+objects-1\n";}
+    {bool failed=false;try {World w;Storage s(recovery);s.load(w);}catch(const std::exception&){failed=true;}CHECK(failed);}
     // Exercise an actual generated voxel tree, not only an artificial column.
     auto natural=dir/"natural";fs::create_directories(natural);
     {

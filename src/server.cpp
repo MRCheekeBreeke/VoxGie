@@ -114,7 +114,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         if(lan_listener!=invalid_socket) {fds.push_back({lan_listener,POLLIN,0});fds.push_back({discovery,POLLIN,0});}
         const std::size_t client_offset=fds.size();
         for (const auto& c : clients) fds.push_back({c.fd, static_cast<short>((c.read_closed ? 0 : POLLIN) | (!c.output.empty() ? POLLOUT : 0)), 0});
-        int ready = net_poll(fds.data(), fds.size(), scene->has_bodies()?50:250);
+        int ready = net_poll(fds.data(), fds.size(), scene->has_activity()?50:250);
         if (ready < 0) { if (net_retry(net_error())) continue; std::perror("poll"); result=1; break; }
         const auto existing = clients.size();
         for (std::size_t i = 0; i < existing; ++i) {
@@ -136,6 +136,14 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                                 if(cmd=="BREAK" && input>>sx>>sy>>sz>>sr && !(input>>extra) && parse(sx,x) && parse(sy,y) && parse(sz,z) && parse(sr,r)) {
                                     if(r<0 || r>5)response="ERR radius\n";
                                     else response=scene->break_blocks({x,y,z},static_cast<int>(r));
+                                }
+                            }
+                            // Terrain writes must not be committed against an older
+                            // body snapshot (e.g. placing into its previous position).
+                            if(response.empty()) {
+                                std::istringstream cmdline(c.input);std::string cmd;cmdline>>cmd;
+                                if(cmd=="SET" || cmd=="PLACE") {
+                                    std::string error;if(!scene->checkpoint(error))response="ERR storage\n";
                                 }
                             }
                             c.output += response.empty() ? voxgie::handle_request(world, c.input, storage.get()) : response;
@@ -161,27 +169,29 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         }
         if(storage->poisoned()) {std::cerr<<"Stopping server; transaction recovery required"<<std::endl;break;}
         auto now=SimClock::now();
-        if(scene->has_bodies() && now>=next_tick) {
+        if(scene->has_activity() && now>=next_tick) {
+          try {
             scene->tick(.05,[&](voxgie::Vec3 p) {
                 for(const auto& player:clients) if(player.joined && player.alive && !player.read_closed &&
                     p.x+1.0>player.x-3 && p.x<player.x+3 && p.y+1.0>player.y && p.y<player.y+18 && p.z+1.0>player.z-3 && p.z<player.z+3)return true;
                 return false;
             });
+          } catch(const std::exception& e) {std::cerr<<"Scene tick failed: "<<e.what()<<std::endl;result=1;break;}
             next_tick=now+std::chrono::milliseconds(50);
             if(now-last_checkpoint>=std::chrono::seconds(1)) {
                 std::string error;if(!scene->checkpoint(error)){std::cerr<<"Body checkpoint failed: "<<error<<std::endl;result=1;break;}
                 last_checkpoint=now;
             }
-        } else if(!scene->has_bodies()) next_tick=now+std::chrono::milliseconds(50);
+        } else if(!scene->has_activity()) next_tick=now+std::chrono::milliseconds(50);
         for (auto it = clients.begin(); it != clients.end();) {
             if (!it->alive) { net_close(it->fd); it = clients.erase(it); } else ++it;
         }
         if(lan_listener!=invalid_socket && (fds[2].revents & POLLIN)) {
             char query[64];sockaddr_in peer{};NetSockLen size=sizeof(peer);
             auto n=recvfrom(discovery,query,sizeof(query),0,reinterpret_cast<sockaddr*>(&peer),&size);
-            const std::string expected="VOXGIE_DISCOVER_7";
+            const std::string expected="VOXGIE_DISCOVER_8";
             if(n==static_cast<decltype(n)>(expected.size()) && std::memcmp(query,expected.data(),expected.size())==0) {
-                const std::string response="VOXGIE_SERVER_7 "+std::to_string(lan->tcp_port);
+                const std::string response="VOXGIE_SERVER_8 "+std::to_string(lan->tcp_port);
                 sendto(discovery,response.data(),static_cast<int>(response.size()),0,reinterpret_cast<sockaddr*>(&peer),size);
             }
         }

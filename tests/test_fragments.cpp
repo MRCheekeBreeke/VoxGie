@@ -17,7 +17,7 @@ int main() {
     CHECK(classify_fragment(*big,policy,mass)==FragmentDisposition::body); // light but large
     CHECK(classify_fragment(*wood,policy,[](Voxel){return 0;})==FragmentDisposition::invalid);
     CHECK(classify_fragment(*wood,policy,[](Voxel){return std::numeric_limits<std::uint64_t>::max();})==FragmentDisposition::body);
-    for(int id=1;id<=max_material;++id)CHECK(default_voxel_mass_grams(static_cast<Voxel>(id))>0);
+    for(int id=1;id<=blue_lamp;++id)CHECK(default_voxel_mass_grams(static_cast<Voxel>(id))>0);
     CHECK(default_voxel_mass_grams(0)==0 && default_voxel_mass_grams(255)==0);
 
     std::vector<VoxelBody> parts{*wood,*heavy,*big};

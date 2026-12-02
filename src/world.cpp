@@ -478,10 +478,10 @@ Voxel World::get(Vec3 p) const {
     return natural_voxel(p,nearby_trees(p.x,p.z),natural_height(p.x,p.z),terrain_);
 }
 Voxel World::view_get(Vec3 p) const {
-    auto it=overlay_.find(p);return it==overlay_.end()?get(p):it->second;
+    auto it=overlay_.find(p);return it==overlay_.end()?material_of(get(p)):it->second;
 }
 Chunk World::view_chunk(Vec3 c) const {
-    auto out=chunk(c);auto it=overlay_chunks_.find(c);
+    auto out=chunk(c);for(auto& v:out)v=material_of(v);auto it=overlay_chunks_.find(c);
     if(it!=overlay_chunks_.end())for(auto [n,v]:it->second)out[n]=v;
     return out;
 }
@@ -494,7 +494,7 @@ void World::set_body_overlay(const std::unordered_map<Vec3,Voxel,Vec3Hash>& cell
     for(auto c:dirty){++revisions_[c];record_change(c);}
 }
 bool World::set(Vec3 p, Voxel value) {
-    if (!valid_voxel_position(p) || value > max_material) return false;
+    if (!valid_voxel_position(p) || value > blue_lamp) return false;
     auto a = address_of(p);
     auto it = chunks_.find(a.chunk);
     if (it != chunks_.end() && it->second[index(a.x,a.y,a.z)] == value) return true;
@@ -503,14 +503,27 @@ bool World::set(Vec3 p, Voxel value) {
         if (chunks_.size() >= max_modified_chunks_) return false;
         it = chunks_.emplace(a.chunk, generate_chunk(a.chunk)).first;
     }
-    it->second[index(a.x,a.y,a.z)] = value;
+    auto& old=it->second[index(a.x,a.y,a.z)];
+    if(is_grain(old))grains_.erase(p);
+    if(is_water(old)){waters_.erase(p);water_units_-=water_amount(old);}
+    old=value;
     ++revisions_[a.chunk]; record_change(a.chunk);
     return true;
 }
 bool World::load_chunk(Vec3 c, const Chunk& data) {
     if (!valid_chunk_position(c) || !can_modify(c) ||
-        std::any_of(data.begin(), data.end(), [](Voxel v) { return v > max_material; })) return false;
+        std::any_of(data.begin(), data.end(), [](Voxel v) { return !valid_stored_voxel(v); })) return false;
+    auto old=chunks_.find(c);
+    auto pos=[&](std::size_t i) {return Vec3{c.x*16+std::int64_t(i%16),c.y*16+std::int64_t(i/256),c.z*16+std::int64_t((i/16)%16)};};
+    if(old!=chunks_.end())for(std::size_t i=0;i<chunk_volume;++i) {
+        auto v=old->second[i];if(is_grain(v))grains_.erase(pos(i));
+        if(is_water(v)){waters_.erase(pos(i));water_units_-=water_amount(v);}
+    }
     chunks_[c] = data;
+    for(std::size_t i=0;i<chunk_volume;++i) {
+        auto v=data[i];if(is_grain(v))grains_.insert(pos(i));
+        if(is_water(v)){waters_.insert(pos(i));water_units_+=water_amount(v);}
+    }
     ++revisions_[c]; record_change(c);
     return true;
 }

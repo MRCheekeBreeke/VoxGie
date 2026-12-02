@@ -59,7 +59,7 @@ StructureComponent find_structure(Vec3 seed,const StructureQuery& query,std::siz
 std::optional<VoxelBody> VoxelBody::create(Vec3 origin,const std::vector<BodyCell>& cells) {
     if(cells.empty() || cells.size()>max_voxels || !valid_voxel_position(origin))return std::nullopt;
     VoxelBody body;body.origin_=origin;body.cells_.reserve(cells.size());
-    for(const auto& c:cells) if(!fits(origin,c.position) || c.material==air || c.material>max_material || !body.cells_.emplace(c.position,c.material).second)return std::nullopt;
+    for(const auto& c:cells) if(!fits(origin,c.position) || c.material==air || c.material>blue_lamp || !body.cells_.emplace(c.position,c.material).second)return std::nullopt;
     if(components(body.cells_).size()!=1)return std::nullopt;
     return body;
 }
@@ -73,7 +73,7 @@ std::optional<std::vector<VoxelBody>> VoxelBody::edited(const std::vector<BodyCe
     if(edits.size()>max_voxels)return std::nullopt;
     auto copy=cells_;std::unordered_set<Vec3,Vec3Hash> changed;
     for(const auto& edit:edits) {
-        if(!fits(origin_,edit.position) || (edit.material!=air && offset_y_>0 && !fits(origin_,{edit.position.x,edit.position.y+1,edit.position.z})) || edit.material>max_material || !changed.insert(edit.position).second)return std::nullopt;
+        if(!fits(origin_,edit.position) || (edit.material!=air && offset_y_>0 && !fits(origin_,{edit.position.x,edit.position.y+1,edit.position.z})) || edit.material>blue_lamp || !changed.insert(edit.position).second)return std::nullopt;
         if(edit.material==air)copy.erase(edit.position);else copy[edit.position]=edit.material;
     }
     if(copy.size()>max_voxels)return std::nullopt;

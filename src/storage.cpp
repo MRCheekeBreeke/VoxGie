@@ -94,7 +94,7 @@ Transaction decode_transaction(const std::filesystem::path& path) {
         Vec3 c{std::bit_cast<std::int64_t>(read_integer(data,pos,8)),std::bit_cast<std::int64_t>(read_integer(data,pos,8)),std::bit_cast<std::int64_t>(read_integer(data,pos,8))};
         if(!valid_chunk_position(c) || !seen.insert(c).second)throw std::runtime_error("Invalid transaction journal coordinate");
         Chunk chunk;std::copy_n(data.begin()+static_cast<std::ptrdiff_t>(pos),chunk_volume,chunk.begin());pos+=chunk_volume;
-        if(std::any_of(chunk.begin(),chunk.end(),[](Voxel v){return v>max_material;}))throw std::runtime_error("Invalid transaction journal material");
+        if(std::any_of(chunk.begin(),chunk.end(),[](Voxel v){return !valid_stored_voxel(v);}))throw std::runtime_error("Invalid transaction journal material");
         tx.chunks.emplace_back(c,std::move(chunk));
     }
     if(has_bodies) {
@@ -186,14 +186,20 @@ Storage::~Storage() {
 }
 void Storage::load(World& world) {
     if(poisoned_)throw std::runtime_error("Storage recovery requires a new Storage instance");
-    body_format_=false;
+    body_format_=false;grain_format_=false;water_format_=false;
     // Pin generator before reading chunks. Worlds predating metadata keep legacy terrain.
     auto metadata=directory_/"generator.txt";
     if(std::filesystem::exists(metadata)) {
         std::ifstream input(metadata); std::string version,extra;
         if(!(input>>version) || (input>>extra)) throw std::runtime_error("Invalid generator metadata");
+        constexpr std::string_view water_suffix="+water-1";
+        if(version.ends_with(water_suffix)) {water_format_=true;version.resize(version.size()-water_suffix.size());}
+        constexpr std::string_view grains_suffix="+grains-1";
+        if(version.ends_with(grains_suffix)) {grain_format_=true;version.resize(version.size()-grains_suffix.size());}
         constexpr std::string_view suffix="+objects-1";
         if(version.ends_with(suffix)) {body_format_=true;version.resize(version.size()-suffix.size());}
+        if(water_format_ && !grain_format_)throw std::runtime_error("Water format without grain marker");
+        if(grain_format_ && !body_format_)throw std::runtime_error("Grain format without body marker");
         if(version=="legacy-1") world.set_terrain_version(TerrainVersion::legacy);
         else if(version=="natural-2") world.set_terrain_version(TerrainVersion::natural);
         else if(version=="leafy-3") world.set_terrain_version(TerrainVersion::leafy);
@@ -218,9 +224,12 @@ void Storage::load(World& world) {
         file.read(header,5); file.read(reinterpret_cast<char*>(data.data()),data.size()); file.read(reinterpret_cast<char*>(sum),4);
         if (!file || file.peek() != std::char_traits<char>::eof() || std::string(header,5) != "VGC01") throw std::runtime_error("Corrupt chunk: " + entry.path().string());
         std::uint32_t stored = (std::uint32_t(sum[0])<<24)|(std::uint32_t(sum[1])<<16)|(std::uint32_t(sum[2])<<8)|sum[3];
+        if(!water_format_ && std::any_of(data.begin(),data.end(),is_water))throw std::runtime_error("Water data without world format marker");
+        if(!grain_format_ && std::any_of(data.begin(),data.end(),is_grain))throw std::runtime_error("Grain data without world format marker");
         if (stored != checksum(data) || !world.load_chunk(c,data)) throw std::runtime_error("Invalid chunk content or world capacity exceeded: " + entry.path().string());
     }
     recover(world);
+    if(world.water_units()>max_water_units)throw std::runtime_error("World water capacity exceeded");
     (void)load_bodies(); // Reject corrupt body state before the server starts.
 }
 std::vector<StoredBody> Storage::load_bodies() const {
@@ -238,8 +247,16 @@ void Storage::recover(World& world) {
     if(!std::filesystem::exists(path))return;
     poisoned_=true;
     auto tx=decode_transaction(path);
+    if(!water_format_)for(const auto& [c,chunk]:tx.chunks) { (void)c;if(std::any_of(chunk.begin(),chunk.end(),is_water))throw std::runtime_error("Water transaction without world format marker"); }
+    if(!grain_format_)for(const auto& [c,chunk]:tx.chunks) { (void)c;if(std::any_of(chunk.begin(),chunk.end(),is_grain))throw std::runtime_error("Grain transaction without world format marker"); }
     if(tx.bodies && !body_format_)throw std::runtime_error("Body transaction without world format marker");
-    std::size_t new_chunks=0;for(const auto& [c,chunk]:tx.chunks) {(void)chunk;if(!world.has_chunk(c))++new_chunks;}
+    std::size_t new_chunks=0;std::uint64_t old_water=0,new_water=0;
+    for(const auto& [c,chunk]:tx.chunks) {
+        if(!world.has_chunk(c))++new_chunks;
+        for(auto v:world.chunk(c))old_water+=water_amount(v);
+        for(auto v:chunk)new_water+=water_amount(v);
+    }
+    if(world.water_units()-old_water+new_water>max_water_units)throw std::runtime_error("Transaction journal exceeds water capacity");
     if(new_chunks>world.remaining_chunks())throw std::runtime_error("Transaction journal exceeds world capacity");
     for(const auto& [c,chunk]:tx.chunks) {
         std::string error;if(!write_chunk(world,c,chunk,error))throw std::runtime_error("Transaction journal recovery failed: "+error);
@@ -257,6 +274,26 @@ void Storage::pin_body_format() {
     try {publish_file(directory_,"generator.txt",bytes,true,published);body_format_=true;}
     catch(...) {if(published)poisoned_=true;throw;}
 }
+void Storage::pin_grain_format() {
+    if(grain_format_)return;
+    pin_body_format();
+    std::ifstream in(directory_/"generator.txt");std::string version,extra;
+    if(!(in>>version) || (in>>extra) || !version.ends_with("+objects-1"))throw std::runtime_error("Invalid generator metadata");
+    in.close();
+    std::string text=version+"+grains-1\n";std::vector<std::uint8_t> bytes(text.begin(),text.end());
+    bool published=false;
+    try {publish_file(directory_,"generator.txt",bytes,true,published);grain_format_=true;}
+    catch(...) {if(published)poisoned_=true;throw;}
+}
+void Storage::pin_water_format() {
+    if(water_format_)return;
+    pin_grain_format();
+    std::ifstream in(directory_/"generator.txt");std::string version,extra;
+    if(!(in>>version) || (in>>extra) || !version.ends_with("+objects-1+grains-1"))throw std::runtime_error("Invalid generator metadata");
+    in.close();std::string text=version+"+water-1\n";std::vector<std::uint8_t> bytes(text.begin(),text.end());bool published=false;
+    try {publish_file(directory_,"generator.txt",bytes,true,published);water_format_=true;}
+    catch(...) {if(published)poisoned_=true;throw;}
+}
 bool Storage::set_chunks(World& world,const std::vector<std::pair<Vec3,Chunk>>& input,std::string& error) {
     return commit(world,input,nullptr,error);
 }
@@ -269,16 +306,20 @@ bool Storage::commit(World& world,const std::vector<std::pair<Vec3,Chunk>>& inpu
     if(poisoned_){error="storage";return false;}
     if(input.size()>max_transaction_chunks){error="capacity";return false;}
     ChunkUpdates updates;updates.reserve(input.size());std::unordered_set<Vec3,Vec3Hash> seen;
-    std::size_t new_chunks=0;
+    std::size_t new_chunks=0;bool has_grains=false,has_water=false;std::uint64_t old_water=0,new_water=0;
     for(const auto& [c,chunk]:input) {
-        if(!valid_chunk_position(c) || !seen.insert(c).second || std::any_of(chunk.begin(),chunk.end(),[](Voxel v){return v>max_material;})) {error="range";return false;}
-        if(world.chunk(c)==chunk)continue;
+        if(!valid_chunk_position(c) || !seen.insert(c).second || std::any_of(chunk.begin(),chunk.end(),[](Voxel v){return !valid_stored_voxel(v);})) {error="range";return false;}
+        auto old=world.chunk(c);if(old==chunk)continue;
+        for(auto v:old)old_water+=water_amount(v);
+        for(auto v:chunk)new_water+=water_amount(v);
+        has_grains |= std::any_of(chunk.begin(),chunk.end(),is_grain);
+        has_water |= std::any_of(chunk.begin(),chunk.end(),is_water);
         if(!world.has_chunk(c))++new_chunks;
         updates.emplace_back(c,chunk);
     }
-    if(new_chunks>world.remaining_chunks()){error="capacity";return false;}
+    if(new_chunks>world.remaining_chunks() || world.water_units()-old_water+new_water>max_water_units){error="capacity";return false;}
     if(updates.empty() && !body_snapshot)return true;
-    if(updates.size()==1 && !body_snapshot)return set_chunk(world,updates[0].first,updates[0].second,error);
+    if(updates.size()==1 && !body_snapshot && (!has_grains || grain_format_) && (!has_water || water_format_))return set_chunk(world,updates[0].first,updates[0].second,error);
     std::sort(updates.begin(),updates.end(),[](const auto& a,const auto& b) {
         if(a.first.y!=b.first.y)return a.first.y<b.first.y;
         if(a.first.z!=b.first.z)return a.first.z<b.first.z;
@@ -288,6 +329,8 @@ bool Storage::commit(World& world,const std::vector<std::pair<Vec3,Chunk>>& inpu
     try {
         if(std::filesystem::exists(directory_/transaction_name)) {poisoned_=true;throw std::runtime_error("Pending transaction journal");}
         if(body_snapshot)pin_body_format();
+        if(has_grains)pin_grain_format();
+        if(has_water)pin_water_format();
         auto journal=encode_transaction(updates,body_snapshot);publish_file(directory_,transaction_name,journal,false,published);poisoned_=true;
         for(const auto& [c,chunk]:updates) if(!write_chunk(world,c,chunk,error))throw std::runtime_error("Chunk write failed: "+error);
         if(body_snapshot) {bool object_published=false;publish_file(directory_,bodies_name,*body_snapshot,true,object_published);}
@@ -299,7 +342,7 @@ bool Storage::commit(World& world,const std::vector<std::pair<Vec3,Chunk>>& inpu
 }
 bool Storage::set(World& world, Vec3 p, Voxel value, std::string& error) {
     if(poisoned_) {error="storage"; return false;}
-    if (!valid_voxel_position(p) || value > max_material) { error="range"; return false; }
+    if (!valid_voxel_position(p) || value > blue_lamp) { error="range"; return false; }
     if (world.get(p) == value) return true;
     auto a = address_of(p);
     if (!world.can_modify(a.chunk)) { error="capacity"; return false; }
@@ -308,10 +351,13 @@ bool Storage::set(World& world, Vec3 p, Voxel value, std::string& error) {
 }
 bool Storage::set_chunk(World& world, Vec3 c, const Chunk& chunk, std::string& error) {
     if(poisoned_) {error="storage"; return false;}
+    std::uint64_t old_water=0,new_water=0;
+    if(valid_chunk_position(c)) {for(auto v:world.chunk(c))old_water+=water_amount(v);for(auto v:chunk)new_water+=water_amount(v);}
+    if(world.water_units()-old_water+new_water>max_water_units){error="capacity";return false;}
     return write_chunk(world,c,chunk,error);
 }
 bool Storage::write_chunk(World& world, Vec3 c, const Chunk& chunk, std::string& error) {
-    if (!valid_chunk_position(c) || std::any_of(chunk.begin(),chunk.end(),[](Voxel v){return v>max_material;})) { error="range"; return false; }
+    if (!valid_chunk_position(c) || std::any_of(chunk.begin(),chunk.end(),[](Voxel v){return !valid_stored_voxel(v);}) || (!grain_format_ && std::any_of(chunk.begin(),chunk.end(),is_grain)) || (!water_format_ && std::any_of(chunk.begin(),chunk.end(),is_water))) { error="range"; return false; }
     if (world.chunk(c)==chunk) return true;
     if (!world.can_modify(c)) { error="capacity"; return false; }
     auto sum=checksum(chunk);

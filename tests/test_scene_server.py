@@ -12,10 +12,14 @@ def start(directory,port):
     server.kill();server.wait();raise RuntimeError('server did not start')
 
 def stop(server):
-    if server.poll() is None:server.terminate()
+    running=server.poll() is None
+    if running:server.terminate()
     try:server.wait(timeout=10)
-    except subprocess.TimeoutExpired:server.kill();server.wait()
-    assert server.returncode==0,server.stderr.read().decode(errors='replace')
+    except subprocess.TimeoutExpired:server.kill();server.wait();raise AssertionError('server did not stop')
+    # Popen.terminate is SIGTERM on POSIX (handled by server_main) but
+    # TerminateProcess with exit code 1 on Windows, not a graceful signal.
+    if not (server.returncode==0 or (sys.platform=='win32' and running and server.returncode==1)):
+        raise AssertionError(server.stderr.read().decode(errors='replace'))
 
 with tempfile.TemporaryDirectory() as directory:
     with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
@@ -67,3 +71,80 @@ if len(sys.argv)>2:
                 assert result.returncode==0,(result.returncode,result.stderr.decode(errors='replace'))
                 print(result.stdout.decode(errors='replace').strip())
         finally:stop(server)
+
+# Small pieces become persistent chunk grains visible as their original IDs.
+with tempfile.TemporaryDirectory() as directory:
+    with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+    server,client=start(directory,port)
+    try:
+        with client:
+            f=client.makefile('rb')
+            for x in range(28,33):
+                for z in range(-2,3):
+                    client.sendall(f'SET {x} 190 {z} 3\n'.encode());assert f.readline()==b'OK\n'
+            for y,v in [(191,7),(192,7),(193,8),(194,17)]:
+                client.sendall(f'SET 30 {y} 0 {v}\n'.encode());assert f.readline()==b'OK\n'
+            client.sendall(b'BREAK 30 191 0 0\n');assert f.readline()==b'OK 1\n'
+            # Allow gravity to settle; network chunks never expose internal IDs.
+            time.sleep(1.5)
+            client.sendall(b'CHUNK 1 11 -1\nCHUNK 1 11 0\n');chunks=[f.readline(),f.readline()]
+            for line in chunks:
+                assert line.startswith(b'OK ')
+                assert max(bytes.fromhex(line[3:].decode().strip()))<=24
+            def materials():
+                positions=[(x,y,z) for x in range(28,33) for z in range(-2,3) for y in range(191,195)]
+                client.sendall(''.join(f'GET {x} {y} {z}\n' for x,y,z in positions).encode())
+                values=[int(f.readline().split()[1]) for _ in positions]
+                return sorted(v for v in values if v in (7,8,17))
+            assert materials()==[7,8,17]
+        assert (Path(directory)/'generator.txt').read_text().strip().endswith('+objects-1+grains-1')
+    finally:stop(server)
+    server,client=start(directory,port)
+    try:
+        with client:
+            f=client.makefile('rb')
+            positions=[(x,y,z) for x in range(28,33) for z in range(-2,3) for y in range(191,195)]
+            client.sendall(''.join(f'GET {x} {y} {z}\n' for x,y,z in positions).encode())
+            values=[int(f.readline().split()[1]) for _ in positions]
+            assert sorted(v for v in values if v in (7,8,17))==[7,8,17]
+    finally:stop(server)
+print('Granular pieces fall, retain materials over the network, and survive restart')
+
+# Water has finite volume, flows on the authoritative server, and its
+# internal eighths persist; clients see only the public material ID.
+with tempfile.TemporaryDirectory() as directory:
+    with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+    server,client=start(directory,port)
+    try:
+        with client:
+            f=client.makefile('rb')
+            for x,y,z in [(99,220,0),(101,220,0),(100,220,-1),(100,220,1),(100,219,0)]:
+                client.sendall(f'SET {x} {y} {z} 3\n'.encode());assert f.readline()==b'OK\n'
+            client.sendall(b'PLACE 100 220 0 25\nWATER 100 220 0\nGET 100 220 0\n')
+            assert [f.readline(),f.readline(),f.readline()]==[b'OK\n',b'OK 8\n',b'OK 25\n']
+            if len(sys.argv)>2:
+                result=subprocess.run([sys.argv[2],str(port),'--water-network'],capture_output=True,timeout=30)
+                assert result.returncode==0,(result.returncode,result.stderr.decode(errors='replace'))
+                print(result.stdout.decode(errors='replace').strip())
+            client.sendall(b'BREAK 100 219 0 0\n');assert f.readline()==b'OK 1\n'
+            deadline=time.monotonic()+3
+            while time.monotonic()<deadline:
+                client.sendall(b'WATER 100 220 0\n');amount=int(f.readline().split()[1])
+                if amount==0:break
+                time.sleep(.05)
+            else:raise AssertionError('water did not flow from its original cell')
+    finally:stop(server)
+    def water_units():
+        total=0
+        for chunk in Path(directory).glob('*.vgc'):
+            data=chunk.read_bytes()[5:5+4096]
+            total+=sum(v-0x40+1 for v in data if 0x40<=v<0x48)
+        return total
+    assert water_units()==8
+    assert (Path(directory)/'generator.txt').read_text().strip().endswith('+objects-1+grains-1+water-1')
+    server,client=start(directory,port)
+    try:
+        with client:time.sleep(.3)
+    finally:stop(server)
+    assert water_units()==8
+print('Finite water flows, is network-visible, and survives restart without sources')

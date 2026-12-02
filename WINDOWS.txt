@@ -13,7 +13,7 @@ VoxGie development build (prototype, Windows x64)
 4. To run a separate local server use SERVER.bat, then PLAY.bat --port 27020.
    Do not open the same save simultaneously in singleplayer and a server.
 
-Controls: WASD move, mouse look, left click remove, 1/2/3 select red/green/blue lamp, right click place lamp, Space jump, F flight, Space up,
+Controls: WASD move, mouse look, left click remove, 1/2/3 select red/green/blue lamp, 4 selects water, right click place, Space jump, F flight, Space up,
 Shift down while flying, Shift + mouse wheel changes the break radius (0-5),
 Ctrl sprint, Esc pause, F3 debug, Q quit while paused.
 Graphics settings are in the pause menu. The distance slider requests up to 1024
@@ -27,13 +27,16 @@ New worlds contain procedural biomes and oak, birch, maple, spruce and pine
 with voxel-built foliage. Existing worlds keep their pinned generator.
 World-aligned pixel art materials use one color pixel per voxel face.
 Existing worlds retain their generator; create a new world directory for
-new terrain and leaves, for example: PLAY.bat --world worlds\new Keep generator.txt with the saved world and make backups. Multi-chunk breaks are not atomic on disk errors.
+new terrain and leaves, for example: PLAY.bat --world worlds\new Keep generator.txt with the saved world and make backups. Multi-chunk changes use a recovery journal; do not copy a running world.
 World saves: worlds\default beside the game executable. Copy this folder to back up
 world changes. The X/Z boundary is 1048576 x 1048576 chunks; Y has a distant numeric
 guard. Player positions are not saved. The local server only exposes LAN after
 explicit confirmation. All renderers are prototypes, not a final performance target.
 
-This development build uses protocol v7. Clients and servers must match.
-Finite water and RGB light solvers are experimental code only: they are not
-connected to gameplay, rendering, networking or saving. Falling trees/soil and
-rigid-body destruction are not implemented. Back up worlds before upgrading.
+This development build uses protocol v8. Clients and servers must match.
+Keys 1-3 select RGB lamps; key 4 selects a finite portion of water. Right click
+places the selected material. Tree bodies fall vertically, small fragments and
+disturbed sand/gravel move as chunk voxels. Water is finite and saved but shown
+as opaque full cubes. Rotation, load destruction, buoyancy and realistic fluid
+rendering are not implemented. Saves using objects/grains/water cannot be opened
+by older builds. Back up worlds before upgrading.

@@ -23,7 +23,7 @@ int main() {
     auto c = w.chunk(address_of(p).chunk); a = address_of(p); CHECK(c[index(a.x,a.y,a.z)] == stone);
     CHECK(!w.set({100, 100, 100}, stone)); CHECK(!w.set(p, max_material+1));
     CHECK(!w.set({coordinate_limit + 1, 0, 0}, stone));
-    CHECK(handle_request(w, "HELLO") == "OK VOXGIE 7\n");
+    CHECK(handle_request(w, "HELLO") == "OK VOXGIE 8\n");
     CHECK(handle_request(w, "GET -17 100 32") == "OK 3\n");
     CHECK(handle_request(w, "SET 0 0 0 -1") == "ERR material\n");
     CHECK(handle_request(w, "GET 1x 2 3") == "ERR arguments\n");
