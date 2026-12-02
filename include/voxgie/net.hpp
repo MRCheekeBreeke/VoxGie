@@ -9,6 +9,7 @@
 #include <ws2tcpip.h>
 using Socket = SOCKET;
 using NetPoll = WSAPOLLFD;
+using NetSockLen = int;
 inline constexpr Socket invalid_socket = INVALID_SOCKET;
 inline bool net_init() { WSADATA data; return WSAStartup(MAKEWORD(2,2), &data) == 0; }
 inline void net_cleanup() { WSACleanup(); }
@@ -29,6 +30,7 @@ inline void net_timeout(Socket s, int ms) { DWORD timeout=static_cast<DWORD>(ms)
 #include <cerrno>
 using Socket = int;
 using NetPoll = pollfd;
+using NetSockLen = socklen_t;
 inline constexpr Socket invalid_socket = -1;
 inline bool net_init() { signal(SIGPIPE,SIG_IGN); return true; }
 inline void net_cleanup() {}

@@ -1,11 +1,11 @@
 #include "voxgie/protocol.hpp"
 #include "voxgie/storage.hpp"
+#include "voxgie/server.hpp"
 #include <memory>
 #include <cmath>
 #include <sstream>
 #include <cstdint>
 #include "voxgie/net.hpp"
-#include <csignal>
 #include <charconv>
 #include <cerrno>
 #include <cstring>
@@ -14,8 +14,6 @@
 #include <vector>
 
 namespace {
-volatile sig_atomic_t running = 1;
-void stop(int) { running = 0; }
 struct Client {
     Socket fd; std::string input, output; bool alive = true; bool read_closed = false;
     std::uint64_t id=0; bool joined=false; double x=0,y=0,z=0;
@@ -44,38 +42,41 @@ std::string player_request(Client& client, const std::vector<Client>& clients, c
 }
 constexpr std::size_t max_clients = 32, max_line = 256, max_output = 65536;
 }
-int main(int argc, char** argv) {
-    unsigned port = 27020;
-    if (argc > 3) { std::cerr << "Usage: voxgie_server [port] [world-directory]\n"; return 1; }
-    if (argc >= 2) {
-        auto s = std::string(argv[1]); auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), port);
-        if (ec != std::errc{} || end != s.data() + s.size() || port == 0 || port > 65535) { std::cerr << "Invalid port\n"; return 1; }
-    }
+int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
+                       const std::function<bool()>& should_run, std::promise<ServerStart>* ready) {
+    auto fail = [&](const std::string& message) {
+        std::cerr << message << std::endl;
+        if (ready) { ready->set_value({0,message}); ready=nullptr; }
+        return 1;
+    };
     voxgie::World world;
     std::unique_ptr<voxgie::Storage> storage;
     try {
-        auto path = argc == 3 ? std::filesystem::path(argv[2]) : voxgie::executable_directory(argv[0]) / "worlds" / "default";
-        storage = std::make_unique<voxgie::Storage>(path);
+        storage = std::make_unique<voxgie::Storage>(world_path);
         storage->load(world);
-    } catch (const std::exception& e) { std::cerr << "World load failed: " << e.what() << '\n'; return 1; }
-    NetRuntime net; if (!net.ok) { std::cerr << "Socket initialization failed\n"; return 1; }
-    signal(SIGINT, stop); signal(SIGTERM, stop);
+    } catch (const std::exception& e) { return fail(std::string("World load failed: ")+e.what()); }
+    NetRuntime net; if (!net.ok) return fail("Socket initialization failed");
     Socket listener = socket(AF_INET, SOCK_STREAM, 0);
-    if (listener == invalid_socket) { std::perror("socket"); return 1; }
+    if (listener == invalid_socket) return fail("Socket creation failed");
     int yes = 1; setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
     sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_port = htons(static_cast<uint16_t>(port));
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); // Prototype has no authentication: local access only.
     if (bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 || listen(listener, 32) < 0 || !net_nonblocking(listener)) {
-        std::perror("listen"); net_close(listener); return 1;
+        net_close(listener); return fail("Server bind/listen failed");
     }
+    NetSockLen addrlen=sizeof(addr);
+    if (getsockname(listener,reinterpret_cast<sockaddr*>(&addr),&addrlen)!=0) { net_close(listener); return fail("Server address query failed"); }
+    port=ntohs(addr.sin_port);
     std::cout << "VoxGie server on 127.0.0.1:" << port << " world: " << storage->path() << std::endl;
+    if (ready) { ready->set_value({port,{}}); ready=nullptr; }
     std::vector<Client> clients;
     std::uint64_t next_id=0;
-    while (running) {
+    int result=0;
+    while (should_run()) {
         std::vector<NetPoll> fds{{listener, POLLIN, 0}};
         for (const auto& c : clients) fds.push_back({c.fd, static_cast<short>((c.read_closed ? 0 : POLLIN) | (!c.output.empty() ? POLLOUT : 0)), 0});
         int ready = net_poll(fds.data(), fds.size(), 250);
-        if (ready < 0) { if (net_retry(net_error())) continue; std::perror("poll"); break; }
+        if (ready < 0) { if (net_retry(net_error())) continue; std::perror("poll"); result=1; break; }
         const auto existing = clients.size();
         for (std::size_t i = 0; i < existing; ++i) {
             auto& c = clients[i]; auto events = fds[i + 1].revents;
@@ -119,4 +120,5 @@ int main(int argc, char** argv) {
     }
     for (auto& c : clients) net_close(c.fd);
     net_close(listener);
+    return result;
 }

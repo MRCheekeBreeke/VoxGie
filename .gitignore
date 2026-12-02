@@ -3,3 +3,6 @@
 *.ppm
 
 /worlds/
+
+/settings.cfg
+/settings.cfg.tmp-*

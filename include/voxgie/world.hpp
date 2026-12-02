@@ -35,12 +35,16 @@ public:
     bool set(Vec3 p, Voxel value);
     Chunk chunk(Vec3 c) const;
     std::size_t modified_chunks() const noexcept { return chunks_.size(); }
+    std::uint64_t revision(Vec3 c) const noexcept;
+    std::uint64_t sequence() const noexcept { return sequence_; }
     bool has_chunk(Vec3 c) const { return chunks_.find(c) != chunks_.end(); }
     bool can_modify(Vec3 c) const { return has_chunk(c) || chunks_.size() < max_modified_chunks_; }
     bool load_chunk(Vec3 c, const Chunk& data);
 private:
     Chunk generate_chunk(Vec3 c) const;
     std::unordered_map<Vec3, Chunk, Vec3Hash> chunks_;
+    std::unordered_map<Vec3, std::uint64_t, Vec3Hash> revisions_;
+    std::uint64_t sequence_ = 0;
     std::size_t max_modified_chunks_;
 };
 }

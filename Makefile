@@ -6,9 +6,9 @@ CORE = src/world.cpp src/protocol.cpp src/storage.cpp
 all: build/voxgie_server build/voxgie_client build/voxgie_viewer
 build:
 	mkdir -p build
-build/voxgie_server: src/server.cpp $(CORE) include/voxgie/world.hpp include/voxgie/protocol.hpp include/voxgie/storage.hpp | build
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/server.cpp $(CORE) -o $@
-build/voxgie_client: src/client.cpp | build
+build/voxgie_server: src/server_main.cpp src/server.cpp $(CORE) include/voxgie/server.hpp include/voxgie/net.hpp include/voxgie/world.hpp include/voxgie/protocol.hpp include/voxgie/storage.hpp | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/server_main.cpp src/server.cpp $(CORE) -o $@
+build/voxgie_client: src/client.cpp include/voxgie/net.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 build/voxgie_viewer: src/viewer.cpp src/world.cpp include/voxgie/world.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/viewer.cpp src/world.cpp -o $@

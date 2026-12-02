@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory() as directory:
         with a, socket.create_connection(('127.0.0.1', pn), timeout=2) as b:
             b.settimeout(3); af = a.makefile('rb'); bf = b.makefile('rb')
             a.sendall(b'HELLO\nSET -17 100 32 3\n')
-            assert af.readline() == b'OK VOXGIE 1\n'
+            assert af.readline() == b'OK VOXGIE 2\n'
             assert af.readline() == b'OK\n'
             b.sendall(b'GET -17 100 32\nCHUNK -2 6 2\n')
             assert bf.readline() == b'OK 3\n'
@@ -41,6 +41,10 @@ with tempfile.TemporaryDirectory() as directory:
             assert len(chunk) == 8196 and chunk.startswith(b'OK ')
             i = 15 + 16 * (0 + 16 * 4)
             assert chunk[3 + i*2:5 + i*2] == b'03'
+            b.sendall(b'CHUNK_IF -2 6 2 1\n'); assert bf.readline()==b'SAME\n'
+            a.sendall(b'SET -17 100 32 0\n'); assert af.readline()==b'OK\n'
+            b.sendall(b'CHUNK_IF -2 6 2 1\n'); assert bf.readline().startswith(b'OK 2 ')
+            a.sendall(b'SET -17 100 32 3\n'); assert af.readline()==b'OK\n'
             b.sendall(b'GET 512 0 0\nGET -513 0 0\nCHUNK 32 0 0\nSET 0 0 0 300\n')
             assert bf.readline() == b'ERR range\n'
             assert bf.readline() == b'ERR range\n'
@@ -61,10 +65,10 @@ with tempfile.TemporaryDirectory() as directory:
             one.sendall(b'STATE 8 40 8\n'); assert first.readline()==b'OK 0\n'
         with socket.create_connection(('127.0.0.1', pn), timeout=2) as half:
             half.settimeout(3); half.sendall(b'HELLO\n'); half.shutdown(socket.SHUT_WR)
-            assert half.makefile('rb').readline() == b'OK VOXGIE 1\n'
+            assert half.makefile('rb').readline() == b'OK VOXGIE 2\n'
         if len(sys.argv) > 2:
             client = subprocess.run([sys.argv[2], '127.0.0.1', str(pn)], input=b'HELLO\nGET -17 100 32\n', stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5, check=True)
-            assert client.stdout.replace(b'\r\n', b'\n') == b'OK VOXGIE 1\nOK 3\n'
+            assert client.stdout.replace(b'\r\n', b'\n') == b'OK VOXGIE 2\nOK 3\n'
     finally: stop(p)
     assert list(Path(directory).glob('*.vgc'))
     p, c = start(directory, pn)

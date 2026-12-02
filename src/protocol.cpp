@@ -14,18 +14,24 @@ std::string handle_request(World& w, std::string_view line, Storage* storage) {
     std::istringstream in{std::string(line)};
     std::vector<std::string> t;
     for (std::string s; in >> s;) t.push_back(s);
-    if (t.size() == 1 && t[0] == "HELLO") return "OK VOXGIE 1\n";
+    if (t.size() == 1 && t[0] == "HELLO") return "OK VOXGIE 2\n";
+    if (t.size() == 1 && t[0] == "REVISION") return "OK " + std::to_string(w.sequence()) + "\n";
     if (t.size() == 1 && t[0] == "STATS") return "OK " + std::to_string(w.modified_chunks()) + "\n";
-    if (t.empty() || (t[0] != "GET" && t[0] != "SET" && t[0] != "CHUNK")) return "ERR command\n";
-    if (t.size() != (t[0] == "SET" ? 5u : 4u)) return "ERR arguments\n";
+    if (t.empty() || (t[0] != "GET" && t[0] != "SET" && t[0] != "CHUNK" && t[0] != "CHUNK_IF")) return "ERR command\n";
+    if (t.size() != ((t[0] == "SET" || t[0] == "CHUNK_IF") ? 5u : 4u)) return "ERR arguments\n";
     Vec3 p; std::int64_t material = 0;
     if (!number(t[1], p.x) || !number(t[2], p.y) || !number(t[3], p.z) ||
-        (t[0] == "SET" && !number(t[4], material))) return "ERR arguments\n";
-    if (t[0] == "CHUNK") {
+        ((t[0] == "SET" || t[0] == "CHUNK_IF") && !number(t[4], material))) return "ERR arguments\n";
+    if (t[0] == "CHUNK" || t[0] == "CHUNK_IF") {
         if (!valid_chunk_position(p)) return "ERR range\n";
+        if (t[0] == "CHUNK_IF" && material < -1) return "ERR arguments\n";
+        auto revision=w.revision(p);
+        if (t[0] == "CHUNK_IF" && material >= 0 && static_cast<std::uint64_t>(material) == revision) return "SAME\n";
         auto chunk = w.chunk(p);
         constexpr char hex[] = "0123456789abcdef";
-        std::string out = "OK "; out.reserve(3 + chunk_volume * 2 + 1);
+        std::string out = "OK ";
+        if (t[0] == "CHUNK_IF") out += std::to_string(revision) + " ";
+        out.reserve(out.size() + chunk_volume * 2 + 1);
         for (auto v : chunk) { out += hex[v >> 4]; out += hex[v & 15]; }
         return out + '\n';
     }

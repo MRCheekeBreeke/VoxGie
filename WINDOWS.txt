@@ -1,12 +1,15 @@
-VoxGie 0.0.1 (prototype, Windows x64)
+VoxGie development build (prototype, Windows x64)
 
 1. Extract the ENTIRE archive to a folder you can write to (not Program Files).
-2. Run SERVER.bat. Keep its window open.
-3. Run PLAY.bat. A second instance of PLAY.bat acts as a second player.
-4. Close game windows and then the server window when finished.
+2. Run PLAY.bat for single-player. The server runs inside the game process.
+3. For multiple local clients, run SERVER.bat, then launch each client using
+   PLAY.bat --port 27020 from a terminal. Close the server after clients exit.
+   Do not start the separate server and single-player on the same world at once.
 
 Controls: WASD move, mouse look, left click remove, F flight, Space up,
-Shift down while flying, Esc pause, Q quit while paused.
+Shift down while flying, Ctrl sprint, Esc pause, F3 debug, Q quit while paused.
+Graphics settings are in the pause menu. The scene is CPU raycast; the optional
+OpenGL display backend only presents the CPU image. Vulkan is not implemented.
 
 World saves: worlds\default beside voxgie_server.exe. Copy this folder to back up
 world changes. The 64 x 64 x 64 chunk boundary is temporary. Player positions

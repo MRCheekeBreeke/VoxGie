@@ -82,19 +82,25 @@ bool World::set(Vec3 p, Voxel value) {
     if (!valid_voxel_position(p) || value > stone) return false;
     auto a = address_of(p);
     auto it = chunks_.find(a.chunk);
+    if (it != chunks_.end() && it->second[index(a.x,a.y,a.z)] == value) return true;
     if (it == chunks_.end()) {
         if (generated_voxel(p) == value) return true;
         if (chunks_.size() >= max_modified_chunks_) return false;
         it = chunks_.emplace(a.chunk, generate_chunk(a.chunk)).first;
     }
     it->second[index(a.x,a.y,a.z)] = value;
+    ++revisions_[a.chunk]; ++sequence_;
     return true;
 }
 bool World::load_chunk(Vec3 c, const Chunk& data) {
     if (!valid_chunk_position(c) || !can_modify(c) ||
         std::any_of(data.begin(), data.end(), [](Voxel v) { return v > stone; })) return false;
     chunks_[c] = data;
+    ++revisions_[c]; ++sequence_;
     return true;
+}
+std::uint64_t World::revision(Vec3 c) const noexcept {
+    auto it=revisions_.find(c); return it==revisions_.end() ? 0 : it->second;
 }
 Chunk World::chunk(Vec3 c) const {
     auto it = chunks_.find(c);
