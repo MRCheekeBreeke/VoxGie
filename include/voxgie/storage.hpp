@@ -1,5 +1,6 @@
 #pragma once
 #include "voxgie/world.hpp"
+#include "voxgie/body_storage.hpp"
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -20,14 +21,23 @@ public:
     // Durable roll-forward transaction. Once committed, failures poison the store;
     // the server must stop, and the next load must finish replay before serving.
     bool set_chunks(World& world, const std::vector<std::pair<Vec3,Chunk>>& chunks, std::string& error);
+    // Atomically publish the whole body snapshot together with terrain edits.
+    // Returns success only after all data is durable; failures after journal
+    // publication poison the store and require recovery before serving.
+    bool set_scene(World& world,const std::vector<std::pair<Vec3,Chunk>>& chunks,const std::vector<StoredBody>& bodies,std::string& error);
+    // Call only after load() has recovered a pending transaction.
+    std::vector<StoredBody> load_bodies() const;
     bool poisoned() const noexcept { return poisoned_; }
     const std::filesystem::path& path() const { return directory_; }
 private:
     std::filesystem::path directory_;
     bool preexisting_world_=false;
     bool poisoned_=false;
+    bool body_format_=false;
     bool write_chunk(World& world, Vec3 c, const Chunk& chunk, std::string& error);
     void recover(World& world);
+    void pin_body_format();
+    bool commit(World& world,const std::vector<std::pair<Vec3,Chunk>>& chunks,const std::vector<std::uint8_t>* body_snapshot,std::string& error);
 #ifdef _WIN32
     void* lock_handle_ = nullptr;
 #else

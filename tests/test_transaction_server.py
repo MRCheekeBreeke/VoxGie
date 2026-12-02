@@ -37,3 +37,22 @@ with tempfile.TemporaryDirectory() as directory:
         assert not (Path(directory)/'.transaction.vgj').exists()
     finally: stop(server)
 print('Server stops on incomplete transaction and recovers it before serving')
+
+# A build that cannot simulate bodies must refuse to serve a saved object world.
+import struct
+with tempfile.TemporaryDirectory() as directory:
+    Path(directory,'generator.txt').write_text('biomes-7+objects-1\n')
+    data=bytearray(b'VGO01')+struct.pack('>I',1)
+    data+=struct.pack('>QqqqddI',7,0,1000,0,0.,0.,1)
+    data+=struct.pack('>qqqB',0,0,0,3)
+    h=2166136261
+    for byte in data:h=((h^byte)*16777619)&0xffffffff
+    data+=struct.pack('>I',h)
+    Path(directory,'bodies.vgo').write_bytes(data)
+    process=subprocess.run([sys.argv[1],str(port),directory],capture_output=True,timeout=5)
+    assert process.returncode!=0 and b'voxel bodies' in process.stderr.lower(),process.stderr
+    # Missing marker must not let a body snapshot be mistaken for a legacy world.
+    Path(directory,'generator.txt').write_text('biomes-7\n')
+    process=subprocess.run([sys.argv[1],str(port),directory],capture_output=True,timeout=5)
+    assert process.returncode!=0 and b'marker' in process.stderr.lower(),process.stderr
+print('Unsupported saved body worlds fail closed')

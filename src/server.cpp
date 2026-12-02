@@ -63,6 +63,9 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
     try {
         storage = std::make_unique<voxgie::Storage>(world_path);
         storage->load(world);
+        // The runtime does not yet simulate or serve separate bodies. Do not
+        // allow a client to edit a world whose objects it would silently omit.
+        if(!storage->load_bodies().empty()) throw std::runtime_error("World contains voxel bodies; this build cannot run them yet");
     } catch (const std::exception& e) { return fail(std::string("World load failed: ")+e.what()); }
     NetRuntime net; if (!net.ok) return fail("Socket initialization failed");
     Socket listener = socket(AF_INET, SOCK_STREAM, 0);

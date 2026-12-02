@@ -63,6 +63,12 @@ std::optional<VoxelBody> VoxelBody::create(Vec3 origin,const std::vector<BodyCel
     if(components(body.cells_).size()!=1)return std::nullopt;
     return body;
 }
+std::optional<VoxelBody> VoxelBody::restore(Vec3 origin,const std::vector<BodyCell>& cells,double offset_y,double velocity_y) {
+    if(!std::isfinite(offset_y) || offset_y<0 || offset_y>=1 || !std::isfinite(velocity_y) || velocity_y<-100 || velocity_y>0)return std::nullopt;
+    auto body=create(origin,cells);if(!body)return std::nullopt;
+    if(offset_y>0)for(const auto& cell:cells)if(!fits(origin,{cell.position.x,cell.position.y+1,cell.position.z}))return std::nullopt;
+    body->offset_y_=offset_y;body->velocity_y_=velocity_y;return body;
+}
 std::optional<std::vector<VoxelBody>> VoxelBody::edited(const std::vector<BodyCell>& edits) const {
     if(edits.size()>max_voxels)return std::nullopt;
     auto copy=cells_;std::unordered_set<Vec3,Vec3Hash> changed;

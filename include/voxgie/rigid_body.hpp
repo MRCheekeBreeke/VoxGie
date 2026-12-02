@@ -21,7 +21,7 @@ using StructureQuery=std::function<StructureCell(Vec3)>;
 StructureComponent find_structure(Vec3 seed,const StructureQuery& query,std::size_t max_cells);
 
 // Prototype separate voxel object, with body-local coordinates and translation.
-// It does not yet implement rotation, body-body contact, networking or storage.
+// It does not yet implement rotation, body-body contact or networking.
 struct BodyCell { Vec3 position; Voxel material; };
 class VoxelBody {
 public:
@@ -30,6 +30,8 @@ public:
     using Blocked=std::function<bool(Vec3)>;
     // Input must form one face-connected component, without duplicate or air cells.
     static std::optional<VoxelBody> create(Vec3 origin,const std::vector<BodyCell>& cells);
+    // Rebuild a previously saved state; rejects invalid positions, offsets and velocities.
+    static std::optional<VoxelBody> restore(Vec3 origin,const std::vector<BodyCell>& cells,double offset_y,double velocity_y);
     const Cells& cells() const noexcept {return cells_;}
     Vec3 origin() const noexcept {return origin_;}
     double offset_y() const noexcept {return offset_y_;}
