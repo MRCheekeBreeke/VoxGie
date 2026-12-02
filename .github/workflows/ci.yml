@@ -1,5 +1,7 @@
 name: Build and test
 on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: write
 jobs:
   linux:
     runs-on: ubuntu-latest
@@ -11,6 +13,7 @@ jobs:
       - run: cmake --build build --parallel
       - run: ctest --test-dir build --output-on-failure
   windows:
+    needs: linux
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
@@ -47,3 +50,16 @@ jobs:
           name: VoxGie-0.0.1-windows-x64
           path: VoxGie-0.0.1-windows-x64.zip
           if-no-files-found: error
+      # Upload only into a pre-existing draft explicitly targeted at this exact commit.
+      - name: Attach build to matching draft release
+        if: github.event_name == 'push'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $json = gh release view 0.0.1 --json isDraft,targetCommitish 2>$null
+          if ($LASTEXITCODE -ne 0) { Write-Output 'No draft release; skipping.'; exit 0 }
+          $release = $json | ConvertFrom-Json
+          if (-not $release.isDraft -or $release.targetCommitish -ne $env:GITHUB_SHA) { Write-Output 'Draft is not targeted at this commit; skipping.'; exit 0 }
+          gh release upload 0.0.1 VoxGie-0.0.1-windows-x64.zip --clobber
+          if ($LASTEXITCODE -ne 0) { Write-Output '::error::Could not upload release asset'; exit $LASTEXITCODE }

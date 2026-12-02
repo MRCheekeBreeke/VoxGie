@@ -64,7 +64,7 @@ with tempfile.TemporaryDirectory() as directory:
             assert half.makefile('rb').readline() == b'OK VOXGIE 1\n'
         if len(sys.argv) > 2:
             client = subprocess.run([sys.argv[2], '127.0.0.1', str(pn)], input=b'HELLO\nGET -17 100 32\n', stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5, check=True)
-            assert client.stdout == b'OK VOXGIE 1\nOK 3\n'
+            assert client.stdout.replace(b'\r\n', b'\n') == b'OK VOXGIE 1\nOK 3\n'
     finally: stop(p)
     assert list(Path(directory).glob('*.vgc'))
     p, c = start(directory, pn)
