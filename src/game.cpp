@@ -50,18 +50,6 @@
 
 using namespace voxgie;
 using Clock = std::chrono::steady_clock;
-struct CachedChunk {
-    inline static std::atomic<std::uint64_t> serial{0};
-    const std::uint64_t identity=++serial;
-    Chunk blocks{};
-    bool empty=true;
-    int uniform=-1;
-    std::vector<std::pair<std::size_t,Voxel>> lamps;
-    void index_lamps() {
-        lamps.clear();
-        for(std::size_t i=0;i<blocks.size();++i) if(blocks[i]>=red_lamp && blocks[i]<=blue_lamp) lamps.push_back({i,blocks[i]});
-    }
-};
 struct SkyColumn {
     inline static std::atomic<std::uint64_t> serial{0};
     const std::uint64_t identity=++serial;
@@ -624,9 +612,22 @@ class Network {
             if(sky_supported) {std::lock_guard lock(mutex_);missing_sky=!live_cache_.sky_column(target);}
             std::int64_t known=-1;
             { std::lock_guard lock(mutex_); auto it=chunks_.find(target); if (it!=chunks_.end()) known=it->second.revision; }
-            auto args=" "+std::to_string(target.x)+" "+std::to_string(target.y)+" "+std::to_string(target.z)+" "+std::to_string(known);
-            bool bundled=false;std::shared_ptr<const SkyColumn> bundled_sky;
-            if(missing_sky && sky2_supported && chunk_sky_supported && chunk_entity_supported) {
+            std::string args;
+            if(!local_ || !entity_mode)args=" "+std::to_string(target.x)+" "+std::to_string(target.y)+" "+std::to_string(target.z)+" "+std::to_string(known);
+            bool bundled=false,direct=false;std::shared_ptr<const SkyColumn> bundled_sky;
+            LocalChunkReply local_reply;
+            if(local_ && entity_mode) {
+                if(!local_->request_chunk({target,known,missing_sky},local_reply)) {fail("CHUNK ERROR");break;}
+                if(log_ && log_->active())log_->write("local_chunk_snapshot",{{"role","client"},{"x",std::to_string(target.x)},{"y",std::to_string(target.y)},{"z",std::to_string(target.z)},{"known",std::to_string(known)},{"revision",std::to_string(local_reply.revision)},{"result",local_reply.error.empty()?(local_reply.same?"same":"ok"):local_reply.error},{"sky",missing_sky?"yes":"no"}});
+                if(!local_reply.error.empty() || local_reply.revision<0 || (local_reply.same && (known<0 || local_reply.revision!=known)) ||
+                   (!local_reply.same && ((local_reply.uniform<0 && !local_reply.chunk) || local_reply.uniform>max_material || (local_reply.uniform>=0 && local_reply.chunk))) ||
+                   (missing_sky && !local_reply.sky) || !entity_stream.apply_list(local_reply.entities)) {fail("CHUNK ERROR");break;}
+                if(local_reply.sky) {
+                    auto column=std::make_shared<SkyColumn>();column->heights=local_reply.sky->all;column->solid=local_reply.sky->solid;column->filtered=true;bundled_sky=std::move(column);
+                }
+                response=local_reply.same?"SAME":"";last_entities=Clock::now();bundled=true;direct=true;
+            }
+            if(!direct && missing_sky && sky2_supported && chunk_sky_supported && chunk_entity_supported) {
                 if(!request("CHUNK_SKY_ENTITY"+args,response)) {fail("CHUNK ERROR");break;}
                 if(response=="ERR command" || response=="ERR capacity")chunk_sky_supported=false;
                 else {
@@ -659,30 +660,35 @@ class Network {
                 if(chunk_entity_supported)publish_entities();
                 continue;
             }
-            auto sep=response.find(' ',3);
-            if (response.substr(0,3)!="OK " || sep==std::string::npos) { fail("CHUNK ERROR"); break; }
             std::int64_t revision=-1;
-            auto [end,ec]=std::from_chars(response.data()+3,response.data()+sep,revision);
-            if(ec!=std::errc{} || end!=response.data()+sep || revision<0) { fail("CHUNK ERROR"); break; }
             std::shared_ptr<const CachedChunk> chunk;
-            auto payload=response.substr(sep+1);
-            if(payload.starts_with("U ")) {
-                int material=-1;
-                auto [end_material,error]=std::from_chars(payload.data()+2,payload.data()+payload.size(),material);
-                if(error!=std::errc{} || end_material!=payload.data()+payload.size() || material<0 || material>max_material) {fail("INVALID CHUNK");break;}
-                chunk=uniform[static_cast<std::size_t>(material)];
+            if(direct) {
+                revision=local_reply.revision;
+                chunk=local_reply.uniform>=0?uniform[static_cast<std::size_t>(local_reply.uniform)]:std::move(local_reply.chunk);
             } else {
-                if(payload.size()!=chunk_volume*2) { fail("CHUNK ERROR"); break; }
-                auto dense=std::make_shared<CachedChunk>(); bool valid=true;
-                auto hex=[](char c)->int {if(c>='0' && c<='9')return c-'0';if(c>='a' && c<='f')return c-'a'+10;return -1;};
-                for (std::size_t i=0;i<chunk_volume;++i) {
-                    int hi=hex(payload[i*2]),lo=hex(payload[i*2+1]);int value=hi*16+lo;
-                    if(hi<0 || lo<0 || value>max_material) {valid=false;break;}
-                    dense->blocks[i]=static_cast<Voxel>(value);
-                    if(value!=0) dense->empty=false;
+                auto sep=response.find(' ',3);
+                if (response.substr(0,3)!="OK " || sep==std::string::npos) { fail("CHUNK ERROR"); break; }
+                auto [end,ec]=std::from_chars(response.data()+3,response.data()+sep,revision);
+                if(ec!=std::errc{} || end!=response.data()+sep || revision<0) { fail("CHUNK ERROR"); break; }
+                auto payload=response.substr(sep+1);
+                if(payload.starts_with("U ")) {
+                    int material=-1;
+                    auto [end_material,error]=std::from_chars(payload.data()+2,payload.data()+payload.size(),material);
+                    if(error!=std::errc{} || end_material!=payload.data()+payload.size() || material<0 || material>max_material) {fail("INVALID CHUNK");break;}
+                    chunk=uniform[static_cast<std::size_t>(material)];
+                } else {
+                    if(payload.size()!=chunk_volume*2) { fail("CHUNK ERROR"); break; }
+                    auto dense=std::make_shared<CachedChunk>(); bool valid=true;
+                    auto hex=[](char c)->int {if(c>='0' && c<='9')return c-'0';if(c>='a' && c<='f')return c-'a'+10;return -1;};
+                    for (std::size_t i=0;i<chunk_volume;++i) {
+                        int hi=hex(payload[i*2]),lo=hex(payload[i*2+1]);int value=hi*16+lo;
+                        if(hi<0 || lo<0 || value>max_material) {valid=false;break;}
+                        dense->blocks[i]=static_cast<Voxel>(value);
+                        if(value!=0) dense->empty=false;
+                    }
+                    if (!valid) { fail("INVALID CHUNK"); break; }
+                    dense->index_lamps();chunk=dense;
                 }
-                if (!valid) { fail("INVALID CHUNK"); break; }
-                dense->index_lamps();chunk=dense;
             }
             // CHUNK_ENTITY reads both in one server operation; on older v9
             // servers, query the list after the chunk. A tree may detach between

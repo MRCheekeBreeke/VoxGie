@@ -17,6 +17,7 @@
 #include <cerrno>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <iomanip>
 #include <string>
 #include <vector>
@@ -276,6 +277,46 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         log.request("server",c.peer,c.input,response);
         return response;
     };
+    // Capture the local client's chunk, sky and entity list on the server
+    // thread in one step, without exposing mutable World to another thread.
+    auto local_chunk=[&](Client& c,const LocalChunkRequest& request) {
+        LocalChunkReply reply;
+        if((scene->has_rotation() && !c.angular_mode) || (scene->has_rotation_over(4096) && !c.large_angular)) {
+            c.read_closed=true;reply.error="ERR protocol";
+        } else if(!c.entity_mode)reply.error="ERR protocol";
+        else if(!valid_chunk_position(request.coord))reply.error="ERR range";
+        else if(request.known < -1)reply.error="ERR arguments";
+        else {
+            auto revision=world.terrain_revision(request.coord);
+            if(revision>static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))reply.error="ERR range";
+            else {
+                reply.revision=static_cast<std::int64_t>(revision);
+                reply.entities=entity_request(*scene,"ENTITY_LIST",true,c.angular_mode);
+                if(reply.entities.empty() || reply.entities.back()!='\n')reply.error="ERR internal";
+                else if(reply.entities.starts_with("ERR ")) {reply.entities.pop_back();reply.error=std::move(reply.entities);}
+                else {
+                    reply.entities.pop_back();
+                    if(request.sky) {
+                        auto sky=world.sky_layers(request.coord.x,request.coord.z);
+                        if(sky)reply.sky=std::make_shared<const SkyOccluders>(std::move(*sky));
+                        else reply.error="ERR range";
+                    }
+                    reply.same=request.known>=0 && request.known==reply.revision;
+                    if(reply.error.empty() && !reply.same) {
+                        auto blocks=world.chunk(request.coord);
+                        for(auto& voxel:blocks)voxel=material_of(voxel);
+                        if(std::all_of(blocks.begin()+1,blocks.end(),[&](Voxel v){return v==blocks[0];}))reply.uniform=blocks[0];
+                        else {
+                            auto chunk=std::make_shared<CachedChunk>();chunk->blocks=std::move(blocks);
+                            chunk->empty=false;chunk->index_lamps();reply.chunk=std::move(chunk);
+                        }
+                    }
+                }
+            }
+        }
+        if(log.active())log.write("local_chunk_snapshot",{{"role","server"},{"x",std::to_string(request.coord.x)},{"y",std::to_string(request.coord.y)},{"z",std::to_string(request.coord.z)},{"known",std::to_string(request.known)},{"revision",std::to_string(reply.revision)},{"result",reply.error.empty()?(reply.same?"same":"ok"):reply.error},{"sky",request.sky?"yes":"no"}});
+        return reply;
+    };
     Socket lan_listener=invalid_socket, discovery=invalid_socket;
     auto close_lan=[&] { if(lan_listener!=invalid_socket) net_close(lan_listener); if(discovery!=invalid_socket) net_close(discovery); lan_listener=discovery=invalid_socket; };
     while (should_run()) {
@@ -304,14 +345,16 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         const std::size_t client_offset=fds.size();
         for (const auto& c : clients) if(c.fd!=invalid_socket) fds.push_back({c.fd, static_cast<short>((c.read_closed ? 0 : POLLIN) | (!c.output.empty() ? POLLOUT : 0)), 0});
         if(local && !clients.empty() && clients[0].fd==invalid_socket) {
-            auto& c=clients[0]; std::string command;
+            auto& c=clients[0]; LocalRequest command;
             if(local->closed()) c.alive=false;
             else if(local->take(command)) {
-                c.input=std::move(command);
-                auto reply=c.input.size()>max_line ? std::string("ERR arguments\n") : dispatch(c);
-                c.input.clear();
-                if(!reply.empty() && reply.back()=='\n') reply.pop_back();
-                local->respond(std::move(reply));
+                if(auto text=std::get_if<std::string>(&command)) {
+                    c.input=std::move(*text);
+                    auto reply=c.input.size()>max_line ? std::string("ERR arguments\n") : dispatch(c);
+                    c.input.clear();
+                    if(!reply.empty() && reply.back()=='\n') reply.pop_back();
+                    local->respond(std::move(reply));
+                } else local->respond(local_chunk(c,std::get<LocalChunkRequest>(command)));
                 if(storage->poisoned()) result=1;
                 if(c.read_closed || storage->poisoned()) {c.alive=false;local->close();}
             }

@@ -14,25 +14,38 @@
 
 using namespace std::chrono_literals;
 void check(bool ok, const char* what) { if(!ok) throw std::runtime_error(what); }
-int main() {
+int main(int argc,char** argv) {
     auto root=std::filesystem::temp_directory_path()/ ("voxgie-local-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(root);
     try {
         voxgie::LocalTransport cancelled;
         auto waiting=std::async(std::launch::async,[&] {std::string out;return cancelled.request("HELLO",out);});
-        std::string command;
+        voxgie::LocalRequest command;
         while(!cancelled.take(command)) std::this_thread::yield();
         std::string out; check(!cancelled.request("SECOND",out),"concurrent requests rejected");
         cancelled.close();
         check(waiting.wait_for(1s)==std::future_status::ready && !waiting.get(),"closing wakes waiting client");
+        voxgie::LocalTransport cancel_chunk;
+        auto waiting_chunk=std::async(std::launch::async,[&] {voxgie::LocalChunkReply out;return cancel_chunk.request_chunk({{0,6,0},-1,true},out);});
+        voxgie::LocalRequest chunk_request;
+        while(!cancel_chunk.take(chunk_request)) std::this_thread::yield();
+        check(std::holds_alternative<voxgie::LocalChunkRequest>(chunk_request),"typed request received");
+        check(!cancel_chunk.request("SECOND",out),"typed and text requests share in-flight limit");
+        cancel_chunk.close();
+        check(waiting_chunk.wait_for(1s)==std::future_status::ready && !waiting_chunk.get(),"closing wakes typed request");
+
 
         auto local=std::make_shared<voxgie::LocalTransport>();
         std::atomic<bool> running{true}; std::promise<voxgie::ServerStart> ready;
         auto future=ready.get_future();
-        std::thread server([&] { voxgie::run_server(0,root/"world",[&]{return running.load();},&ready,nullptr,local); });
+        std::thread server([&] { voxgie::run_server(0,root/"world",[&]{return running.load();},&ready,nullptr,local,false); });
         struct Join {std::thread& t;std::atomic<bool>& run;std::shared_ptr<voxgie::LocalTransport> local;~Join(){run=false;local->close();if(t.joinable())t.join();}} join{server,running,local};
         auto start=future.get(); check(start.error.empty(),"server startup");
         auto req=[&](const std::string& line) {std::string out;check(local->request(line,out),"local request failed");return out;};
+        auto snapshot=[&](voxgie::Vec3 coord,std::int64_t known,bool sky) {
+            voxgie::LocalChunkReply result;check(local->request_chunk({coord,known,sky},result),"typed request failed");return result;
+        };
+        check(snapshot({0,6,0},-1,true).error=="ERR protocol","typed request requires entity mode");
         check(req("HELLO 11")=="OK VOXGIE 11","local hello");
         check(req("JOIN").starts_with("OK 0 "),"local join");
         check(req("SET 1 100 1 3")=="OK","local write");
@@ -57,6 +70,48 @@ int main() {
         check(voxgie::parse_social_poll(remote("SOCIAL_POLL 0 25"),0,social) && social.players.size()==2 && social.messages.size()==1 && social.messages[0].nickname=="Local" && social.messages[0].text=="hello","remote sees local chat and players");
         check(voxgie::parse_social_poll(req("SOCIAL_POLL 0 0"),0,social) && social.players.size()==2 && social.players[0].ping==0,"local ping and social snapshot");
         check(req("CHUNK_PACK 0 6 0 -1")==remote("CHUNK_PACK 0 6 0 -1"),"chunk results match");
+        check(snapshot({voxgie::world_chunks/2,6,0},-1,true).error=="ERR range","typed coordinate bounds");
+        check(snapshot({0,6,0},-2,true).error=="ERR arguments","typed revision bounds");
+        auto first=snapshot({0,6,0},-1,true);
+        check(first.error.empty() && !first.same && first.revision>=0 && first.chunk && first.uniform==-1 && first.sky,"dense typed snapshot");
+        auto wire=remote("CHUNK_SKY_ENTITY 0 6 0 -1");
+        auto sep1=wire.find(" | "),sep2=wire.find(" | ",sep1+3);
+        check(wire.starts_with("B OK ") && sep1!=std::string::npos && sep2!=std::string::npos,"wire bundle format");
+        auto payload=wire.substr(2,sep1-2);
+        auto prefix="OK "+std::to_string(first.revision)+" ";
+        check(payload.starts_with(prefix) && payload.size()==prefix.size()+voxgie::chunk_volume*2,"wire dense chunk format");
+        constexpr char hex[]="0123456789abcdef";
+        for(std::size_t i=0;i<voxgie::chunk_volume;++i) {
+            auto v=first.chunk->blocks[i];check(payload[prefix.size()+2*i]==hex[v>>4] && payload[prefix.size()+2*i+1]==hex[v&15],"typed terrain matches wire");
+        }
+        std::string sky="OK";for(auto h:first.sky->all)sky+=" "+std::to_string(h);for(auto h:first.sky->solid)sky+=" "+std::to_string(h);
+        check(wire.substr(sep1+3,sep2-sep1-3)==sky && wire.substr(sep2+3)==first.entities,"typed sky and entities match wire");
+        auto unchanged=snapshot({0,6,0},first.revision,true);
+        check(unchanged.error.empty() && unchanged.same && unchanged.sky && !unchanged.chunk && unchanged.uniform==-1,"typed same with sky");
+        auto saved=first.chunk;auto saved_sky=first.sky;
+        check(remote("SET 1 100 1 22")=="OK","edit after snapshot");
+        auto updated=snapshot({0,6,0},first.revision,true);
+        auto slot=voxgie::index(1,4,1);
+        check(updated.error.empty() && !updated.same && updated.chunk && updated.revision>first.revision && updated.chunk->blocks[slot]==voxgie::red_lamp,"new typed revision and material");
+        check(saved->blocks[slot]==voxgie::stone && saved_sky->all==first.sky->all,"prior snapshots remain immutable");
+        check(!updated.chunk->lamps.empty(),"typed lamp index");
+        check(remote("SET 2 100 1 25")=="OK","water after snapshot");
+        auto water=snapshot({0,6,0},updated.revision,false);
+        check(water.error.empty() && water.chunk && water.chunk->blocks[voxgie::index(2,4,1)]==voxgie::water,"typed water matches client material");
+        auto uniform=snapshot({0,62500,0},-1,false);
+        check(uniform.error.empty() && !uniform.same && uniform.uniform==voxgie::air && !uniform.chunk && !uniform.sky,"typed uniform chunk");
+
+        if(argc==2 && std::string(argv[1])=="--benchmark") {
+            constexpr int count=1500;std::uint64_t checksum=0,wire_bytes=0;
+            auto start=std::chrono::steady_clock::now();
+            for(int i=0;i<count;++i) {auto a=snapshot({0,6,0},-1,false);check(a.chunk && a.error.empty(),"benchmark typed");checksum+=a.chunk->blocks[slot];}
+            auto mid=std::chrono::steady_clock::now();
+            for(int i=0;i<count;++i) {auto a=req("CHUNK_ENTITY 0 6 0 -1");check(a.starts_with("C OK "),"benchmark text");wire_bytes+=a.size();}
+            auto end=std::chrono::steady_clock::now();
+            std::cout<<"Local mailbox: "<<count<<" dense snapshots, typed "<<std::chrono::duration<double,std::milli>(mid-start).count()
+                     <<" ms, text "<<std::chrono::duration<double,std::milli>(end-mid).count()<<" ms, text response bytes "<<wire_bytes
+                     <<", checksum "<<checksum<<" (not FPS)\n";
+        }
         local->close();running=false;server.join();
         std::filesystem::remove_all(root);
         std::cout<<"Local mailbox, cancellation, shared world and player visibility passed\n";

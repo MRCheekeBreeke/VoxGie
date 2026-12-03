@@ -36,7 +36,10 @@ with tempfile.TemporaryDirectory() as d:
     events=[json.loads(line) for line in client[0].read_text(encoding='utf-8').splitlines()]
     assert any(e['event']=='hardware' and int(e['cpu_cores'])>0 for e in events)
     assert any(e['event']=='request' and e['peer']=='local' for e in events)
-    assert len(list(logs.glob('server-*.jsonl')))==2
+    assert any(e['event']=='local_chunk_snapshot' and e['role']=='client' and e['result']=='ok' for e in events)
+    servers=list(logs.glob('server-*.jsonl'));assert len(servers)==2
+    server_events=[json.loads(line) for path in servers for line in path.read_text(encoding='utf-8').splitlines()]
+    assert any(e['event']=='local_chunk_snapshot' and e['role']=='server' and e['result']=='ok' for e in server_events)
     before=set(logs.iterdir())
     game=subprocess.run([sys.argv[2],'--world',str(base/'game-world2'),'--settings',str(base/'settings'),
                          '--smoke',str(base/'shot2.ppm'),'--smoke-seconds','3','--no-session-log'],env=env,capture_output=True,timeout=20)

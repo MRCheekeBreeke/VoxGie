@@ -27,6 +27,59 @@ static Hit reference(const Cache& cache, Vector p, Vector d, double limit) {
     return {air,{},{},std::min(distance,limit)};
 }
 int main(int argc, char** argv) {
+    if(argc==2 && std::string(argv[1])=="--local-typed-handoff") {
+        auto local=std::make_shared<LocalTransport>();std::atomic<bool> activate{false},active{false};
+        auto terrain=std::make_shared<CachedChunk>();terrain->blocks[index(8,4,8)]=oak_wood;terrain->empty=false;
+        auto column=std::make_shared<SkyOccluders>();column->all.fill(100);column->solid.fill(100);
+        std::thread server([&] {
+            while(!local->closed()) {
+                LocalRequest request;
+                if(!local->take(request)) {local->wait_for_request(std::chrono::milliseconds(5));continue;}
+                auto entities=[&] {return active.load()?std::string("OK 1 1 1 8 100 8 0 0 1 -1 0 0 0 0 0"):std::string("OK 0");};
+                if(auto chunk=std::get_if<LocalChunkRequest>(&request)) {
+                    LocalChunkReply reply;reply.revision=active?1:0;reply.same=chunk->known==reply.revision;
+                    if(!reply.same) {if(active)reply.uniform=air;else reply.chunk=terrain;}
+                    if(chunk->sky)reply.sky=column;
+                    reply.entities=entities();local->respond(std::move(reply));
+                } else {
+                    const auto& command=std::get<std::string>(request);std::string response="ERR command";
+                    if(command.starts_with("HELLO"))response="OK VOXGIE 11";
+                    else if(command=="WORLD_INFO")response="OK 7";
+                    else if(command=="JOIN")response="OK 1 8 100 8";
+                    else if(command.starts_with("STATE_ENTITY "))response="P OK 0 | "+entities();
+                    else if(command.starts_with("STATE "))response="OK 0";
+                    else if(command=="ENTITY_LIST")response=entities();
+                    else if(command.starts_with("ENTITY_PAGE ")) {std::this_thread::sleep_for(std::chrono::milliseconds(650));response="OK 1 1 0 1 1 0 0 0 7";}
+                    else if(command=="REVISION")response="OK 0";
+                    else if(command.starts_with("CHANGES ")) {
+                        if(activate && !active.exchange(true))response="OK 1 1 0 6 0";
+                        else response=active?"OK 1 0":"OK 0 0";
+                    } else if(command.starts_with("SKY2 ")) {response="OK";for(int i=0;i<512;++i)response+=" 100";}
+                    local->respond(std::move(response));
+                }
+            }
+        });
+        struct Guard {std::shared_ptr<LocalTransport> local;std::thread& server;~Guard(){local->close();server.join();}} guard{local,server};
+        Network client(0,"127.0.0.1",local);client.update({0,6,0},{8,100,8},0);
+        std::string status;bool ready=false;std::shared_ptr<const EntitySnapshot> objects;auto deadline=Clock::now()+std::chrono::seconds(10);
+        while(Clock::now()<deadline) {
+            auto cache=client.snapshot(status,nullptr,nullptr,&objects,&ready);
+            if(ready && cache->get({0,6,0})==terrain.get())break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        if(Clock::now()>=deadline) {std::cerr<<"Local typed snapshot not shared: "<<status<<"\n";return 1;}
+        activate=true;deadline=Clock::now()+std::chrono::seconds(10);bool loading=false;
+        while(Clock::now()<deadline) {
+            auto cache=client.snapshot(status,nullptr,nullptr,&objects,&ready);
+            bool has_terrain=sample(*cache,{8,100,8},false)==oak_wood;
+            bool has_body=entity_solid(*objects,{8,100,8});
+            if(!has_terrain && !has_body) {std::cerr<<"Local typed handoff lost body\n";return 2;}
+            if(!ready)loading=true;
+            if(ready && !has_terrain && has_body && loading) {std::cout<<"Shared local snapshot and gap-free handoff verified\n";return 0;}
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        std::cerr<<"Local typed handoff timed out: "<<status<<"\n";return 3;
+    }
     if(argc==2 && std::string(argv[1])=="--font-batching") {
         if(SDL_Init(0)!=0)return 1;
         auto surface=SDL_CreateRGBSurfaceWithFormat(0,256,96,32,SDL_PIXELFORMAT_ARGB8888);if(!surface)return 2;
