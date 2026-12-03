@@ -90,7 +90,8 @@ jobs:
           [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$ ]]
           [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
           gh release view "$RELEASE_TAG" --json tagName,isDraft,isPrerelease,targetCommitish > release.json
-          gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" > assets.json
+          release_id="$(gh release view "$RELEASE_TAG" --json databaseId --jq .databaseId)"
+          gh api "repos/$GH_REPO/releases/$release_id" > assets.json
           name="VoxGie-$RELEASE_TAG-windows-x64.zip"
           gh release download "$RELEASE_TAG" --pattern "$name"
           python3 - <<'PY'
