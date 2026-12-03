@@ -1,5 +1,6 @@
 #include "voxgie/world.hpp"
 #include "voxgie/player.hpp"
+#include "voxgie/player_interpolation.hpp"
 #include "voxgie/server.hpp"
 #include "voxgie/local_transport.hpp"
 #include "voxgie/session_log.hpp"
@@ -331,7 +332,7 @@ class Network {
     Point position_{8,40,8}, spawn_{};
     bool spawn_ready_=false;
     int terrain_version_=0; // zero means the server did not provide world metadata
-    std::vector<Point> players_;
+    std::vector<RemotePlayer> players_;
     std::vector<SocialPlayer> social_players_;
     std::deque<SocialMessage> social_messages_;
     std::deque<std::string> outgoing_chat_;
@@ -404,8 +405,8 @@ class Network {
             std::lock_guard lock(mutex_);terrain_version_=version;
         } else if(response!="ERR command") {close_fd();fail("WORLD INFO ERROR");return;}
         if (!request("JOIN",response)) { close_fd(); fail("JOIN FAILED"); return; }
-        std::istringstream join(response); std::string ok; std::uint64_t id; Point spawn;
-        if (!(join>>ok>>id>>spawn.x>>spawn.y>>spawn.z) || ok!="OK") { close_fd(); fail("JOIN FAILED"); return; }
+        std::uint64_t id=0; Point spawn;
+        if (!parse_player_join(response,id,spawn)) { close_fd(); fail("JOIN FAILED"); return; }
         { std::lock_guard lock(mutex_); spawn_=position_=spawn; player_id_=id; spawn_ready_=true; connected_=true; message_="CONNECTED"; }
         bool social_available=true;
         if(!nickname_.empty()) {
@@ -537,11 +538,8 @@ class Network {
                 Point pos; { std::lock_guard lock(mutex_); pos=position_; }
                 auto state="STATE "+std::to_string(pos.x)+" "+std::to_string(pos.y)+" "+std::to_string(pos.z);
                 if (!request(state,response)) { fail("CONNECTION LOST"); break; }
-                std::istringstream input(response); std::string tag; unsigned count=0;
-                if (!(input>>tag>>count) || tag!="OK" || count>32) { fail("STATE ERROR"); break; }
-                std::vector<Point> others; others.reserve(count); bool valid=true;
-                for (unsigned i=0;i<count;++i) { std::uint64_t other_id; Point p; if (!(input>>other_id>>p.x>>p.y>>p.z)) { valid=false; break; } others.push_back(p); }
-                if(!valid) { fail("STATE ERROR"); break; }
+                std::vector<RemotePlayer> others;
+                if(!parse_player_state(response,id,others)) {fail("STATE ERROR");break;}
                 { std::lock_guard lock(mutex_); players_=std::move(others); }
                 last_state=Clock::now();
             }
@@ -662,7 +660,7 @@ public:
     ~Network() { running_=false; if(local_) local_->close(); if (thread_.joinable()) thread_.join(); }
     void update(Vec3 c, Point p, int radius) { std::lock_guard lock(mutex_); centre_=c; position_=p; radius_=radius; }
     bool take_spawn(Point& p) { std::lock_guard lock(mutex_); if(!spawn_ready_) return false; p=spawn_; spawn_ready_=false; return true; }
-    std::shared_ptr<const Cache> snapshot(std::string& message, std::vector<Point>* players=nullptr, NetworkStats* stats=nullptr, std::shared_ptr<const EntitySnapshot>* entities=nullptr, bool* ready=nullptr) {
+    std::shared_ptr<const Cache> snapshot(std::string& message, std::vector<RemotePlayer>* players=nullptr, NetworkStats* stats=nullptr, std::shared_ptr<const EntitySnapshot>* entities=nullptr, bool* ready=nullptr) {
         std::lock_guard lock(mutex_);
         if (cache_generation_!=snapshot_generation_ && (snapshot_->empty() || Clock::now()-last_snapshot_>=std::chrono::milliseconds(100))) {
             snapshot_=std::make_shared<Cache>(live_cache_); snapshot_generation_=cache_generation_; last_snapshot_=Clock::now();
@@ -1423,7 +1421,7 @@ int main(int argc,char** argv) {
     }
     int result=0;
     {
-    Network network(port,host,local_transport,&session_log,settings.nickname); EntityInterpolation interpolation;EntitySnapshot visual_entities;
+    Network network(port,host,local_transport,&session_log,settings.nickname); EntityInterpolation interpolation;PlayerInterpolation player_interpolation;EntitySnapshot visual_entities;
     auto last=Clock::now(), started=last; int frames=0;
     double fps=0, frame_ms=0, render_ms=0, max_frame_ms=0;
     int slow_frames=0;
@@ -1633,8 +1631,9 @@ int main(int argc,char** argv) {
         Vec3 pos{static_cast<std::int64_t>(std::floor(player.feet.x)),static_cast<std::int64_t>(std::floor(player.feet.y)),static_cast<std::int64_t>(std::floor(player.feet.z))};
         network.update(address_of(pos).chunk, player.feet, effective_distance(settings.distance));
         std::vector<SocialPlayer> social_players;std::vector<SocialMessage> social_messages;int social_status=-1;std::uint64_t self_id=0;std::string social_notice;network.social_snapshot(social_players,social_messages,social_status,&self_id,&social_notice);
-        std::string status; std::vector<Point> others; NetworkStats net_stats;bool entities_ready=false;std::shared_ptr<const EntitySnapshot> entities;
-        auto cache_snapshot=network.snapshot(status,&others,&net_stats,&entities,&entities_ready);const Cache& cache=*cache_snapshot;
+        std::string status; std::vector<RemotePlayer> authoritative_others; NetworkStats net_stats;bool entities_ready=false;std::shared_ptr<const EntitySnapshot> entities;
+        auto cache_snapshot=network.snapshot(status,&authoritative_others,&net_stats,&entities,&entities_ready);const Cache& cache=*cache_snapshot;
+        auto others=player_interpolation.sample(authoritative_others,std::chrono::duration<double>(now.time_since_epoch()).count());
         if(!entities_ready && network.connected())status="SYNCING ENTITIES";
         visual_entities=interpolation.sample(*entities,std::chrono::duration<double>(now.time_since_epoch()).count());
         if(loading) {
