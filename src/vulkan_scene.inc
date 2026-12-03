@@ -49,6 +49,7 @@ class VulkanScene {
     struct Mesh { std::array<std::uint64_t,36> signature{}; std::vector<Vertex> vertices; std::uint64_t checked_epoch=0; std::uint32_t first_vertex=0; bool rejected=false; std::uint64_t memory_generation=0; bool dirty=false; };
     std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
     MeshArena arena_;
+    std::unique_ptr<TerrainMeshWorker> worker_;
     std::vector<Vec3> dirty_meshes_;
     struct EntityMeshCache {std::uint64_t revision{};Vec3 anchor{};std::vector<Vertex> vertices;bool rejected=false;std::uint64_t memory_generation=0;};
     std::unordered_map<std::uint64_t,EntityMeshCache> entity_meshes_;
@@ -81,22 +82,10 @@ class VulkanScene {
             mesh.first_vertex=static_cast<std::uint32_t>(*pos);mesh.dirty=true;dirty_meshes_.push_back(coord);
         }
     }
-    bool update_one(const Cache& cache,Vec3 c) {
-        auto current=cache.get(c); auto it=meshes_.find(c);
-        if(!current || current->empty) { if(it!=meshes_.end()) erase(it); return false; }
-        auto sig=signature(cache,c);
-        if(it!=meshes_.end() && it->second.signature==sig && (!it->second.rejected || it->second.memory_generation==memory_generation_)) {it->second.checked_epoch=cache_epoch_;return false;}
-        if(it!=meshes_.end()) erase(it);
-        if(current->uniform>0) {
-            bool enclosed=true; for(auto d:neighbors) { auto p=cache.get(add(c,d)); if(!p || p->uniform<=0) { enclosed=false;break; } }
-            if(enclosed) { meshes_.emplace(c,Mesh{sig,{},cache_epoch_}); return false; }
-        }
-        auto lights=cache.light_chunk(c);
-        MeshLighting lighting(cache,c,*lights);
-        ++mesh_builds_;
-        auto faces=mesh_chunk(current->blocks,[&](Vec3 p){ return sample(cache,{c.x*16+p.x,c.y*16+p.y,c.z*16+p.z},false); },true,[&](Vec3 p){return lighting.key(p);});
+    void install_mesh(Vec3 c,const std::array<std::uint64_t,36>& sig,const std::vector<MeshQuad>& faces) {
+        auto it=meshes_.find(c);if(it!=meshes_.end())erase(it);
         std::size_t bytes=faces.size()*6*sizeof(Vertex);
-        if(bytes>max_mesh_bytes_-mesh_bytes_) {meshes_.emplace(c,Mesh{sig,{},cache_epoch_,0,true,memory_generation_});++rejected_meshes_;return true;}
+        if(bytes>max_mesh_bytes_-mesh_bytes_) {meshes_.emplace(c,Mesh{sig,{},cache_epoch_,0,true,memory_generation_});++rejected_meshes_;return;}
         std::vector<Vertex> out; out.reserve(faces.size()*6);
         for(auto& q:faces) {
             auto key=q.light_key;
@@ -111,7 +100,14 @@ class VulkanScene {
         const bool dirty=!out.empty();
         mesh_bytes_+=bytes;meshes_.emplace(c,Mesh{sig,std::move(out),cache_epoch_,static_cast<std::uint32_t>(*pos),false,0,dirty});
         if(dirty)dirty_meshes_.push_back(c);
-        return true;
+        return;
+    }
+    bool update_one(const Cache& cache,Vec3 c) {
+        auto current=cache.get(c);auto it=meshes_.find(c);
+        if(!current || current->empty) {if(it!=meshes_.end())erase(it);return false;}
+        auto sig=signature(cache,c);
+        if(it!=meshes_.end() && it->second.signature==sig && (!it->second.rejected || it->second.memory_generation==memory_generation_)) {it->second.checked_epoch=cache_epoch_;return false;}
+        ++mesh_builds_;auto faces=build_terrain_mesh(cache,c);install_mesh(c,sig,faces);return true;
     }
     void require(VkResult r,const char* what) { if(r!=VK_SUCCESS) throw std::runtime_error(std::string(what)+" ("+std::to_string(r)+")"); }
     uint32_t memory_type(uint32_t bits,VkMemoryPropertyFlags flags) {
@@ -197,8 +193,8 @@ class VulkanScene {
         vkDestroyShaderModule_(device_,vert,nullptr);vkDestroyShaderModule_(device_,frag,nullptr);
     }
 public:
-    explicit VulkanScene(std::size_t budget=128u*1024u*1024u,int frame_width=960,bool asynchronous=false)
-        :asynchronous_(asynchronous),width(static_cast<std::uint32_t>(frame_width)),height(static_cast<std::uint32_t>(frame_width*9/16)),max_mesh_bytes_(budget),arena_(budget/sizeof(Vertex)) {}
+    explicit VulkanScene(std::size_t budget=128u*1024u*1024u,int frame_width=960,bool asynchronous=false,bool async_mesh=false)
+        :asynchronous_(asynchronous),width(static_cast<std::uint32_t>(frame_width)),height(static_cast<std::uint32_t>(frame_width*9/16)),max_mesh_bytes_(budget),arena_(budget/sizeof(Vertex)),worker_(async_mesh?std::make_unique<TerrainMeshWorker>():nullptr) {}
     bool init() {
         try {
 #ifdef _WIN32
@@ -264,6 +260,7 @@ public:
     std::uint64_t geometry_upload_bytes() const {return geometry_upload_bytes_;}
     std::uint64_t upload_bytes() const { return upload_bytes_; }
     ~VulkanScene() {
+        worker_.reset();
         if(device_ && vkDeviceWaitIdle_) vkDeviceWaitIdle_(device_);
         if(device_) {
             for(int i=0;i<2;++i)if(readback_data_[i] && vkUnmapMemory_)vkUnmapMemory_(device_,readback_memory_[i]);
@@ -300,23 +297,35 @@ public:
             if(order_!=order) {order_=order;cursor_=0;}
             static const std::vector<Vec3> none; const auto& ordered=order_?*order_:none;
             auto start=Clock::now();int built=0;
+            if(worker_) {
+                TerrainMeshWorker::Result result;
+                while(Clock::now()-start<std::chrono::milliseconds(4) && worker_->pop(result)) {
+                    if(result.error)std::rethrow_exception(result.error);
+                    auto chunk=cache.get(result.coord);
+                    if(chunk && !chunk->empty && signature(cache,result.coord)==result.signature)install_mesh(result.coord,result.signature,result.faces);
+                }
+            }
+            auto request=[&](Vec3 c) {
+                if(!worker_)return update_one(cache,c);
+                auto sig=signature(cache,c);if(worker_->submit(c,sig,snapshot)) {++mesh_builds_;return true;}return false;
+            };
             auto consider=[&](Vec3 pos) {
                 auto current=cache.get(pos);auto it=meshes_.find(pos);
                 if(!current || current->empty) {if(it!=meshes_.end())erase(it);return;}
-                if(it==meshes_.end()) {built+=update_one(cache,pos);return;}
-                if(it->second.rejected && it->second.memory_generation!=memory_generation_) {built+=update_one(cache,pos);return;}
+                if(it==meshes_.end()) {built+=request(pos);return;}
+                if(it->second.rejected && it->second.memory_generation!=memory_generation_) {built+=request(pos);return;}
                 if(it->second.checked_epoch==cache_epoch_)return;
-                if(it->second.signature!=signature(cache,pos))built+=update_one(cache,pos);
+                if(it->second.signature!=signature(cache,pos))built+=request(pos);
                 else it->second.checked_epoch=cache_epoch_;
             };
-            for(std::size_t i=0;i<std::min<std::size_t>(343,ordered.size()) && built<8;++i) {
+            for(std::size_t i=0;i<std::min<std::size_t>(343,ordered.size()) && built<8 && (!worker_ || !worker_->full());++i) {
                 // A single mesh can exceed the budget, but do not start another
                 // expensive build in the same frame after that happens.
                 if(built && Clock::now()-start>=std::chrono::milliseconds(4))break;
                 consider(ordered[i]);
             }
             std::size_t scanned=0;
-            while(!ordered.empty() && scanned<4096 && built<8 && Clock::now()-start<std::chrono::milliseconds(4)) {
+            while(!ordered.empty() && scanned<4096 && built<8 && (!worker_ || !worker_->full()) && Clock::now()-start<std::chrono::milliseconds(4)) {
                 if(cursor_>=ordered.size())cursor_=0;
                 consider(ordered[cursor_++]);++scanned;
             }

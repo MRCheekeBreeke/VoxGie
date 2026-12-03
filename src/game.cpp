@@ -27,6 +27,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <functional>
+#include <exception>
 #include <cstdio>
 #include <deque>
 #include <fstream>
@@ -631,6 +632,53 @@ Voxel sample(const Cache& cache, Vec3 p, bool unknown_solid) {
     if (!chunk) return unknown_solid ? stone : air;
     return chunk->blocks[index(a.x,a.y,a.z)];
 }
+// Mesh generation and lighting use immutable cache snapshots. GPU uploads stay
+// on the render thread; the bounded worker never touches a graphics context.
+std::vector<MeshQuad> build_terrain_mesh(const Cache& cache,Vec3 c) {
+    auto current=cache.get(c);if(!current || current->empty)return {};
+    if(current->uniform>0) {
+        bool enclosed=true;
+        for(auto d:std::array<Vec3,6>{Vec3{-1,0,0},Vec3{1,0,0},Vec3{0,-1,0},Vec3{0,1,0},Vec3{0,0,-1},Vec3{0,0,1}}) {
+            auto n=cache.get({c.x+d.x,c.y+d.y,c.z+d.z});if(!n || n->uniform<=0) {enclosed=false;break;}
+        }
+        if(enclosed)return {};
+    }
+    auto lights=cache.light_chunk(c);MeshLighting lighting(cache,c,*lights);
+    return mesh_chunk(current->blocks,[&](Vec3 p){return sample(cache,{c.x*16+p.x,c.y*16+p.y,c.z*16+p.z},false);},true,
+                      [&](Vec3 p){return lighting.key(p);});
+}
+class TerrainMeshWorker {
+public:
+    using Signature=std::array<std::uint64_t,36>;
+    struct Result {Vec3 coord;Signature signature;std::vector<MeshQuad> faces;std::exception_ptr error;};
+private:
+    struct Job {Vec3 coord;Signature signature;std::shared_ptr<const Cache> snapshot;};
+    static constexpr std::size_t limit=8;
+    std::mutex mutex_;std::condition_variable wake_;std::deque<Job> jobs_;std::deque<Result> ready_;
+    std::unordered_set<Vec3,Vec3Hash> pending_;bool stopping_=false;std::thread thread_;
+    void run() {
+        for(;;) {
+            Job job;
+            {std::unique_lock lock(mutex_);wake_.wait(lock,[&]{return stopping_ || !jobs_.empty();});
+             if(stopping_)return;job=std::move(jobs_.front());jobs_.pop_front();}
+            Result result{job.coord,job.signature,{},{}};
+            try {result.faces=build_terrain_mesh(*job.snapshot,job.coord);}catch(...) {result.error=std::current_exception();}
+            {std::lock_guard lock(mutex_);if(stopping_)return;ready_.push_back(std::move(result));}
+        }
+    }
+public:
+    TerrainMeshWorker():thread_(&TerrainMeshWorker::run,this) {}
+    ~TerrainMeshWorker() {{std::lock_guard lock(mutex_);stopping_=true;jobs_.clear();}wake_.notify_one();thread_.join();}
+    bool submit(Vec3 c,Signature sig,std::shared_ptr<const Cache> snapshot) {
+        std::lock_guard lock(mutex_);if(pending_.size()>=limit || pending_.contains(c))return false;
+        pending_.insert(c);jobs_.push_back({c,sig,std::move(snapshot)});wake_.notify_one();return true;
+    }
+    bool full() {std::lock_guard lock(mutex_);return pending_.size()>=limit;}
+    bool pop(Result& result) {
+        std::lock_guard lock(mutex_);if(ready_.empty())return false;
+        result=std::move(ready_.front());ready_.pop_front();pending_.erase(result.coord);return true;
+    }
+};
 struct Hit { Voxel voxel=air; Vec3 cell{}; Vector normal{}; double dist=0; const EntityReplica* entity=nullptr; Vec3 local{},local_normal{}; };
 Hit trace(const Cache& cache, Vector pos, Vector dir, double maxdist) {
     std::int64_t x=std::floor(pos.x),y=std::floor(pos.y),z=std::floor(pos.z);
@@ -826,12 +874,12 @@ int main(int argc,char** argv) {
 #ifdef VOXGIE_HEADLESS_TEST
     SDL_Renderer* renderer=create_renderer(settings.renderer==1);
     if(renderer && settings.renderer==1) {
-        gl_scene=std::make_unique<GLScene>(win);
+        gl_scene=std::make_unique<GLScene>(win,256u*1024u*1024u,true);
         if(!gl_scene->init()) { gl_scene.reset(); SDL_DestroyRenderer(renderer); renderer=nullptr; }
     }
     if(!renderer && settings.renderer==1) { settings.renderer=0; graphics_message="OPENGL SCENE UNAVAILABLE"; renderer=create_renderer(false); }
     if(renderer && settings.renderer==2) {
-        vk_scene=std::make_unique<VulkanScene>(128u*1024u*1024u,settings.vulkan_width,true);
+        vk_scene=std::make_unique<VulkanScene>(128u*1024u*1024u,settings.vulkan_width,true,true);
         if(!vk_scene->init()) { std::cerr<<"Vulkan: "<<vk_scene->error()<<'\n'; vk_scene.reset();settings.renderer=0;graphics_message="VULKAN SCENE UNAVAILABLE"; }
     }
 #else
@@ -839,14 +887,14 @@ int main(int argc,char** argv) {
     auto try_opengl = [&] {
         renderer=create_renderer(true);
         if(!renderer)return false;
-        gl_scene=std::make_unique<GLScene>(win);
+        gl_scene=std::make_unique<GLScene>(win,256u*1024u*1024u,true);
         if(gl_scene->init())return true;
         gl_scene.reset();SDL_DestroyRenderer(renderer);renderer=nullptr;return false;
     };
     auto try_vulkan = [&] {
         renderer=create_renderer(false);
         if(!renderer)return false;
-        vk_scene=std::make_unique<VulkanScene>(128u*1024u*1024u,settings.vulkan_width,true);
+        vk_scene=std::make_unique<VulkanScene>(128u*1024u*1024u,settings.vulkan_width,true,true);
         if(vk_scene->init())return true;
         std::cerr<<"Vulkan: "<<vk_scene->error()<<'\n';vk_scene.reset();
         SDL_DestroyRenderer(renderer);renderer=nullptr;return false;
@@ -875,7 +923,7 @@ int main(int argc,char** argv) {
 #ifndef VOXGIE_HEADLESS_TEST
         int next=settings.vulkan_width==960?640:settings.vulkan_width==640?480:960;
         if(vk_scene) {
-            auto replacement=std::make_unique<VulkanScene>(128u*1024u*1024u,next,true);
+            auto replacement=std::make_unique<VulkanScene>(128u*1024u*1024u,next,true,true);
             if(!replacement->init()) {graphics_message="VULKAN RESOLUTION FAILED";return;}
             SDL_Texture* texture=SDL_CreateTexture(renderer,SDL_PIXELFORMAT_RGBA32,SDL_TEXTUREACCESS_STREAMING,replacement->frame_width(),replacement->frame_height());
             if(!texture) {graphics_message="TEXTURE CREATION FAILED";return;}
@@ -911,11 +959,11 @@ int main(int argc,char** argv) {
         SDL_RenderFlush(renderer); gl_scene.reset(); vk_scene.reset(); SDL_DestroyTexture(tex); SDL_DestroyRenderer(renderer);
         renderer=create_renderer(mode==1);
         if(renderer && mode==1) {
-            gl_scene=std::make_unique<GLScene>(win);
+            gl_scene=std::make_unique<GLScene>(win,256u*1024u*1024u,true);
             if(!gl_scene->init()) { gl_scene.reset(); SDL_DestroyRenderer(renderer);renderer=nullptr; }
         }
         if(renderer && mode==2) {
-            vk_scene=std::make_unique<VulkanScene>(128u*1024u*1024u,settings.vulkan_width,true);
+            vk_scene=std::make_unique<VulkanScene>(128u*1024u*1024u,settings.vulkan_width,true,true);
             if(!vk_scene->init()) { std::cerr<<"Vulkan: "<<vk_scene->error()<<'\n';vk_scene.reset();mode=0; }
         }
         if(!renderer) { mode=0; renderer=create_renderer(false); }

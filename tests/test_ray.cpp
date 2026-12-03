@@ -27,6 +27,29 @@ static Hit reference(const Cache& cache, Vector p, Vector d, double limit) {
     return {air,{},{},std::min(distance,limit)};
 }
 int main(int argc, char** argv) {
+    if(argc==2 && std::string(argv[1])=="--terrain-mesh-worker") {
+        auto before=std::make_shared<Cache>();auto stone_block=std::make_shared<CachedChunk>();stone_block->empty=false;stone_block->blocks[index(8,8,8)]=stone;
+        for(int x=0;x<8;++x)before->set({x*3,0,0},stone_block);
+        auto after=std::make_shared<Cache>(*before);auto snow_block=std::make_shared<CachedChunk>();snow_block->empty=false;snow_block->blocks[index(8,8,8)]=snow;after->set({0,0,0},snow_block);
+        TerrainMeshWorker worker;
+        for(int x=0;x<8;++x) {Vec3 c{x*3,0,0};if(!worker.submit(c,before->mesh_signature(c),before))return 1;}
+        if(!worker.full() || worker.submit({0,0,0},after->mesh_signature({0,0,0}),after) || worker.submit({30,0,0},before->mesh_signature({30,0,0}),before))return 2;
+        auto deadline=Clock::now()+std::chrono::seconds(10);int received=0;
+        while(received<8 && Clock::now()<deadline) {
+            TerrainMeshWorker::Result r;
+            if(!worker.pop(r)) {std::this_thread::sleep_for(std::chrono::milliseconds(1));continue;}
+            if(r.error || r.signature!=before->mesh_signature(r.coord) || r.faces.size()!=6)return 3;
+            for(auto q:r.faces)if(q.material!=stone || q.light_key!=15)return 4;
+            if(r.coord==Vec3{0,0,0} && r.signature==after->mesh_signature(r.coord))return 5;
+            ++received;
+        }
+        if(received!=8 || worker.full() || !worker.submit({0,0,0},after->mesh_signature({0,0,0}),after))return 6;
+        TerrainMeshWorker::Result r;
+        while(!worker.pop(r) && Clock::now()<deadline)std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if(r.error || r.faces.size()!=6 || r.signature!=after->mesh_signature({0,0,0}))return 7;
+        for(auto q:r.faces)if(q.material!=snow)return 8;
+        std::cout<<"Bounded asynchronous terrain jobs preserve snapshots, deduplicate and retry changed chunks\n";return 0;
+    }
     if(argc==2 && std::string(argv[1])=="--entity-render") {
         Cache cache;auto empty=std::make_shared<CachedChunk>();cache.set({0,0,0},empty);
         std::vector<BodyCell> body;for(int y=6;y<=10;++y)for(int x=7;x<=10;++x)body.push_back({{x,y,12},oak_wood});
@@ -293,6 +316,24 @@ int main(int argc, char** argv) {
                 else for(int i=0;i<3;++i) if(std::abs(int((pixel>>(16-8*i))&255)-int(((expected_color>>(8*i))&255)*0.84))>4) {std::cerr<<"OpenGL large-Y world texture mismatch\n";return 1;}
                 if(run==6 && (lit_pixel[0]<=int((pixel>>16)&255)+5 || std::abs(lit_pixel[1]-int((pixel>>8)&255))>2 || std::abs(lit_pixel[2]-int(pixel&255))>2)) {std::cerr<<"OpenGL RGB rendering/removal mismatch\n";return 1;}
             }
+            // Production mode builds off-thread. A stale result may never
+            // replace a newer edit, and unloading must remove the mesh.
+            {
+                GLScene async(win,256u*1024u*1024u,true),control(win);if(!async.init() || !control.init())return 1;
+                auto wall=[](Voxel v) {auto c=std::make_shared<CachedChunk>();c->empty=false;for(int y=6;y<=10;++y)for(int x=7;x<=10;++x)c->blocks[index(x,y,12)]=v;return c;};
+                auto old=std::make_shared<Cache>();old->set({0,0,0},wall(stone));
+                auto changed=std::make_shared<Cache>(*old);changed->set({0,0,0},wall(snow));
+                auto cleared=std::make_shared<Cache>();auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                auto pixel=[&](GLScene& scene,const std::shared_ptr<Cache>& c) {
+                    SDL_RenderFlush(renderer);scene.render(c,{},{},Vector{8,8.2,8},0,0,64,Hit{},0,order);
+                    SDL_Rect r{520,300,1,1};std::uint32_t v=0;if(SDL_RenderReadPixels(renderer,&r,SDL_PIXELFORMAT_ARGB8888,&v,4)!=0)std::abort();return v;
+                };
+                auto expected=pixel(control,changed),empty=pixel(control,cleared);if(expected==empty)return 1;
+                pixel(async,old);auto deadline=Clock::now()+std::chrono::seconds(10);std::uint32_t actual=0;
+                do {actual=pixel(async,changed);if(actual==expected)break;std::this_thread::sleep_for(std::chrono::milliseconds(2));}while(Clock::now()<deadline);
+                if(actual!=expected) {std::cerr<<"OpenGL asynchronous mesh did not converge to latest snapshot\n";return 1;}
+                for(int i=0;i<20;++i) {if(pixel(async,cleared)!=empty) {std::cerr<<"OpenGL stale mesh after unload\n";return 1;}std::this_thread::sleep_for(std::chrono::milliseconds(1));}
+            }
             // A full VBO budget must not remesh the same rejected chunk every
             // frame. Releasing another chunk must make it eligible again.
             {
@@ -420,6 +461,24 @@ int main(int argc, char** argv) {
                     changed->set({0,0,0},edited);gpu.render(changed,{},{},Vector{8,8.2,8},0,0,64,Hit{},0,order);
                     if(gpu.signature_checks()==checks) {std::cerr<<"Vulkan changed snapshot not checked\n";return 1;}
                 }
+            }
+            // Async mesh generation must discard old snapshots and converge
+            // to the latest edit without resurrecting an unloaded chunk.
+            {
+                VulkanScene async(128u*1024u*1024u,960,false,true),control;if(!async.init() || !control.init())return 1;
+                auto wall=[](Voxel v) {auto c=std::make_shared<CachedChunk>();c->empty=false;for(int y=6;y<=10;++y)for(int x=7;x<=10;++x)c->blocks[index(x,y,12)]=v;return c;};
+                auto old=std::make_shared<Cache>();old->set({0,0,0},wall(stone));
+                auto changed=std::make_shared<Cache>(*old);changed->set({0,0,0},wall(snow));
+                auto cleared=std::make_shared<Cache>();auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                auto pixel=[&](VulkanScene& scene,const std::shared_ptr<Cache>& c) {
+                    auto frame=static_cast<const unsigned char*>(scene.render(c,{},{},Vector{8,8.2,8},0,0,64,Hit{},0,order));
+                    if(!frame)std::abort();auto p=frame+(300*960+520)*4;return std::array<unsigned char,3>{p[0],p[1],p[2]};
+                };
+                auto expected=pixel(control,changed),empty=pixel(control,cleared);if(expected==empty)return 1;
+                pixel(async,old);auto deadline=Clock::now()+std::chrono::seconds(10);std::array<unsigned char,3> actual{};
+                do {actual=pixel(async,changed);if(actual==expected)break;std::this_thread::sleep_for(std::chrono::milliseconds(2));}while(Clock::now()<deadline);
+                if(actual!=expected) {std::cerr<<"Vulkan asynchronous mesh did not converge to latest snapshot\n";return 1;}
+                for(int i=0;i<20;++i) {if(pixel(async,cleared)!=empty) {std::cerr<<"Vulkan stale mesh after unload\n";return 1;}std::this_thread::sleep_for(std::chrono::milliseconds(1));}
             }
             // Two readback buffers overlap the next GPU frame with SDL's
             // consumption of the previous one, without racing mapped memory.

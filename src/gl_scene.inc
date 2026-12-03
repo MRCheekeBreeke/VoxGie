@@ -47,6 +47,7 @@ class GLScene {
     GLuint program_=0, material_texture_=0;
     GLint x_phase_=-1, y_phase_=-1, z_phase_=-1, max_distance_=-1;
     SDL_Window* window_;
+    std::unique_ptr<TerrainMeshWorker> worker_;
     std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
     struct EntityGpu {std::uint64_t revision=0;Vec3 anchor{};GLuint buffer=0;int count=0;bool rejected=false;std::uint64_t memory_generation=0;};
     std::unordered_map<std::uint64_t,EntityGpu> entity_meshes_;
@@ -77,41 +78,28 @@ class GLScene {
             auto p=q.corners[i]; vertices.push_back({float(p.x),float(p.y),float(p.z),ambient_factor(q.ambient[i]),sunlight,1,float(q.material)/32.0f,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0),light.r/15.0f,light.g/15.0f,light.b/15.0f});
         }
     }
-    // Returns true if the relatively expensive mesher ran.
-    bool update_one(const Cache& cache,Vec3 c) {
-        auto current=cache.get(c); auto it=meshes_.find(c);
-        if(!current || current->empty) { if(it!=meshes_.end()) erase(it); return false; }
-        auto sig=signature(cache,c);
-        if(it!=meshes_.end() && it->second.signature==sig && (!it->second.rejected || it->second.memory_generation==memory_generation_)) {it->second.checked_epoch=cache_epoch_;return false;}
-        // Rebuild when this chunk or any neighbour changes, including unloading.
-        if(it!=meshes_.end()) erase(it);
-        if(current->uniform>0) {
-            bool enclosed=true;
-            for(auto d:neighbors) { auto p=cache.get(add(c,d)); if(!p || p->uniform<=0) { enclosed=false; break; } }
-            if(enclosed) { meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_}); return false; }
-        }
-        auto outside=[&](Vec3 p)->Voxel {
-            Vec3 world{c.x*16+p.x,c.y*16+p.y,c.z*16+p.z};
-            return sample(cache,world,false);
-        };
-        auto lights=cache.light_chunk(c);
-        MeshLighting lighting(cache,c,*lights);
-        ++mesh_builds_;
-        auto faces=mesh_chunk(current->blocks,outside,true,[&](Vec3 p){return lighting.key(p);});
-        if(faces.empty()) { meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_}); return true; }
+    void install_mesh(Vec3 c,const std::array<std::uint64_t,36>& sig,const std::vector<MeshQuad>& faces) {
+        auto it=meshes_.find(c);if(it!=meshes_.end())erase(it);
+        if(faces.empty()) { meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_}); return; }
         std::vector<Vertex> vertices; vertices.reserve(faces.size()*6);
         for(auto& face:faces) {
             auto key=face.light_key;
             quad(vertices,face,RgbLight{std::uint8_t((key>>4)&15),std::uint8_t((key>>8)&15),std::uint8_t((key>>12)&15)},float(key&15)/15.0f);
         }
         std::size_t bytes=vertices.size()*sizeof(Vertex);
-        if(bytes>budget_-gpu_bytes_) {meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_,true,memory_generation_});++rejected_meshes_;return true;}
+        if(bytes>budget_-gpu_bytes_) {meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_,true,memory_generation_});++rejected_meshes_;return;}
         for(int i=0;i<16 && glGetError_()!=GL_NO_ERROR;++i) {} // Discard pre-existing SDL errors.
         GLuint buffer=0; gen_(1,&buffer); bind_(GL_ARRAY_BUFFER,buffer);
         data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(bytes),vertices.data(),GL_STATIC_DRAW);
-        if(!buffer || glGetError_()!=GL_NO_ERROR) {if(buffer)del_(1,&buffer);meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_,true,memory_generation_});++rejected_meshes_;return true;}
+        if(!buffer || glGetError_()!=GL_NO_ERROR) {if(buffer)del_(1,&buffer);meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_,true,memory_generation_});++rejected_meshes_;return;}
         gpu_bytes_+=bytes; meshes_.emplace(c,Mesh{buffer,static_cast<int>(vertices.size()),sig,cache_epoch_});
-        return true;
+    }
+    bool update_one(const Cache& cache,Vec3 c) {
+        auto current=cache.get(c);auto it=meshes_.find(c);
+        if(!current || current->empty) {if(it!=meshes_.end())erase(it);return false;}
+        auto sig=signature(cache,c);
+        if(it!=meshes_.end() && it->second.signature==sig && (!it->second.rejected || it->second.memory_generation==memory_generation_)) {it->second.checked_epoch=cache_epoch_;return false;}
+        ++mesh_builds_;auto faces=build_terrain_mesh(cache,c);install_mesh(c,sig,faces);return true;
     }
     void draw_vertices(GLuint buffer,int count) {
         bind_(GL_ARRAY_BUFFER,buffer);
@@ -128,7 +116,7 @@ class GLScene {
         draw_vertices(buffer,static_cast<int>(vertices.size())); del_(1,&buffer);
     }
 public:
-    explicit GLScene(SDL_Window* window,std::size_t budget=256u*1024u*1024u): window_(window),budget_(budget) {}
+    explicit GLScene(SDL_Window* window,std::size_t budget=256u*1024u*1024u,bool async_mesh=false): window_(window),worker_(async_mesh?std::make_unique<TerrainMeshWorker>():nullptr),budget_(budget) {}
     bool init() {
 #define LOAD_GL(name) name##_ = reinterpret_cast<decltype(name##_)>(SDL_GL_GetProcAddress(#name)); if(!name##_) return false;
         GL_BASE_LIST(LOAD_GL)
@@ -170,6 +158,7 @@ public:
         return glGetError_()==GL_NO_ERROR;
     }
     ~GLScene() {
+        worker_.reset();
         if(del_) for(auto& [_,mesh]:meshes_) if(mesh.buffer) del_(1,&mesh.buffer);
         if(del_) for(auto& [_,mesh]:entity_meshes_) if(mesh.buffer) del_(1,&mesh.buffer);
         if(material_texture_ && glDeleteTextures_) glDeleteTextures_(1,&material_texture_);
@@ -215,23 +204,35 @@ public:
         const auto& ordered=order_ ? *order_ : empty_order;
         // Bounded work per frame; near chunks are reconsidered every frame for edits.
         auto start=Clock::now(); int built=0;
+        if(worker_) {
+            TerrainMeshWorker::Result result;
+            while(Clock::now()-start<std::chrono::milliseconds(4) && worker_->pop(result)) {
+                if(result.error)std::rethrow_exception(result.error);
+                auto chunk=cache.get(result.coord);
+                if(chunk && !chunk->empty && signature(cache,result.coord)==result.signature)install_mesh(result.coord,result.signature,result.faces);
+            }
+        }
+        auto request=[&](Vec3 c) {
+            if(!worker_)return update_one(cache,c);
+            auto sig=signature(cache,c);if(worker_->submit(c,sig,cache_snapshot)) {++mesh_builds_;return true;}return false;
+        };
         auto consider=[&](Vec3 pos) {
             auto current=cache.get(pos);auto it=meshes_.find(pos);
             if(!current || current->empty) {if(it!=meshes_.end())erase(it);return;}
-            if(it==meshes_.end()) {built+=update_one(cache,pos);return;}
-            if(it->second.rejected && it->second.memory_generation!=memory_generation_) {built+=update_one(cache,pos);return;}
+            if(it==meshes_.end()) {built+=request(pos);return;}
+            if(it->second.rejected && it->second.memory_generation!=memory_generation_) {built+=request(pos);return;}
             if(it->second.checked_epoch==cache_epoch_)return;
-            if(it->second.signature!=signature(cache,pos))built+=update_one(cache,pos);
+            if(it->second.signature!=signature(cache,pos))built+=request(pos);
             else it->second.checked_epoch=cache_epoch_;
         };
-        for(std::size_t i=0;i<std::min<std::size_t>(343,ordered.size()) && built<8;++i) {
+        for(std::size_t i=0;i<std::min<std::size_t>(343,ordered.size()) && built<8 && (!worker_ || !worker_->full());++i) {
             // A single mesh can exceed the budget, but do not start another
             // expensive build in the same frame after that happens.
             if(built && Clock::now()-start>=std::chrono::milliseconds(4))break;
             consider(ordered[i]);
         }
         std::size_t scanned=0;
-        while(!ordered.empty() && scanned<4096 && built<8 && Clock::now()-start<std::chrono::milliseconds(4)) {
+        while(!ordered.empty() && scanned<4096 && built<8 && (!worker_ || !worker_->full()) && Clock::now()-start<std::chrono::milliseconds(4)) {
             if(cursor_>=ordered.size())cursor_=0;
             consider(ordered[cursor_++]);++scanned;
         }
