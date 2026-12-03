@@ -6,6 +6,7 @@
 #include "voxgie/cache_prune.hpp"
 #include "voxgie/mesh.hpp"
 #include "voxgie/mesh_arena.hpp"
+#include "voxgie/frustum.hpp"
 #include "voxgie/entity_stream.hpp"
 #include "voxgie/entity_interpolation.hpp"
 #include "voxgie/entity_mesh.hpp"

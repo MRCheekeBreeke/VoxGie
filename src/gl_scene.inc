@@ -249,11 +249,12 @@ public:
             }
             previous_cache_=cache_snapshot;
         }
+        const ChunkFrustum frustum(maxdist,aspect);
         for(auto& [c,m]:meshes_) {
             if(!m.buffer) continue;
             Vector offset{c.x*16.0+8-eye.x,c.y*16.0+8-eye.y,c.z*16.0+8-eye.z};
-            double z=dot(offset,forward),x=dot(offset,right),y=dot(offset,up),bound=14;
-            if(z < -bound || z > maxdist+bound || std::abs(x)>std::max(0.0,z)*aspect*.65+bound*2 || std::abs(y)>std::max(0.0,z)*.65+bound*2) continue;
+            double z=dot(offset,forward),x=dot(offset,right),y=dot(offset,up);
+            if(!frustum.visible(x,y,z))continue;
             uniform1f_(x_phase_,float(static_cast<std::uint64_t>(c.x*16)&63u));
             uniform1f_(y_phase_,float(static_cast<std::uint64_t>(c.y*16)&63u));
             uniform1f_(z_phase_,float(static_cast<std::uint64_t>(c.z*16)&63u));

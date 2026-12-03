@@ -348,11 +348,12 @@ public:
             const double aspect=double(width)/height;
             const double x_origin=std::floor(eye.x/16.0)*16.0, y_origin=std::floor(eye.y/16.0)*16.0, z_origin=std::floor(eye.z/16.0)*16.0;
             std::vector<Vec3> visible;
+            const ChunkFrustum frustum(maxdist,aspect);
             for(auto& [c,m]:meshes_) {
                 if(m.vertices.empty()) continue;
                 Vector offset{c.x*16.0+8-eye.x,c.y*16.0+8-eye.y,c.z*16.0+8-eye.z};
-                double z=dot(offset,f),x=dot(offset,right),y=dot(offset,up),bound=14;
-                if(z < -bound || z>maxdist+bound || std::abs(x)>std::max(0.0,z)*aspect*.65+bound*2 || std::abs(y)>std::max(0.0,z)*.65+bound*2) continue;
+                double z=dot(offset,f),x=dot(offset,right),y=dot(offset,up);
+                if(!frustum.visible(x,y,z))continue;
                 visible.push_back(c);
             }
             Vec3 origin{static_cast<std::int64_t>(x_origin),static_cast<std::int64_t>(y_origin),static_cast<std::int64_t>(z_origin)};
