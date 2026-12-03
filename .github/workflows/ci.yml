@@ -11,7 +11,15 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libsdl2-dev xvfb xauth libgl1-mesa-dri mesa-vulkan-drivers vulkan-validationlayers
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
       - run: cmake --build build --parallel
-      - run: ctest --test-dir build --output-on-failure
+      - name: Test
+        shell: bash
+        run: |
+          ctest --test-dir build --output-on-failure >ctest-log.txt 2>&1 || {
+            cat ctest-log.txt
+            grep -E 'FAIL|Failed|failed|Error|ERROR|Assertion|Traceback|Timeout|timeout' ctest-log.txt | tail -20 | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          }
+          cat ctest-log.txt
       - name: OpenGL scene on Mesa software rasterizer
         run: |
           xvfb-run -a -s '-screen 0 1024x768x24' python3 tests/test_opengl.py build/voxgie_server build/voxgie_game
