@@ -25,7 +25,8 @@ with tempfile.TemporaryDirectory() as d:
     assert any(e['event']=='connect' and e['peer']=='127.0.0.1' for e in events)
     assert any(e['event']=='request' and e['command']=='SET 1 100 1 3' and e['result']=='ok' for e in events)
     assert any(e['event']=='request' and e['command']=='[unknown command redacted]' for e in events)
-    assert any(e['event']=='server_stop' for e in events)
+    # Windows Popen.terminate uses TerminateProcess, so no graceful stop event.
+    if os.name!='nt': assert any(e['event']=='server_stop' for e in events)
     if os.name!='nt': assert files[0].stat().st_mode & 0o077 == 0
     # The game creates separate client/server logs and records basic machine information.
     game=subprocess.run([sys.argv[2],'--world',str(base/'game-world'),'--settings',str(base/'settings'),
