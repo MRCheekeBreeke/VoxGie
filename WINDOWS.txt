@@ -1,4 +1,4 @@
-VoxGie 0.0.4a prerelease (prototype, Windows x64)
+VoxGie development build (prototype, Windows x64)
 
 1. Extract the ENTIRE archive to a folder you can write to (not Program Files).
 2. Run PLAY.bat and choose Singleplayer, Servers, Settings or Quit.
@@ -18,7 +18,7 @@ Shift down while flying, Shift + mouse wheel changes the break radius (0-5),
 Ctrl sprint, Esc pause, F3 debug, Q quit while paused.
 Graphics settings are in the pause menu. The distance slider requests up to 1024
 chunks. X/Z are bounded; height streams around the player with a temporary
-63-chunk loading radius per axis. Large distances can be slow. RayCast, OpenGL
+63-chunk loading radius per axis. Large distances can be slow. OpenGL
 and experimental Vulkan scene rendering are selectable. Vulkan renders offscreen
 at 960x540 and reads back through CPU for SDL presentation; it is not a swapchain.
 It is tested with software Vulkan, not yet validated on real Windows GPUs.

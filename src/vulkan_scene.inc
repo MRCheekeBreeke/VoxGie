@@ -42,9 +42,9 @@ class VulkanScene {
     VkPhysicalDeviceMemoryProperties memory_properties_{};
     std::string error_;
     static constexpr int width=960, height=540;
-    static constexpr std::size_t max_mesh_bytes=128u*1024u*1024u;
+    std::size_t max_mesh_bytes_=128u*1024u*1024u;
     struct Vertex { float x,y,z,r,g,b,nx,ny,nz,lr,lg,lb; };
-    struct Mesh { std::array<std::uint64_t,36> signature{}; std::vector<Vertex> vertices; std::uint64_t checked_epoch=0; };
+    struct Mesh { std::array<std::uint64_t,36> signature{}; std::vector<Vertex> vertices; std::uint64_t checked_epoch=0; std::uint32_t first_vertex=0; bool rejected=false; std::uint64_t memory_generation=0; };
     std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
     struct EntityMeshCache {std::uint64_t revision{};Vec3 anchor{};std::vector<Vertex> vertices;};
     std::unordered_map<std::uint64_t,EntityMeshCache> entity_meshes_;
@@ -52,22 +52,26 @@ class VulkanScene {
     std::shared_ptr<const std::vector<Vec3>> order_;
     std::shared_ptr<const Cache> previous_cache_;
     std::size_t cursor_=0, mesh_bytes_=0;
-    std::uint64_t cache_epoch_=0,signature_checks_=0;
+    std::uint64_t cache_epoch_=0,signature_checks_=0,memory_generation_=0,mesh_builds_=0;
+    std::size_t rejected_meshes_=0;
     std::uint64_t mesh_generation_=0, cached_generation_=~std::uint64_t{0}, geometry_uploads_=0, upload_bytes_=0;
     Vec3 cached_origin_{std::numeric_limits<std::int64_t>::min(),0,0};
-    std::vector<Vec3> cached_visible_;
     std::vector<Point> cached_players_;
     std::vector<Vertex> geometry_cache_, avatar_cache_;
-    bool budget_hit_=false,entity_budget_hit_=false;
+    bool entity_budget_hit_=false;
     static constexpr std::array<Vec3,6> neighbors={Vec3{-1,0,0},Vec3{1,0,0},Vec3{0,-1,0},Vec3{0,1,0},Vec3{0,0,-1},Vec3{0,0,1}};
     static Vec3 add(Vec3 a,Vec3 b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
     std::array<std::uint64_t,36> signature(const Cache& cache,Vec3 c) {++signature_checks_;return cache.mesh_signature(c);}
-    void erase(typename std::unordered_map<Vec3,Mesh,Vec3Hash>::iterator it) { mesh_bytes_-=it->second.vertices.size()*sizeof(Vertex); meshes_.erase(it);++mesh_generation_; }
+    void erase(typename std::unordered_map<Vec3,Mesh,Vec3Hash>::iterator it) {
+        auto bytes=it->second.vertices.size()*sizeof(Vertex);mesh_bytes_-=bytes;if(bytes)++memory_generation_;
+        if(it->second.rejected)--rejected_meshes_;
+        meshes_.erase(it);++mesh_generation_;
+    }
     bool update_one(const Cache& cache,Vec3 c) {
         auto current=cache.get(c); auto it=meshes_.find(c);
         if(!current || current->empty) { if(it!=meshes_.end()) erase(it); return false; }
         auto sig=signature(cache,c);
-        if(it!=meshes_.end() && it->second.signature==sig) {it->second.checked_epoch=cache_epoch_;return false;}
+        if(it!=meshes_.end() && it->second.signature==sig && (!it->second.rejected || it->second.memory_generation==memory_generation_)) {it->second.checked_epoch=cache_epoch_;return false;}
         if(it!=meshes_.end()) erase(it);
         if(current->uniform>0) {
             bool enclosed=true; for(auto d:neighbors) { auto p=cache.get(add(c,d)); if(!p || p->uniform<=0) { enclosed=false;break; } }
@@ -75,9 +79,10 @@ class VulkanScene {
         }
         auto lights=cache.light_chunk(c);
         auto sky=cache.sky_chunk(c);
+        ++mesh_builds_;
         auto faces=mesh_chunk(current->blocks,[&](Vec3 p){ return sample(cache,{c.x*16+p.x,c.y*16+p.y,c.z*16+p.z},false); },lights->empty(),[&](Vec3 p){return sky?sky->at({c.x*16+p.x,c.y*16+p.y,c.z*16+p.z}):std::uint8_t(15);});
         std::size_t bytes=faces.size()*6*sizeof(Vertex);
-        if(bytes>max_mesh_bytes-mesh_bytes_) { budget_hit_=true; return true; }
+        if(bytes>max_mesh_bytes_-mesh_bytes_) {meshes_.emplace(c,Mesh{sig,{},cache_epoch_,0,true,memory_generation_});++rejected_meshes_;return true;}
         std::vector<Vertex> out; out.reserve(faces.size()*6);
         for(auto& q:faces) {
             auto light=face_light(*lights,q,c);
@@ -142,7 +147,7 @@ class VulkanScene {
         VkDescriptorBufferInfo bi{material_buffer_,0,sizeof(material_pixels)};
         VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};write.dstSet=material_set_;write.dstBinding=0;write.descriptorCount=1;write.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;write.pBufferInfo=&bi;
         vkUpdateDescriptorSets_(device_,1,&write,0,nullptr);
-        VkPushConstantRange range{};range.stageFlags=VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT;range.size=112;
+        VkPushConstantRange range{};range.stageFlags=VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT;range.size=128;
         VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pl.pushConstantRangeCount=1;pl.pPushConstantRanges=&range;pl.setLayoutCount=1;pl.pSetLayouts=&material_layout_;
         require(vkCreatePipelineLayout_(device_,&pl,nullptr,&layout_),"create pipeline layout");
         VkShaderModule vert=VK_NULL_HANDLE,frag=VK_NULL_HANDLE;
@@ -171,6 +176,7 @@ class VulkanScene {
         vkDestroyShaderModule_(device_,vert,nullptr);vkDestroyShaderModule_(device_,frag,nullptr);
     }
 public:
+    explicit VulkanScene(std::size_t budget=128u*1024u*1024u):max_mesh_bytes_(budget) {}
     bool init() {
         try {
 #ifdef _WIN32
@@ -226,7 +232,9 @@ public:
     const std::string& error() const { return error_; }
     std::size_t mesh_count() const { return meshes_.size(); }
     std::uint64_t signature_checks() const {return signature_checks_;}
-    bool budget_hit() const { return budget_hit_; }
+    bool budget_hit() const { return rejected_meshes_>0 || entity_budget_hit_; }
+    std::uint64_t mesh_builds() const {return mesh_builds_;}
+    std::size_t mesh_bytes() const {return mesh_bytes_;}
     bool entity_budget_hit() const {return entity_budget_hit_;}
     std::uint64_t geometry_uploads() const { return geometry_uploads_; }
     std::uint64_t upload_bytes() const { return upload_bytes_; }
@@ -271,6 +279,7 @@ public:
                 auto current=cache.get(pos);auto it=meshes_.find(pos);
                 if(!current || current->empty) {if(it!=meshes_.end())erase(it);return;}
                 if(it==meshes_.end()) {built+=update_one(cache,pos);return;}
+                if(it->second.rejected && it->second.memory_generation!=memory_generation_) {built+=update_one(cache,pos);return;}
                 if(it->second.checked_epoch==cache_epoch_)return;
                 if(it->second.signature!=signature(cache,pos))built+=update_one(cache,pos);
                 else it->second.checked_epoch=cache_epoch_;
@@ -300,20 +309,21 @@ public:
             }
             Vec3 origin{static_cast<std::int64_t>(x_origin),static_cast<std::int64_t>(y_origin),static_cast<std::int64_t>(z_origin)};
             bool origin_changed=!(origin==cached_origin_);
-            bool geometry_changed=origin_changed || mesh_generation_!=cached_generation_ || visible!=cached_visible_;
+            // Keep all chunk-local terrain vertices in the GPU buffer. Camera
+            // turns and crossing chunk boundaries only change draw offsets;
+            // they no longer rebuild and upload every visible vertex.
+            bool geometry_changed=mesh_generation_!=cached_generation_;
             if(geometry_changed) {
-                geometry_cache_.clear();
-                for(auto c:visible) {
-                    const auto& mesh=meshes_.at(c);
-                    auto first=geometry_cache_.size();geometry_cache_.insert(geometry_cache_.end(),mesh.vertices.begin(),mesh.vertices.end());
-                    float x_offset=float(double(c.x*16)-x_origin),y_offset=float(double(c.y*16)-y_origin),z_offset=float(double(c.z*16)-z_origin);
-                    for(std::size_t i=first;i<geometry_cache_.size();++i) {geometry_cache_[i].x+=x_offset;geometry_cache_[i].y+=y_offset;geometry_cache_[i].z+=z_offset;}
+                geometry_cache_.clear();geometry_cache_.reserve(mesh_bytes_/sizeof(Vertex));
+                for(auto& [c,mesh]:meshes_) {
+                    (void)c;mesh.first_vertex=static_cast<std::uint32_t>(geometry_cache_.size());
+                    geometry_cache_.insert(geometry_cache_.end(),mesh.vertices.begin(),mesh.vertices.end());
                 }
-                cached_visible_=std::move(visible);cached_generation_=mesh_generation_;
+                cached_generation_=mesh_generation_;
             }
             for(auto it=entity_meshes_.begin();it!=entity_meshes_.end();) {
                 auto found=std::find_if(entities.begin(),entities.end(),[&](const auto& e){return e->id()==it->first && e->revision()==it->second.revision;});
-                if(found==entities.end()) {mesh_bytes_-=it->second.vertices.size()*sizeof(Vertex);it=entity_meshes_.erase(it);}else ++it;
+                if(found==entities.end()) {auto bytes=it->second.vertices.size()*sizeof(Vertex);mesh_bytes_-=bytes;if(bytes)++memory_generation_;it=entity_meshes_.erase(it);}else ++it;
             }
             entity_frame_.clear();bool built_entity=false;
             for(const auto& e:entities) {
@@ -321,7 +331,7 @@ public:
                 if(it==entity_meshes_.end() && !built_entity) {
                     built_entity=true;auto mesh=mesh_entity(*e);EntityMeshCache out{e->revision(),mesh.anchor,{}};
                     auto bytes=mesh.quads.size()*6*sizeof(Vertex);
-                    if(bytes<=max_mesh_bytes-mesh_bytes_) {
+                    if(bytes<=max_mesh_bytes_-mesh_bytes_) {
                         out.vertices.reserve(mesh.quads.size()*6);
                         for(const auto& q:mesh.quads) {
                             constexpr std::array<int,6> standard={0,1,2,0,2,3},flipped={1,2,3,1,3,0};
@@ -329,7 +339,7 @@ public:
                             for(int i:triangles) {auto p=q.corners[i];out.vertices.push_back({float(p.x),float(p.y),float(p.z),float(q.material),ambient_factor(q.ambient[i]),1,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0),0,0,0});}
                         }
                         mesh_bytes_+=bytes;
-                    } else {budget_hit_=true;entity_budget_hit_=true;}
+                    } else {entity_budget_hit_=true;}
                     it=entity_meshes_.emplace(e->id(),std::move(out)).first;
                 }
                 if(it==entity_meshes_.end())continue;
@@ -383,9 +393,8 @@ public:
             if(avatar_size) {
                 std::memcpy(static_cast<char*>(vertex_data_)+geometry_size+entity_size,avatar_cache_.data(),avatar_size);upload_bytes_+=avatar_size;
             }
-            const auto vertex_count=geometry_cache_.size()+entity_frame_.size()+avatar_cache_.size();
-            struct Push { float matrix[16],eye_distance[4];int32_t selection[4],origin[4]; } push{};
-            static_assert(sizeof(Push)==112);
+            struct Push { float matrix[16],eye_distance[4];int32_t selection[4],origin[4];float chunk_offset[4]; } push{};
+            static_assert(sizeof(Push)==128);
             push.origin[0]=static_cast<int32_t>(static_cast<std::uint64_t>(origin.x)&63u);
             push.origin[1]=static_cast<int32_t>(static_cast<std::uint64_t>(origin.y)&63u);
             push.origin[2]=static_cast<int32_t>(static_cast<std::uint64_t>(origin.z)&63u);
@@ -404,7 +413,21 @@ public:
             vkCmdBindPipeline_(command_,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline_);
             vkCmdBindDescriptorSets_(command_,VK_PIPELINE_BIND_POINT_GRAPHICS,layout_,0,1,&material_set_,0,nullptr);
             vkCmdPushConstants_(command_,layout_,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(push),&push);
-            if(size) {VkDeviceSize offset=0;vkCmdBindVertexBuffers_(command_,0,1,&vertices_,&offset);vkCmdDraw_(command_,static_cast<uint32_t>(vertex_count),1,0,0);}
+            if(size) {
+                VkDeviceSize offset=0;vkCmdBindVertexBuffers_(command_,0,1,&vertices_,&offset);
+                for(auto c:visible) {
+                    const auto& mesh=meshes_.at(c);
+                    push.chunk_offset[0]=float(double(c.x*16)-x_origin);
+                    push.chunk_offset[1]=float(double(c.y*16)-y_origin);
+                    push.chunk_offset[2]=float(double(c.z*16)-z_origin);
+                    vkCmdPushConstants_(command_,layout_,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(push),&push);
+                    vkCmdDraw_(command_,static_cast<uint32_t>(mesh.vertices.size()),1,mesh.first_vertex,0);
+                }
+                push.chunk_offset[0]=push.chunk_offset[1]=push.chunk_offset[2]=0;
+                vkCmdPushConstants_(command_,layout_,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(push),&push);
+                const auto dynamic_count=entity_frame_.size()+avatar_cache_.size();
+                if(dynamic_count)vkCmdDraw_(command_,static_cast<uint32_t>(dynamic_count),1,static_cast<uint32_t>(geometry_cache_.size()),0);
+            }
             vkCmdEndRenderPass_(command_);
             VkBufferImageCopy copy{};copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.imageExtent={width,height,1};
             vkCmdCopyImageToBuffer_(command_,color_,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,readback_,1,&copy);

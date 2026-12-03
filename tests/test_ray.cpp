@@ -234,6 +234,21 @@ int main(int argc, char** argv) {
                 else for(int i=0;i<3;++i) if(std::abs(int((pixel>>(16-8*i))&255)-int(((expected_color>>(8*i))&255)*0.84))>4) {std::cerr<<"OpenGL large-Y world texture mismatch\n";return 1;}
                 if(run==6 && (lit_pixel[0]<=int((pixel>>16)&255)+5 || std::abs(lit_pixel[1]-int((pixel>>8)&255))>2 || std::abs(lit_pixel[2]-int(pixel&255))>2)) {std::cerr<<"OpenGL RGB rendering/removal mismatch\n";return 1;}
             }
+            // A full VBO budget must not remesh the same rejected chunk every
+            // frame. Releasing another chunk must make it eligible again.
+            {
+                GLScene limited(win,1400);if(!limited.init())return 1;
+                auto world=std::make_shared<Cache>();
+                auto block=std::make_shared<CachedChunk>();block->empty=false;block->blocks[index(8,8,8)]=stone;
+                world->set({0,0,0},block);world->set({1,0,0},block);
+                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0},{1,0,0}});
+                auto draw=[&](const std::shared_ptr<Cache>& scene) {SDL_RenderFlush(renderer);limited.render(scene,{},{},Vector{8,8,2},0,0,64,Hit{},0,order);};
+                draw(world);if(!limited.budget_hit() || !limited.gpu_bytes())return 1;
+                auto builds=limited.mesh_builds();for(int i=0;i<3;++i)draw(world);
+                if(limited.mesh_builds()!=builds) {std::cerr<<"OpenGL remeshed rejected chunks\n";return 1;}
+                auto moved=std::make_shared<Cache>(*world);moved->set({0,0,0},{});draw(moved);
+                if(limited.budget_hit() || !limited.gpu_bytes() || limited.mesh_builds()!=builds+1) {std::cerr<<"OpenGL budget recovery failed\n";return 1;}
+            }
             // Sun must be visible overhead and occluded by a solid roof.
             {
                 auto world=std::make_shared<Cache>();world->set({0,0,0},std::make_shared<CachedChunk>());
@@ -300,10 +315,27 @@ int main(int argc, char** argv) {
                 if(run==0) {
                     auto uploads=gpu.geometry_uploads(),checks=gpu.signature_checks();
                     if(!uploads || !checks || !gpu.render(scene,{},{},Vector{double(bx)+8.0,double(base)+8.2,double(bz)+8.0},0,0,64,Hit{},0,order) || gpu.geometry_uploads()!=uploads || gpu.signature_checks()!=checks) {std::cerr<<"Static Vulkan mesh rechecked or uploaded twice\n";return 1;}
+                    if(!gpu.render(scene,{},{},Vector{24,8.2,8},1.0,0,64,Hit{},0,order) || gpu.geometry_uploads()!=uploads ||
+                       !gpu.render(scene,{},{},Vector{8,8.2,8},0,0,64,Hit{},0,order) || gpu.geometry_uploads()!=uploads) {
+                        std::cerr<<"Vulkan uploaded static geometry after camera motion\n";return 1;
+                    }
                     auto changed=std::make_shared<Cache>(*scene);auto edited=std::make_shared<CachedChunk>();edited->empty=false;
                     changed->set({0,0,0},edited);gpu.render(changed,{},{},Vector{8,8.2,8},0,0,64,Hit{},0,order);
                     if(gpu.signature_checks()==checks) {std::cerr<<"Vulkan changed snapshot not checked\n";return 1;}
                 }
+            }
+            {
+                VulkanScene limited(2200);if(!limited.init())return 1;
+                auto world=std::make_shared<Cache>();
+                auto block=std::make_shared<CachedChunk>();block->empty=false;block->blocks[index(8,8,8)]=stone;
+                world->set({0,0,0},block);world->set({1,0,0},block);
+                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0},{1,0,0}});
+                auto draw=[&](const std::shared_ptr<Cache>& scene) {return limited.render(scene,{},{},Vector{8,8,2},0,0,64,Hit{},0,order);};
+                if(!draw(world) || !limited.budget_hit() || !limited.mesh_bytes())return 1;
+                auto builds=limited.mesh_builds();for(int i=0;i<3;++i)if(!draw(world))return 1;
+                if(limited.mesh_builds()!=builds) {std::cerr<<"Vulkan remeshed rejected chunks\n";return 1;}
+                auto moved=std::make_shared<Cache>(*world);moved->set({0,0,0},{});
+                if(!draw(moved) || limited.budget_hit() || !limited.mesh_bytes() || limited.mesh_builds()!=builds+1) {std::cerr<<"Vulkan budget recovery failed\n";return 1;}
             }
             // Sun must be visible overhead and occluded by a solid roof.
             {

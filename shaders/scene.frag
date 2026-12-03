@@ -6,7 +6,7 @@ layout(location=3) in float ambient;
 layout(location=4) in vec3 block_light;
 layout(location=5) in float sunlight;
 layout(location=0) out vec4 output_color;
-layout(push_constant) uniform Scene { mat4 matrix; vec4 eye_distance; ivec4 selection; ivec4 origin; } scene;
+layout(push_constant) uniform Scene { mat4 matrix; vec4 eye_distance; ivec4 selection; ivec4 origin; vec4 chunk_offset; } scene;
 layout(std430,set=0,binding=0) readonly buffer Materials { uint pixels[]; } atlas;
 int layer_for(int id,vec3 n) {
     if(id==1) return n.y>0.5?0:1;
