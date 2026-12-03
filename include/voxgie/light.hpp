@@ -2,6 +2,7 @@
 #include "voxgie/world.hpp"
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 namespace voxgie {
@@ -15,4 +16,19 @@ using LightCells=std::unordered_map<Vec3,RgbLight,Vec3Hash>;
 // stable world snapshot for the whole computation. Sources are limited to a
 // radius of 14 voxels by attenuation; callers must select a bounded region.
 LightCells propagate_rgb(const std::vector<LightSource>& sources,const std::function<bool(Vec3)>& opaque);
+// Bounded skylight field: directly sky-exposed air has level 15, indirect
+// light loses one level per face step. Callers must supply trustworthy sky
+// visibility for the complete column and a 14-cell halo around their target;
+// this solver does not infer visibility from missing/unloaded chunks.
+struct SkyField {
+    Vec3 origin{};
+    int width{},height{},depth{};
+    std::vector<std::uint8_t> levels;
+    std::uint8_t at(Vec3 position) const noexcept;
+};
+std::optional<SkyField> propagate_sky(Vec3 origin,int width,int height,int depth,
+    const std::function<bool(Vec3)>& opaque,const std::function<bool(Vec3)>& sky_exposed);
+// Variant with a 0..15 direct-light seed, for stylized shaft attenuation.
+std::optional<SkyField> propagate_sky_levels(Vec3 origin,int width,int height,int depth,
+    const std::function<bool(Vec3)>& opaque,const std::function<std::uint8_t(Vec3)>& direct_level);
 }

@@ -5,6 +5,7 @@
 #include <vector>
 #include <memory>
 #include <mutex>
+#include <unordered_set>
 
 namespace voxgie {
 namespace {
@@ -415,6 +416,18 @@ Voxel generated_voxel(Vec3 p) noexcept {
     if (p.y >= h - 15) return dirt;
     return stone;
 }
+std::optional<Voxel> World::known_uniform_chunk(Vec3 c,bool include_body_view) const noexcept {
+    if(!valid_chunk_position(c) || chunks_.contains(c) || (include_body_view && overlay_chunks_.contains(c))) return std::nullopt;
+    const auto base=c.y*chunk_edge;
+    if(terrain_==TerrainVersion::legacy) {
+        if(base>16)return air;
+        if(base+chunk_edge-1 < -31)return stone;
+    } else {
+        if(base>160)return air;
+        if(base+chunk_edge-1 < -64)return stone;
+    }
+    return std::nullopt;
+}
 Chunk World::generate_chunk(Vec3 c) const {
     Chunk out{};
     const auto base_y = c.y * chunk_edge;
@@ -457,6 +470,16 @@ Chunk World::generate_chunk(Vec3 c) const {
     }
     return out;
 }
+bool World::is_ground_anchor(Vec3 p,Voxel current) const noexcept {
+    if(!valid_voxel_position(p) || current==air || is_grain(current) || is_water(current) || p.y>160)return false;
+    const auto h=terrain_==TerrainVersion::legacy?height(p.x,p.z):natural_height(p.x,p.z);
+    if(p.y>std::int64_t(h)-4)return false;
+    // Only the original ground material is a boundary condition: a block of a
+    // different material placed in an excavated cave is not made immovable.
+    Voxel generated=terrain_==TerrainVersion::legacy?generated_voxel(p):ground(p.y,h);
+    if(terrain_==TerrainVersion::biomes && biome_at(p.x,p.z)==Biome::desert && h-p.y<5)generated=sand;
+    return current==generated;
+}
 Voxel World::get(Vec3 p) const {
     auto a = address_of(p);
     auto it = chunks_.find(a.chunk);
@@ -476,8 +499,67 @@ Voxel World::get(Vec3 p) const {
     }
     return natural_voxel(p,nearby_trees(p.x,p.z),natural_height(p.x,p.z),terrain_);
 }
+Voxel World::view_get(Vec3 p) const {
+    auto it=overlay_.find(p);return it==overlay_.end()?material_of(get(p)):it->second;
+}
+Chunk World::view_chunk(Vec3 c) const {
+    auto out=chunk(c);for(auto& v:out)v=material_of(v);auto it=overlay_chunks_.find(c);
+    if(it!=overlay_chunks_.end())for(auto [n,v]:it->second)out[n]=v;
+    return out;
+}
+std::optional<SkyOccluders> World::sky_layers(std::int64_t x,std::int64_t z) const {
+    if(!valid_chunk_position({x,0,z}))return std::nullopt;
+    const Vec3 key{x,0,z};auto cached=sky_cache_.find(key);if(cached!=sky_cache_.end())return cached->second;
+    // Generated terrain is solid below -64 and empty above chunk Y=10.
+    // For edits below -64, inspect each edited chunk and the chunk below it,
+    // which also covers arbitrary gaps without iterating the enormous Y range.
+    std::vector<std::int64_t> heights;
+    for(std::int64_t y=-5;y<=10;++y)heights.push_back(y);
+    auto add=[&](Vec3 c) {
+        if(c.x!=x || c.z!=z)return;
+        heights.push_back(c.y);
+        if(c.y <= -5 && c.y > -vertical_chunk_limit)heights.push_back(c.y-1);
+    };
+    auto collect=[&](const auto& columns) {
+        auto it=columns.find(key);
+        if(it!=columns.end())for(auto y:it->second)add({x,y,z});
+    };
+    collect(modified_columns_);collect(overlay_columns_);
+    std::sort(heights.begin(),heights.end(),std::greater<>());
+    heights.erase(std::unique(heights.begin(),heights.end()),heights.end());
+    SkyOccluders result;result.all.fill(-vertical_coordinate_limit-1);result.solid.fill(-vertical_coordinate_limit-1);
+    std::size_t remaining=256;
+    for(auto cy:heights) {
+        auto cells=view_chunk({x,cy,z});
+        for(int lz=0;lz<16;++lz)for(int lx=0;lx<16;++lx) {
+            auto n=std::size_t(lx+16*lz);if(result.solid[n]!=-vertical_coordinate_limit-1)continue;
+            for(int ly=15;ly>=0;--ly) {
+                auto v=cells[index(lx,ly,lz)];if(v==air)continue;
+                if(result.all[n]==-vertical_coordinate_limit-1)result.all[n]=cy*16+ly;
+                if(!is_foliage(v)) {result.solid[n]=cy*16+ly;--remaining;break;}
+            }
+        }
+        if(!remaining)break;
+    }
+    // With the edited-chunk budget, unmodified deep stone necessarily exists.
+    // The sentinel is retained if that assumption ever changes.
+    if(sky_cache_.size()>=256)sky_cache_.erase(sky_cache_.begin());
+    sky_cache_.emplace(key,result);return result;
+}
+std::optional<std::array<std::int64_t,256>> World::sky_occluders(std::int64_t x,std::int64_t z) const {
+    auto result=sky_layers(x,z);if(!result)return std::nullopt;return result->all;
+}
+void World::set_body_overlay(const std::unordered_map<Vec3,Voxel,Vec3Hash>& cells,const std::unordered_set<Vec3,Vec3Hash>& occupancy) {
+    std::unordered_set<Vec3,Vec3Hash> dirty;
+    for(auto [p,v]:overlay_) {auto it=cells.find(p);if(it==cells.end() || it->second!=v)dirty.insert(address_of(p).chunk);}
+    for(auto [p,v]:cells) {auto it=overlay_.find(p);if(it==overlay_.end() || it->second!=v)dirty.insert(address_of(p).chunk);}
+    overlay_=cells;body_occupancy_=occupancy;overlay_chunks_.clear();overlay_columns_.clear();
+    for(auto [p,v]:overlay_) {auto a=address_of(p);overlay_chunks_[a.chunk].emplace_back(index(a.x,a.y,a.z),v);}
+    for(const auto& [c,values]:overlay_chunks_) {(void)values;overlay_columns_[{c.x,0,c.z}].push_back(c.y);}
+    for(auto c:dirty){++revisions_[c];record_change(c);}
+}
 bool World::set(Vec3 p, Voxel value) {
-    if (!valid_voxel_position(p) || value > max_material) return false;
+    if (!valid_voxel_position(p) || value > blue_lamp) return false;
     auto a = address_of(p);
     auto it = chunks_.find(a.chunk);
     if (it != chunks_.end() && it->second[index(a.x,a.y,a.z)] == value) return true;
@@ -485,21 +567,49 @@ bool World::set(Vec3 p, Voxel value) {
         if (get(p) == value) return true;
         if (chunks_.size() >= max_modified_chunks_) return false;
         it = chunks_.emplace(a.chunk, generate_chunk(a.chunk)).first;
+        modified_columns_[{a.chunk.x,0,a.chunk.z}].push_back(a.chunk.y);
     }
-    it->second[index(a.x,a.y,a.z)] = value;
-    ++revisions_[a.chunk]; record_change(a.chunk);
+    auto& old=it->second[index(a.x,a.y,a.z)];
+    if(is_grain(old))grains_.erase(p);
+    if(is_water(old)){waters_.erase(p);water_units_-=water_amount(old);}
+    old=value;
+    ++revisions_[a.chunk]; record_change(a.chunk);record_terrain_change(a.chunk);
     return true;
 }
 bool World::load_chunk(Vec3 c, const Chunk& data) {
     if (!valid_chunk_position(c) || !can_modify(c) ||
-        std::any_of(data.begin(), data.end(), [](Voxel v) { return v > max_material; })) return false;
+        std::any_of(data.begin(), data.end(), [](Voxel v) { return !valid_stored_voxel(v); })) return false;
+    auto old=chunks_.find(c);
+    auto pos=[&](std::size_t i) {return Vec3{c.x*16+std::int64_t(i%16),c.y*16+std::int64_t(i/256),c.z*16+std::int64_t((i/16)%16)};};
+    if(old!=chunks_.end())for(std::size_t i=0;i<chunk_volume;++i) {
+        auto v=old->second[i];if(is_grain(v))grains_.erase(pos(i));
+        if(is_water(v)){waters_.erase(pos(i));water_units_-=water_amount(v);}
+    }
+    if(old==chunks_.end())modified_columns_[{c.x,0,c.z}].push_back(c.y);
     chunks_[c] = data;
-    ++revisions_[c]; record_change(c);
+    for(std::size_t i=0;i<chunk_volume;++i) {
+        auto v=data[i];if(is_grain(v))grains_.insert(pos(i));
+        if(is_water(v)){waters_.insert(pos(i));water_units_+=water_amount(v);}
+    }
+    ++revisions_[c]; record_change(c);record_terrain_change(c);
     return true;
 }
 void World::record_change(Vec3 c) {
+    sky_cache_.erase({c.x,0,c.z});
     changes_.push_back({++sequence_,c});
     if (changes_.size()>change_history_limit) changes_.pop_front();
+}
+void World::record_terrain_change(Vec3 c) {
+    ++terrain_revisions_[c];terrain_changes_.push_back({++terrain_sequence_,c});
+    if(terrain_changes_.size()>change_history_limit)terrain_changes_.pop_front();
+}
+bool World::terrain_changes_since(std::uint64_t since,std::vector<Vec3>& out) const {
+    if(since>terrain_sequence_ || (!terrain_changes_.empty() && since<terrain_changes_.front().sequence-1))return false;
+    for(const auto& change:terrain_changes_)if(change.sequence>since)out.push_back(change.chunk);
+    return true;
+}
+std::uint64_t World::terrain_revision(Vec3 c) const noexcept {
+    auto it=terrain_revisions_.find(c);return it==terrain_revisions_.end()?0:it->second;
 }
 bool World::changes_since(std::uint64_t since, std::vector<Vec3>& out) const {
     if (since>sequence_ || (!changes_.empty() && since<changes_.front().sequence-1)) return false;

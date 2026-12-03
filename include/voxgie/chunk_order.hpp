@@ -48,4 +48,30 @@ inline std::vector<Vec3> chunk_order(Vec3 centre, int radius) {
     }
     return out;
 }
+// Translation-only view of the same stable offset ordering. Interior moves
+// retain a 3-byte offset vector instead of allocating/copying 24-byte Vec3s.
+// World-edge clipping uses the exact materialized reference ordering.
+class ChunkOrderView {
+    Vec3 centre_{};
+    std::shared_ptr<const std::vector<detail::ChunkOffset>> offsets_;
+    std::vector<Vec3> explicit_;
+public:
+    ChunkOrderView()=default;
+    explicit ChunkOrderView(std::vector<Vec3> positions):explicit_(std::move(positions)) {}
+    ChunkOrderView(Vec3 centre,int radius):centre_(centre) {
+        radius=std::clamp(radius,0,63);
+        constexpr std::int64_t half=world_chunks/2;
+        if(centre.x>=-half+radius && centre.x<half-radius &&
+           centre.z>=-half+radius && centre.z<half-radius &&
+           centre.y>=-vertical_chunk_limit+radius && centre.y<vertical_chunk_limit-radius)
+            offsets_=detail::ordered_offsets(radius);
+        else explicit_=chunk_order(centre,radius);
+    }
+    std::size_t size() const {return offsets_?offsets_->size():explicit_.size();}
+    bool empty() const {return size()==0;}
+    Vec3 operator[](std::size_t i) const {
+        if(!offsets_)return explicit_[i];
+        auto p=(*offsets_)[i];return {centre_.x+p.x,centre_.y+p.y,centre_.z+p.z};
+    }
+};
 }

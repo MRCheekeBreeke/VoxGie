@@ -12,24 +12,43 @@ bool number(const std::string& s, std::int64_t& n) {
     return ec == std::errc{} && end == s.data() + s.size();
 }
 }
-std::string handle_request(World& w, std::string_view line, Storage* storage) {
+std::string handle_request(World& w, std::string_view line, Storage* storage, bool include_body_view) {
     std::istringstream in{std::string(line)};
     std::vector<std::string> t;
     for (std::string s; in >> s;) t.push_back(s);
-    if (t.size() == 1 && t[0] == "HELLO") return "OK VOXGIE 7\n";
-    if (t.size() == 1 && t[0] == "REVISION") return "OK " + std::to_string(w.sequence()) + "\n";
+    if (t.size() == 1 && t[0] == "HELLO") return include_body_view?"OK VOXGIE 8\n":"OK VOXGIE 9\n";
+    const auto sequence=include_body_view?w.sequence():w.terrain_sequence();
+    if (t.size() == 1 && t[0] == "REVISION") return "OK " + std::to_string(sequence) + "\n";
     if (!t.empty() && t[0] == "CHANGES") {
         std::int64_t since=0;
         if(t.size()!=2 || !number(t[1],since) || since<0) return "ERR arguments\n";
-        if(static_cast<std::uint64_t>(since)>w.sequence()) return "ERR range\n";
+        if(static_cast<std::uint64_t>(since)>sequence) return "ERR range\n";
         std::vector<Vec3> changes;
-        if(!w.changes_since(static_cast<std::uint64_t>(since),changes)) return "RESET " + std::to_string(w.sequence()) + "\n";
-        std::string out="OK " + std::to_string(w.sequence()) + " " + std::to_string(changes.size());
+        bool ok=include_body_view?w.changes_since(static_cast<std::uint64_t>(since),changes):w.terrain_changes_since(static_cast<std::uint64_t>(since),changes);
+        if(!ok)return "RESET " + std::to_string(sequence) + "\n";
+        std::string out="OK " + std::to_string(sequence) + " " + std::to_string(changes.size());
         for(const auto& c:changes) out += " " + std::to_string(c.x) + " " + std::to_string(c.y) + " " + std::to_string(c.z);
         return out + "\n";
     }
+    if (!t.empty() && t[0] == "WORLD_INFO") {
+        if(t.size()!=1)return "ERR arguments\n";
+        return "OK " + std::to_string(static_cast<int>(w.terrain_version())) + "\n";
+    }
+    if (!t.empty() && t[0]=="SKY2") {
+        std::int64_t x=0,z=0;
+        if(t.size()!=3 || !number(t[1],x) || !number(t[2],z))return "ERR arguments\n";
+        auto heights=w.sky_layers(x,z);if(!heights)return "ERR range\n";
+        std::string out="OK";for(auto h:heights->all)out+=" "+std::to_string(h);
+        for(auto h:heights->solid)out+=" "+std::to_string(h);return out+"\n";
+    }
+    if (!t.empty() && t[0]=="SKY") {
+        std::int64_t x=0,z=0;
+        if(t.size()!=3 || !number(t[1],x) || !number(t[2],z))return "ERR arguments\n";
+        auto heights=w.sky_occluders(x,z);if(!heights)return "ERR range\n";
+        std::string out="OK";for(auto h:*heights)out+=" "+std::to_string(h);return out+"\n";
+    }
     if (t.size() == 1 && t[0] == "STATS") return "OK " + std::to_string(w.modified_chunks()) + "\n";
-    if (t.empty() || (t[0] != "GET" && t[0] != "SET" && t[0] != "CHUNK" && t[0] != "CHUNK_IF" && t[0] != "CHUNK_PACK" && t[0] != "BREAK" && t[0] != "PLACE")) return "ERR command\n";
+    if (t.empty() || (t[0] != "GET" && t[0] != "WATER" && t[0] != "SET" && t[0] != "CHUNK" && t[0] != "CHUNK_IF" && t[0] != "CHUNK_PACK" && t[0] != "BREAK" && t[0] != "PLACE")) return "ERR command\n";
     if (t.size() != ((t[0] == "SET" || t[0] == "CHUNK_IF" || t[0] == "CHUNK_PACK" || t[0] == "BREAK" || t[0] == "PLACE") ? 5u : 4u)) return "ERR arguments\n";
     Vec3 p; std::int64_t material = 0;
     if (!number(t[1], p.x) || !number(t[2], p.y) || !number(t[3], p.z) ||
@@ -37,9 +56,12 @@ std::string handle_request(World& w, std::string_view line, Storage* storage) {
     if (t[0] == "CHUNK" || t[0] == "CHUNK_IF" || t[0] == "CHUNK_PACK") {
         if (!valid_chunk_position(p)) return "ERR range\n";
         if (t[0] != "CHUNK" && material < -1) return "ERR arguments\n";
-        auto revision=w.revision(p);
+        auto revision=include_body_view?w.revision(p):w.terrain_revision(p);
         if (t[0] != "CHUNK" && material >= 0 && static_cast<std::uint64_t>(material) == revision) return "SAME\n";
-        auto chunk = w.chunk(p);
+        if(t[0]=="CHUNK_PACK")if(auto uniform=w.known_uniform_chunk(p,include_body_view))
+            return "OK " + std::to_string(revision) + " U " + std::to_string(*uniform) + "\n";
+        auto chunk = include_body_view?w.view_chunk(p):w.chunk(p);
+        if(!include_body_view)for(auto& v:chunk)v=material_of(v);
         if (t[0] == "CHUNK_PACK" && std::all_of(chunk.begin()+1,chunk.end(),[&](Voxel v){return v==chunk[0];}))
             return "OK " + std::to_string(revision) + " U " + std::to_string(chunk[0]) + "\n";
         constexpr char hex[] = "0123456789abcdef";
@@ -71,14 +93,21 @@ std::string handle_request(World& w, std::string_view line, Storage* storage) {
         } else for(const auto& [c,chunk]:changed) if(!w.load_chunk(c,chunk)) return "ERR capacity\n";
         return "OK " + std::to_string(count) + "\n";
     }
+    if (t[0] == "GET") return "OK " + std::to_string(include_body_view?w.view_get(p):material_of(w.get(p))) + "\n";
+    if (t[0] == "WATER") return "OK " + std::to_string(water_amount(w.get(p))) + "\n";
     if (t[0] == "PLACE") {
-        if(material < red_lamp || material > blue_lamp) return "ERR material\n";
-        if(w.get(p)!=air) return "ERR occupied\n";
-        if(storage) { std::string error; return storage->set(w,p,static_cast<Voxel>(material),error) ? "OK\n" : "ERR " + error + "\n"; }
-        return w.set(p,static_cast<Voxel>(material)) ? "OK\n" : "ERR capacity\n";
+        if(material < red_lamp || material > water) return "ERR material\n";
+        if(w.view_get(p)!=air || w.has_body_voxel(p)) return "ERR occupied\n";
+    } else {
+        if (material < 0 || material > max_material) return "ERR material\n";
+        if (w.has_body_voxel(p)) return "ERR occupied\n";
     }
-    if (t[0] == "GET") return "OK " + std::to_string(w.get(p)) + "\n";
-    if (material < 0 || material > max_material) return "ERR material\n";
+    if(material==water) {
+        if(w.water_units()-water_amount(w.get(p))+8>max_water_units)return "ERR capacity\n";
+        auto a=address_of(p);auto chunk=w.chunk(a.chunk);chunk[index(a.x,a.y,a.z)]=make_water(8);
+        if(storage) {std::string error;return storage->set_chunks(w,{{a.chunk,chunk}},error)?"OK\n":"ERR "+error+"\n";}
+        return w.load_chunk(a.chunk,chunk)?"OK\n":"ERR capacity\n";
+    }
     if (storage) {
         std::string error;
         return storage->set(w, p, static_cast<Voxel>(material), error) ? "OK\n" : "ERR " + error + "\n";

@@ -1,0 +1,13 @@
+#pragma once
+#include "voxgie/entity_replica.hpp"
+#include "voxgie/mesh.hpp"
+namespace voxgie {
+// Geometry is relative to a local-space anchor, never to a terrain chunk.
+// Draw with entity.origin + anchor + entity.offset_y. The immutable mesh can
+// be reused for every pose having the same entity id and geometry revision.
+struct EntityMesh {
+    Vec3 anchor{};
+    std::vector<MeshQuad> quads;
+};
+EntityMesh mesh_entity(const EntityReplica& entity);
+}

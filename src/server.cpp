@@ -1,6 +1,14 @@
 #include "voxgie/protocol.hpp"
 #include "voxgie/storage.hpp"
 #include "voxgie/server.hpp"
+#include "voxgie/local_transport.hpp"
+#include "voxgie/session_log.hpp"
+#include "voxgie/secure_transport.hpp"
+#include "voxgie/social.hpp"
+#include "voxgie/rate_limit.hpp"
+#include "voxgie/scene.hpp"
+#include <chrono>
+#include <deque>
 #include <memory>
 #include <algorithm>
 #include <cmath>
@@ -11,13 +19,30 @@
 #include <cerrno>
 #include <cstring>
 #include <iostream>
+#include <limits>
+#include <iomanip>
 #include <string>
 #include <vector>
 
 namespace {
+// Simulation remains available to dedicated test binaries, never in the game or release server.
+#ifdef VOXGIE_TEST_PHYSICS
+constexpr bool physics_enabled=true;
+#else
+constexpr bool physics_enabled=false;
+#endif
 struct Client {
     Socket fd; std::string input, output; bool alive = true; bool read_closed = false;
-    std::uint64_t id=0; bool joined=false; double x=0,y=0,z=0; bool lan_peer=false;
+    // Bounded to one socket read; work is shared fairly between peers.
+    std::string inbound;
+    std::uint64_t id=0; bool joined=false; double x=0,y=0,z=0; bool lan_peer=false; bool entity_mode=false; bool angular_mode=false; bool large_angular=false; std::string peer; std::string nickname; int ping=-1; std::chrono::steady_clock::time_point last_chat{};
+    std::unique_ptr<voxgie::SecureStream> tls;bool tls_ready=false,tls_check_pending=true;
+    int tls_wait=voxgie::secure_want_read,tls_read_wait=voxgie::secure_want_read,tls_write_wait=voxgie::secure_want_write;
+    // Heap allocation remains stable if the client vector moves during a pending TLS write.
+    std::unique_ptr<std::string> tls_pending_write;std::chrono::steady_clock::time_point tls_deadline{};
+    std::chrono::steady_clock::time_point last_progress{},partial_since{};
+    voxgie::RateBucket edit_budget{20,20},request_budget{512,256};
+    bool pending_command=false,can_edit=true;std::string auth_identity;
 };
 std::string player_request(Client& client, const std::vector<Client>& clients, const std::string& line, std::uint64_t& next_id, const voxgie::World& world) {
     std::istringstream in(line); std::string cmd,extra; in >> cmd;
@@ -25,13 +50,20 @@ std::string player_request(Client& client, const std::vector<Client>& clients, c
         if (in >> extra) return "ERR arguments\n";
         if (client.joined) return "ERR joined\n";
         client.joined=true; client.id=next_id++;
+        client.nickname=client.auth_identity.empty()?"P"+std::to_string(client.id):client.auth_identity;
+        for(unsigned suffix=1;;++suffix) {
+            bool used=false;for(const auto& c:clients)if(&c!=&client && c.joined && c.alive && !c.read_closed && voxgie::social_nickname_key(c.nickname)==voxgie::social_nickname_key(client.nickname))used=true;
+            if(!used)break;
+            if(!client.auth_identity.empty()) {client.joined=false;return "ERR identity\n";}
+            client.nickname="P"+std::to_string(client.id)+"_"+std::to_string(suffix);
+        }
         client.x=8.0+double((client.id % 8)*10); client.z=8.0+double(((client.id / 8)%8)*10);
         client.y=40.0;
         if(world.terrain_version()!=voxgie::TerrainVersion::legacy) {
             // Place the entire player footprint above terrain, including edits.
             int top=-64;
             for(int z=int(client.z)-3;z<int(client.z)+3;++z) for(int x=int(client.x)-3;x<int(client.x)+3;++x)
-                for(int y=160;y>=-64;--y) if(world.get({x,y,z})!=voxgie::air) {top=std::max(top,y);break;}
+                for(int y=160;y>=-64;--y) if(world.view_get({x,y,z})!=voxgie::air) {top=std::max(top,y);break;}
             client.y=std::max(40.0,top+1.0);
         }
         return "OK " + std::to_string(client.id) + " " + std::to_string(client.x) + " " + std::to_string(client.y) + " " + std::to_string(client.z) + "\n";
@@ -49,41 +81,292 @@ std::string player_request(Client& client, const std::vector<Client>& clients, c
     }
     return "OK " + std::to_string(count) + body + "\n";
 }
+struct SocialRoom {std::uint64_t sequence=0;std::deque<voxgie::SocialMessage> messages;};
+std::string social_request(Client& client,const std::vector<Client>& clients,SocialRoom& room,const std::string& line) {
+    std::istringstream in(line);std::string cmd,arg,extra;in>>cmd;
+    if(cmd!="SOCIAL_NICK" && cmd!="SOCIAL_CHAT" && cmd!="SOCIAL_POLL")return {};
+    if(!client.joined)return "ERR join\n";
+    if(cmd=="SOCIAL_NICK") {
+        std::string name;
+        if(!(in>>arg) || (in>>extra) || !voxgie::social_unhex(arg,name,voxgie::social_nick_bytes) || !voxgie::valid_nickname(name))return "ERR nickname\n";
+        if(!client.auth_identity.empty() && name!=client.auth_identity)return "ERR nickname_locked\n";
+        for(const auto& c:clients)if(&c!=&client && c.joined && c.alive && !c.read_closed && voxgie::social_nickname_key(c.nickname)==voxgie::social_nickname_key(name))return "ERR nickname_taken\n";
+        client.nickname=std::move(name);return "OK\n";
+    }
+    if(cmd=="SOCIAL_CHAT") {
+        std::string text;
+        if(!(in>>arg) || (in>>extra) || !voxgie::social_unhex(arg,text,voxgie::social_chat_bytes) || !voxgie::valid_chat(text))return "ERR chat\n";
+        const auto now=std::chrono::steady_clock::now();
+        if(client.last_chat!=std::chrono::steady_clock::time_point{} && now-client.last_chat<std::chrono::milliseconds(500))return "ERR rate\n";
+        client.last_chat=now;
+        room.messages.push_back({++room.sequence,client.id,client.nickname,std::move(text)});
+        if(room.messages.size()>voxgie::social_history)room.messages.pop_front();
+        return "OK " + std::to_string(room.sequence)+"\n";
+    }
+    std::string latency;std::uint64_t cursor=0;unsigned ping=0;
+    if(!(in>>arg>>latency) || (in>>extra))return "ERR arguments\n";
+    auto [p,e]=std::from_chars(arg.data(),arg.data()+arg.size(),cursor);
+    if(e!=std::errc{} || p!=arg.data()+arg.size() || cursor>room.sequence)return "ERR range\n";
+    if(latency=="-1")client.ping=-1;
+    else {auto [q,ec]=std::from_chars(latency.data(),latency.data()+latency.size(),ping);if(ec!=std::errc{} || q!=latency.data()+latency.size() || ping>60000)return "ERR arguments\n";client.ping=client.fd==invalid_socket?0:static_cast<int>(ping);}
+    bool reset=!room.messages.empty() && cursor<room.messages.front().sequence-1;
+    std::string players,messages;unsigned pc=0,mc=0;
+    for(const auto& c:clients)if(c.joined && c.alive && !c.read_closed) {++pc;players+=" "+std::to_string(c.id)+" "+voxgie::social_hex(c.nickname)+" "+std::to_string(c.ping);}
+    for(const auto& m:room.messages)if(m.sequence>cursor) {++mc;messages+=" "+std::to_string(m.sequence)+" "+std::to_string(m.id)+" "+voxgie::social_hex(m.nickname)+" "+voxgie::social_hex(m.text);}
+    return "OK "+std::to_string(room.sequence)+" "+(reset?"1":"0")+" "+std::to_string(pc)+players+" "+std::to_string(mc)+messages+"\n";
+}
+std::string entity_request(voxgie::Scene& scene,const std::string& line,bool enabled,bool angular=false) {
+    std::istringstream in(line);std::vector<std::string> t;for(std::string s;in>>s;)t.push_back(s);
+    if(t.empty() || !t[0].starts_with("ENTITY_"))return {};
+    if(!enabled)return "ERR protocol\n";
+    auto parse=[](const std::string& s,auto& n) {auto [end,ec]=std::from_chars(s.data(),s.data()+s.size(),n);return ec==std::errc{} && end==s.data()+s.size();};
+    if(t[0]=="ENTITY_LIST") {
+        if(t.size()!=1)return "ERR arguments\n";
+        std::ostringstream out;out<<std::setprecision(17)<<"OK "<<scene.bodies().size();
+        for(const auto& b:scene.bodies()) {
+            auto g=scene.entity_geometry(b.id);if(!g)return "ERR entity\n";
+            auto p=b.body.origin();out<<' '<<b.id<<' '<<g->revision<<' '<<p.x<<' '<<p.y<<' '<<p.z<<' '<<b.body.offset_y()<<' '<<(physics_enabled?b.body.velocity_y():0.0)<<' '<<g->cells.size();
+            if(angular) {
+                if(b.rotation) {auto r=b.rotation->pivot();out<<' '<<r.axis<<' '<<r.sign<<' '<<r.pivot.x<<' '<<r.pivot.y<<' '<<r.pivot.z<<' '<<b.rotation->angle();}
+                else out<<" -1 0 0 0 0 0";
+            }
+        }
+        return out.str()+"\n";
+    }
+    if(t[0]=="ENTITY_PAGE") {
+        std::uint64_t id=0,revision=0,start=0,limit=0;
+        if(t.size()!=5 || !parse(t[1],id) || !parse(t[2],revision) || !parse(t[3],start) || !parse(t[4],limit))return "ERR arguments\n";
+        auto g=scene.entity_geometry(id);if(!g)return "ERR entity\n";
+        if(g->revision!=revision)return "ERR stale\n";
+        if(start>g->cells.size() || limit==0 || limit>128)return "ERR range\n";
+        auto count=std::min<std::uint64_t>(limit,g->cells.size()-start);
+        std::ostringstream out;out<<"OK "<<id<<' '<<revision<<' '<<start<<' '<<count<<' '<<g->cells.size();
+        for(std::uint64_t i=start;i<start+count;++i) {const auto& c=g->cells[static_cast<std::size_t>(i)];out<<' '<<c.position.x<<' '<<c.position.y<<' '<<c.position.z<<' '<<unsigned(c.material);}
+        return out.str()+"\n";
+    }
+    if(t[0]=="ENTITY_BREAK") {
+        std::uint64_t id=0,revision=0;std::int64_t x=0,y=0,z=0,radius=0;
+        if(t.size()!=7 || !parse(t[1],id) || !parse(t[2],revision) || !parse(t[3],x) || !parse(t[4],y) || !parse(t[5],z) || !parse(t[6],radius))return "ERR arguments\n";
+        if(radius<0 || radius>5)return "ERR radius\n";
+        return scene.break_entity(id,revision,{x,y,z},static_cast<int>(radius));
+    }
+    return "ERR command\n";
+}
+bool viewer_allowed(const std::string& command) {
+    static const std::array<std::string_view,19> allowed={"HELLO","WORLD_INFO","JOIN","STATE","STATE_ENTITY","SOCIAL_NICK","SOCIAL_CHAT","SOCIAL_POLL","REVISION","CHANGES","GET","WATER","CHUNK","CHUNK_IF","CHUNK_PACK","CHUNK_ENTITY","CHUNK_SKY_ENTITY","ENTITY_LIST","ENTITY_PAGE"};
+    if(command=="SKY" || command=="SKY2" || command=="STATS")return true;
+    return std::find(allowed.begin(),allowed.end(),command)!=allowed.end();
+}
+double request_cost(const std::string& line) {
+    std::istringstream in(line);std::string cmd;in>>cmd;
+    if(cmd=="SKY" || cmd=="SKY2" || cmd=="CHUNK_SKY_ENTITY")return 8;
+    if(cmd=="ENTITY_PAGE" || cmd=="CHUNK_ENTITY" || cmd=="JOIN")return 2;
+    return 1;
+}
 constexpr std::size_t max_clients = 32, max_line = 256, max_output = 65536;
 }
 int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
-                       const std::function<bool()>& should_run, std::promise<ServerStart>* ready, LanControl* lan) {
+                       const std::function<bool()>& should_run, std::promise<ServerStart>* ready, LanControl* lan, std::shared_ptr<LocalTransport> local, bool enable_log, std::shared_ptr<SecureConfig> secure) {
+    voxgie::SessionLog log("server",enable_log);
+    if(enable_log && !log.active()) std::cerr << "Warning: cannot open server session log" << std::endl;
+    log.write("session_start",{{"role","server"},{"privacy","contains IPs and player activity"}});
+    struct CloseLocal { std::shared_ptr<LocalTransport> p; ~CloseLocal() { if(p) p->close(); } } close_local{local};
     auto fail = [&](const std::string& message) {
         std::cerr << message << std::endl;
+        log.write("error",{{"message",message}});
         if (ready) { ready->set_value({0,message}); ready=nullptr; }
         return 1;
     };
     voxgie::World world;
     std::unique_ptr<voxgie::Storage> storage;
+    std::unique_ptr<voxgie::Scene> scene;
     try {
         storage = std::make_unique<voxgie::Storage>(world_path);
         storage->load(world);
+        scene=std::make_unique<voxgie::Scene>(world,*storage,physics_enabled);
     } catch (const std::exception& e) { return fail(std::string("World load failed: ")+e.what()); }
     NetRuntime net; if (!net.ok) return fail("Socket initialization failed");
     Socket listener = socket(AF_INET, SOCK_STREAM, 0);
     if (listener == invalid_socket) return fail("Socket creation failed");
-    int yes = 1; setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
+#ifdef _WIN32
+    // Unlike SO_REUSEADDR on Windows, exclusive binding prevents another
+    // local process from attaching to the authenticated listener's port.
+    int exclusive=1;
+    if(setsockopt(listener,SOL_SOCKET,SO_EXCLUSIVEADDRUSE,reinterpret_cast<const char*>(&exclusive),sizeof(exclusive))!=0) {net_close(listener);return fail("Cannot secure listener binding");}
+#else
+    int yes=1;setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,reinterpret_cast<const char*>(&yes),sizeof(yes));
+#endif
     sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_port = htons(static_cast<uint16_t>(port));
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); // Prototype has no authentication: local access only.
+    addr.sin_addr.s_addr = htonl(secure?INADDR_ANY:INADDR_LOOPBACK); // Internet exposure only in explicit authenticated mode.
     if (bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 || listen(listener, 32) < 0 || !net_nonblocking(listener)) {
         net_close(listener); return fail("Server bind/listen failed");
     }
     NetSockLen addrlen=sizeof(addr);
     if (getsockname(listener,reinterpret_cast<sockaddr*>(&addr),&addrlen)!=0) { net_close(listener); return fail("Server address query failed"); }
     port=ntohs(addr.sin_port);
-    std::cout << "VoxGie server on 127.0.0.1:" << port << " world: " << storage->path() << std::endl;
+    std::cout << "VoxGie server on " << (secure?"0.0.0.0":"127.0.0.1") << ":" << port << " world: " << storage->path() << std::endl;
     if (ready) { ready->set_value({port,{}}); ready=nullptr; }
     std::vector<Client> clients;
+    if(local) {clients.push_back({invalid_socket, {}, {}, true, false});clients.back().peer="local";log.write("connect",{{"peer","local"}});}
     std::uint64_t next_id=0;
+    SocialRoom social;
+    RateBucket global_edit_budget{80,80},global_request_budget{2048,2048};
+    std::size_t next_client_start=0;
     int result=0;
+    using SimClock=std::chrono::steady_clock;
+    auto next_tick=SimClock::now()+std::chrono::milliseconds(50),last_checkpoint=SimClock::now();
+    auto dispatch_raw=[&](Client& c) -> std::string {
+        // Legacy clients cannot represent a non-lattice pose.
+        // Refuse them before they can see or edit a false overlay.
+        if((scene->has_rotation() && !c.angular_mode && c.input!="HELLO 10" && c.input!="HELLO 11") ||
+           (scene->has_rotation_over(4096) && !c.large_angular && c.input!="HELLO 11")) {
+            c.read_closed=true;return std::string("ERR protocol\n");
+        }
+        auto response=player_request(c, clients, c.input, next_id, world);
+        if(response.empty()) {
+            std::istringstream hello(c.input);std::string cmd,version,extra;
+            if((hello>>cmd>>version) && cmd=="HELLO" && (version=="9" || version=="10" || version=="11") && !(hello>>extra)) {
+                if((version=="9" && scene->has_rotation()) || (version!="11" && scene->has_rotation_over(4096)))response="ERR protocol\n";
+                else {c.entity_mode=true;c.angular_mode=version!="9";c.large_angular=version=="11";response="OK VOXGIE "+version+"\n";}
+            } else if(c.angular_mode && c.input=="HELLO")response=c.large_angular?"OK VOXGIE 11\n":"OK VOXGIE 10\n";
+        }
+        if(response.empty())response=social_request(c,clients,social,c.input);
+        if(response.empty())response=entity_request(*scene,c.input,c.entity_mode,c.angular_mode);
+        if(response.empty()) {
+            std::istringstream query(c.input);std::string cmd;query>>cmd;
+            if(cmd=="STATE_ENTITY") {
+                if(!c.entity_mode)response="ERR protocol\n";
+                else {
+                    std::string rest;std::getline(query,rest);
+                    auto entities=entity_request(*scene,"ENTITY_LIST",true,c.angular_mode);
+                    if(entities.starts_with("ERR "))response=entities;
+                    else if(entities.empty() || entities.back()!='\n')response="ERR internal\n";
+                    else {
+                        auto state=player_request(c,clients,"STATE"+rest,next_id,world);
+                        if(state.starts_with("ERR "))response=state;
+                        else if(state.empty() || state.back()!='\n')response="ERR internal\n";
+                        else {
+                            state.pop_back();entities.pop_back();
+                            response="P "+state+" | "+entities+"\n";
+                            if(response.size()>max_output)response="ERR capacity\n";
+                        }
+                    }
+                }
+            }
+            if(cmd=="CHUNK_SKY_ENTITY") {
+                if(!c.entity_mode)response="ERR protocol\n";
+                else {
+                    std::string x,y,z,rev,extra;
+                    if(!(query>>x>>y>>z>>rev) || (query>>extra))response="ERR arguments\n";
+                    else {
+                        auto chunk=voxgie::handle_request(world,"CHUNK_PACK "+x+" "+y+" "+z+" "+rev,storage.get(),false);
+                        if(chunk.starts_with("ERR "))response=chunk;
+                        else {
+                            auto sky=voxgie::handle_request(world,"SKY2 "+x+" "+z,storage.get(),false);
+                            if(sky.starts_with("ERR ")) {response=sky;return response;}
+                            auto entities=entity_request(*scene,"ENTITY_LIST",true,c.angular_mode);
+                            if(chunk.empty() || sky.empty() || entities.empty() || chunk.back()!='\n' || sky.back()!='\n' || entities.back()!='\n')response="ERR internal\n";
+                            else {
+                                chunk.pop_back();sky.pop_back();entities.pop_back();
+                                response="B "+chunk+" | "+sky+" | "+entities+"\n";
+                                if(response.size()>max_output)response="ERR capacity\n";
+                            }
+                        }
+                    }
+                }
+            }
+            if(cmd=="CHUNK_ENTITY") {
+                if(!c.entity_mode)response="ERR protocol\n";
+                else {
+                    std::string rest;std::getline(query,rest);
+                    auto chunk=voxgie::handle_request(world,"CHUNK_PACK"+rest,storage.get(),false);
+                    auto entities=entity_request(*scene,"ENTITY_LIST",true,c.angular_mode);
+                    if(chunk.empty() || entities.empty() || chunk.back()!='\n' || entities.back()!='\n')response="ERR internal\n";
+                    else {chunk.pop_back();entities.pop_back();response="C "+chunk+" | "+entities+"\n";}
+                }
+            }
+        }
+        if(response.empty()) {
+            std::istringstream input(c.input);std::string cmd,sx,sy,sz,sr,extra;
+            input>>cmd;std::int64_t x=0,y=0,z=0,r=0;
+            auto parse=[](const std::string& s,std::int64_t& value){auto [end,ec]=std::from_chars(s.data(),s.data()+s.size(),value);return ec==std::errc{} && end==s.data()+s.size();};
+            if(cmd=="BREAK" && input>>sx>>sy>>sz>>sr && !(input>>extra) && parse(sx,x) && parse(sy,y) && parse(sz,z) && parse(sr,r)) {
+                if(r<0 || r>5)response="ERR radius\n";
+                else response=scene->break_blocks({x,y,z},static_cast<int>(r),!c.entity_mode);
+            }
+        }
+        // Terrain writes must not be committed against an older
+        // body snapshot (e.g. placing into its previous position).
+        if(response.empty()) {
+            std::istringstream cmdline(c.input);std::string cmd;cmdline>>cmd;
+            if(cmd=="SET" || cmd=="PLACE") {
+                std::string error;if(!scene->checkpoint(error))response="ERR storage\n";
+            }
+        }
+        return response.empty() ? voxgie::handle_request(world, c.input, storage.get(),!c.entity_mode) : response;
+    };
+    auto dispatch=[&](Client& c) {
+        std::string response;
+        if(c.tls) {
+            std::istringstream command_stream(c.input);std::string command;command_stream>>command;
+            if(!c.can_edit && !viewer_allowed(command))response="ERR forbidden\n";
+            else if(command=="SET" || command=="PLACE" || command=="BREAK" || command=="ENTITY_BREAK") {
+                auto now=std::chrono::steady_clock::now();
+                if(!c.edit_budget.ready(now) || !global_edit_budget.ready(now))response="ERR rate\n";
+                else {c.edit_budget.take();global_edit_budget.take();}
+            }
+        }
+        if(response.empty())response=dispatch_raw(c);
+        log.request("server",c.peer,c.input,response);
+        return response;
+    };
+    // Capture the local client's chunk, sky and entity list on the server
+    // thread in one step, without exposing mutable World to another thread.
+    auto local_chunk=[&](Client& c,const LocalChunkRequest& request) {
+        LocalChunkReply reply;
+        if((scene->has_rotation() && !c.angular_mode) || (scene->has_rotation_over(4096) && !c.large_angular)) {
+            c.read_closed=true;reply.error="ERR protocol";
+        } else if(!c.entity_mode)reply.error="ERR protocol";
+        else if(!valid_chunk_position(request.coord))reply.error="ERR range";
+        else if(request.known < -1)reply.error="ERR arguments";
+        else {
+            auto revision=world.terrain_revision(request.coord);
+            if(revision>static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))reply.error="ERR range";
+            else {
+                reply.revision=static_cast<std::int64_t>(revision);
+                reply.entities=entity_request(*scene,"ENTITY_LIST",true,c.angular_mode);
+                if(reply.entities.empty() || reply.entities.back()!='\n')reply.error="ERR internal";
+                else if(reply.entities.starts_with("ERR ")) {reply.entities.pop_back();reply.error=std::move(reply.entities);}
+                else {
+                    reply.entities.pop_back();
+                    if(request.sky) {
+                        auto sky=world.sky_layers(request.coord.x,request.coord.z);
+                        if(sky)reply.sky=std::make_shared<const SkyOccluders>(std::move(*sky));
+                        else reply.error="ERR range";
+                    }
+                    reply.same=request.known>=0 && request.known==reply.revision;
+                    if(reply.error.empty() && !reply.same) {
+                        if(auto uniform=world.known_uniform_chunk(request.coord,false))reply.uniform=*uniform;
+                        else {
+                            auto blocks=world.chunk(request.coord);
+                            for(auto& voxel:blocks)voxel=material_of(voxel);
+                            if(std::all_of(blocks.begin()+1,blocks.end(),[&](Voxel v){return v==blocks[0];}))reply.uniform=blocks[0];
+                            else {
+                                auto chunk=std::make_shared<CachedChunk>();chunk->blocks=std::move(blocks);
+                                chunk->empty=false;chunk->index_lamps();reply.chunk=std::move(chunk);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if(log.active())log.local_chunk_snapshot("server",request.coord.x,request.coord.y,request.coord.z,request.known,reply.revision,reply.error.empty()?(reply.same?"same":"ok"):reply.error,request.sky);
+        return reply;
+    };
     Socket lan_listener=invalid_socket, discovery=invalid_socket;
     auto close_lan=[&] { if(lan_listener!=invalid_socket) net_close(lan_listener); if(discovery!=invalid_socket) net_close(discovery); lan_listener=discovery=invalid_socket; };
     while (should_run()) {
+        if(secure && lan && lan->requested) {lan->requested=false;lan->status=-1;log.write("error",{{"message","insecure LAN listener disabled in secure mode"}});}
         if(lan && lan->requested && lan_listener==invalid_socket) {
             lan_listener=socket(AF_INET,SOCK_STREAM,0); discovery=socket(AF_INET,SOCK_DGRAM,0);
             if(lan_listener!=invalid_socket) {
@@ -98,75 +381,198 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             bool ok=lan_listener!=invalid_socket && discovery!=invalid_socket &&
                 bind(lan_listener,reinterpret_cast<sockaddr*>(&tcp),sizeof(tcp))==0 && listen(lan_listener,32)==0 && net_nonblocking(lan_listener) &&
                 bind(discovery,reinterpret_cast<sockaddr*>(&udp),sizeof(udp))==0 && net_nonblocking(discovery);
-            if(!ok) {close_lan();lan->status=-1;lan->requested=false;std::cerr<<"LAN bind failed: TCP "<<lan->tcp_port<<" or UDP 27021 unavailable"<<std::endl;}
-            else {lan->status=1;std::cout<<"LAN OPEN TCP "<<lan->tcp_port<<" UDP 27021 (NO AUTHENTICATION)"<<std::endl;}
+            if(!ok) {log.write("error",{{"message","LAN bind failed"}});close_lan();lan->status=-1;lan->requested=false;std::cerr<<"LAN bind failed: TCP "<<lan->tcp_port<<" or UDP 27021 unavailable"<<std::endl;}
+            else {lan->status=1;log.write("lan_open",{{"warning","unencrypted and unauthenticated"}});std::cout<<"LAN OPEN TCP "<<lan->tcp_port<<" UDP 27021 (NO AUTHENTICATION)"<<std::endl;}
         } else if(lan && !lan->requested && lan_listener!=invalid_socket) {
-            close_lan();lan->status=0;
+            close_lan();lan->status=0;log.write("lan_closed");
             for(auto& c:clients) if(c.lan_peer) c.alive=false;
         }
         std::vector<NetPoll> fds{{listener, POLLIN, 0}};
         if(lan_listener!=invalid_socket) {fds.push_back({lan_listener,POLLIN,0});fds.push_back({discovery,POLLIN,0});}
-        const std::size_t client_offset=fds.size();
-        for (const auto& c : clients) fds.push_back({c.fd, static_cast<short>((c.read_closed ? 0 : POLLIN) | (!c.output.empty() ? POLLOUT : 0)), 0});
-        int ready = net_poll(fds.data(), fds.size(), 250);
-        if (ready < 0) { if (net_retry(net_error())) continue; std::perror("poll"); result=1; break; }
+        bool buffered_tls=false,buffered_work=false,throttled_work=false;
+        std::vector<std::size_t> poll_index(clients.size(),std::size_t(-1));
+        const auto budget_time=std::chrono::steady_clock::now();
+        for (std::size_t i=0;i<clients.size();++i) if(clients[i].fd!=invalid_socket) {
+            auto& c=clients[i];short events=0;
+            const bool has_output=!c.output.empty() || bool(c.tls_pending_write);
+            if(!has_output && c.pending_command) {
+                auto cost=request_cost(c.input);
+                if(c.request_budget.ready(budget_time,cost) && global_request_budget.ready(budget_time,cost))buffered_work=true;
+                else throttled_work=true;
+            } else if(!has_output && !c.inbound.empty())buffered_work=true;
+            if(c.tls) {
+                const bool writing=c.tls_pending_write || !c.output.empty();
+                int wait=!c.tls_ready?c.tls_wait:writing?c.tls_write_wait:c.tls_read_wait;
+                if(writing || (!c.read_closed && c.inbound.empty() && !c.pending_command))events=static_cast<short>(wait==secure_want_write?POLLOUT:POLLIN);
+                if(c.tls_ready && !writing && !c.pending_command && c.inbound.empty() && c.tls_check_pending && c.tls->pending())buffered_tls=true;
+            } else events=static_cast<short>((!c.read_closed && c.inbound.empty() && !c.pending_command && !has_output ? POLLIN : 0) | (has_output ? POLLOUT : 0));
+            poll_index[i]=fds.size();fds.push_back({c.fd,events,0});
+        }
+        if(local && !clients.empty() && clients[0].fd==invalid_socket) {
+            auto& c=clients[0]; LocalRequest command;
+            if(local->closed()) c.alive=false;
+            else if(local->take(command)) {
+                if(auto text=std::get_if<std::string>(&command)) {
+                    c.input=std::move(*text);
+                    auto reply=c.input.size()>max_line ? std::string("ERR arguments\n") : dispatch(c);
+                    c.input.clear();
+                    if(!reply.empty() && reply.back()=='\n') reply.pop_back();
+                    local->respond(std::move(reply));
+                } else local->respond(local_chunk(c,std::get<LocalChunkRequest>(command)));
+                if(storage->poisoned()) result=1;
+                if(c.read_closed || storage->poisoned()) {c.alive=false;local->close();}
+            }
+        }
+        const bool local_active=local && !clients.empty() && clients[0].fd==invalid_socket && clients[0].alive;
+        int ready = net_poll(fds.data(), fds.size(), (local_active || buffered_tls || buffered_work)?0:throttled_work?10:(physics_enabled && scene->has_activity())?50:250);
+        if (ready < 0) { if (net_retry(net_error())) continue; log.write("error",{{"message","poll failed"},{"code",std::to_string(net_error())}}); std::perror("poll"); result=1; break; }
         const auto existing = clients.size();
-        for (std::size_t i = 0; i < existing; ++i) {
-            auto& c = clients[i]; auto events = fds[i + client_offset].revents;
+        // Rotate the starting peer to avoid a busy first connection monopolizing
+        // the shared request budget while all peers have queued work.
+        for (std::size_t j = 0; j < existing; ++j) {
+            const std::size_t i=(next_client_start+j)%existing;
+            auto& c = clients[i]; if(c.fd==invalid_socket) continue;
+            auto events = fds[poll_index[i]].revents;
             if (events & (POLLERR | POLLNVAL)) { c.alive = false; continue; }
-            if (!c.read_closed && (events & (POLLIN | POLLHUP))) {
-                char buf[4096]; auto n = recv(c.fd, buf, sizeof(buf), 0);
-                if (n == 0) c.read_closed = true;
-                else if (n < 0 && !net_retry(net_error())) c.alive = false;
-                else if (n > 0) {
-                    for (decltype(n) j = 0; j < n && c.alive; ++j) {
-                        if (buf[j] == '\n') {
-                            if (!c.input.empty() && c.input.back() == '\r') c.input.pop_back();
-                            auto response=player_request(c, clients, c.input, next_id, world);
-                            c.output += response.empty() ? voxgie::handle_request(world, c.input, storage.get()) : response;
-                            c.input.clear();
-                            // A published transaction can be partially applied only
-                            // after an I/O failure. Stop before any other request can
-                            // observe it; startup recovery finishes the transaction.
-                            if(storage->poisoned()) { result=1; c.alive=false; break; }
-                            if (c.output.size() > max_output) c.alive = false;
-                        } else {
-                            c.input += buf[j];
-                            if (c.input.size() > max_line) c.alive = false;
-                        }
+            if(c.tls && !c.tls_ready) {
+                if(std::chrono::steady_clock::now()>=c.tls_deadline || (events & POLLHUP)) {c.alive=false;continue;}
+                if(events & (c.tls_wait==secure_want_write?POLLOUT:POLLIN)) {
+                    int result=c.tls->handshake();
+                    if(result==1) {
+                        auto identity=c.tls->identity();bool duplicate=false;
+                        if(!identity.empty())for(const auto& other:clients)if(&other!=&c && other.alive && other.tls_ready && other.auth_identity==identity) {duplicate=true;break;}
+                        if(duplicate) {log.write("secure_rejected",{{"peer",c.peer},{"reason","identity_in_use"}});c.alive=false;}
+                        else {c.tls_ready=true;c.tls_read_wait=secure_want_read;c.auth_identity=std::move(identity);c.can_edit=c.tls->can_edit();log.write("secure_connected",{{"peer",c.peer},{"identity",c.auth_identity},{"protocol",c.tls->protocol()}});}
                     }
+                    else if(result==secure_want_read || result==secure_want_write)c.tls_wait=result;
+                    else {log.write("secure_rejected",{{"peer",c.peer}});c.alive=false;}
+                }
+                continue;
+            }
+            if(c.tls) {
+                const auto now=std::chrono::steady_clock::now();
+                const bool writing=c.tls_pending_write || !c.output.empty();
+                const bool stalled=now-c.last_progress >= (writing?std::chrono::seconds(30):std::chrono::seconds(120));
+                const bool partial=c.partial_since!=std::chrono::steady_clock::time_point{} && now-c.partial_since>=std::chrono::seconds(15);
+                if(stalled || partial) {log.write("secure_timeout",{{"peer",c.peer}});c.alive=false;continue;}
+            }
+            // A TLS peer that hangs up while its output is pending cannot drain it.
+            // POLLHUP may arrive without the POLLOUT we were waiting for.
+            if(c.tls && (events & POLLHUP) && (c.tls_pending_write || !c.output.empty())) {c.alive=false;continue;}
+            const bool read_event=!c.pending_command && c.inbound.empty() && c.output.empty() && !c.tls_pending_write &&
+                (c.tls ? ((events & (c.tls_read_wait==secure_want_write?POLLOUT:POLLIN)) || (c.tls_check_pending && c.tls->pending()) || (events & POLLHUP)) : (events & (POLLIN | POLLHUP)));
+            if (!c.read_closed && read_event) {
+                char buf[4096];int n=c.tls?c.tls->read(buf,sizeof(buf)):static_cast<int>(recv(c.fd,buf,sizeof(buf),0));
+                if(c.tls && (n==secure_want_read || n==secure_want_write)) {c.tls_read_wait=n;c.tls_check_pending=false;}
+                else if (n == 0) c.read_closed = true;
+                else if (n < 0 && (c.tls || !net_retry(net_error()))) c.alive = false;
+                else if (n > 0) {
+                    if(c.tls){c.tls_read_wait=secure_want_read;c.tls_check_pending=true;c.last_progress=std::chrono::steady_clock::now();}
+                    c.inbound.assign(buf,static_cast<std::size_t>(n));
                 }
             }
-            if (c.alive && (events & POLLOUT) && !c.output.empty()) {
-                auto n = send(c.fd, c.output.data(), c.output.size(), 0);
-                if (n > 0) c.output.erase(0, static_cast<std::size_t>(n));
-                else if (n < 0 && !net_retry(net_error())) c.alive = false;
+            // Process a bounded number of complete commands before yielding to
+            // other peers and local work. Secure requests also use weighted
+            // per-peer and global token buckets; exhaustion applies backpressure
+            // without dropping or reordering already accepted requests.
+            if(c.alive && !c.read_closed && c.output.empty() && !c.tls_pending_write && (c.pending_command || !c.inbound.empty())) {
+                std::size_t consumed=0;unsigned commands=0;
+                while(c.alive) {
+                    if(!c.pending_command) {
+                        if(consumed>=c.inbound.size())break;
+                        char ch=c.inbound[consumed++];
+                        if(ch!='\n') {
+                            if(c.tls && c.input.empty())c.partial_since=std::chrono::steady_clock::now();
+                            c.input+=ch;
+                            if(c.input.size()>max_line)c.alive=false;
+                            continue;
+                        }
+                        if(!c.input.empty() && c.input.back()=='\r')c.input.pop_back();
+                        c.partial_since={};c.pending_command=true;
+                    }
+                    if(c.tls) {
+                        const auto now=std::chrono::steady_clock::now();const double cost=request_cost(c.input);
+                        if(!c.request_budget.ready(now,cost) || !global_request_budget.ready(now,cost))break;
+                        c.request_budget.take(cost);global_request_budget.take(cost);
+                    }
+                    c.output+=dispatch(c);c.input.clear();c.pending_command=false;++commands;
+                    if(storage->poisoned()) {result=1;c.alive=false;break;}
+                    if(c.output.size()>max_output) {c.alive=false;break;}
+                    if(c.read_closed || commands>=8 || c.output.size()>=16384)break;
+                }
+                c.inbound.erase(0,consumed);
+                if(c.read_closed)c.inbound.clear();
             }
-            if (c.read_closed && c.output.empty()) c.alive = false;
+            const bool write_event=c.tls ? (events & (c.tls_write_wait==secure_want_read?POLLIN:POLLOUT)) : (events & POLLOUT);
+            if (c.alive && write_event && (!c.output.empty() || c.tls_pending_write)) {
+                if(c.tls && !c.tls_pending_write) {
+                    auto len=std::min<std::size_t>(c.output.size(),16384);
+                    c.tls_pending_write=std::make_unique<std::string>(c.output.data(),len);
+                    c.output.erase(0,len);
+                }
+                int n=c.tls?c.tls->write(c.tls_pending_write->data(),c.tls_pending_write->size()):static_cast<int>(send(c.fd,c.output.data(),c.output.size(),0));
+                if(c.tls && (n==secure_want_read || n==secure_want_write))c.tls_write_wait=n;
+                else if (n > 0) {
+                    if(c.tls) {
+                        c.tls_pending_write->erase(0,static_cast<std::size_t>(n));
+                        if(c.tls_pending_write->empty())c.tls_pending_write.reset();
+                        c.tls_write_wait=secure_want_write;c.tls_check_pending=true;c.last_progress=std::chrono::steady_clock::now();
+                    } else c.output.erase(0,static_cast<std::size_t>(n));
+                } else if (n<=0 && (c.tls || !net_retry(net_error()))) c.alive = false;
+            }
+            if (c.read_closed && c.output.empty() && !c.tls_pending_write) c.alive = false;
         }
-        if(storage->poisoned()) {std::cerr<<"Stopping server; transaction recovery required"<<std::endl;break;}
+        if(existing)next_client_start=(next_client_start+1)%existing;
+        else next_client_start=0;
+        if(storage->poisoned()) {log.write("error",{{"message","transaction recovery required"}});std::cerr<<"Stopping server; transaction recovery required"<<std::endl;break;}
+        auto now=SimClock::now();
+        if(physics_enabled && scene->has_activity() && now>=next_tick) {
+          try {
+            bool any_modern=false,any_legacy=false,small_angular_only=false;
+            for(const auto& c:clients)if(c.alive && !c.read_closed) {if(c.angular_mode){any_modern=true;if(!c.large_angular)small_angular_only=true;}else any_legacy=true;}
+            const bool angular_enabled=!any_legacy && (any_modern || scene->has_rotation());
+            scene->tick(.05,[&](voxgie::Vec3 p) {
+                for(const auto& player:clients) if(player.joined && player.alive && !player.read_closed &&
+                    p.x+1.0>player.x-3 && p.x<player.x+3 && p.y+1.0>player.y && p.y<player.y+18 && p.z+1.0>player.z-3 && p.z<player.z+3)return true;
+                return false;
+            },angular_enabled,small_angular_only?4096:voxgie::VoxelBody::max_rotating_voxels);
+          } catch(const std::exception& e) {log.write("error",{{"message","scene tick failed"},{"detail",e.what()}});std::cerr<<"Scene tick failed: "<<e.what()<<std::endl;result=1;break;}
+            next_tick=now+std::chrono::milliseconds(50);
+            if(now-last_checkpoint>=std::chrono::seconds(1)) {
+                std::string error;if(!scene->checkpoint(error)){log.write("error",{{"message","body checkpoint failed"},{"detail",error}});std::cerr<<"Body checkpoint failed: "<<error<<std::endl;result=1;break;}
+                last_checkpoint=now;
+            }
+        } else if(!scene->has_activity()) next_tick=now+std::chrono::milliseconds(50);
         for (auto it = clients.begin(); it != clients.end();) {
-            if (!it->alive) { net_close(it->fd); it = clients.erase(it); } else ++it;
+            if (!it->alive) { log.write("disconnect",{{"peer",it->peer}}); if(it->fd!=invalid_socket) net_close(it->fd); it = clients.erase(it); } else ++it;
         }
         if(lan_listener!=invalid_socket && (fds[2].revents & POLLIN)) {
             char query[64];sockaddr_in peer{};NetSockLen size=sizeof(peer);
             auto n=recvfrom(discovery,query,sizeof(query),0,reinterpret_cast<sockaddr*>(&peer),&size);
-            const std::string expected="VOXGIE_DISCOVER_7";
+            const std::string expected="VOXGIE_DISCOVER_8";
             if(n==static_cast<decltype(n)>(expected.size()) && std::memcmp(query,expected.data(),expected.size())==0) {
-                const std::string response="VOXGIE_SERVER_7 "+std::to_string(lan->tcp_port);
+                const std::string response="VOXGIE_SERVER_8 "+std::to_string(lan->tcp_port);
                 sendto(discovery,response.data(),static_cast<int>(response.size()),0,reinterpret_cast<sockaddr*>(&peer),size);
             }
         }
+        if(local_active && !buffered_work && !buffered_tls) local->wait_for_request(std::chrono::milliseconds(5));
         for(std::size_t k=0;k<(lan_listener==invalid_socket?1u:2u);++k) if (fds[k].revents & POLLIN) {
-            Socket fd = accept(k==0?listener:lan_listener, nullptr, nullptr);
+            sockaddr_in peer{};NetSockLen peer_size=sizeof(peer);
+            Socket fd = accept(k==0?listener:lan_listener, reinterpret_cast<sockaddr*>(&peer), &peer_size);
             if (fd != invalid_socket) {
-                if (clients.size() >= max_clients || !net_nonblocking(fd)) net_close(fd);
-                else { clients.push_back({fd, {}, {}, true, false}); clients.back().lan_peer=(k==1); }
+                auto handshakes=std::count_if(clients.begin(),clients.end(),[](const Client& c){return c.alive && c.tls && !c.tls_ready;});
+                if (clients.size() >= max_clients || (secure && handshakes>=8) || !net_nonblocking(fd)) net_close(fd);
+                else { (void)net_low_latency(fd); clients.push_back({fd, {}, {}, true, false}); clients.back().lan_peer=(k==1);
+                    if(secure) {clients.back().last_progress=std::chrono::steady_clock::now();clients.back().tls=std::make_unique<SecureStream>(secure,fd);clients.back().tls_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);if(!clients.back().tls->valid())clients.back().alive=false;}
+                    char ip[INET_ADDRSTRLEN]{};if(inet_ntop(AF_INET,&peer.sin_addr,ip,sizeof(ip)))clients.back().peer=ip;else clients.back().peer="unknown";
+                    log.write("connect",{{"peer",clients.back().peer}}); }
             }
         }
     }
-    for (auto& c : clients) net_close(c.fd);
+    if(result==0) {std::string error;if(!scene->checkpoint(error)){log.write("error",{{"message","final body checkpoint failed"},{"detail",error}});std::cerr<<"Final body checkpoint failed: "<<error<<std::endl;result=1;}}
+    for (auto& c : clients) if(c.fd!=invalid_socket) net_close(c.fd);
     close_lan(); if(lan) lan->status=0;
     net_close(listener);
+    log.write("server_stop",{{"result",std::to_string(result)}});
     return result;
 }

@@ -41,11 +41,11 @@ with tempfile.TemporaryDirectory() as directory:
             assert game.returncode==0,(out.decode(errors='replace'),err.decode(errors='replace'))
             assert b'Validation Error' not in err and b'VUID-' not in err,err.decode(errors='replace')
             assert b'backend: VULKAN' in out,out
-            assert 'renderer 2' in settings.read_text().splitlines() and 'fullscreen 1' in settings.read_text().splitlines()
+            assert 'renderer 2' in settings.read_text().splitlines() and 'fullscreen 1' in settings.read_text().splitlines() and 'vulkan_width 640' in settings.read_text().splitlines()
             before,after=pixel(early),pixel(image)
             assert sum(abs(a-b) for a,b in zip(before,after))>30,(before,after)
             assert after[2]>after[0]+15,(before,after) # sky is bluer than the grey stone
-            # A new launch must restore OpenGL rather than silently reverting to raycast.
+            # A new launch restores Vulkan and the selected resolution.
             p=subprocess.run([sys.argv[2],'--port',str(port),'--settings',str(settings),'--smoke',str(image),'--fly-smoke'],env=env,capture_output=True,timeout=30)
             assert p.returncode==0 and b'backend: VULKAN' in p.stdout,(p.stdout,p.stderr)
             assert b'Validation Error' not in p.stderr and b'VUID-' not in p.stderr,p.stderr.decode(errors='replace')

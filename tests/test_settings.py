@@ -2,7 +2,7 @@ import os, subprocess, sys, tempfile
 from pathlib import Path
 with tempfile.TemporaryDirectory() as directory:
     settings=Path(directory)/'settings.cfg'; world=Path(directory)/'world'; image=Path(directory)/'graphics.ppm'
-    args=[sys.argv[1],'--world',str(world),'--settings',str(settings),'--smoke',str(image),'--graphics-smoke']
+    args=[sys.argv[1],'--world',str(world),'--settings',str(settings),'--smoke',str(image),'--smoke-seconds','6','--graphics-smoke']
     result=subprocess.run(args,env={**os.environ,'SDL_VIDEODRIVER':'dummy'},capture_output=True,timeout=30)
     assert result.returncode==0, result.stderr.decode(errors='replace')
     text=settings.read_text().splitlines()

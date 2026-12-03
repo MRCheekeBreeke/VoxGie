@@ -11,7 +11,21 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libsdl2-dev xvfb xauth libgl1-mesa-dri mesa-vulkan-drivers vulkan-validationlayers
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
       - run: cmake --build build --parallel
-      - run: ctest --test-dir build --output-on-failure
+      - name: Test
+        shell: bash
+        run: |
+          ctest --test-dir build --output-on-failure >ctest-log.txt 2>&1 || {
+            cat ctest-log.txt
+            grep -E 'FAIL|Failed|failed|Error|ERROR|Assertion|Traceback|Timeout|timeout' ctest-log.txt | tail -20 | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          }
+          cat ctest-log.txt
+      - name: Terrain worker benchmark (not FPS)
+        shell: bash
+        run: |
+          set -o pipefail
+          build/voxgie_ray_tests --terrain-worker-benchmark | tee terrain-bench-log.txt
+          while IFS= read -r line; do echo "::notice::$line"; done < terrain-bench-log.txt
       - name: OpenGL scene on Mesa software rasterizer
         run: |
           xvfb-run -a -s '-screen 0 1024x768x24' python3 tests/test_opengl.py build/voxgie_server build/voxgie_game
@@ -27,6 +41,9 @@ jobs:
           SDL_VIDEODRIVER=dummy build/voxgie_ray_tests --vulkan-height >vk-height-log.txt 2>&1 || { cat vk-height-log.txt; while IFS= read -r line; do echo "::error::$line"; done < vk-height-log.txt; exit 1; }
           cat vk-height-log.txt
           if grep -E 'Validation Error|VUID-' vk-height-log.txt; then echo '::error::Vulkan validation reported an error'; exit 1; fi
+          SDL_VIDEODRIVER=dummy build/voxgie_ray_tests --vulkan-benchmark >vk-bench-log.txt 2>&1 || { cat vk-bench-log.txt; exit 1; }
+          cat vk-bench-log.txt
+          while IFS= read -r line; do echo "::notice::$line"; done < vk-bench-log.txt
   windows:
     needs: linux
     runs-on: windows-latest
@@ -34,7 +51,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Configure
-        run: cmake -S . -B build -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+        shell: pwsh
+        run: |
+          cmake -S . -B build -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded 2>&1 | Tee-Object -FilePath configure-log.txt
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            Get-Content configure-log.txt | Select-Object -Last 30 | ForEach-Object { Write-Output "::error::$_" }
+            exit $code
+          }
       - name: Build
         shell: pwsh
         run: |
@@ -50,7 +74,11 @@ jobs:
           ctest --test-dir build -C Release --output-on-failure 2>&1 | Tee-Object -FilePath test-log.txt
           $code = $LASTEXITCODE
           if ($code -ne 0) {
-            Get-Content test-log.txt | Select-Object -Last 40 | ForEach-Object { Write-Output "::error::$_" }
+            # GitHub limits annotations per step, so surface failures and the
+            # final CTest summary first instead of the start of a long tail.
+            $lines = @(Get-Content test-log.txt)
+            [array]::Reverse($lines)
+            $lines | Select-String -Pattern 'fail|error|exception|timeout' | Select-Object -First 10 | ForEach-Object { Write-Output "::error::$_" }
             exit $code
           }
       - name: Package
@@ -58,7 +86,9 @@ jobs:
         run: |
           New-Item -ItemType Directory -Path package | Out-Null
           Copy-Item build/Release/voxgie_game.exe,build/Release/voxgie_server.exe,build/Release/voxgie_client.exe,build/Release/voxgie_viewer.exe -Destination package/
-          Copy-Item PLAY.bat,SERVER.bat,WINDOWS.txt -Destination package/
+          Copy-Item PLAY.bat,SERVER.bat,WINDOWS.txt,README.md -Destination package/
+          Copy-Item docs -Destination package/docs -Recurse
+          Copy-Item licenses -Destination package/licenses -Recurse
           Compress-Archive -Path package/* -DestinationPath VoxGie-dev-windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:

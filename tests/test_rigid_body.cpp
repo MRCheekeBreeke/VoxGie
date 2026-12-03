@@ -46,6 +46,19 @@ int main() {
         if(landed)break;
     }
     CHECK(landed && fractional && body->origin().y==1 && body->offset_y()==0 && body->velocity_y()==0);
+    double contact_speed=-1;
+    CHECK(body->fall(.05,floor,&contact_speed) && contact_speed==0); // no repeated impact at rest
+    auto impact=VoxelBody::create({0,2,0},{{{0,0,0},stone}});CHECK(impact);
+    contact_speed=-1;
+    for(int i=0;i<100 && !impact->fall(.05,floor,&contact_speed);++i)CHECK(contact_speed==0);
+    CHECK(impact->origin().y==1 && std::abs(contact_speed-14.0)<1e-6);
+    CHECK(impact->fall(.05,floor,&contact_speed) && contact_speed==0);
+    contact_speed=99;CHECK(!impact->fall(-1,floor,&contact_speed) && contact_speed==0);
+    auto midstep=VoxelBody::restore({0,1,0},{{{0,0,0},stone}},.1,-10);CHECK(midstep);
+    CHECK(midstep->fall(.05,floor,&contact_speed));
+    CHECK(std::abs(contact_speed-std::sqrt(100.0+2*VoxelBody::fall_gravity*.1))<1e-9);
+    auto terminal=VoxelBody::restore({0,1,0},{{{0,0,0},stone}},.1,-100);CHECK(terminal);
+    CHECK(terminal->fall(.05,floor,&contact_speed) && contact_speed==100);
     CHECK(body->fall(.05,floor)); // resting, not sinking
     CHECK(!body->fall(std::numeric_limits<double>::quiet_NaN(),floor));
     CHECK(!body->fall(-1,floor));
@@ -89,6 +102,130 @@ int main() {
         CHECK(recovered.size()+removed.size()==chain.size());CHECK(parent->cells().size()==chain.size());
         for(const auto& c:chain)if(!removed.contains(c.position))CHECK(recovered.at(c.position)==c.material);
     }
+    // A connected beam supported only at one end tips about the support
+    // edge, retaining all materials and local voxel adjacency.
+    auto mass=[](Voxel v)->std::uint64_t{return v==oak_leaves?100:600;};
+    std::vector<BodyCell> beam;
+    for(int x=0;x<6;++x)beam.push_back({{x,0,0},x==5?Voxel(oak_leaves):Voxel(oak_wood)});
+    auto make_beam=[&]{return VoxelBody::create({0,200,0},beam);};
+    auto support=[](Vec3 p){return p==Vec3{0,199,0};};
+    auto tipping=make_beam();CHECK(tipping && tipping->topple(support,mass));CHECK(tipping->cells().size()==6);
+    for(int x=0;x<6;++x)CHECK(tipping->cells().at({1,-x,0})==(x==5?oak_leaves:oak_wood));
+    std::vector<BodyCell> rotated;for(auto [p,v]:tipping->cells())rotated.push_back({p,v});CHECK(VoxelBody::create(tipping->origin(),rotated));
+    // A future animated turn can reserve the exact same conservative cells
+    // which were collision-checked. Planning on a copy leaves the source intact.
+    RotationSweep sweep;auto plan=make_beam();CHECK(plan);
+    auto original=plan->cells();auto planned=*plan;
+    CHECK(planned.topple(support,mass,1000000,&sweep));
+    CHECK(plan->cells()==original && sweep.axis==0 && sweep.sign==1);
+    CHECK((sweep.pivot==Vec3{1,0,0}));
+    std::unordered_set<Vec3,Vec3Hash> swept(sweep.cells.begin(),sweep.cells.end());
+    CHECK(swept.size()==sweep.cells.size());
+    for(const auto& [p,v]:original){(void)v;CHECK(swept.contains({p.x,p.y+200,p.z}));}
+    for(const auto& [p,v]:planned.cells()){(void)v;CHECK(swept.contains({p.x,p.y+200,p.z}));}
+    // Sample interior points of each moving voxel through the arc: every
+    // sampled world cell must belong to the conservative reservation.
+    constexpr double pi=3.14159265358979323846;
+    for(int step=0;step<=100;++step)for(const auto& [p,v]:original) {
+        (void)v;double angle=-pi/2*step/100;
+        for(double dx:{.01,.25,.5,.75,.99})for(double dy:{.01,.25,.5,.75,.99}) {
+            double x=p.x+dx-1,y=p.y+dy;
+            Vec3 q{static_cast<std::int64_t>(std::floor(1+x*std::cos(angle)-y*std::sin(angle))),
+                   200+static_cast<std::int64_t>(std::floor(x*std::sin(angle)+y*std::cos(angle))),p.z};
+            CHECK(swept.contains(q));
+        }
+    }
+    // Short angular intervals can advance up to an obstacle even when the
+    // legacy all-or-nothing 90 degree turn is rejected.
+    auto pivot=plan->tipping_pivot(support,mass);CHECK(pivot && pivot->axis==0 && pivot->sign==1);
+    auto ground_obstacle=[](Vec3 p){return p==Vec3{0,199,0} || p==Vec3{3,197,0};};
+    std::vector<Vec3> partial{{19,20,21}};
+    CHECK(plan->sweep_rotation(*pivot,0,-.1,ground_obstacle,100000,&partial)==RotationCheck::clear);
+    CHECK(plan->sweep_rotation(*pivot,0,-pi/2,ground_obstacle,100000,&partial)==RotationCheck::blocked);
+    auto saved_partial=partial;
+    CHECK(plan->sweep_rotation(*pivot,0,-.1,support,1,&partial)==RotationCheck::limit);
+    CHECK(partial==saved_partial && plan->cells()==original);
+    CHECK(plan->sweep_rotation(*pivot,0,std::numeric_limits<double>::quiet_NaN(),support,100,&partial)==RotationCheck::invalid);
+    CHECK(plan->sweep_rotation({1,1,{}},0,-.1,support,100,&partial)==RotationCheck::invalid);
+    CHECK(plan->sweep_rotation({0,1,{std::numeric_limits<std::int64_t>::max(),0,0}},0,-.1,support,100,&partial)==RotationCheck::invalid);
+    CHECK(partial==saved_partial);
+    // A penetration smaller than the old sweep epsilon is still a collision.
+    auto one=VoxelBody::create({0,200,0},{{{0,0,0},oak_wood}});CHECK(one);
+    auto below=[](Vec3 p){return p.y<200;};
+    CHECK(one->sweep_rotation({0,1,{0,0,0}},0,-1e-10,below,1000)==RotationCheck::blocked);
+    auto repeat=*plan;RotationSweep again;
+    CHECK(repeat.topple(support,mass,1000000,&again));CHECK(sweep.cells==again.cells);
+    RotationSweep unchanged;unchanged.axis=17;unchanged.cells.push_back({19,20,21});
+    auto rejected=*plan;CHECK(!rejected.topple(support,mass,10,&unchanged));
+    CHECK(rejected.cells()==original && unchanged.axis==17 && unchanged.cells.size()==1);
+    CHECK((unchanged.cells[0]==Vec3{19,20,21}));
+    auto blocked_beam=make_beam();CHECK(blocked_beam);
+    auto obstruction=[](Vec3 p){return p==Vec3{0,199,0} || p==Vec3{4,199,0};};
+    CHECK(!blocked_beam->topple(obstruction,mass,1000000,&unchanged));
+    CHECK(unchanged.axis==17 && unchanged.cells.size()==1);
+    for(const auto& c:beam)CHECK(blocked_beam->cells().at(c.position)==c.material);
+    CHECK(!blocked_beam->topple(support,mass,10)); // bounded sweep is atomic
+    CHECK(!blocked_beam->topple([](Vec3){return false;},mass));
+    CHECK(!blocked_beam->topple(support,[](Voxel){return std::uint64_t{0};}));
+    auto centred=VoxelBody::create({0,200,0},{{{0,0,0},oak_wood},{{0,1,0},oak_wood}});CHECK(centred && !centred->topple(support,mass));
+    // Rotation in the other horizontal axis and negative direction.
+    std::vector<BodyCell> negative;for(int z=0;z>-6;--z)negative.push_back({{0,0,z},oak_wood});
+    auto zbeam=VoxelBody::create({0,200,0},negative);CHECK(zbeam && zbeam->topple(support,mass));
+    for(int z=0;z>-6;--z)CHECK(zbeam->cells().at({0,z,-1})==oak_wood);
+    std::vector<BodyCell> neg_x,pos_z;
+    for(int i=0;i<6;++i){neg_x.push_back({{-i,0,0},oak_wood});pos_z.push_back({{0,0,i},oak_wood});}
+    auto xb=VoxelBody::create({0,200,0},neg_x),zb=VoxelBody::create({0,200,0},pos_z);
+    CHECK(xb && zb && xb->topple(support,mass) && zb->topple(support,mass));
+    for(int i=0;i<6;++i){CHECK(xb->cells().at({-1,-i,0})==oak_wood);CHECK(zb->cells().at({0,-i,1})==oak_wood);}
+    auto check_sweep=[&](const std::vector<BodyCell>& shape,int expected_axis,int expected_sign) {
+        auto source=VoxelBody::create({0,200,0},shape);CHECK(source);auto turned=*source;
+        RotationSweep result;CHECK(turned.topple(support,mass,1000000,&result));
+        CHECK(result.axis==expected_axis && result.sign==expected_sign);
+        std::unordered_set<Vec3,Vec3Hash> cells(result.cells.begin(),result.cells.end());
+        auto edge=expected_axis==0?result.pivot.x:result.pivot.z;
+        for(int step=0;step<=100;++step)for(const auto& voxel:shape) {
+            const auto p=voxel.position;double angle=-expected_sign*pi/2*step/100;
+            for(double dx:{.01,.5,.99})for(double dy:{.01,.5,.99}) {
+                double horizontal=double(expected_axis==0?p.x:p.z)+dx-edge;
+                double vertical=double(p.y)+dy-result.pivot.y;
+                auto h=edge+static_cast<std::int64_t>(std::floor(horizontal*std::cos(angle)-vertical*std::sin(angle)));
+                auto y=200+result.pivot.y+static_cast<std::int64_t>(std::floor(horizontal*std::sin(angle)+vertical*std::cos(angle)));
+                Vec3 q=expected_axis==0?Vec3{h,y,p.z}:Vec3{p.x,y,h};CHECK(cells.contains(q));
+            }
+        }
+    };
+    check_sweep(beam,0,1);check_sweep(neg_x,0,-1);check_sweep(pos_z,2,1);check_sweep(negative,2,-1);
+    // Each short interval's bounds cover samples throughout that interval,
+    // for either sign and either horizontal plane, including reversed ranges.
+    auto check_intervals=[&](const std::vector<BodyCell>& shape,int axis,int sign) {
+        auto source=VoxelBody::create({0,200,0},shape);CHECK(source);
+        auto pv=source->tipping_pivot(support,mass);CHECK(pv && pv->axis==axis && pv->sign==sign);
+        auto edge=axis==0?pv->pivot.x:pv->pivot.z;
+        for(int interval=0;interval<12;++interval) {
+            double a=-sign*pi*interval/24,b=-sign*pi*(interval+1)/24;
+            std::vector<Vec3> forward,reverse;
+            CHECK(source->sweep_rotation(*pv,a,b,[](Vec3){return false;},100000,&forward)==RotationCheck::clear);
+            CHECK(source->sweep_rotation(*pv,b,a,[](Vec3){return false;},100000,&reverse)==RotationCheck::clear);
+            CHECK(forward==reverse);
+            std::unordered_set<Vec3,Vec3Hash> covered(forward.begin(),forward.end());
+            for(int sample=0;sample<=20;++sample)for(const auto& voxel:shape) {
+                auto p=voxel.position;double t=a+(b-a)*sample/20;
+                for(double dx:{.01,.5,.99})for(double dy:{.01,.5,.99}) {
+                    double h=double(axis==0?p.x:p.z)+dx-edge,y=double(p.y)+dy-pv->pivot.y;
+                    auto hh=edge+static_cast<std::int64_t>(std::floor(h*std::cos(t)-y*std::sin(t)));
+                    auto yy=200+pv->pivot.y+static_cast<std::int64_t>(std::floor(h*std::sin(t)+y*std::cos(t)));
+                    Vec3 world=axis==0?Vec3{hh,yy,p.z}:Vec3{p.x,yy,hh};CHECK(covered.contains(world));
+                }
+            }
+        }
+    };
+    check_intervals(beam,0,1);check_intervals(neg_x,0,-1);check_intervals(pos_z,2,1);check_intervals(negative,2,-1);
+    auto boundary=VoxelBody::create({0,-vertical_coordinate_limit+1,0},beam);CHECK(boundary);
+    auto lower_support=[](Vec3 p){return p==Vec3{0,-vertical_coordinate_limit,0};};
+    CHECK(!boundary->topple(lower_support,mass));
+    for(const auto& c:beam)CHECK(boundary->cells().at(c.position)==c.material);
+    auto in_flight=make_beam();CHECK(in_flight);in_flight->fall(.05,no_obstacle);
+    CHECK(!in_flight->topple(support,mass));
     auto high=VoxelBody::create({0,vertical_coordinate_limit-1,0},{{{0,0,0},stone}});CHECK(high);
     high->fall(.05,no_obstacle);CHECK(high->offset_y()>0);
     CHECK(!high->edited({{{1,1,0},stone}})); // fractional top would leave the world

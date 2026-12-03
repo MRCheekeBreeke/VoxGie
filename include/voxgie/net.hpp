@@ -7,6 +7,7 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
 using Socket = SOCKET;
 using NetPoll = WSAPOLLFD;
 using NetSockLen = int;
@@ -24,6 +25,7 @@ inline void net_timeout(Socket s, int ms) { DWORD timeout=static_cast<DWORD>(ms)
 #else
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <netinet/tcp.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -46,3 +48,7 @@ inline int net_poll(NetPoll* p, std::size_t n, int ms) { return poll(p,n,ms); }
 inline void net_timeout(Socket s, int ms) { timeval t{ms/1000,(ms%1000)*1000}; setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,&t,sizeof(t)); setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,&t,sizeof(t)); }
 #endif
 struct NetRuntime { bool ok = net_init(); ~NetRuntime() { if(ok) net_cleanup(); } };
+
+// Short request/response exchanges benefit from avoiding Nagle/delayed-ACK stalls.
+// TCP is still a byte stream: this neither creates packet boundaries nor reduces RTT.
+inline bool net_low_latency(Socket s) {int on=1;return setsockopt(s,IPPROTO_TCP,TCP_NODELAY,reinterpret_cast<const char*>(&on),sizeof(on))==0;}

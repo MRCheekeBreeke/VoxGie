@@ -18,9 +18,14 @@ with tempfile.TemporaryDirectory() as directory:
                               '--smoke',str(Path(directory)/'brush.ppm'),'--brush-smoke'],
                               env={**os.environ,'SDL_VIDEODRIVER':'dummy'},capture_output=True,timeout=30)
             assert p.returncode==0,p.stderr.decode(errors='replace')
-            for i,(x,y,z) in enumerate(points):
-                client.sendall(f'GET {x} {y} {z}\n'.encode()); assert f.readline()==(b'OK 0\n' if i<4 else b'OK 3\n')
-            print('Shift wheel radius and spherical server brush passed')
+            # The four voxels in the brush disappear; the connected fifth
+            # remains a terrain voxel because world physics is disabled.
+            client.sendall(b'HELLO 11\n');assert f.readline()==b'OK VOXGIE 11\n'
+            for index,(x,y,z) in enumerate(points):
+                client.sendall(f'GET {x} {y} {z}\n'.encode())
+                assert f.readline()==(b'OK 3\n' if index==4 else b'OK 0\n')
+            client.sendall(b'ENTITY_LIST\n');assert f.readline()==b'OK 0\n'
+            print('Shift wheel radius, surviving material and spherical server brush passed')
     finally:
         server.terminate()
         try: server.wait(timeout=3)

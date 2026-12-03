@@ -47,6 +47,15 @@ with tempfile.TemporaryDirectory() as directory:
             # A new launch must restore OpenGL rather than silently reverting to raycast.
             p=subprocess.run([sys.argv[2],'--port',str(port),'--settings',str(settings),'--smoke',str(image),'--fly-smoke'],env=env,capture_output=True,timeout=30)
             assert p.returncode==0 and b'backend: OPENGL' in p.stdout,(p.stdout,p.stderr)
+            # Old RayCast settings migrate to OpenGL in the actual release binary.
+            settings.write_text('renderer 0\n')
+            p=subprocess.run([sys.argv[2],'--port',str(port),'--settings',str(settings),'--smoke',str(image),'--fly-smoke'],env=env,capture_output=True,timeout=30)
+            assert p.returncode==0 and b'backend: OPENGL' in p.stdout,(p.stdout,p.stderr)
+            # An unavailable Vulkan driver must fall back to OpenGL, not CPU.
+            settings.write_text('renderer 2\n')
+            broken={**env,'VK_ICD_FILENAMES':str(Path(directory)/'missing.json'),'VK_DRIVER_FILES':str(Path(directory)/'missing.json')}
+            p=subprocess.run([sys.argv[2],'--port',str(port),'--settings',str(settings),'--smoke',str(image),'--fly-smoke'],env=broken,capture_output=True,timeout=30)
+            assert p.returncode==0 and b'backend: OPENGL' in p.stdout and b'Vulkan:' in p.stderr,(p.stdout,p.stderr)
             print('OpenGL switch, GPU geometry, live block update and persistence:',before,after)
     finally:
         if game and game.poll() is None: game.kill();game.wait()

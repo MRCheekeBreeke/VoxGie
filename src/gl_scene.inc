@@ -2,12 +2,21 @@
 // exposing client-side networking types to the engine.
 #include "gl_shaders.hpp"
 class GLScene {
-    struct Vertex { float x,y,z,r,g,b,a,nx,ny,nz,lr,lg,lb; };
-    struct Mesh { GLuint buffer=0; int count=0; std::array<std::uint64_t,27> signature{}; };
+    // Positions stay full precision for large/rotated entity geometry. Colour
+    // and axis normals use normalized bytes, shrinking terrain VBOs by 38%.
+    struct Vertex {
+        float x,y,z;std::uint8_t r,g,b,a;std::int8_t nx,ny,nz,pad=0;float lr,lg,lb;
+        static std::uint8_t color(float v) {return static_cast<std::uint8_t>(std::lround(std::clamp(v,0.f,1.f)*255.f));}
+        static std::int8_t normal(float v) {return static_cast<std::int8_t>(std::lround(std::clamp(v,-1.f,1.f)*127.f));}
+        Vertex(float x_,float y_,float z_,float r_,float g_,float b_,float a_,float nx_,float ny_,float nz_,float lr_=0,float lg_=0,float lb_=0)
+            :x(x_),y(y_),z(z_),r(color(r_)),g(color(g_)),b(color(b_)),a(color(a_)),nx(normal(nx_)),ny(normal(ny_)),nz(normal(nz_)),lr(lr_),lg(lg_),lb(lb_) {}
+    };
+    static_assert(sizeof(Vertex)==32);
+    struct Mesh { GLuint buffer=0; int count=0; std::array<std::uint64_t,36> signature{}; std::uint64_t checked_epoch=0; bool rejected=false; std::uint64_t memory_generation=0,priority_generation=0; std::size_t required_bytes=0; };
 #define GL_BASE_LIST(X) \
     X(glGetIntegerv) X(glGetError) X(glPushAttrib) X(glPopAttrib) X(glPushClientAttrib) X(glPopClientAttrib) \
-    X(glMatrixMode) X(glPushMatrix) X(glPopMatrix) X(glLoadIdentity) X(glLoadMatrixd) X(glTranslated) X(glFrustum) X(glViewport) \
-    X(glClear) X(glClearColor) X(glEnable) X(glDisable) X(glDepthFunc) X(glDepthMask) X(glBlendFunc) \
+    X(glMatrixMode) X(glPushMatrix) X(glPopMatrix) X(glLoadIdentity) X(glLoadMatrixd) X(glTranslated) X(glRotated) X(glFrustum) X(glViewport) \
+    X(glClear) X(glClearColor) X(glEnable) X(glDisable) X(glFrontFace) X(glCullFace) X(glDepthFunc) X(glDepthMask) X(glBlendFunc) \
     X(glFogf) X(glFogi) X(glFogfv) X(glPolygonOffset) X(glEnableClientState) X(glDisableClientState) X(glVertexPointer) X(glColorPointer) X(glNormalPointer) X(glTexCoordPointer) X(glDrawArrays) \
     X(glGenTextures) X(glDeleteTextures) X(glBindTexture) X(glTexParameteri) X(glTexImage2D)
 #define DECLARE_GL(name) decltype(&::name) name##_ = nullptr;
@@ -33,86 +42,134 @@ class GLScene {
     PFNGLGETUNIFORMLOCATIONPROC uniform_location_=nullptr;
     PFNGLUNIFORM1IPROC uniform1i_=nullptr;
     PFNGLUNIFORM1FPROC uniform1f_=nullptr;
+    PFNGLUNIFORM3FPROC uniform3f_=nullptr;
     PFNGLACTIVETEXTUREPROC active_texture_=nullptr;
     PFNGLCLIENTACTIVETEXTUREARBPROC client_active_texture_=nullptr;
-    GLuint program_=0, material_texture_=0;
-    GLint x_phase_=-1, y_phase_=-1, z_phase_=-1, max_distance_=-1;
+    GLuint program_=0, material_texture_=0, stream_buffer_=0;
+    GLint x_phase_=-1, y_phase_=-1, z_phase_=-1, max_distance_=-1, atlas_location_=-1,chunk_offset_=-1;
     SDL_Window* window_;
+    std::unique_ptr<TerrainMeshWorker<Vertex>> worker_;
+    std::unique_ptr<EntityMeshWorker<Vertex>> entity_worker_;
     std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
-    std::shared_ptr<const std::vector<Vec3>> order_;
+    struct EntityGpu {std::uint64_t revision=0;Vec3 anchor{};GLuint buffer=0;int count=0;bool rejected=false;std::uint64_t memory_generation=0;};
+    std::unordered_map<std::uint64_t,EntityGpu> entity_meshes_;
+    void erase_entity(decltype(entity_meshes_)::iterator it) {
+        if(it->second.buffer) {del_(1,&it->second.buffer);gpu_bytes_-=std::size_t(it->second.count)*sizeof(Vertex);++memory_generation_;}
+        if(it->second.rejected)--rejected_entities_;
+        entity_meshes_.erase(it);
+    }
+    std::shared_ptr<const ChunkOrderView> order_;
     std::shared_ptr<const Cache> previous_cache_;
     std::size_t cursor_=0, gpu_bytes_=0;
-    bool budget_hit_=false;
-    static constexpr std::size_t budget=256u*1024u*1024u;
+    std::uint64_t cache_epoch_=0,signature_checks_=0,memory_generation_=0,mesh_builds_=0,priority_generation_=0;
+    Vector priority_eye_{};bool farthest_valid_=false;double farthest_distance_=0;Vec3 priority_chunk_{std::numeric_limits<std::int64_t>::min(),0,0};
+    std::size_t rejected_meshes_=0;
+    std::size_t rejected_entities_=0;
+    std::size_t budget_=256u*1024u*1024u;
     static constexpr std::array<Vec3,6> neighbors={Vec3{-1,0,0},Vec3{1,0,0},Vec3{0,-1,0},Vec3{0,1,0},Vec3{0,0,-1},Vec3{0,0,1}};
     static Vec3 add(Vec3 a, Vec3 b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
-    static std::array<std::uint64_t,27> signature(const Cache& cache,Vec3 c) {
-        std::array<std::uint64_t,27> out{};
-        int i=0;
-        for(int y=-1;y<=1;++y) for(int z=-1;z<=1;++z) for(int x=-1;x<=1;++x) {
-            if(auto p=cache.get(add(c,Vec3{x,y,z}))) out[i]=p->identity;
-            ++i;
-        }
-        return out;
-    }
+    std::array<std::uint64_t,36> signature(const Cache& cache,Vec3 c) {++signature_checks_;return cache.mesh_signature(c);}
     void erase(typename std::unordered_map<Vec3,Mesh,Vec3Hash>::iterator it) {
-        if(it->second.buffer) { del_(1,&it->second.buffer); gpu_bytes_-=std::size_t(it->second.count)*sizeof(Vertex); }
-        meshes_.erase(it);
+        if(it->second.buffer) { del_(1,&it->second.buffer); gpu_bytes_-=std::size_t(it->second.count)*sizeof(Vertex);++memory_generation_; }
+        if(it->second.rejected)--rejected_meshes_;
+        farthest_valid_=false;meshes_.erase(it);
     }
-    static void quad(std::vector<Vertex>& vertices,const MeshQuad& q,RgbLight light) {
+    double priority_distance(Vec3 c) const {
+        double x=c.x*16.0+8-priority_eye_.x,y=c.y*16.0+8-priority_eye_.y,z=c.z*16.0+8-priority_eye_.z;
+        return x*x+y*y+z*z;
+    }
+    bool may_fit(Vec3 target,std::size_t bytes) {
+        if(bytes>budget_)return false;
+        if(bytes<=budget_-gpu_bytes_)return true;
+        if(!farthest_valid_) {
+            farthest_distance_=0;for(const auto& [c,m]:meshes_)if(m.buffer)farthest_distance_=std::max(farthest_distance_,priority_distance(c));
+            farthest_valid_=true;
+        }
+        return priority_distance(target)<farthest_distance_;
+    }
+    void evict_farther(Vec3 target,std::size_t bytes) {
+        if(bytes<=budget_-gpu_bytes_)return;
+        std::vector<MeshEvictionCandidate> candidates;candidates.reserve(meshes_.size());
+        for(const auto& [coord,mesh]:meshes_)if(mesh.buffer)candidates.push_back({coord,priority_distance(coord),std::size_t(mesh.count)*sizeof(Vertex)});
+        auto plan=mesh_eviction_plan(std::move(candidates),priority_distance(target),bytes-(budget_-gpu_bytes_));
+        for(auto coord:plan) {
+            auto it=meshes_.find(coord);if(it==meshes_.end())continue;
+            auto sig=it->second.signature;auto bytes=std::size_t(it->second.count)*sizeof(Vertex);erase(it);
+            meshes_.emplace(coord,Mesh{0,0,sig,0,true,memory_generation_,priority_generation_,bytes});++rejected_meshes_;
+        }
+    }
+    static void quad(std::vector<Vertex>& vertices,const MeshQuad& q,RgbLight light,float sunlight=1) {
         constexpr std::array<int,6> standard={0,1,2,0,2,3}, flipped={1,2,3,1,3,0};
         const auto& triangles=q.ambient[0]+q.ambient[2]>q.ambient[1]+q.ambient[3] ? flipped : standard;
         for(int i : triangles) {
-            auto p=q.corners[i]; vertices.push_back({float(p.x),float(p.y),float(p.z),ambient_factor(q.ambient[i]),1,1,float(q.material)/32.0f,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0),light.r/15.0f,light.g/15.0f,light.b/15.0f});
+            auto p=q.corners[i]; vertices.push_back({float(p.x),float(p.y),float(p.z),ambient_factor(q.ambient[i]),sunlight,1,float(q.material)/32.0f,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0),light.r/15.0f,light.g/15.0f,light.b/15.0f});
         }
     }
-    // Returns true if the relatively expensive mesher ran.
-    bool update_one(const Cache& cache,Vec3 c) {
-        auto current=cache.get(c); auto it=meshes_.find(c);
-        if(!current || current->empty) { if(it!=meshes_.end()) erase(it); return false; }
-        auto sig=signature(cache,c);
-        if(it!=meshes_.end() && it->second.signature==sig) return false;
-        // Rebuild when this chunk or any neighbour changes, including unloading.
-        if(it!=meshes_.end()) erase(it);
-        if(current->uniform>0) {
-            bool enclosed=true;
-            for(auto d:neighbors) { auto p=cache.get(add(c,d)); if(!p || p->uniform<=0) { enclosed=false; break; } }
-            if(enclosed) { meshes_.emplace(c,Mesh{0,0,sig}); return false; }
+    static std::vector<Vertex> encode_mesh(const std::vector<MeshQuad>& faces) {
+        std::vector<Vertex> vertices;vertices.reserve(faces.size()*6);
+        for(const auto& face:faces) {
+            auto key=face.light_key;
+            quad(vertices,face,RgbLight{std::uint8_t((key>>4)&15),std::uint8_t((key>>8)&15),std::uint8_t((key>>12)&15)},float(key&15)/15.0f);
         }
-        auto outside=[&](Vec3 p)->Voxel {
-            Vec3 world{c.x*16+p.x,c.y*16+p.y,c.z*16+p.z};
-            return sample(cache,world,false);
-        };
-        auto lights=cache.light_chunk(c);
-        auto faces=mesh_chunk(current->blocks,outside,lights->empty());
-        if(faces.empty()) { meshes_.emplace(c,Mesh{0,0,sig}); return true; }
-        std::vector<Vertex> vertices; vertices.reserve(faces.size()*6);
-        for(auto& face:faces) quad(vertices,face,face_light(*lights,face,c));
+        return vertices;
+    }
+    static std::vector<Vertex> encode_entity(const EntityMesh& mesh) {
+        std::vector<Vertex> vertices;vertices.reserve(mesh.quads.size()*6);
+        for(const auto& q:mesh.quads)quad(vertices,q,{});
+        return vertices;
+    }
+    void install_entity(std::uint64_t id,std::uint64_t revision,Vec3 anchor,const std::vector<Vertex>& vertices) {
+        auto it=entity_meshes_.find(id);if(it!=entity_meshes_.end())erase_entity(it);
+        const auto bytes=vertices.size()*sizeof(Vertex);EntityGpu gpu{revision,anchor,0,0};
+        if(bytes<=budget_-gpu_bytes_) {
+            if(bytes) {
+                for(int i=0;i<16 && glGetError_()!=GL_NO_ERROR;++i) {}
+                gen_(1,&gpu.buffer);bind_(GL_ARRAY_BUFFER,gpu.buffer);
+                data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(bytes),vertices.data(),GL_STATIC_DRAW);
+                if(gpu.buffer && glGetError_()==GL_NO_ERROR) {gpu.count=static_cast<int>(vertices.size());gpu_bytes_+=bytes;}
+                else {if(gpu.buffer)del_(1,&gpu.buffer);gpu.buffer=0;gpu.rejected=true;}
+            }
+        } else gpu.rejected=true;
+        if(gpu.rejected) {gpu.memory_generation=memory_generation_;++rejected_entities_;}
+        entity_meshes_.emplace(id,gpu);
+    }
+    void install_mesh(Vec3 c,const std::array<std::uint64_t,36>& sig,const std::vector<Vertex>& vertices) {
+        auto it=meshes_.find(c);if(it!=meshes_.end())erase(it);
+        if(vertices.empty()) { meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_}); return; }
         std::size_t bytes=vertices.size()*sizeof(Vertex);
-        if(bytes>budget-gpu_bytes_) { budget_hit_=true; return true; }
+        evict_farther(c,bytes);
+        if(bytes>budget_-gpu_bytes_) {meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_,true,memory_generation_,priority_generation_,bytes});++rejected_meshes_;return;}
         for(int i=0;i<16 && glGetError_()!=GL_NO_ERROR;++i) {} // Discard pre-existing SDL errors.
         GLuint buffer=0; gen_(1,&buffer); bind_(GL_ARRAY_BUFFER,buffer);
         data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(bytes),vertices.data(),GL_STATIC_DRAW);
-        if(!buffer || glGetError_()!=GL_NO_ERROR) { if(buffer) del_(1,&buffer); budget_hit_=true; return true; }
-        gpu_bytes_+=bytes; meshes_.emplace(c,Mesh{buffer,static_cast<int>(vertices.size()),sig});
-        return true;
+        if(!buffer || glGetError_()!=GL_NO_ERROR) {if(buffer)del_(1,&buffer);meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_,true,memory_generation_,priority_generation_,bytes});++rejected_meshes_;return;}
+        gpu_bytes_+=bytes;farthest_valid_=false; meshes_.emplace(c,Mesh{buffer,static_cast<int>(vertices.size()),sig,cache_epoch_});
+    }
+    bool update_one(const Cache& cache,Vec3 c) {
+        auto current=cache.get(c);auto it=meshes_.find(c);
+        if(!current || current->empty) {if(it!=meshes_.end())erase(it);return false;}
+        auto sig=signature(cache,c);
+        if(it!=meshes_.end() && it->second.signature==sig && (!it->second.rejected || (it->second.memory_generation==memory_generation_ && it->second.priority_generation==priority_generation_))) {it->second.checked_epoch=cache_epoch_;return false;}
+        ++mesh_builds_;auto faces=build_terrain_mesh(cache,c);install_mesh(c,sig,encode_mesh(faces));return true;
     }
     void draw_vertices(GLuint buffer,int count) {
         bind_(GL_ARRAY_BUFFER,buffer);
         glVertexPointer_(3,GL_FLOAT,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,x)));
-        glColorPointer_(4,GL_FLOAT,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,r)));
-        glNormalPointer_(GL_FLOAT,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,nx)));
+        glColorPointer_(4,GL_UNSIGNED_BYTE,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,r)));
+        glNormalPointer_(GL_BYTE,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,nx)));
         glTexCoordPointer_(3,GL_FLOAT,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,lr)));
         glDrawArrays_(GL_TRIANGLES,0,count);
     }
     void temp_draw(const std::vector<Vertex>& vertices) {
         if(vertices.empty()) return;
-        GLuint buffer=0; gen_(1,&buffer); bind_(GL_ARRAY_BUFFER,buffer);
+        if(!stream_buffer_)gen_(1,&stream_buffer_);
+        if(!stream_buffer_)return;
+        bind_(GL_ARRAY_BUFFER,stream_buffer_);
         data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(vertices.size()*sizeof(Vertex)),vertices.data(),GL_STREAM_DRAW);
-        draw_vertices(buffer,static_cast<int>(vertices.size())); del_(1,&buffer);
+        draw_vertices(stream_buffer_,static_cast<int>(vertices.size()));
     }
 public:
-    explicit GLScene(SDL_Window* window): window_(window) {}
+    explicit GLScene(SDL_Window* window,std::size_t budget=256u*1024u*1024u,bool async_mesh=false): window_(window),worker_(async_mesh?std::make_unique<TerrainMeshWorker<Vertex>>(encode_mesh):nullptr),entity_worker_(async_mesh?std::make_unique<EntityMeshWorker<Vertex>>(encode_entity):nullptr),budget_(budget) {}
     bool init() {
 #define LOAD_GL(name) name##_ = reinterpret_cast<decltype(name##_)>(SDL_GL_GetProcAddress(#name)); if(!name##_) return false;
         GL_BASE_LIST(LOAD_GL)
@@ -131,7 +188,7 @@ public:
         GL_PROC(link_program_,PFNGLLINKPROGRAMPROC,"glLinkProgram") GL_PROC(get_program_,PFNGLGETPROGRAMIVPROC,"glGetProgramiv")
         GL_PROC(program_log_,PFNGLGETPROGRAMINFOLOGPROC,"glGetProgramInfoLog") GL_PROC(delete_program_,PFNGLDELETEPROGRAMPROC,"glDeleteProgram")
         GL_PROC(uniform_location_,PFNGLGETUNIFORMLOCATIONPROC,"glGetUniformLocation") GL_PROC(uniform1i_,PFNGLUNIFORM1IPROC,"glUniform1i")
-        GL_PROC(uniform1f_,PFNGLUNIFORM1FPROC,"glUniform1f") GL_PROC(active_texture_,PFNGLACTIVETEXTUREPROC,"glActiveTexture")
+        GL_PROC(uniform1f_,PFNGLUNIFORM1FPROC,"glUniform1f") GL_PROC(uniform3f_,PFNGLUNIFORM3FPROC,"glUniform3f") GL_PROC(active_texture_,PFNGLACTIVETEXTUREPROC,"glActiveTexture")
         GL_PROC(client_active_texture_,PFNGLCLIENTACTIVETEXTUREARBPROC,"glClientActiveTexture")
 #undef GL_PROC
         GLint depth=0; glGetIntegerv_(GL_DEPTH_BITS,&depth); if(depth<16) return false;
@@ -145,7 +202,7 @@ public:
         delete_shader_(vs);delete_shader_(fs);
         GLint linked=0;if(program_) get_program_(program_,GL_LINK_STATUS,&linked);
         if(!linked) {char log[2048]{};if(program_)program_log_(program_,sizeof(log),nullptr,log);std::cerr<<"OpenGL shader link: "<<log<<'\n';return false;}
-        x_phase_=uniform_location_(program_,"x_phase"); y_phase_=uniform_location_(program_,"y_phase");z_phase_=uniform_location_(program_,"z_phase");max_distance_=uniform_location_(program_,"max_distance");
+        x_phase_=uniform_location_(program_,"x_phase"); y_phase_=uniform_location_(program_,"y_phase");z_phase_=uniform_location_(program_,"z_phase");max_distance_=uniform_location_(program_,"max_distance");atlas_location_=uniform_location_(program_,"atlas");chunk_offset_=uniform_location_(program_,"chunk_offset");
         glGenTextures_(1,&material_texture_);if(!material_texture_) return false;
         active_texture_(GL_TEXTURE0);glBindTexture_(GL_TEXTURE_2D,material_texture_);
         glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
@@ -154,14 +211,24 @@ public:
         return glGetError_()==GL_NO_ERROR;
     }
     ~GLScene() {
+        worker_.reset();entity_worker_.reset();
         if(del_) for(auto& [_,mesh]:meshes_) if(mesh.buffer) del_(1,&mesh.buffer);
+        if(del_) for(auto& [_,mesh]:entity_meshes_) if(mesh.buffer) del_(1,&mesh.buffer);
+        if(stream_buffer_ && del_)del_(1,&stream_buffer_);
         if(material_texture_ && glDeleteTextures_) glDeleteTextures_(1,&material_texture_);
         if(program_ && delete_program_) delete_program_(program_);
     }
     std::size_t mesh_count() const { return meshes_.size(); }
-    bool budget_hit() const { return budget_hit_; }
-    void render(const std::shared_ptr<const Cache>& cache_snapshot, const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist, Hit selected,int brush, const std::shared_ptr<const std::vector<Vec3>>& order) {
+    bool has_chunk_geometry(Vec3 c) const {auto it=meshes_.find(c);return it!=meshes_.end() && it->second.buffer!=0;}
+    std::uint64_t signature_checks() const {return signature_checks_;}
+    bool budget_hit() const { return rejected_meshes_>0 || rejected_entities_>0; }
+    std::uint64_t mesh_builds() const {return mesh_builds_;}
+    std::size_t gpu_bytes() const {return gpu_bytes_;}
+    bool entity_budget_hit() const {return rejected_entities_>0;}
+    void render(const std::shared_ptr<const Cache>& cache_snapshot, const EntitySnapshot& entities,const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist, Hit selected,int brush, const std::shared_ptr<const ChunkOrderView>& order) {
         const Cache& cache=*cache_snapshot;
+        priority_eye_=eye;farthest_valid_=false;Vec3 eye_chunk{std::int64_t(std::floor(eye.x/16)),std::int64_t(std::floor(eye.y/16)),std::int64_t(std::floor(eye.z/16))};
+        if(!(eye_chunk==priority_chunk_)) {priority_chunk_=eye_chunk;++priority_generation_;}
         // SDL's renderer state is restored exactly so its HUD can be queued afterward.
         glPushAttrib_(GL_ALL_ATTRIB_BITS); glPushClientAttrib_(GL_CLIENT_ALL_ATTRIB_BITS);
         GLint old_program=0; glGetIntegerv_(GL_CURRENT_PROGRAM,&old_program); use_(0);
@@ -184,50 +251,127 @@ public:
         glDepthMask_(GL_TRUE); glDepthFunc_(GL_LEQUAL); glClearColor_(0.59f,0.72f,0.80f,1); glClear_(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
         glEnable_(GL_FOG); glFogi_(GL_FOG_MODE,GL_LINEAR); GLfloat fog[]={.59f,.72f,.80f,1}; glFogfv_(GL_FOG_COLOR,fog);
         glFogf_(GL_FOG_START,float(maxdist*.5)); glFogf_(GL_FOG_END,float(maxdist));
+        // The +Z-forward camera reflects the view basis, so outward terrain
+        // winding appears clockwise in the OpenGL framebuffer.
+        glEnable_(GL_CULL_FACE);glCullFace_(GL_BACK);glFrontFace_(GL_CW);
         client_active_texture_(GL_TEXTURE0);
         glEnableClientState_(GL_VERTEX_ARRAY); glEnableClientState_(GL_COLOR_ARRAY);glEnableClientState_(GL_NORMAL_ARRAY);glEnableClientState_(GL_TEXTURE_COORD_ARRAY);
         active_texture_(GL_TEXTURE0);glBindTexture_(GL_TEXTURE_2D,material_texture_);use_(program_);
-        uniform1i_(uniform_location_(program_,"atlas"),0);uniform1f_(max_distance_,float(maxdist));
+        uniform1i_(atlas_location_,0);uniform1f_(max_distance_,float(maxdist));
+        if(previous_cache_!=cache_snapshot) {++cache_epoch_;if(worker_)worker_->discard_stale(cache);}
         if(order_!=order) { order_=order; cursor_=0; }
-        static const std::vector<Vec3> empty_order;
+        static const ChunkOrderView empty_order;
         const auto& ordered=order_ ? *order_ : empty_order;
         // Bounded work per frame; near chunks are reconsidered every frame for edits.
         auto start=Clock::now(); int built=0;
-        for(std::size_t i=0;i<std::min<std::size_t>(343,ordered.size()) && built<8;++i) {
-            auto sig=signature(cache,ordered[i]); auto it=meshes_.find(ordered[i]);
-            auto c=cache.get(ordered[i]);
-            if(!c || c->empty) { if(it!=meshes_.end()) erase(it); }
-            else if(it==meshes_.end() || it->second.signature!=sig) { built+=update_one(cache,ordered[i]); }
+        if(worker_) {
+            TerrainMeshWorker<Vertex>::Result result;
+            while(Clock::now()-start<std::chrono::milliseconds(4) && worker_->pop(result)) {
+                if(result.error)std::rethrow_exception(result.error);
+                auto chunk=cache.get(result.coord);
+                if(chunk && !chunk->empty && signature(cache,result.coord)==result.signature)install_mesh(result.coord,result.signature,result.vertices);
+            }
+        }
+        auto request=[&](Vec3 c) {
+            if(!worker_)return update_one(cache,c);
+            auto sig=signature(cache,c);if(worker_->submit(c,sig,cache_snapshot)) {++mesh_builds_;return true;}return false;
+        };
+        auto consider=[&](Vec3 pos) {
+            auto current=cache.get(pos);auto it=meshes_.find(pos);
+            if(!current || current->empty) {if(it!=meshes_.end())erase(it);return;}
+            if(it==meshes_.end()) {built+=request(pos);return;}
+            if(it->second.rejected && (it->second.memory_generation!=memory_generation_ || it->second.priority_generation!=priority_generation_)) {
+                if(it->second.signature!=signature(cache,pos) || may_fit(pos,it->second.required_bytes))built+=request(pos);
+                else {it->second.memory_generation=memory_generation_;it->second.priority_generation=priority_generation_;it->second.checked_epoch=cache_epoch_;}
+                return;
+            }
+            if(it->second.checked_epoch==cache_epoch_)return;
+            if(it->second.signature!=signature(cache,pos))built+=request(pos);
+            else it->second.checked_epoch=cache_epoch_;
+        };
+        for(std::size_t i=0;i<std::min<std::size_t>(343,ordered.size()) && built<8 && (!worker_ || !worker_->full());++i) {
+            // A single mesh can exceed the budget, but do not start another
+            // expensive build in the same frame after that happens.
+            if(built && Clock::now()-start>=std::chrono::milliseconds(4))break;
+            consider(ordered[i]);
         }
         std::size_t scanned=0;
-        while(!ordered.empty() && scanned<4096 && built<8 && Clock::now()-start<std::chrono::milliseconds(4)) {
-            if(cursor_>=ordered.size()) cursor_=0;
-            Vec3 c=ordered[cursor_++]; ++scanned;
-            auto current=cache.get(c); auto it=meshes_.find(c);
-            if(!current || current->empty) { if(it!=meshes_.end()) erase(it); continue; }
-            auto sig=signature(cache,c);
-            if(it==meshes_.end() || it->second.signature!=sig) { built+=update_one(cache,c); }
+        while(!ordered.empty() && scanned<4096 && built<8 && (!worker_ || !worker_->full()) && Clock::now()-start<std::chrono::milliseconds(4)) {
+            if(cursor_>=ordered.size())cursor_=0;
+            consider(ordered[cursor_++]);++scanned;
         }
         // Drop meshes outside the cache when the player moves or distance shrinks.
         if(previous_cache_!=cache_snapshot) {
             for(auto it=meshes_.begin();it!=meshes_.end();) {
-                auto c=it->first; if(!cache.get(c)) { auto doomed=it++; erase(doomed); } else ++it;
+                auto c=it->first;auto chunk=cache.get(c);if(!chunk || chunk->empty) {auto doomed=it++;erase(doomed);} else ++it;
             }
             previous_cache_=cache_snapshot;
         }
+        const ChunkFrustum frustum(maxdist,aspect);
         for(auto& [c,m]:meshes_) {
             if(!m.buffer) continue;
             Vector offset{c.x*16.0+8-eye.x,c.y*16.0+8-eye.y,c.z*16.0+8-eye.z};
-            double z=dot(offset,forward),x=dot(offset,right),y=dot(offset,up),bound=14;
-            if(z < -bound || z > maxdist+bound || std::abs(x)>std::max(0.0,z)*aspect*.65+bound*2 || std::abs(y)>std::max(0.0,z)*.65+bound*2) continue;
+            double z=dot(offset,forward),x=dot(offset,right),y=dot(offset,up);
+            if(!frustum.visible(x,y,z))continue;
             uniform1f_(x_phase_,float(static_cast<std::uint64_t>(c.x*16)&63u));
             uniform1f_(y_phase_,float(static_cast<std::uint64_t>(c.y*16)&63u));
             uniform1f_(z_phase_,float(static_cast<std::uint64_t>(c.z*16)&63u));
-            glPushMatrix_(); glTranslated_(double(c.x*16)-x_origin,double(c.y*16)-y_origin,double(c.z*16)-z_origin); draw_vertices(m.buffer,m.count); glPopMatrix_();
+            uniform3f_(chunk_offset_,float(double(c.x*16)-x_origin),float(double(c.y*16)-y_origin),float(double(c.z*16)-z_origin));
+            draw_vertices(m.buffer,m.count);
+        }
+        uniform3f_(chunk_offset_,0,0,0);
+        // Entity VBOs are keyed by immutable geometry revision; the worker
+        // prepares geometry while the render thread owns all GL resources.
+        std::unordered_map<std::uint64_t,std::uint64_t> entity_revisions;
+        entity_revisions.reserve(entities.size());for(const auto& e:entities)entity_revisions[e->id()]=e->revision();
+        for(auto it=entity_meshes_.begin();it!=entity_meshes_.end();) {
+            auto found=entity_revisions.find(it->first);
+            if(found==entity_revisions.end() || found->second!=it->second.revision) {auto old=it++;erase_entity(old);} else ++it;
+        }
+        if(entity_worker_) {
+            entity_worker_->discard_stale(entity_revisions);
+            auto entity_start=Clock::now();EntityMeshWorker<Vertex>::Result result;
+            while(Clock::now()-entity_start<std::chrono::milliseconds(4) && entity_worker_->pop(result)) {
+                if(result.error)std::rethrow_exception(result.error);
+                auto found=entity_revisions.find(result.id);
+                if(found!=entity_revisions.end() && found->second==result.revision)install_entity(result.id,result.revision,result.anchor,result.vertices);
+            }
+        }
+        bool built_entity=false;
+        for(const auto& e:entities) {
+            auto it=entity_meshes_.find(e->id());
+            if(it!=entity_meshes_.end() && it->second.rejected && it->second.memory_generation!=memory_generation_ && !built_entity) {
+                erase_entity(it);it=entity_meshes_.end();
+            }
+            if(it==entity_meshes_.end() && !built_entity) {
+                if(entity_worker_) {if(entity_worker_->submit(e))built_entity=true;}
+                else {built_entity=true;auto mesh=mesh_entity(*e);install_entity(e->id(),e->revision(),mesh.anchor,encode_entity(mesh));it=entity_meshes_.find(e->id());}
+            }
+            if(it==entity_meshes_.end() || !it->second.buffer)continue;
+            const auto& m=it->second;auto o=e->origin();
+            auto x=o.x+m.anchor.x,y=o.y+m.anchor.y,z=o.z+m.anchor.z;
+            uniform1f_(x_phase_,float(static_cast<std::uint64_t>(x)&63u));
+            uniform1f_(y_phase_,float(static_cast<std::uint64_t>(y)&63u)+float(e->offset_y()));
+            uniform1f_(z_phase_,float(static_cast<std::uint64_t>(z)&63u));
+            glPushMatrix_();
+            if(auto pivot=e->rotation_pivot()) {
+                glTranslated_(double(o.x+pivot->pivot.x)-x_origin,double(o.y+pivot->pivot.y)-y_origin+e->offset_y(),double(o.z+pivot->pivot.z)-z_origin);
+                constexpr double degrees=180.0/3.14159265358979323846;
+                if(pivot->axis==0)glRotated_(e->rotation_angle()*degrees,0,0,1);
+                else glRotated_(-e->rotation_angle()*degrees,1,0,0);
+                glTranslated_(double(m.anchor.x-pivot->pivot.x),double(m.anchor.y-pivot->pivot.y),double(m.anchor.z-pivot->pivot.z));
+            } else glTranslated_(double(x)-x_origin,double(y)-y_origin+e->offset_y(),double(z)-z_origin);
+            draw_vertices(m.buffer,m.count);glPopMatrix_();
         }
         // Player boxes and brush overlay use the compatibility path.
-        use_(0);glDisableClientState_(GL_NORMAL_ARRAY);glDisableClientState_(GL_TEXTURE_COORD_ARRAY);
+        glDisable_(GL_CULL_FACE);use_(0);glDisableClientState_(GL_NORMAL_ARRAY);glDisableClientState_(GL_TEXTURE_COORD_ARRAY);
         std::vector<Vertex> extra;
+        // Distant sun uses the depth buffer, so terrain naturally occludes it.
+        glDisable_(GL_FOG);
+        {float y=float(eye.y-y_origin+maxdist-1),x=float(eye.x-x_origin),z=float(eye.z-z_origin),r=float((maxdist-1)*.045);
+         const float p[4][3]={{x-r,y,z-r},{x+r,y,z-r},{x+r,y,z+r},{x-r,y,z+r}};
+         for(int i:{0,1,2,0,2,3})extra.push_back({p[i][0],p[i][1],p[i][2],1,.945f,.698f,1,0,0,0});}
+        temp_draw(extra);extra.clear();glEnable_(GL_FOG);
         auto box=[&](double x0,double y0,double z0,double x1,double y1,double z1,float r,float g,float b,float a) {
             const float p[8][3]={{float(x0),float(y0),float(z0)},{float(x1),float(y0),float(z0)},{float(x1),float(y1),float(z0)},{float(x0),float(y1),float(z0)},{float(x0),float(y0),float(z1)},{float(x1),float(y0),float(z1)},{float(x1),float(y1),float(z1)},{float(x0),float(y1),float(z1)}};
             for(int i : {0,1,2,0,2,3,4,6,5,4,7,6,0,4,5,0,5,1,3,2,6,3,6,7,0,3,7,0,7,4,1,5,6,1,6,2}) extra.push_back({p[i][0],p[i][1],p[i][2],r,g,b,a,0,0,0});
@@ -238,8 +382,21 @@ public:
             for(int y=-brush;y<=brush;++y) for(int z=-brush;z<=brush;++z) for(int x=-brush;x<=brush;++x) {
                 if(x*x+y*y+z*z>brush*brush) continue;
                 Vec3 p{selected.cell.x+x,selected.cell.y+y,selected.cell.z+z};
-                if(sample(cache,p,false)==air) continue;
-                box(p.x-x_origin,p.y-y_origin,p.z-z_origin,p.x-x_origin+1,p.y-y_origin+1,p.z-z_origin+1,1,.88f,.59f,.4f);
+                if(selected.entity) {
+                    Vec3 local{selected.local.x+x,selected.local.y+y,selected.local.z+z};
+                    if(!selected.entity->cells().contains(local))continue;
+                } else if(sample(cache,p,false)==air) continue;
+                if(selected.entity && selected.entity->rotation_pivot()) {
+                    Vec3 local{selected.local.x+x,selected.local.y+y,selected.local.z+z};
+                    constexpr int corners[8][3]={{0,0,0},{1,0,0},{1,1,0},{0,1,0},{0,0,1},{1,0,1},{1,1,1},{0,1,1}};
+                    EntityPoint points[8];
+                    for(int i=0;i<8;++i)points[i]=selected.entity->world_point({double(local.x+corners[i][0]),double(local.y+corners[i][1]),double(local.z+corners[i][2])});
+                    for(int i:{0,1,2,0,2,3,4,6,5,4,7,6,0,4,5,0,5,1,3,2,6,3,6,7,0,3,7,0,7,4,1,5,6,1,6,2})
+                        extra.push_back({float(points[i].x-x_origin),float(points[i].y-y_origin),float(points[i].z-z_origin),1,.88f,.59f,.4f,0,0,0});
+                } else {
+                    double offset=selected.entity?selected.entity->offset_y():0;
+                    box(p.x-x_origin,p.y-y_origin+offset,p.z-z_origin,p.x-x_origin+1,p.y-y_origin+offset+1,p.z-z_origin+1,1,.88f,.59f,.4f);
+                }
             }
             glEnable_(GL_BLEND); glBlendFunc_(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA); glDepthMask_(GL_FALSE);
             glEnable_(GL_POLYGON_OFFSET_FILL); glPolygonOffset_(-1,-1); temp_draw(extra);

@@ -4,10 +4,11 @@
 #include <functional>
 #include <unordered_map>
 namespace voxgie {
-// Experimental finite-volume cellular solver. It is not yet connected to the
-// server, networking, persistence or rendering. Amounts are eighths of a voxel.
+// Finite-volume solver used by the server scene. Amounts are eighths of a voxel;
+// persistence and the simplified network/render representation live in Scene.
 class WaterField {
 public:
+    explicit WaterField(std::uint64_t phase=0):tick_(phase) {}
     using Cells=std::unordered_map<Vec3,std::uint8_t,Vec3Hash>;
     using Blocked=std::function<bool(Vec3)>; // solids and unloaded areas are blocked
     bool set(Vec3 p,unsigned amount);

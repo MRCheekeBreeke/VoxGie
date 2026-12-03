@@ -3,8 +3,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <optional>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace voxgie {
 // Positions are measured in voxels; conversions use mathematical floor, including negatives.
@@ -24,8 +26,23 @@ enum : Voxel { air = 0, grass = 1, dirt = 2, stone = 3, sand = 4, gravel = 5, oa
     pine_bark = 12, pine_wood = 13, pine_leaves = 14,
     birch_bark = 15, birch_wood = 16, birch_leaves = 17,
     maple_bark = 18, maple_wood = 19, maple_leaves = 20, snow = 21,
-    red_lamp = 22, green_lamp = 23, blue_lamp = 24 };
-inline constexpr Voxel max_material = blue_lamp;
+    red_lamp = 22, green_lamp = 23, blue_lamp = 24, water = 25 };
+inline constexpr Voxel max_material = water;
+constexpr bool is_foliage(Voxel v) noexcept {
+    return v==oak_leaves || v==spruce_leaves || v==pine_leaves || v==birch_leaves || v==maple_leaves;
+}
+inline constexpr Voxel water_base = 0x40; // eight stored values encode 1..8 units
+inline constexpr std::uint64_t max_water_units = 65536;
+constexpr bool is_water(Voxel v) noexcept {return v>=water_base && v<water_base+8;}
+constexpr unsigned water_amount(Voxel v) noexcept {return is_water(v)?unsigned(v-water_base)+1:0;}
+constexpr Voxel make_water(unsigned amount) noexcept {return static_cast<Voxel>(water_base+amount-1);}
+// High bit is an internal chunk-state flag, not a new material. The underlying
+// ID is retained and is what existing clients receive over the protocol.
+inline constexpr Voxel grain_flag = 0x80;
+constexpr bool is_grain(Voxel v) noexcept {return v>grain_flag && v<=grain_flag+blue_lamp;}
+constexpr bool valid_stored_voxel(Voxel v) noexcept {return v<=blue_lamp || is_grain(v) || is_water(v);}
+constexpr Voxel material_of(Voxel v) noexcept {return is_grain(v)?static_cast<Voxel>(v-grain_flag):is_water(v)?Voxel(water):v;}
+constexpr Voxel make_grain(Voxel v) noexcept {return static_cast<Voxel>(grain_flag+v);}
 struct Vec3 {
     std::int64_t x{}, y{}, z{};
     bool operator==(const Vec3&) const = default;
@@ -49,21 +66,49 @@ struct OrganicTree {
 };
 OrganicTree generate_organic_tree(std::int64_t grid_x,std::int64_t grid_z, bool expanded = false, bool fuller = false);
 OrganicTree generate_biome_tree(std::int64_t grid_x,std::int64_t grid_z);
+struct SkyOccluders {
+    std::array<std::int64_t,256> all{},solid{};
+};
 class World {
 public:
     explicit World(std::size_t max_modified_chunks = 4096) : max_modified_chunks_(max_modified_chunks) {}
     // get/chunk require valid_voxel_position/valid_chunk_position respectively.
     Voxel get(Vec3 p) const;
+    // Conservative fixed support for intact deep generated terrain. This is
+    // a temporary boundary condition, not a stress/strength model.
+    bool is_ground_anchor(Vec3 p,Voxel current) const noexcept;
+    // Client view overlays separate simulated bodies without writing them into
+    // terrain. Storage and simulation always use get()/chunk(), not this view.
+    Voxel view_get(Vec3 p) const;
+    Chunk view_chunk(Vec3 c) const;
+    // Highest opaque cell in each X/Z column (x + 16*z), including existing
+    // body overlays. Invalid horizontal chunk coordinates return no result.
+    // Unedited generator bounds and all edited heights are considered.
+    std::optional<std::array<std::int64_t,256>> sky_occluders(std::int64_t chunk_x,std::int64_t chunk_z) const;
+    // Also distinguishes foliage from fully opaque blocks for filtered daylight.
+    std::optional<SkyOccluders> sky_layers(std::int64_t chunk_x,std::int64_t chunk_z) const;
+    void set_body_overlay(const std::unordered_map<Vec3,Voxel,Vec3Hash>& cells,const std::unordered_set<Vec3,Vec3Hash>& occupancy);
+    bool has_body_voxel(Vec3 p) const { return body_occupancy_.contains(p); }
+    const std::unordered_set<Vec3,Vec3Hash>& grains() const noexcept {return grains_;}
+    const std::unordered_set<Vec3,Vec3Hash>& waters() const noexcept {return waters_;}
+    std::uint64_t water_units() const noexcept {return water_units_;}
     // Set before loading any chunks; saved worlds pin their generator version.
     void set_terrain_version(TerrainVersion v) { terrain_=v; }
     TerrainVersion terrain_version() const noexcept { return terrain_; }
     // False means invalid coordinates/material or the edited-chunk budget was reached.
     bool set(Vec3 p, Voxel value);
     Chunk chunk(Vec3 c) const;
+    // Conservative proof for unedited generator extremes; nullopt means unknown,
+    // not necessarily non-uniform. Respect visible body overlays when requested.
+    std::optional<Voxel> known_uniform_chunk(Vec3 c, bool include_body_view) const noexcept;
     std::size_t modified_chunks() const noexcept { return chunks_.size(); }
     std::size_t remaining_chunks() const noexcept { return max_modified_chunks_ - chunks_.size(); }
     std::uint64_t revision(Vec3 c) const noexcept;
     std::uint64_t sequence() const noexcept { return sequence_; }
+    // Terrain-only revisions do not change when an independent entity moves.
+    std::uint64_t terrain_revision(Vec3 c) const noexcept;
+    std::uint64_t terrain_sequence() const noexcept {return terrain_sequence_;}
+    bool terrain_changes_since(std::uint64_t since,std::vector<Vec3>& out) const;
     // Returns false when since is ahead of the server or too old for the bounded journal.
     bool changes_since(std::uint64_t since, std::vector<Vec3>& out) const;
     bool has_chunk(Vec3 c) const { return chunks_.find(c) != chunks_.end(); }
@@ -72,11 +117,21 @@ public:
 private:
     Chunk generate_chunk(Vec3 c) const;
     std::unordered_map<Vec3, Chunk, Vec3Hash> chunks_;
-    std::unordered_map<Vec3, std::uint64_t, Vec3Hash> revisions_;
+    // One height per allocated chunk, indexed by horizontal column for SKY.
+    std::unordered_map<Vec3,std::vector<std::int64_t>,Vec3Hash> modified_columns_;
+    std::unordered_map<Vec3,std::vector<std::int64_t>,Vec3Hash> overlay_columns_;
+    mutable std::unordered_map<Vec3,SkyOccluders,Vec3Hash> sky_cache_;
+    std::unordered_set<Vec3,Vec3Hash> grains_,waters_;
+    std::uint64_t water_units_=0;
+    std::unordered_map<Vec3,Voxel,Vec3Hash> overlay_;
+    std::unordered_set<Vec3,Vec3Hash> body_occupancy_;
+    std::unordered_map<Vec3,std::vector<std::pair<std::size_t,Voxel>>,Vec3Hash> overlay_chunks_;
+    std::unordered_map<Vec3, std::uint64_t, Vec3Hash> revisions_,terrain_revisions_;
     struct Change { std::uint64_t sequence; Vec3 chunk; };
     void record_change(Vec3 c);
-    std::deque<Change> changes_;
-    std::uint64_t sequence_ = 0;
+    void record_terrain_change(Vec3 c);
+    std::deque<Change> changes_,terrain_changes_;
+    std::uint64_t sequence_ = 0,terrain_sequence_ = 0;
     std::size_t max_modified_chunks_;
     TerrainVersion terrain_ = TerrainVersion::legacy;
 };

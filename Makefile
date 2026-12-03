@@ -1,43 +1,13 @@
-CXX ?= c++
-CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Wpedantic
-CPPFLAGS += -Iinclude
-CORE = src/world.cpp src/protocol.cpp src/storage.cpp
+# The CMake build supplies the pinned TLS and other dependencies.  Keep the
+# convenience entry points on the same build graph rather than duplicating it.
+CMAKE ?= cmake
+BUILD_DIR ?= build/make
+CMAKE_FLAGS ?= -DCMAKE_BUILD_TYPE=Release -DVOXGIE_BUILD_GAME=OFF
 .PHONY: all test clean
-all: build/voxgie_server build/voxgie_client build/voxgie_viewer
-build:
-	mkdir -p build
-build/voxgie_server: src/server_main.cpp src/server.cpp $(CORE) include/voxgie/server.hpp include/voxgie/net.hpp include/voxgie/world.hpp include/voxgie/protocol.hpp include/voxgie/storage.hpp | build
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/server_main.cpp src/server.cpp $(CORE) -o $@
-build/voxgie_client: src/client.cpp include/voxgie/net.hpp | build
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
-build/voxgie_viewer: src/viewer.cpp src/world.cpp include/voxgie/world.hpp | build
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/viewer.cpp src/world.cpp -o $@
-build/voxgie_tests: tests/test_core.cpp $(CORE) include/voxgie/world.hpp include/voxgie/protocol.hpp include/voxgie/storage.hpp include/voxgie/chunk_order.hpp include/voxgie/cache_prune.hpp | build
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_core.cpp $(CORE) -o $@
-build/voxgie_transaction_tests: tests/test_transaction.cpp $(CORE) include/voxgie/storage.hpp include/voxgie/world.hpp | build
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_transaction.cpp $(CORE) -o $@
-build/voxgie_rigid_body_tests: tests/test_rigid_body.cpp src/rigid_body.cpp src/world.cpp include/voxgie/rigid_body.hpp include/voxgie/world.hpp | build
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_rigid_body.cpp src/rigid_body.cpp src/world.cpp -o $@
-build/voxgie_light_tests: tests/test_light.cpp src/light.cpp src/world.cpp include/voxgie/light.hpp include/voxgie/world.hpp | build
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_light.cpp src/light.cpp src/world.cpp -o $@
-build/voxgie_water_tests: tests/test_water.cpp src/water.cpp src/world.cpp include/voxgie/water.hpp include/voxgie/world.hpp | build
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_water.cpp src/water.cpp src/world.cpp -o $@
-build/voxgie_biome_tests: tests/test_biomes.cpp src/world.cpp include/voxgie/world.hpp | build
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_biomes.cpp src/world.cpp -o $@
-build/voxgie_mesh_tests: tests/test_mesh.cpp src/mesh.cpp src/world.cpp include/voxgie/mesh.hpp include/voxgie/ambient.hpp include/voxgie/world.hpp | build
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_mesh.cpp src/mesh.cpp src/world.cpp -o $@
-build/voxgie_player_tests: tests/test_player.cpp src/player.cpp include/voxgie/player.hpp include/voxgie/world.hpp | build
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_player.cpp src/player.cpp -o $@
-test: all build/voxgie_rigid_body_tests build/voxgie_transaction_tests build/voxgie_tests build/voxgie_player_tests build/voxgie_mesh_tests build/voxgie_biome_tests build/voxgie_water_tests build/voxgie_light_tests
-	./build/voxgie_tests
-	./build/voxgie_rigid_body_tests
-	./build/voxgie_transaction_tests
-	./build/voxgie_biome_tests
-	./build/voxgie_water_tests
-	./build/voxgie_light_tests
-	./build/voxgie_player_tests
-	./build/voxgie_mesh_tests
-	python3 tests/test_transaction_server.py ./build/voxgie_server
-	python3 tests/test_network.py ./build/voxgie_server ./build/voxgie_client
+all:
+	$(CMAKE) -S . -B $(BUILD_DIR) $(CMAKE_FLAGS)
+	$(CMAKE) --build $(BUILD_DIR)
+test: all
+	ctest --test-dir $(BUILD_DIR) --output-on-failure
 clean:
-	rm -rf build
+	$(CMAKE) -E rm -rf $(BUILD_DIR)
