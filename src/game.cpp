@@ -73,7 +73,7 @@ class Cache {
     SkyColumns& writable_sky(std::size_t shard) {
         auto& p=sky_columns_[shard];
         if(!p)p=std::make_shared<SkyColumns>();
-        else if(!p.unique())p=std::make_shared<SkyColumns>(*p);
+        else if(p.use_count()!=1)p=std::make_shared<SkyColumns>(*p);
         return *p;
     }
     struct SkyEntry {std::array<std::uint64_t,36> signature{};std::shared_ptr<const SkyField> value;};
