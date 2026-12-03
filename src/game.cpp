@@ -941,10 +941,10 @@ int main(int argc,char** argv) {
     GraphicsSettings settings=load_settings(settings_path);
     NetRuntime net; if (!net.ok) { std::cerr << "Socket initialization failed\n"; return 1; }
     session_log.write("hardware",{{"platform",SDL_GetPlatform()},{"cpu_cores",std::to_string(SDL_GetCPUCount())},{"system_ram_mb",std::to_string(SDL_GetSystemRAM())},{"cpu_cache_line",std::to_string(SDL_GetCPUCacheLineSize())}});
-    if(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_TIMER)!=0) { std::cerr<<"SDL: "<<SDL_GetError()<<'\n';return 1; }
+    if(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_TIMER)!=0) { session_log.write("error",{{"message","SDL init failed"},{"detail",SDL_GetError()}}); std::cerr<<"SDL: "<<SDL_GetError()<<'\n';return 1; }
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE,24);
     SDL_Window* win=SDL_CreateWindow("VoxGie - prototype",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,960,540,SDL_WINDOW_RESIZABLE);
-    if(!win) { std::cerr<<"Window: "<<SDL_GetError()<<'\n';SDL_Quit();return 1; }
+    if(!win) { session_log.write("error",{{"message","window creation failed"},{"detail",SDL_GetError()}}); std::cerr<<"Window: "<<SDL_GetError()<<'\n';SDL_Quit();return 1; }
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY,"1"); // Bilinear upscaling, not a substitute for native-resolution 3D.
     auto create_renderer = [&](bool opengl) -> SDL_Renderer* {
         int index=-1;
@@ -1008,20 +1008,20 @@ int main(int argc,char** argv) {
         if(vk_scene) {const auto& p=vk_scene->device_properties();session_log.write("gpu",{{"backend","Vulkan"},{"device",p.deviceName},{"vendor_id",std::to_string(p.vendorID)},{"device_id",std::to_string(p.deviceID)},{"driver_version_raw",std::to_string(p.driverVersion)},{"api_version_raw",std::to_string(p.apiVersion)}});}
         SDL_DisplayMode mode{};if(SDL_GetCurrentDisplayMode(0,&mode)==0)session_log.write("display",{{"width",std::to_string(mode.w)},{"height",std::to_string(mode.h)},{"refresh_hz",std::to_string(mode.refresh_rate)}});
     }
-    if(!renderer) { std::cerr<<"Renderer: "<<SDL_GetError()<<'\n';SDL_DestroyWindow(win);SDL_Quit();return 1; }
+    if(!renderer) { session_log.write("error",{{"message","renderer creation failed"},{"detail",SDL_GetError()}}); std::cerr<<"Renderer: "<<SDL_GetError()<<'\n';SDL_DestroyWindow(win);SDL_Quit();return 1; }
     if (settings.fullscreen && SDL_SetWindowFullscreen(win,SDL_WINDOW_FULLSCREEN_DESKTOP)!=0) {
         settings.fullscreen=false; graphics_message="FULLSCREEN UNAVAILABLE";
     }
     int rw=settings.resolution,rh=rw*9/16;
     auto make_texture = [&](bool vulkan) { return SDL_CreateTexture(renderer,vulkan?SDL_PIXELFORMAT_RGBA32:SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_STREAMING,vulkan?vk_scene->frame_width():rw,vulkan?vk_scene->frame_height():rh); };
     SDL_Texture* tex=make_texture(bool(vk_scene));
-    if(!tex) { std::cerr<<"Texture: "<<SDL_GetError()<<'\n';vk_scene.reset();gl_scene.reset();SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();return 1; }
+    if(!tex) { session_log.write("error",{{"message","texture creation failed"},{"detail",SDL_GetError()}}); std::cerr<<"Texture: "<<SDL_GetError()<<'\n';vk_scene.reset();gl_scene.reset();SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();return 1; }
 #ifdef VOXGIE_HEADLESS_TEST
     std::vector<std::uint32_t> pixels(static_cast<std::size_t>(rw)*rh);
 #endif
     Player player; double yaw=0,pitch=-0.12;
     bool paused=false, graphics=false, debug=false, running=true, dragging_slider=false, renderer_menu=false, jump_requested=false; int brush_radius=0; Voxel selected_lamp=red_lamp; SDL_SetRelativeMouseMode(SDL_TRUE);
-    auto save_config = [&] { std::string error; if(!save_settings(settings_path,settings,error)) { graphics_message="SETTINGS SAVE FAILED"; std::cerr<<error<<'\n'; } };
+    auto save_config = [&] { std::string error; if(!save_settings(settings_path,settings,error)) { graphics_message="SETTINGS SAVE FAILED"; session_log.write("error",{{"message","settings save failed"},{"detail",error}}); std::cerr<<error<<'\n'; } };
     auto set_quality = [&] {
 #ifndef VOXGIE_HEADLESS_TEST
         int next=settings.vulkan_width==960?640:settings.vulkan_width==640?480:960;
@@ -1220,7 +1220,7 @@ int main(int argc,char** argv) {
                 rect(renderer,220,430,520,40,{53,95,77,255});text(renderer,445,442,"BACK",2,{235,245,237,255});
                 text(renderer,220,490,menu_message,1,{255,190,170,255});
             }
-            text(renderer,180,520,session_logging?"SESSION LOGS MAY INCLUDE IP CHAT AND PLAYER ACTIVITY":"SESSION LOGGING DISABLED",1,{255,190,170,255});
+            text(renderer,180,520,session_log.active()?"SESSION LOGS MAY INCLUDE IP CHAT AND PLAYER ACTIVITY":session_logging?"SESSION LOG UNAVAILABLE":"SESSION LOGGING DISABLED",1,{255,190,170,255});
             SDL_RenderPresent(renderer);SDL_Delay(16);
         }
         SDL_StopTextInput();if(scan!=invalid_socket) net_close(scan);

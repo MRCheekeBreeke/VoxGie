@@ -30,7 +30,7 @@ with tempfile.TemporaryDirectory() as d:
     if os.name!='nt': assert files[0].stat().st_mode & 0o077 == 0
     # The game creates separate client/server logs and records basic machine information.
     game=subprocess.run([sys.argv[2],'--world',str(base/'game-world'),'--settings',str(base/'settings'),
-                         '--smoke',str(base/'shot.ppm'),'--smoke-seconds','2'],env=env,capture_output=True,timeout=20)
+                         '--smoke',str(base/'shot.ppm'),'--smoke-seconds','3'],env=env,capture_output=True,timeout=20)
     assert game.returncode==0,game.stderr.decode(errors='replace')
     client=list(logs.glob('client-*.jsonl')); assert len(client)==1
     events=[json.loads(line) for line in client[0].read_text(encoding='utf-8').splitlines()]
@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory() as d:
     assert len(list(logs.glob('server-*.jsonl')))==2
     before=set(logs.iterdir())
     game=subprocess.run([sys.argv[2],'--world',str(base/'game-world2'),'--settings',str(base/'settings'),
-                         '--smoke',str(base/'shot2.ppm'),'--smoke-seconds','2','--no-session-log'],env=env,capture_output=True,timeout=20)
+                         '--smoke',str(base/'shot2.ppm'),'--smoke-seconds','3','--no-session-log'],env=env,capture_output=True,timeout=20)
     assert game.returncode==0,game.stderr.decode(errors='replace')
     assert set(logs.iterdir())==before
     capdir=base/'cap'; fixture=subprocess.run([sys.argv[3]],env={**env,'VOXGIE_LOG_DIR':str(capdir)},capture_output=True,check=True,timeout=20)

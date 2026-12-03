@@ -209,7 +209,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             bool ok=lan_listener!=invalid_socket && discovery!=invalid_socket &&
                 bind(lan_listener,reinterpret_cast<sockaddr*>(&tcp),sizeof(tcp))==0 && listen(lan_listener,32)==0 && net_nonblocking(lan_listener) &&
                 bind(discovery,reinterpret_cast<sockaddr*>(&udp),sizeof(udp))==0 && net_nonblocking(discovery);
-            if(!ok) {close_lan();lan->status=-1;lan->requested=false;std::cerr<<"LAN bind failed: TCP "<<lan->tcp_port<<" or UDP 27021 unavailable"<<std::endl;}
+            if(!ok) {log.write("error",{{"message","LAN bind failed"}});close_lan();lan->status=-1;lan->requested=false;std::cerr<<"LAN bind failed: TCP "<<lan->tcp_port<<" or UDP 27021 unavailable"<<std::endl;}
             else {lan->status=1;log.write("lan_open",{{"warning","unencrypted and unauthenticated"}});std::cout<<"LAN OPEN TCP "<<lan->tcp_port<<" UDP 27021 (NO AUTHENTICATION)"<<std::endl;}
         } else if(lan && !lan->requested && lan_listener!=invalid_socket) {
             close_lan();lan->status=0;log.write("lan_closed");
@@ -234,7 +234,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         }
         const bool local_active=local && !clients.empty() && clients[0].fd==invalid_socket && clients[0].alive;
         int ready = net_poll(fds.data(), fds.size(), local_active?0:(physics_enabled && scene->has_activity())?50:250);
-        if (ready < 0) { if (net_retry(net_error())) continue; std::perror("poll"); result=1; break; }
+        if (ready < 0) { if (net_retry(net_error())) continue; log.write("error",{{"message","poll failed"},{"code",std::to_string(net_error())}}); std::perror("poll"); result=1; break; }
         const auto existing = clients.size();
         std::size_t socket_index=client_offset;
         for (std::size_t i = 0; i < existing; ++i) {
@@ -271,7 +271,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             }
             if (c.read_closed && c.output.empty()) c.alive = false;
         }
-        if(storage->poisoned()) {std::cerr<<"Stopping server; transaction recovery required"<<std::endl;break;}
+        if(storage->poisoned()) {log.write("error",{{"message","transaction recovery required"}});std::cerr<<"Stopping server; transaction recovery required"<<std::endl;break;}
         auto now=SimClock::now();
         if(physics_enabled && scene->has_activity() && now>=next_tick) {
           try {
@@ -283,10 +283,10 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                     p.x+1.0>player.x-3 && p.x<player.x+3 && p.y+1.0>player.y && p.y<player.y+18 && p.z+1.0>player.z-3 && p.z<player.z+3)return true;
                 return false;
             },angular_enabled,small_angular_only?4096:voxgie::VoxelBody::max_rotating_voxels);
-          } catch(const std::exception& e) {std::cerr<<"Scene tick failed: "<<e.what()<<std::endl;result=1;break;}
+          } catch(const std::exception& e) {log.write("error",{{"message","scene tick failed"},{"detail",e.what()}});std::cerr<<"Scene tick failed: "<<e.what()<<std::endl;result=1;break;}
             next_tick=now+std::chrono::milliseconds(50);
             if(now-last_checkpoint>=std::chrono::seconds(1)) {
-                std::string error;if(!scene->checkpoint(error)){std::cerr<<"Body checkpoint failed: "<<error<<std::endl;result=1;break;}
+                std::string error;if(!scene->checkpoint(error)){log.write("error",{{"message","body checkpoint failed"},{"detail",error}});std::cerr<<"Body checkpoint failed: "<<error<<std::endl;result=1;break;}
                 last_checkpoint=now;
             }
         } else if(!scene->has_activity()) next_tick=now+std::chrono::milliseconds(50);
@@ -314,7 +314,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             }
         }
     }
-    if(result==0) {std::string error;if(!scene->checkpoint(error)){std::cerr<<"Final body checkpoint failed: "<<error<<std::endl;result=1;}}
+    if(result==0) {std::string error;if(!scene->checkpoint(error)){log.write("error",{{"message","final body checkpoint failed"},{"detail",error}});std::cerr<<"Final body checkpoint failed: "<<error<<std::endl;result=1;}}
     for (auto& c : clients) if(c.fd!=invalid_socket) net_close(c.fd);
     close_lan(); if(lan) lan->status=0;
     net_close(listener);
