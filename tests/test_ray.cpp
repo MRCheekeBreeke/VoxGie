@@ -533,6 +533,17 @@ int main(int argc, char** argv) {
                 if(limited.mesh_builds()!=builds) {std::cerr<<"OpenGL rebuilt a still-distant rejected mesh\n";return 1;}
                 if(!wait(both,{8,8,40},{0,0,2}) || limited.has_chunk_geometry({0,0,0})) {std::cerr<<"OpenGL moving mesh priority failed\n";return 1;}
             }
+            {
+                GLScene tiny(win,64,true);if(!tiny.init())return 1;
+                auto chunk=std::make_shared<CachedChunk>();chunk->empty=false;chunk->blocks[index(8,8,8)]=stone;
+                auto world=std::make_shared<Cache>();world->set({0,0,0},chunk);
+                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                auto until=Clock::now()+std::chrono::seconds(10);
+                while(!tiny.budget_hit() && Clock::now()<until) {SDL_RenderFlush(renderer);tiny.render(world,{},{},Vector{8,8,2},0,0,64,Hit{},0,order);std::this_thread::sleep_for(std::chrono::milliseconds(1));}
+                if(!tiny.budget_hit())return 1;auto builds=tiny.mesh_builds();
+                for(int i=0;i<10;++i) {SDL_RenderFlush(renderer);tiny.render(world,{},{},Vector{double(8+i*16),8,2},0,0,64,Hit{},0,order);}
+                if(tiny.mesh_builds()!=builds) {std::cerr<<"OpenGL retried permanently oversized mesh\n";return 1;}
+            }
             // Sun must be visible overhead and occluded by a solid roof.
             {
                 auto world=std::make_shared<Cache>();world->set({0,0,0},std::make_shared<CachedChunk>());
@@ -804,6 +815,17 @@ int main(int argc, char** argv) {
                 for(int i=0;i<10;++i)if(!limited.render(both,{},{},Vector{8,24,2},0,0,64,Hit{},0,order))return 1;
                 if(limited.mesh_builds()!=builds) {std::cerr<<"Vulkan rebuilt a still-distant rejected mesh\n";return 1;}
                 if(!wait(both,{8,8,40},{0,0,2}) || limited.has_chunk_geometry({0,0,0})) {std::cerr<<"Vulkan moving mesh priority failed\n";return 1;}
+            }
+            {
+                VulkanScene tiny(64,480,false,true);if(!tiny.init())return 1;
+                auto chunk=std::make_shared<CachedChunk>();chunk->empty=false;chunk->blocks[index(8,8,8)]=stone;
+                auto world=std::make_shared<Cache>();world->set({0,0,0},chunk);
+                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                auto until=Clock::now()+std::chrono::seconds(10);
+                while(!tiny.budget_hit() && Clock::now()<until) {if(!tiny.render(world,{},{},Vector{8,8,2},0,0,64,Hit{},0,order))return 1;std::this_thread::sleep_for(std::chrono::milliseconds(1));}
+                if(!tiny.budget_hit())return 1;auto builds=tiny.mesh_builds();
+                for(int i=0;i<10;++i)if(!tiny.render(world,{},{},Vector{double(8+i*16),8,2},0,0,64,Hit{},0,order))return 1;
+                if(tiny.mesh_builds()!=builds) {std::cerr<<"Vulkan retried permanently oversized mesh\n";return 1;}
             }
             // Sun must be visible overhead and occluded by a solid roof.
             {
