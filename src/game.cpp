@@ -66,7 +66,16 @@ class Cache {
     struct LightMemo {std::mutex mutex;std::unordered_map<Vec3,LightEntry,Vec3Hash> chunks;};
     std::shared_ptr<LightMemo> light_memo_=std::make_shared<LightMemo>();
     using SkyColumns=std::unordered_map<Vec3,std::shared_ptr<const SkyColumn>,Vec3Hash>;
-    std::shared_ptr<SkyColumns> sky_columns_=std::make_shared<SkyColumns>();
+    static constexpr std::size_t sky_shards=64,sky_limit=4096;
+    std::array<std::shared_ptr<SkyColumns>,sky_shards> sky_columns_{};
+    std::size_t sky_size_=0,sky_evict_=0;
+    static std::size_t sky_shard(Vec3 c) {return Vec3Hash{}(c)%sky_shards;}
+    SkyColumns& writable_sky(std::size_t shard) {
+        auto& p=sky_columns_[shard];
+        if(!p)p=std::make_shared<SkyColumns>();
+        else if(!p.unique())p=std::make_shared<SkyColumns>(*p);
+        return *p;
+    }
     struct SkyEntry {std::array<std::uint64_t,36> signature{};std::shared_ptr<const SkyField> value;};
     struct SkyMemo {std::mutex mutex;std::unordered_map<Vec3,SkyEntry,Vec3Hash> chunks;};
     std::shared_ptr<SkyMemo> sky_memo_=std::make_shared<SkyMemo>();
@@ -111,7 +120,8 @@ public:
     std::size_t size() const {return count_;}
     bool empty() const {return count_==0;}
     const SkyColumn* sky_column(Vec3 c) const {
-        auto it=sky_columns_->find({c.x,0,c.z});return it==sky_columns_->end()?nullptr:it->second.get();
+        c.y=0;const auto& shard=sky_columns_[sky_shard(c)];if(!shard)return nullptr;
+        auto it=shard->find(c);return it==shard->end()?nullptr:it->second.get();
     }
     // Direct daylight is stylized to darken narrow shafts with depth. This
     // is not a physical solar shadow: an open-sided column stays fully lit.
@@ -133,15 +143,25 @@ public:
     }
     bool direct_sky(Vec3 p) const {return direct_sky_level(p)>0;}
     void set_sky(Vec3 c,std::shared_ptr<const SkyColumn> column) {
-        c.y=0;auto old=sky_columns_->find(c);
-        if(old!=sky_columns_->end() && column && old->second->heights==column->heights && old->second->solid==column->solid && old->second->filtered==column->filtered)return;
-        if(sky_columns_.use_count()!=1)sky_columns_=std::make_shared<SkyColumns>(*sky_columns_);
-        if(column) {
-            if(sky_columns_->size()>=4096 && !sky_columns_->contains(c))sky_columns_->erase(sky_columns_->begin());
-            (*sky_columns_)[c]=std::move(column);
-        } else sky_columns_->erase(c);
+        c.y=0;const auto index=sky_shard(c);const auto* old=sky_column(c);
+        if(old && column && old->heights==column->heights && old->solid==column->solid && old->filtered==column->filtered)return;
+        if(!old && !column)return;
+        if(column && !old && sky_size_>=sky_limit) {
+            // Eviction remains bounded and deliberately unspecified, like the
+            // old unordered_map policy. Clone only the affected shard.
+            while(!sky_columns_[sky_evict_] || sky_columns_[sky_evict_]->empty())sky_evict_=(sky_evict_+1)%sky_shards;
+            auto& victim=writable_sky(sky_evict_);victim.erase(victim.begin());--sky_size_;
+            sky_evict_=(sky_evict_+1)%sky_shards;
+        }
+        auto& shard=writable_sky(index);
+        if(column) {if(!old)++sky_size_;shard[c]=std::move(column);}
+        else {shard.erase(c);--sky_size_;}
     }
-    std::vector<Vec3> sky_keys() const {std::vector<Vec3> keys;keys.reserve(sky_columns_->size());for(const auto& [c,v]:*sky_columns_){(void)v;keys.push_back(c);}return keys;}
+    std::vector<Vec3> sky_keys() const {
+        std::vector<Vec3> keys;keys.reserve(sky_size_);
+        for(const auto& shard:sky_columns_)if(shard)for(const auto& [c,v]:*shard){(void)v;keys.push_back(c);}
+        return keys;
+    }
     std::array<std::uint64_t,36> mesh_signature(Vec3 c) const {
         std::array<std::uint64_t,36> s{};int i=0;
         for(int y=-1;y<=1;++y)for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x,++i)
@@ -310,7 +330,7 @@ class Network {
     std::mutex mutex_;
     std::unordered_map<Vec3,Entry,Vec3Hash> chunks_;
     Cache live_cache_;
-    std::shared_ptr<const std::vector<Vec3>> order_snapshot_;
+    std::shared_ptr<const ChunkOrderView> order_snapshot_;
     std::shared_ptr<const Cache> snapshot_ = std::make_shared<Cache>();
     std::uint64_t cache_generation_=0, snapshot_generation_=0;
     Clock::time_point last_snapshot_{};
@@ -485,7 +505,7 @@ class Network {
             entities_=std::move(objects);
         };
         std::uint64_t world_revision=0; bool revision_seen=false;
-        Vec3 scan_centre{10000,10000,10000}; int scan_radius=-1; std::shared_ptr<const std::vector<Vec3>> order;
+        Vec3 scan_centre{10000,10000,10000}; int scan_radius=-1; std::shared_ptr<const ChunkOrderView> order;
         std::size_t cursor=0; std::deque<Vec3> refresh;
         std::array<std::shared_ptr<const CachedChunk>,max_material+1> uniform;
         for (int i=0;i<=max_material;++i) { auto c=std::make_shared<CachedChunk>(); c->blocks.fill(static_cast<Voxel>(i)); c->empty=(i==0); c->uniform=i; if(i>=red_lamp) c->index_lamps(); uniform[i]=c; }
@@ -593,7 +613,7 @@ class Network {
             if (!(scan_centre==current_centre) || scan_radius!=current_radius) {
                 auto old_centre=scan_centre; int old_radius=scan_radius;
                 scan_centre=current_centre; scan_radius=current_radius;
-                order=std::make_shared<const std::vector<Vec3>>(chunk_order(scan_centre,scan_radius)); cursor=0;
+                order=std::make_shared<const ChunkOrderView>(scan_centre,scan_radius); cursor=0;
                 std::lock_guard lock(mutex_); order_snapshot_=order;
                 prune_cached_chunks(chunks_,old_centre,old_radius,scan_centre,scan_radius,[&](Vec3 c) {live_cache_.set(c,{});pending_chunks.erase(c);auto sky=pending_sky.find({c.x,0,c.z});if(sky!=pending_sky.end() && sky->second.chunk==c)pending_sky.erase(sky);++cache_generation_;});
             }
@@ -621,7 +641,8 @@ class Network {
                 if(entity_mode) last_entities=Clock::time_point{};
                 if (response!="OK" && !response.starts_with("OK ")) {
                     std::lock_guard lock(mutex_);
-                    if(response=="ERR capacity") message_="EDIT BLOCKED - WORLD OR BODY LIMIT";
+                    if(response=="ERR rate") message_="EDIT RATE LIMITED - TRY AGAIN";
+                    else if(response=="ERR capacity") message_="EDIT BLOCKED - WORLD OR BODY LIMIT";
                     else if(response=="ERR moving") message_="EDIT BLOCKED - ROTATED BODY";
                     else message_="EDIT FAILED - SERVER ERROR";
                     continue;
@@ -743,7 +764,7 @@ public:
     }
     std::shared_ptr<const EntitySnapshot> entity_snapshot(bool& ready) {std::lock_guard lock(mutex_);ready=entities_ready_;return entities_;}
     void remove_entity(std::uint64_t id,std::uint64_t revision,Vec3 p,int radius) {std::lock_guard lock(mutex_);if(edits_.size()<16)edits_.push_back({p,radius,air,id,revision});else message_="EDIT QUEUE FULL";}
-    std::shared_ptr<const std::vector<Vec3>> order_snapshot() { std::lock_guard lock(mutex_); return order_snapshot_; }
+    std::shared_ptr<const ChunkOrderView> order_snapshot() { std::lock_guard lock(mutex_); return order_snapshot_; }
     void remove(Vec3 p, int radius) { std::lock_guard lock(mutex_); if (edits_.size()<16) edits_.push_back({p,radius,air}); else message_="EDIT QUEUE FULL"; }
     void place(Vec3 p,Voxel material) { std::lock_guard lock(mutex_); if(edits_.size()<16) edits_.push_back({p,0,material}); else message_="EDIT QUEUE FULL"; }
     int terrain_version() {std::lock_guard lock(mutex_);return terrain_version_;}

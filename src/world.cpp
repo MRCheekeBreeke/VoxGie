@@ -416,6 +416,18 @@ Voxel generated_voxel(Vec3 p) noexcept {
     if (p.y >= h - 15) return dirt;
     return stone;
 }
+std::optional<Voxel> World::known_uniform_chunk(Vec3 c,bool include_body_view) const noexcept {
+    if(!valid_chunk_position(c) || chunks_.contains(c) || (include_body_view && overlay_chunks_.contains(c))) return std::nullopt;
+    const auto base=c.y*chunk_edge;
+    if(terrain_==TerrainVersion::legacy) {
+        if(base>16)return air;
+        if(base+chunk_edge-1 < -31)return stone;
+    } else {
+        if(base>160)return air;
+        if(base+chunk_edge-1 < -64)return stone;
+    }
+    return std::nullopt;
+}
 Chunk World::generate_chunk(Vec3 c) const {
     Chunk out{};
     const auto base_y = c.y * chunk_edge;
@@ -508,8 +520,11 @@ std::optional<SkyOccluders> World::sky_layers(std::int64_t x,std::int64_t z) con
         heights.push_back(c.y);
         if(c.y <= -5 && c.y > -vertical_chunk_limit)heights.push_back(c.y-1);
     };
-    for(const auto& [c,chunk]:chunks_) {(void)chunk;add(c);}
-    for(const auto& [c,cells]:overlay_chunks_) {(void)cells;add(c);}
+    auto collect=[&](const auto& columns) {
+        auto it=columns.find(key);
+        if(it!=columns.end())for(auto y:it->second)add({x,y,z});
+    };
+    collect(modified_columns_);collect(overlay_columns_);
     std::sort(heights.begin(),heights.end(),std::greater<>());
     heights.erase(std::unique(heights.begin(),heights.end()),heights.end());
     SkyOccluders result;result.all.fill(-vertical_coordinate_limit-1);result.solid.fill(-vertical_coordinate_limit-1);
@@ -538,8 +553,9 @@ void World::set_body_overlay(const std::unordered_map<Vec3,Voxel,Vec3Hash>& cell
     std::unordered_set<Vec3,Vec3Hash> dirty;
     for(auto [p,v]:overlay_) {auto it=cells.find(p);if(it==cells.end() || it->second!=v)dirty.insert(address_of(p).chunk);}
     for(auto [p,v]:cells) {auto it=overlay_.find(p);if(it==overlay_.end() || it->second!=v)dirty.insert(address_of(p).chunk);}
-    overlay_=cells;body_occupancy_=occupancy;overlay_chunks_.clear();
+    overlay_=cells;body_occupancy_=occupancy;overlay_chunks_.clear();overlay_columns_.clear();
     for(auto [p,v]:overlay_) {auto a=address_of(p);overlay_chunks_[a.chunk].emplace_back(index(a.x,a.y,a.z),v);}
+    for(const auto& [c,values]:overlay_chunks_) {(void)values;overlay_columns_[{c.x,0,c.z}].push_back(c.y);}
     for(auto c:dirty){++revisions_[c];record_change(c);}
 }
 bool World::set(Vec3 p, Voxel value) {
@@ -551,6 +567,7 @@ bool World::set(Vec3 p, Voxel value) {
         if (get(p) == value) return true;
         if (chunks_.size() >= max_modified_chunks_) return false;
         it = chunks_.emplace(a.chunk, generate_chunk(a.chunk)).first;
+        modified_columns_[{a.chunk.x,0,a.chunk.z}].push_back(a.chunk.y);
     }
     auto& old=it->second[index(a.x,a.y,a.z)];
     if(is_grain(old))grains_.erase(p);
@@ -568,6 +585,7 @@ bool World::load_chunk(Vec3 c, const Chunk& data) {
         auto v=old->second[i];if(is_grain(v))grains_.erase(pos(i));
         if(is_water(v)){waters_.erase(pos(i));water_units_-=water_amount(v);}
     }
+    if(old==chunks_.end())modified_columns_[{c.x,0,c.z}].push_back(c.y);
     chunks_[c] = data;
     for(std::size_t i=0;i<chunk_volume;++i) {
         auto v=data[i];if(is_grain(v))grains_.insert(pos(i));

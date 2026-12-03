@@ -101,6 +101,17 @@ int main(int argc,char** argv) {
         auto uniform=snapshot({0,62500,0},-1,false);
         check(uniform.error.empty() && !uniform.same && uniform.uniform==voxgie::air && !uniform.chunk && !uniform.sky,"typed uniform chunk");
 
+        if(argc==2 && std::string(argv[1])=="--benchmark-uniform") {
+            constexpr int count=40000; std::uint64_t checksum=0;
+            auto begin=std::chrono::steady_clock::now();
+            for(int i=0;i<count;++i) {
+                auto a=snapshot({(i%401)-200,i%2?20:-20,(i/401)-50},-1,false);
+                check(a.error.empty() && a.uniform==(i%2?voxgie::air:voxgie::stone),"uniform benchmark result");
+                checksum+=a.uniform+1;
+            }
+            auto end=std::chrono::steady_clock::now();
+            std::cout<<"Local uniform streaming "<<count<<" snapshots: "<<std::chrono::duration<double,std::milli>(end-begin).count()<<" ms, checksum "<<checksum<<" (not FPS)\n";
+        }
         if(argc==2 && std::string(argv[1])=="--benchmark") {
             constexpr int count=1500;std::uint64_t checksum=0,wire_bytes=0;
             auto start=std::chrono::steady_clock::now();

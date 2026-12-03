@@ -58,6 +58,8 @@ std::string handle_request(World& w, std::string_view line, Storage* storage, bo
         if (t[0] != "CHUNK" && material < -1) return "ERR arguments\n";
         auto revision=include_body_view?w.revision(p):w.terrain_revision(p);
         if (t[0] != "CHUNK" && material >= 0 && static_cast<std::uint64_t>(material) == revision) return "SAME\n";
+        if(t[0]=="CHUNK_PACK")if(auto uniform=w.known_uniform_chunk(p,include_body_view))
+            return "OK " + std::to_string(revision) + " U " + std::to_string(*uniform) + "\n";
         auto chunk = include_body_view?w.view_chunk(p):w.chunk(p);
         if(!include_body_view)for(auto& v:chunk)v=material_of(v);
         if (t[0] == "CHUNK_PACK" && std::all_of(chunk.begin()+1,chunk.end(),[&](Voxel v){return v==chunk[0];}))

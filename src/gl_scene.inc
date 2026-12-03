@@ -58,7 +58,7 @@ class GLScene {
         if(it->second.rejected)--rejected_entities_;
         entity_meshes_.erase(it);
     }
-    std::shared_ptr<const std::vector<Vec3>> order_;
+    std::shared_ptr<const ChunkOrderView> order_;
     std::shared_ptr<const Cache> previous_cache_;
     std::size_t cursor_=0, gpu_bytes_=0;
     std::uint64_t cache_epoch_=0,signature_checks_=0,memory_generation_=0,mesh_builds_=0,priority_generation_=0;
@@ -225,7 +225,7 @@ public:
     std::uint64_t mesh_builds() const {return mesh_builds_;}
     std::size_t gpu_bytes() const {return gpu_bytes_;}
     bool entity_budget_hit() const {return rejected_entities_>0;}
-    void render(const std::shared_ptr<const Cache>& cache_snapshot, const EntitySnapshot& entities,const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist, Hit selected,int brush, const std::shared_ptr<const std::vector<Vec3>>& order) {
+    void render(const std::shared_ptr<const Cache>& cache_snapshot, const EntitySnapshot& entities,const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist, Hit selected,int brush, const std::shared_ptr<const ChunkOrderView>& order) {
         const Cache& cache=*cache_snapshot;
         priority_eye_=eye;farthest_valid_=false;Vec3 eye_chunk{std::int64_t(std::floor(eye.x/16)),std::int64_t(std::floor(eye.y/16)),std::int64_t(std::floor(eye.z/16))};
         if(!(eye_chunk==priority_chunk_)) {priority_chunk_=eye_chunk;++priority_generation_;}
@@ -260,7 +260,7 @@ public:
         uniform1i_(atlas_location_,0);uniform1f_(max_distance_,float(maxdist));
         if(previous_cache_!=cache_snapshot) {++cache_epoch_;if(worker_)worker_->discard_stale(cache);}
         if(order_!=order) { order_=order; cursor_=0; }
-        static const std::vector<Vec3> empty_order;
+        static const ChunkOrderView empty_order;
         const auto& ordered=order_ ? *order_ : empty_order;
         // Bounded work per frame; near chunks are reconsidered every frame for edits.
         auto start=Clock::now(); int built=0;

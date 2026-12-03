@@ -78,6 +78,8 @@ int main() {
         auto distance=[&](Vec3 p){auto x=p.x-centre.x,y=p.y-centre.y,z=p.z-centre.z;return x*x+y*y+z*z;};
         std::sort(reference.begin(),reference.end(),[&](Vec3 a,Vec3 b){auto da=distance(a),db=distance(b);if(da!=db)return da<db;if(a.y!=b.y)return a.y<b.y;if(a.z!=b.z)return a.z<b.z;return a.x<b.x;});
         CHECK(reference==chunk_order(centre,radius));
+        ChunkOrderView view(centre,radius);CHECK(view.size()==reference.size());
+        for(std::size_t i=0;i<reference.size();++i)CHECK(view[i]==reference[i]);
     }
     // Evict the same keys as a brute-force filter for single-axis and diagonal
     // slab movement, clipped boundaries, teleports and radius changes.
@@ -100,6 +102,12 @@ int main() {
     CHECK(tall.get({0,1000000,0})==air && tall.get({0,-1000000,0})==stone);
     CHECK(tall.set({0,1000000,0},oak_leaves)); CHECK(tall.set({0,-1000000,0},air));
     CHECK(tall.get({0,1000000,0})==oak_leaves && tall.get({0,-1000000,0})==air);
+    {
+        for(Vec3 centre : {Vec3{-world_chunks/2,0,0},Vec3{world_chunks/2-1,vertical_chunk_limit-1,world_chunks/2-1},Vec3{-world_chunks/2,-vertical_chunk_limit,-world_chunks/2},Vec3{5,3,7}}) {
+            auto reference=chunk_order(centre,4);ChunkOrderView view(centre,4);
+            CHECK(view.size()==reference.size());for(std::size_t i=0;i<reference.size();++i)CHECK(view[i]==reference[i]);
+        }
+    }
     auto high_order=chunk_order({0,1000000,0},3); CHECK(high_order.size()==343 && (high_order.front()==Vec3{0,1000000,0}));
     for(int id=1;id<=max_material;++id) {
         World palette; auto set="SET 1 100 1 "+std::to_string(id);
@@ -111,6 +119,27 @@ int main() {
     World version_info; CHECK(handle_request(version_info,"WORLD_INFO")=="OK 1\n");
     version_info.set_terrain_version(TerrainVersion::biomes);CHECK(handle_request(version_info,"WORLD_INFO")=="OK 7\n");
     CHECK(handle_request(version_info,"WORLD_INFO extra")=="ERR arguments\n");
+    // Fast uniform proof must agree with full generation for every terrain
+    // generation, at boundaries and the largest valid coordinates.
+    for(int version=1;version<=7;++version) {
+        World proof;proof.set_terrain_version(static_cast<TerrainVersion>(version));
+        for(auto cx:{std::int64_t(-world_chunks/2),std::int64_t(-13),std::int64_t(0),std::int64_t(world_chunks/2-1)})
+          for(auto cy:{-vertical_chunk_limit,std::int64_t(-20),std::int64_t(-5),std::int64_t(-4),std::int64_t(1),std::int64_t(2),std::int64_t(10),std::int64_t(11),vertical_chunk_limit-1}) {
+            Vec3 c{cx,cy,0};auto known=proof.known_uniform_chunk(c,false);
+            if(known) {auto generated=proof.chunk(c);CHECK(std::all_of(generated.begin(),generated.end(),[&](Voxel v){return material_of(v)==*known;}));}
+          }
+        CHECK(proof.known_uniform_chunk({0,30,0},false)==air);
+        CHECK(proof.known_uniform_chunk({0,-30,0},false)==stone);
+        proof.set_body_overlay({{{0,480,0},oak_wood}},{{0,480,0}});
+        CHECK(!proof.known_uniform_chunk({0,30,0},true));
+        CHECK(proof.known_uniform_chunk({0,30,0},false)==air);
+        CHECK(handle_request(proof,"CHUNK_PACK 0 30 0 -1",nullptr,true).size()>100);
+        CHECK(handle_request(proof,"CHUNK_PACK 0 30 0 -1",nullptr,false)=="OK 0 U 0\n");
+        proof.set_body_overlay({},{});
+        CHECK(proof.set({0,480,0},stone));
+        CHECK(!proof.known_uniform_chunk({0,30,0},false));
+        CHECK(handle_request(proof,"CHUNK_PACK 0 30 0 -1",nullptr,false).size()>100);
+    }
     World natural; natural.set_terrain_version(TerrainVersion::natural);
     std::array<std::size_t,max_material+1> generated_counts{};
     for(int cx=-30;cx<30;cx+=3) for(int cz=-30;cz<30;cz+=3) for(int cy=-1;cy<8;++cy) {

@@ -98,6 +98,9 @@ public:
     // False means invalid coordinates/material or the edited-chunk budget was reached.
     bool set(Vec3 p, Voxel value);
     Chunk chunk(Vec3 c) const;
+    // Conservative proof for unedited generator extremes; nullopt means unknown,
+    // not necessarily non-uniform. Respect visible body overlays when requested.
+    std::optional<Voxel> known_uniform_chunk(Vec3 c, bool include_body_view) const noexcept;
     std::size_t modified_chunks() const noexcept { return chunks_.size(); }
     std::size_t remaining_chunks() const noexcept { return max_modified_chunks_ - chunks_.size(); }
     std::uint64_t revision(Vec3 c) const noexcept;
@@ -114,6 +117,9 @@ public:
 private:
     Chunk generate_chunk(Vec3 c) const;
     std::unordered_map<Vec3, Chunk, Vec3Hash> chunks_;
+    // One height per allocated chunk, indexed by horizontal column for SKY.
+    std::unordered_map<Vec3,std::vector<std::int64_t>,Vec3Hash> modified_columns_;
+    std::unordered_map<Vec3,std::vector<std::int64_t>,Vec3Hash> overlay_columns_;
     mutable std::unordered_map<Vec3,SkyOccluders,Vec3Hash> sky_cache_;
     std::unordered_set<Vec3,Vec3Hash> grains_,waters_;
     std::uint64_t water_units_=0;

@@ -78,8 +78,20 @@ with tempfile.TemporaryDirectory() as d:
             assert not answer.startswith(b'OK'),answer
         bad=run_client(port,wrong,b'HELLO\n');assert bad.returncode!=0 and b'handshake' in bad.stderr.lower(),bad.stderr
         pipeline=subprocess.run([probe_bin,str(port),str(key)],env=env,capture_output=True,timeout=15);assert pipeline.returncode==0,(pipeline.returncode,pipeline.stdout,pipeline.stderr)
+        burst=subprocess.run([probe_bin,str(port),str(key),'--write-burst'],env=env,capture_output=True,timeout=20);assert burst.returncode==0,(burst.returncode,burst.stdout,burst.stderr)
+        # Rate pressure is queued, not dropped, and another peer can make progress.
+        flood=subprocess.Popen([probe_bin,str(port),str(key),'--read-burst'],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        try:
+            time.sleep(.25)
+            other=run_client(port,key,b'GET 1 1000000 1\n',timeout=5)
+            assert other.returncode==0 and other.stdout.strip()==b'OK 0',(other.stdout,other.stderr)
+            out,err=flood.communicate(timeout=15)
+            assert flood.returncode==0,(flood.returncode,out,err)
+        finally:
+            if flood.poll() is None:flood.kill();flood.wait()
         # An incomplete TLS handshake must not block an authenticated client.
         stalled=socket.create_connection(('127.0.0.1',port),timeout=3)
+        partial=subprocess.Popen([probe_bin,str(port),str(key),'--partial'],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
         try:
             p=Proxy(port)
             good=run_client(p.port,key,b'HELLO\nGET 1 1000000 1\nSET 2 1000000 1 22\nGET 2 1000000 1\nCHUNK_PACK 0 62500 0 -1\n')
@@ -93,7 +105,11 @@ with tempfile.TemporaryDirectory() as d:
             corrupt.join();assert corrupt.changed and failed.returncode!=0,(corrupt.changed,failed.stdout,failed.stderr)
             verify=run_client(port,key,b'GET 1 1000000 1\n');assert verify.returncode==0 and verify.stdout.strip()==b'OK 0',(verify.stdout,verify.stderr)
             stalled.settimeout(12);assert stalled.recv(1)==b'', 'incomplete handshake not expired'
-        finally:stalled.close()
+            partial_out,partial_err=partial.communicate(timeout=20)
+            assert partial.returncode==0,(partial.returncode,partial_out,partial_err)
+        finally:
+            stalled.close()
+            if partial.poll() is None:partial.kill();partial.wait()
         game=subprocess.run([game_bin,'--host','127.0.0.1','--port',str(port),'--secure-key',str(key),'--settings',str(base/'settings'),'--smoke',str(base/'screen.ppm'),'--smoke-seconds','3'],env=env,capture_output=True,timeout=20)
         assert game.returncode==0,(game.stdout,game.stderr)
         gamebad=subprocess.run([game_bin,'--host','127.0.0.1','--port',str(port),'--secure-key',str(wrong),'--settings',str(base/'settings'),'--smoke',str(base/'bad.ppm'),'--smoke-seconds','2'],env=env,capture_output=True,timeout=15)

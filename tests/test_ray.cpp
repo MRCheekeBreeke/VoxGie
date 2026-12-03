@@ -27,6 +27,45 @@ static Hit reference(const Cache& cache, Vector p, Vector d, double limit) {
     return {air,{},{},std::min(distance,limit)};
 }
 int main(int argc, char** argv) {
+    if(argc==2 && std::string(argv[1])=="--sky-snapshot-isolation") {
+        Cache cache;std::unordered_map<Vec3,std::int64_t,Vec3Hash> reference;std::mt19937 rng(741);
+        for(int step=0;step<12000;++step) {
+            Vec3 p{int(rng()%40)-20,0,int(rng()%40)-20};auto snapshot=cache;
+            auto before=reference.find(p);bool existed=before!=reference.end();std::int64_t previous=existed?before->second:0;
+            if(rng()%4==0) {cache.set_sky(p,{});reference.erase(p);}
+            else {auto column=std::make_shared<SkyColumn>();column->filtered=true;column->heights.fill(step);column->solid.fill(step-1);cache.set_sky(p,column);reference[p]=step;}
+            const auto* old=snapshot.sky_column(p);const auto* current=cache.sky_column(p);
+            if(bool(old)!=existed || (old && old->heights[0]!=previous))return 1;
+            auto expected=reference.find(p);if(bool(current)!=(expected!=reference.end()) || (current && current->heights[0]!=expected->second))return 2;
+            if(step%1000==0) {
+                auto keys=cache.sky_keys();if(keys.size()!=reference.size())return 3;
+                for(auto key:keys) {auto it=reference.find(key);auto value=cache.sky_column(key);if(it==reference.end() || !value || value->heights[0]!=it->second)return 4;}
+            }
+        }
+        auto frozen=cache;auto frozen_keys=frozen.sky_keys();
+        auto column=std::make_shared<SkyColumn>();column->heights.fill(777);
+        for(int i=0;i<6000;++i)cache.set_sky({1000+i,0,-1000},column);
+        if(cache.sky_keys().size()!=4096 || frozen.sky_keys().size()!=frozen_keys.size())return 5;
+        for(auto p:frozen_keys) {auto expected=reference.find(p);auto value=frozen.sky_column(p);if(expected==reference.end() || !value || value->heights[0]!=expected->second)return 6;}
+        for(int i=0;i<6000;++i)cache.set_sky({1000+i,0,-1000},{});
+        if(cache.sky_keys().size()>4096)return 7;
+        std::cout<<"Sky snapshots survive randomized edits, deletion and bounded eviction\n";return 0;
+    }
+    if(argc==2 && std::string(argv[1])=="--sky-snapshot-benchmark") {
+        Cache cache;auto column=std::make_shared<SkyColumn>();column->heights.fill(10);
+        for(int z=0;z<64;++z)for(int x=0;x<64;++x)cache.set_sky({x,0,z},column);
+        constexpr int count=2000;std::uint64_t checksum=0;auto begin=Clock::now();
+        for(int i=0;i<count;++i) {
+            auto snapshot=cache;
+            auto next=std::make_shared<SkyColumn>();next->heights.fill(i+20);
+            Vec3 p{i%64,0,(i/64)%64};cache.set_sky(p,next);
+            const auto* before=snapshot.sky_column(p);const auto* after=cache.sky_column(p);
+            if(!before || !after || after->heights[0]!=i+20 || before->heights[0]==after->heights[0])return 1;
+            checksum+=std::uint64_t(before->heights[0])+std::uint64_t(after->heights[0]);
+        }
+        auto end=Clock::now();
+        std::cout<<"Sky snapshot copy-on-write "<<count<<" updates over 4096 columns: "<<std::chrono::duration<double,std::milli>(end-begin).count()<<" ms, checksum "<<checksum<<" (not FPS)\n";return 0;
+    }
     if(argc==2 && std::string(argv[1])=="--local-typed-handoff") {
         auto local=std::make_shared<LocalTransport>();std::atomic<bool> activate{false},active{false};
         auto terrain=std::make_shared<CachedChunk>();terrain->blocks[index(8,4,8)]=oak_wood;terrain->empty=false;
@@ -459,7 +498,7 @@ int main(int argc, char** argv) {
                     auto column=std::make_shared<SkyColumn>();column->heights.fill(run==7?1000000:-1000);
                     for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x)scene->set_sky({x,0,z},column);
                 }
-                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{bx/16,base/16,bz/16}});
+                auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{bx/16,base/16,bz/16}});
                 SDL_SetRenderDrawColor(renderer,0,0,0,255);SDL_RenderClear(renderer);SDL_RenderFlush(renderer);
                 gpu.render(scene,{},{},Vector{double(bx)+8.0,double(base)+8.2,double(bz)+8.0},0,0,64,Hit{},0,order);
                 SDL_Rect rect{520,300,1,1};std::uint32_t pixel=0;
@@ -483,7 +522,7 @@ int main(int argc, char** argv) {
             {
                 GLScene faces(win);if(!faces.init())return 1;
                 auto world=std::make_shared<Cache>();auto block=std::make_shared<CachedChunk>();block->empty=false;block->blocks[index(8,8,8)]=stone;world->set({0,0,0},block);
-                auto empty=std::make_shared<Cache>();auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                auto empty=std::make_shared<Cache>();auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,0}});
                 struct View {Vector eye;double yaw,pitch;};constexpr double half_pi=1.5707963267948966;
                 const View views[]={{{8.5,8.5,3},0,0},{{8.5,8.5,14},2*half_pi,0},{{3,8.5,8.5},half_pi,0},{{14,8.5,8.5},-half_pi,0},{{8.5,3,8.5},0,half_pi},{{8.5,14,8.5},0,-half_pi}};
                 for(auto v:views) {
@@ -498,7 +537,7 @@ int main(int argc, char** argv) {
                 auto world=std::make_shared<Cache>();auto wall=std::make_shared<CachedChunk>();wall->empty=false;
                 for(int y=6;y<=10;++y)for(int x=7;x<=10;++x)wall->blocks[index(x,y,8)]=stone;
                 world->set({0,0,2},wall);world->set({0,0,-2},wall);auto empty=std::make_shared<Cache>();
-                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,2},{0,0,-2}});
+                auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,2},{0,0,-2}});
                 for(double yaw:{0.0,3.141592653589793}) {
                     auto pixel=[&](const std::shared_ptr<Cache>& c) {SDL_RenderFlush(renderer);offsets.render(c,{},{},Vector{8.5,8.5,8},yaw,0,64,Hit{},0,order);SDL_Rect r{480,270,1,1};std::uint32_t p=0;if(SDL_RenderReadPixels(renderer,&r,SDL_PIXELFORMAT_ARGB8888,&p,4)!=0)std::abort();return p;};
                     for(int i=0;i<10 && offsets.mesh_count()<2;++i)pixel(world);
@@ -512,7 +551,7 @@ int main(int argc, char** argv) {
                 auto wall=[](Voxel v) {auto c=std::make_shared<CachedChunk>();c->empty=false;for(int y=6;y<=10;++y)for(int x=7;x<=10;++x)c->blocks[index(x,y,12)]=v;return c;};
                 auto old=std::make_shared<Cache>();old->set({0,0,0},wall(stone));
                 auto changed=std::make_shared<Cache>(*old);changed->set({0,0,0},wall(snow));
-                auto cleared=std::make_shared<Cache>();cleared->set({0,0,0},std::make_shared<CachedChunk>());auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                auto cleared=std::make_shared<Cache>();cleared->set({0,0,0},std::make_shared<CachedChunk>());auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,0}});
                 auto pixel=[&](GLScene& scene,const std::shared_ptr<Cache>& c) {
                     SDL_RenderFlush(renderer);scene.render(c,{},{},Vector{8,8.2,8},0,0,64,Hit{},0,order);
                     SDL_Rect r{520,300,1,1};std::uint32_t v=0;if(SDL_RenderReadPixels(renderer,&r,SDL_PIXELFORMAT_ARGB8888,&v,4)!=0)std::abort();return v;
@@ -543,7 +582,7 @@ int main(int argc, char** argv) {
                 auto world=std::make_shared<Cache>();
                 auto block=std::make_shared<CachedChunk>();block->empty=false;block->blocks[index(8,8,8)]=stone;
                 world->set({0,0,0},block);world->set({1,0,0},block);
-                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0},{1,0,0}});
+                auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,0},{1,0,0}});
                 auto draw=[&](const std::shared_ptr<Cache>& scene) {SDL_RenderFlush(renderer);limited.render(scene,{},{},Vector{8,8,2},0,0,64,Hit{},0,order);};
                 for(int i=0;i<10 && !limited.budget_hit();++i)draw(world);
                 if(!limited.budget_hit() || !limited.gpu_bytes())return 1;
@@ -557,7 +596,7 @@ int main(int argc, char** argv) {
                 GLScene limited(win,1400);if(!limited.init())return 1;
                 auto block=std::make_shared<CachedChunk>();block->empty=false;block->blocks[index(8,8,8)]=stone;
                 auto world=std::make_shared<Cache>();world->set({0,0,0},block);
-                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,0}});
                 auto obj=EntityReplica::create(99,1,{0,0,0},0,{{{8,8,10},stone}});if(!obj)return 1;
                 EntitySnapshot entities{std::make_shared<const EntityReplica>(*obj)};
                 auto draw=[&](const std::shared_ptr<Cache>& c,const EntitySnapshot& e){SDL_RenderFlush(renderer);limited.render(c,e,{},Vector{8,8,2},0,0,64,Hit{},0,order);};
@@ -574,7 +613,7 @@ int main(int argc, char** argv) {
                 GLScene limited(win,1400,true);if(!limited.init())return 1;
                 auto block=std::make_shared<CachedChunk>();block->empty=false;block->blocks[index(8,8,8)]=stone;
                 auto far_only=std::make_shared<Cache>();far_only->set({0,0,2},block);auto both=std::make_shared<Cache>(*far_only);both->set({0,0,0},block);
-                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0},{0,0,2}});
+                auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,0},{0,0,2}});
                 auto wait=[&](const std::shared_ptr<Cache>& world,Vector eye,Vec3 want) {
                     auto until=Clock::now()+std::chrono::seconds(10);
                     do {SDL_RenderFlush(renderer);limited.render(world,{},{},eye,0,0,64,Hit{},0,order);if(limited.has_chunk_geometry(want))return true;std::this_thread::sleep_for(std::chrono::milliseconds(1));}while(Clock::now()<until);
@@ -590,7 +629,7 @@ int main(int argc, char** argv) {
                 GLScene tiny(win,64,true);if(!tiny.init())return 1;
                 auto chunk=std::make_shared<CachedChunk>();chunk->empty=false;chunk->blocks[index(8,8,8)]=stone;
                 auto world=std::make_shared<Cache>();world->set({0,0,0},chunk);
-                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,0}});
                 auto until=Clock::now()+std::chrono::seconds(10);
                 while(!tiny.budget_hit() && Clock::now()<until) {SDL_RenderFlush(renderer);tiny.render(world,{},{},Vector{8,8,2},0,0,64,Hit{},0,order);std::this_thread::sleep_for(std::chrono::milliseconds(1));}
                 if(!tiny.budget_hit())return 1;auto builds=tiny.mesh_builds();
@@ -600,7 +639,7 @@ int main(int argc, char** argv) {
             // Sun must be visible overhead and occluded by a solid roof.
             {
                 auto world=std::make_shared<Cache>();world->set({0,0,0},std::make_shared<CachedChunk>());
-                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,0}});
                 auto read=[&](const std::shared_ptr<Cache>& c) {
                     SDL_RenderFlush(renderer);gpu.render(c,{},{},Vector{8.5,8.5,8.5},0,1.5707963267948966,64,Hit{},0,order);
                     SDL_Rect rect{480,270,1,1};std::uint32_t v=0;if(SDL_RenderReadPixels(renderer,&rect,SDL_PIXELFORMAT_ARGB8888,&v,4)!=0)std::abort();return v;
@@ -610,7 +649,7 @@ int main(int argc, char** argv) {
                 if(((sun>>16)&255)<230 || ((sun>>8)&255)<210 || sun==hidden) {std::cerr<<"OpenGL sun visibility mismatch\n";return 1;}
             }
             auto scene=std::make_shared<Cache>();scene->set({0,0,0},std::make_shared<CachedChunk>());
-            auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+            auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,0}});
             std::vector<BodyCell> body;for(int y=6;y<=10;++y)for(int x=7;x<=10;++x)body.push_back({{x,y,12},stone});
             auto obj=EntityReplica::create(42,1,{0,0,0},.25,body);if(!obj)return 1;
             EntitySnapshot objects{std::make_shared<const EntityReplica>(*obj)};
@@ -632,7 +671,7 @@ int main(int argc, char** argv) {
         if(SDL_Init(SDL_INIT_VIDEO)!=0)return 1;
         auto world=std::make_shared<Cache>();auto block=std::make_shared<CachedChunk>();block->empty=false;
         for(int y=2;y<15;++y)for(int x=1;x<15;++x)block->blocks[index(x,y,12)]=stone;
-        world->set({0,0,0},block);auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+        world->set({0,0,0},block);auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,0}});
         std::uint64_t checksum[2]{};double elapsed[2]{};
         for(int mode=0;mode<2;++mode) {
             VulkanScene gpu(128u*1024u*1024u,480,mode!=0);if(!gpu.init())return 2;
@@ -671,7 +710,7 @@ int main(int argc, char** argv) {
                     auto column=std::make_shared<SkyColumn>();column->heights.fill(run==7?1000000:-1000);
                     for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x)scene->set_sky({x,0,z},column);
                 }
-                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{bx/16,base/16,bz/16}});
+                auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{bx/16,base/16,bz/16}});
                 auto frame=static_cast<const unsigned char*>(gpu.render(scene,{},{},Vector{double(bx)+8.0,double(base)+8.2,double(bz)+8.0},0,0,64,Hit{},0,order));
                 if(!frame) {std::cerr<<gpu.error()<<"\n";return 1;}
                 auto pixel=frame+(300*960+520)*4;
@@ -697,7 +736,7 @@ int main(int argc, char** argv) {
             {
                 VulkanScene faces;if(!faces.init())return 1;
                 auto world=std::make_shared<Cache>();auto block=std::make_shared<CachedChunk>();block->empty=false;block->blocks[index(8,8,8)]=stone;world->set({0,0,0},block);
-                auto empty=std::make_shared<Cache>();auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                auto empty=std::make_shared<Cache>();auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,0}});
                 struct View {Vector eye;double yaw,pitch;};constexpr double half_pi=1.5707963267948966;
                 const View views[]={{{8.5,8.5,3},0,0},{{8.5,8.5,14},2*half_pi,0},{{3,8.5,8.5},half_pi,0},{{14,8.5,8.5},-half_pi,0},{{8.5,3,8.5},0,half_pi},{{8.5,14,8.5},0,-half_pi}};
                 for(auto v:views) {
@@ -712,7 +751,7 @@ int main(int argc, char** argv) {
                 auto world=std::make_shared<Cache>();auto wall=std::make_shared<CachedChunk>();wall->empty=false;
                 for(int y=6;y<=10;++y)for(int x=7;x<=10;++x)wall->blocks[index(x,y,8)]=stone;
                 world->set({0,0,2},wall);world->set({0,0,-2},wall);auto empty=std::make_shared<Cache>();
-                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,2},{0,0,-2}});
+                auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,2},{0,0,-2}});
                 for(double yaw:{0.0,3.141592653589793}) {
                     auto pixel=[&](const std::shared_ptr<Cache>& c) {auto frame=static_cast<const unsigned char*>(offsets.render(c,{},{},Vector{8.5,8.5,8},yaw,0,64,Hit{},0,order));if(!frame)std::abort();auto p=frame+(270*960+480)*4;return std::array<unsigned char,3>{p[0],p[1],p[2]};};
                     for(int i=0;i<10 && offsets.mesh_count()<2;++i)pixel(world);
@@ -726,7 +765,7 @@ int main(int argc, char** argv) {
                 auto wall=[](Voxel v) {auto c=std::make_shared<CachedChunk>();c->empty=false;for(int y=6;y<=10;++y)for(int x=7;x<=10;++x)c->blocks[index(x,y,12)]=v;return c;};
                 auto old=std::make_shared<Cache>();old->set({0,0,0},wall(stone));
                 auto changed=std::make_shared<Cache>(*old);changed->set({0,0,0},wall(snow));
-                auto cleared=std::make_shared<Cache>();cleared->set({0,0,0},std::make_shared<CachedChunk>());auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                auto cleared=std::make_shared<Cache>();cleared->set({0,0,0},std::make_shared<CachedChunk>());auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,0}});
                 auto pixel=[&](VulkanScene& scene,const std::shared_ptr<Cache>& c) {
                     auto frame=static_cast<const unsigned char*>(scene.render(c,{},{},Vector{8,8.2,8},0,0,64,Hit{},0,order));
                     if(!frame)std::abort();auto p=frame+(300*960+520)*4;return std::array<unsigned char,3>{p[0],p[1],p[2]};
@@ -756,7 +795,7 @@ int main(int argc, char** argv) {
                 VulkanScene cached;if(!cached.init())return 1;
                 auto entity=EntityReplica::create(124,1,{0,0,0},0,{{{8,8,12},stone}});if(!entity)return 1;
                 EntitySnapshot body{std::make_shared<const EntityReplica>(*entity)};
-                auto world=std::make_shared<Cache>();auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0},{2,0,0}});
+                auto world=std::make_shared<Cache>();auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,0},{2,0,0}});
                 auto draw=[&](const std::shared_ptr<Cache>& c,const EntitySnapshot& e,Vector eye){return cached.render(c,e,{},eye,0,0,64,Hit{},0,order);};
                 if(!draw(world,body,{8,8,2}))return 1;auto total=cached.upload_bytes();
                 if(!draw(world,body,{8,8,2}) || cached.upload_bytes()-total!=6*40) {std::cerr<<"Vulkan reuploaded unchanged entity\n";return 1;}
@@ -772,7 +811,7 @@ int main(int argc, char** argv) {
             }
             {
                 VulkanScene cached;if(!cached.init())return 1;
-                auto world=std::make_shared<Cache>();auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                auto world=std::make_shared<Cache>();auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,0}});
                 std::vector<Point> players{{20,8,20}};
                 auto draw=[&] {return cached.render(world,{},players,Vector{8,8,2},0,0,64,Hit{},0,order);};
                 if(!draw())return 1;auto total=cached.upload_bytes();
@@ -787,7 +826,7 @@ int main(int argc, char** argv) {
                 VulkanScene pipelined(128u*1024u*1024u,960,true);if(!pipelined.init())return 1;
                 auto world=std::make_shared<Cache>();auto wall=std::make_shared<CachedChunk>();wall->empty=false;
                 for(int y=6;y<=10;++y)for(int x=7;x<=10;++x)wall->blocks[index(x,y,12)]=stone;
-                world->set({0,0,0},wall);auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                world->set({0,0,0},wall);auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,0}});
                 auto pixel=[&](const std::shared_ptr<Cache>& c) {
                     auto frame=static_cast<const unsigned char*>(pipelined.render(c,{},{},Vector{8,8.2,8},0,0,64,Hit{},0,order));
                     if(!frame)std::abort();auto p=frame+(300*960+520)*4;return std::array<unsigned char,3>{p[0],p[1],p[2]};
@@ -804,7 +843,7 @@ int main(int argc, char** argv) {
                 auto scene=std::make_shared<Cache>();auto a=std::make_shared<CachedChunk>();a->empty=false;a->blocks[index(8,8,8)]=stone;
                 auto b=std::make_shared<CachedChunk>();b->empty=false;b->blocks[index(8,8,8)]=stone;
                 scene->set({0,0,0},a);scene->set({2,0,0},b);
-                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0},{2,0,0}});
+                auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,0},{2,0,0}});
                 auto draw=[&](const std::shared_ptr<Cache>& world) {return arena.render(world,{},{},Vector{8,8,2},0,0,64,Hit{},0,order);};
                 for(int i=0;i<10 && arena.mesh_count()<2;++i)if(!draw(scene))return 1;
                 if(arena.mesh_count()!=2)return 1;
@@ -819,7 +858,7 @@ int main(int argc, char** argv) {
             {
                 VulkanScene scaled(128u*1024u*1024u,480);if(!scaled.init() || scaled.frame_width()!=480 || scaled.frame_height()!=270)return 1;
                 auto scene=std::make_shared<Cache>();scene->set({0,0,0},std::make_shared<CachedChunk>());
-                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,0}});
                 if(!scaled.render(scene,{},{},Vector{8,8,8},0,0,64,Hit{},0,order))return 1;
             }
             {
@@ -827,7 +866,7 @@ int main(int argc, char** argv) {
                 auto world=std::make_shared<Cache>();
                 auto block=std::make_shared<CachedChunk>();block->empty=false;block->blocks[index(8,8,8)]=stone;
                 world->set({0,0,0},block);world->set({1,0,0},block);
-                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0},{1,0,0}});
+                auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,0},{1,0,0}});
                 auto draw=[&](const std::shared_ptr<Cache>& scene) {return limited.render(scene,{},{},Vector{8,8,2},0,0,64,Hit{},0,order);};
                 for(int i=0;i<10 && !limited.budget_hit();++i)if(!draw(world))return 1;
                 if(!limited.budget_hit() || !limited.mesh_bytes())return 1;
@@ -841,7 +880,7 @@ int main(int argc, char** argv) {
                 VulkanScene limited(2200);if(!limited.init())return 1;
                 auto block=std::make_shared<CachedChunk>();block->empty=false;block->blocks[index(8,8,8)]=stone;
                 auto world=std::make_shared<Cache>();world->set({0,0,0},block);
-                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,0}});
                 auto obj=EntityReplica::create(99,1,{0,0,0},0,{{{8,8,10},stone}});if(!obj)return 1;
                 EntitySnapshot entities{std::make_shared<const EntityReplica>(*obj)};
                 auto draw=[&](const std::shared_ptr<Cache>& c,const EntitySnapshot& e){return limited.render(c,e,{},Vector{8,8,2},0,0,64,Hit{},0,order);};
@@ -857,7 +896,7 @@ int main(int argc, char** argv) {
                 VulkanScene limited(2200,960,false,true);if(!limited.init())return 1;
                 auto block=std::make_shared<CachedChunk>();block->empty=false;block->blocks[index(8,8,8)]=stone;
                 auto far_only=std::make_shared<Cache>();far_only->set({0,0,2},block);auto both=std::make_shared<Cache>(*far_only);both->set({0,0,0},block);
-                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0},{0,0,2}});
+                auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,0},{0,0,2}});
                 auto wait=[&](const std::shared_ptr<Cache>& world,Vector eye,Vec3 want) {
                     auto until=Clock::now()+std::chrono::seconds(10);
                     do {if(!limited.render(world,{},{},eye,0,0,64,Hit{},0,order))return false;if(limited.has_chunk_geometry(want))return true;std::this_thread::sleep_for(std::chrono::milliseconds(1));}while(Clock::now()<until);
@@ -873,7 +912,7 @@ int main(int argc, char** argv) {
                 VulkanScene tiny(64,480,false,true);if(!tiny.init())return 1;
                 auto chunk=std::make_shared<CachedChunk>();chunk->empty=false;chunk->blocks[index(8,8,8)]=stone;
                 auto world=std::make_shared<Cache>();world->set({0,0,0},chunk);
-                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,0}});
                 auto until=Clock::now()+std::chrono::seconds(10);
                 while(!tiny.budget_hit() && Clock::now()<until) {if(!tiny.render(world,{},{},Vector{8,8,2},0,0,64,Hit{},0,order))return 1;std::this_thread::sleep_for(std::chrono::milliseconds(1));}
                 if(!tiny.budget_hit())return 1;auto builds=tiny.mesh_builds();
@@ -883,7 +922,7 @@ int main(int argc, char** argv) {
             // Sun must be visible overhead and occluded by a solid roof.
             {
                 auto world=std::make_shared<Cache>();world->set({0,0,0},std::make_shared<CachedChunk>());
-                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,0}});
                 auto read=[&](const std::shared_ptr<Cache>& c) {
                     auto frame=static_cast<const unsigned char*>(gpu.render(c,{},{},Vector{8.5,8.5,8.5},0,1.5707963267948966,64,Hit{},0,order));
                     if(!frame)std::abort();auto p=frame+(270*960+480)*4;return std::array<unsigned char,3>{p[0],p[1],p[2]};
@@ -893,7 +932,7 @@ int main(int argc, char** argv) {
                 if(sun[0]<230 || sun[1]<210 || sun==hidden) {std::cerr<<"Vulkan sun visibility mismatch\n";return 1;}
             }
             auto scene=std::make_shared<Cache>();scene->set({0,0,0},std::make_shared<CachedChunk>());
-            auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+            auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,0}});
             std::vector<BodyCell> body;for(int y=6;y<=10;++y)for(int x=7;x<=10;++x)body.push_back({{x,y,12},stone});
             auto obj=EntityReplica::create(42,1,{0,0,0},.25,body);if(!obj)return 1;
             EntitySnapshot objects{std::make_shared<const EntityReplica>(*obj)};
