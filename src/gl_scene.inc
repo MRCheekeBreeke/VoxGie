@@ -42,10 +42,11 @@ class GLScene {
     PFNGLGETUNIFORMLOCATIONPROC uniform_location_=nullptr;
     PFNGLUNIFORM1IPROC uniform1i_=nullptr;
     PFNGLUNIFORM1FPROC uniform1f_=nullptr;
+    PFNGLUNIFORM3FPROC uniform3f_=nullptr;
     PFNGLACTIVETEXTUREPROC active_texture_=nullptr;
     PFNGLCLIENTACTIVETEXTUREARBPROC client_active_texture_=nullptr;
     GLuint program_=0, material_texture_=0, stream_buffer_=0;
-    GLint x_phase_=-1, y_phase_=-1, z_phase_=-1, max_distance_=-1, atlas_location_=-1;
+    GLint x_phase_=-1, y_phase_=-1, z_phase_=-1, max_distance_=-1, atlas_location_=-1,chunk_offset_=-1;
     SDL_Window* window_;
     std::unique_ptr<TerrainMeshWorker<Vertex>> worker_;
     std::unique_ptr<EntityMeshWorker<Vertex>> entity_worker_;
@@ -161,7 +162,7 @@ public:
         GL_PROC(link_program_,PFNGLLINKPROGRAMPROC,"glLinkProgram") GL_PROC(get_program_,PFNGLGETPROGRAMIVPROC,"glGetProgramiv")
         GL_PROC(program_log_,PFNGLGETPROGRAMINFOLOGPROC,"glGetProgramInfoLog") GL_PROC(delete_program_,PFNGLDELETEPROGRAMPROC,"glDeleteProgram")
         GL_PROC(uniform_location_,PFNGLGETUNIFORMLOCATIONPROC,"glGetUniformLocation") GL_PROC(uniform1i_,PFNGLUNIFORM1IPROC,"glUniform1i")
-        GL_PROC(uniform1f_,PFNGLUNIFORM1FPROC,"glUniform1f") GL_PROC(active_texture_,PFNGLACTIVETEXTUREPROC,"glActiveTexture")
+        GL_PROC(uniform1f_,PFNGLUNIFORM1FPROC,"glUniform1f") GL_PROC(uniform3f_,PFNGLUNIFORM3FPROC,"glUniform3f") GL_PROC(active_texture_,PFNGLACTIVETEXTUREPROC,"glActiveTexture")
         GL_PROC(client_active_texture_,PFNGLCLIENTACTIVETEXTUREARBPROC,"glClientActiveTexture")
 #undef GL_PROC
         GLint depth=0; glGetIntegerv_(GL_DEPTH_BITS,&depth); if(depth<16) return false;
@@ -175,7 +176,7 @@ public:
         delete_shader_(vs);delete_shader_(fs);
         GLint linked=0;if(program_) get_program_(program_,GL_LINK_STATUS,&linked);
         if(!linked) {char log[2048]{};if(program_)program_log_(program_,sizeof(log),nullptr,log);std::cerr<<"OpenGL shader link: "<<log<<'\n';return false;}
-        x_phase_=uniform_location_(program_,"x_phase"); y_phase_=uniform_location_(program_,"y_phase");z_phase_=uniform_location_(program_,"z_phase");max_distance_=uniform_location_(program_,"max_distance");atlas_location_=uniform_location_(program_,"atlas");
+        x_phase_=uniform_location_(program_,"x_phase"); y_phase_=uniform_location_(program_,"y_phase");z_phase_=uniform_location_(program_,"z_phase");max_distance_=uniform_location_(program_,"max_distance");atlas_location_=uniform_location_(program_,"atlas");chunk_offset_=uniform_location_(program_,"chunk_offset");
         glGenTextures_(1,&material_texture_);if(!material_texture_) return false;
         active_texture_(GL_TEXTURE0);glBindTexture_(GL_TEXTURE_2D,material_texture_);
         glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
@@ -282,8 +283,10 @@ public:
             uniform1f_(x_phase_,float(static_cast<std::uint64_t>(c.x*16)&63u));
             uniform1f_(y_phase_,float(static_cast<std::uint64_t>(c.y*16)&63u));
             uniform1f_(z_phase_,float(static_cast<std::uint64_t>(c.z*16)&63u));
-            glPushMatrix_(); glTranslated_(double(c.x*16)-x_origin,double(c.y*16)-y_origin,double(c.z*16)-z_origin); draw_vertices(m.buffer,m.count); glPopMatrix_();
+            uniform3f_(chunk_offset_,float(double(c.x*16)-x_origin),float(double(c.y*16)-y_origin),float(double(c.z*16)-z_origin));
+            draw_vertices(m.buffer,m.count);
         }
+        uniform3f_(chunk_offset_,0,0,0);
         // Entity VBOs are keyed by immutable geometry revision; the worker
         // prepares geometry while the render thread owns all GL resources.
         std::unordered_map<std::uint64_t,std::uint64_t> entity_revisions;

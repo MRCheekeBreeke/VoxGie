@@ -4,6 +4,7 @@ static constexpr const char* gl_scene_vert=R"GLSL(
 uniform float x_phase;
 uniform float y_phase;
 uniform float z_phase;
+uniform vec3 chunk_offset;
 varying vec3 position;
 varying vec3 normal;
 varying float material;
@@ -12,14 +13,15 @@ varying float ambient;
 varying vec3 block_light;
 varying float sunlight;
 void main() {
-    gl_Position=ftransform();
+    vec4 local_position=vec4(gl_Vertex.xyz+chunk_offset,1.0);
+    gl_Position=gl_ModelViewProjectionMatrix*local_position;
     position=gl_Vertex.xyz+vec3(x_phase,y_phase,z_phase);
     normal=gl_Normal;
     ambient=gl_Color.r;
     block_light=gl_MultiTexCoord0.xyz;
     sunlight=gl_Color.g;
     material=gl_Color.a*32.0;
-    distance_to_eye=length((gl_ModelViewMatrix*gl_Vertex).xyz);
+    distance_to_eye=length((gl_ModelViewMatrix*local_position).xyz);
 }
 )GLSL";
 static constexpr const char* gl_scene_frag=R"GLSL(
