@@ -42,6 +42,7 @@ class VulkanScene {
     void* vertex_data_=nullptr;
     VkDeviceSize vertex_capacity_=0;
     VkPhysicalDeviceMemoryProperties memory_properties_{};
+    VkPhysicalDeviceProperties device_properties_{};
     std::string error_;
     std::uint32_t width=960, height=540;
     std::size_t max_mesh_bytes_=128u*1024u*1024u;
@@ -280,6 +281,7 @@ public:
                 }
             }
             if(!physical_) throw std::runtime_error("No graphics-capable Vulkan device");
+            vkGetPhysicalDeviceProperties_(physical_,&device_properties_);
             vkGetPhysicalDeviceMemoryProperties_(physical_,&memory_properties_);
             float priority=1;VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};qi.queueFamilyIndex=family;qi.queueCount=1;qi.pQueuePriorities=&priority;
             VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};di.queueCreateInfoCount=1;di.pQueueCreateInfos=&qi;
@@ -302,6 +304,7 @@ public:
         } catch(const std::exception& e) { error_=e.what();return false; }
     }
     const std::string& error() const { return error_; }
+    const VkPhysicalDeviceProperties& device_properties() const {return device_properties_;}
     std::size_t mesh_count() const { return meshes_.size(); }
     bool has_chunk_geometry(Vec3 c) const {auto it=meshes_.find(c);return it!=meshes_.end() && !it->second.vertices.empty();}
     std::uint64_t signature_checks() const {return signature_checks_;}

@@ -48,3 +48,11 @@ Servers without SKY2 use legacy foliage shadows; servers without SKY use constan
 GPU lighting of saved independent bodies have limitations; see README.md.
 Saves with objects/grains/water/rotation cannot be opened by older builds.
 Back up worlds before upgrading; do not copy a running world.
+
+Session logs are created locally under %LOCALAPPDATA%\VoxGie\logs. They can
+contain IP addresses, player activity and (when implemented) chat; warn players
+and review files before sharing. Logs are not uploaded automatically. Stop the
+program before deleting them. Add --no-session-log to disable logging for that
+process (the game's option also disables its embedded server log). The remote
+server's operator controls its own log. Each file stops at 8 MiB; collection is
+incomplete, not a full audit. See docs/session-logs.md for details and privacy.

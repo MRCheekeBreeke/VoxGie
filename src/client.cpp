@@ -1,15 +1,24 @@
 #include "voxgie/net.hpp"
+#include "voxgie/session_log.hpp"
 #include <iostream>
 #include <string>
 
 int main(int argc, char** argv) {
-    if (argc > 3) { std::cerr << "Usage: voxgie_client [host] [port]\n"; return 1; }
-    const char* host = argc > 1 ? argv[1] : "127.0.0.1";
-    const char* port = argc > 2 ? argv[2] : "27020";
+    bool enable_log=true;std::string host="127.0.0.1",port="27020";int positional=0;
+    for(int i=1;i<argc;++i) {
+        std::string arg=argv[i];
+        if(arg=="--no-session-log") enable_log=false;
+        else if(positional==0) {host=arg;++positional;}
+        else if(positional==1) {port=arg;++positional;}
+        else {std::cerr<<"Usage: voxgie_client [host] [port] [--no-session-log]\n";return 1;}
+    }
+    voxgie::SessionLog log("client",enable_log);
+    if(enable_log && !log.active())std::cerr<<"Warning: cannot open client session log\n";
+    log.write("session_start",{{"role","command_line_client"},{"privacy","contains IPs and player activity"}});
     NetRuntime net; if (!net.ok) { std::cerr << "Socket initialization failed\n"; return 1; }
     addrinfo hints{}; hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
     addrinfo* addresses = nullptr;
-    int result = getaddrinfo(host, port, &hints, &addresses);
+    int result = getaddrinfo(host.c_str(), port.c_str(), &hints, &addresses);
     if (result != 0) { std::cerr << gai_strerror(result) << '\n'; return 1; }
     Socket fd = invalid_socket;
     for (auto* a = addresses; a; a = a->ai_next) {
@@ -37,8 +46,10 @@ int main(int argc, char** argv) {
             if (pending.size() > 65536) { std::cerr << "Response too long\n"; net_close(fd); return 1; }
         }
         auto end = pending.find('\n');
+        log.request("client",host,std::string_view(line).substr(0,line.size()-1),std::string_view(pending).substr(0,end));
         std::cout << pending.substr(0, end) << std::endl;
         pending.erase(0, end + 1);
     }
     net_close(fd);
+    log.write("client_stop",{{"result","0"}});
 }

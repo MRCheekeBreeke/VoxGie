@@ -2,6 +2,7 @@
 #include "voxgie/storage.hpp"
 #include "voxgie/server.hpp"
 #include "voxgie/local_transport.hpp"
+#include "voxgie/session_log.hpp"
 #include "voxgie/scene.hpp"
 #include <chrono>
 #include <memory>
@@ -27,7 +28,7 @@ constexpr bool physics_enabled=false;
 #endif
 struct Client {
     Socket fd; std::string input, output; bool alive = true; bool read_closed = false;
-    std::uint64_t id=0; bool joined=false; double x=0,y=0,z=0; bool lan_peer=false; bool entity_mode=false; bool angular_mode=false; bool large_angular=false;
+    std::uint64_t id=0; bool joined=false; double x=0,y=0,z=0; bool lan_peer=false; bool entity_mode=false; bool angular_mode=false; bool large_angular=false; std::string peer;
 };
 std::string player_request(Client& client, const std::vector<Client>& clients, const std::string& line, std::uint64_t& next_id, const voxgie::World& world) {
     std::istringstream in(line); std::string cmd,extra; in >> cmd;
@@ -99,10 +100,14 @@ std::string entity_request(voxgie::Scene& scene,const std::string& line,bool ena
 constexpr std::size_t max_clients = 32, max_line = 256, max_output = 65536;
 }
 int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
-                       const std::function<bool()>& should_run, std::promise<ServerStart>* ready, LanControl* lan, std::shared_ptr<LocalTransport> local) {
+                       const std::function<bool()>& should_run, std::promise<ServerStart>* ready, LanControl* lan, std::shared_ptr<LocalTransport> local, bool enable_log) {
+    voxgie::SessionLog log("server",enable_log);
+    if(enable_log && !log.active()) std::cerr << "Warning: cannot open server session log" << std::endl;
+    log.write("session_start",{{"role","server"},{"privacy","contains IPs and player activity"}});
     struct CloseLocal { std::shared_ptr<LocalTransport> p; ~CloseLocal() { if(p) p->close(); } } close_local{local};
     auto fail = [&](const std::string& message) {
         std::cerr << message << std::endl;
+        log.write("error",{{"message",message}});
         if (ready) { ready->set_value({0,message}); ready=nullptr; }
         return 1;
     };
@@ -129,12 +134,12 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
     std::cout << "VoxGie server on 127.0.0.1:" << port << " world: " << storage->path() << std::endl;
     if (ready) { ready->set_value({port,{}}); ready=nullptr; }
     std::vector<Client> clients;
-    if(local) clients.push_back({invalid_socket, {}, {}, true, false});
+    if(local) {clients.push_back({invalid_socket, {}, {}, true, false});clients.back().peer="local";log.write("connect",{{"peer","local"}});}
     std::uint64_t next_id=0;
     int result=0;
     using SimClock=std::chrono::steady_clock;
     auto next_tick=SimClock::now()+std::chrono::milliseconds(50),last_checkpoint=SimClock::now();
-    auto dispatch=[&](Client& c) -> std::string {
+    auto dispatch_raw=[&](Client& c) -> std::string {
         // Legacy clients cannot represent a non-lattice pose.
         // Refuse them before they can see or edit a false overlay.
         if((scene->has_rotation() && !c.angular_mode && c.input!="HELLO 10" && c.input!="HELLO 11") ||
@@ -182,6 +187,11 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         }
         return response.empty() ? voxgie::handle_request(world, c.input, storage.get(),!c.entity_mode) : response;
     };
+    auto dispatch=[&](Client& c) {
+        auto response=dispatch_raw(c);
+        log.request("server",c.peer,c.input,response);
+        return response;
+    };
     Socket lan_listener=invalid_socket, discovery=invalid_socket;
     auto close_lan=[&] { if(lan_listener!=invalid_socket) net_close(lan_listener); if(discovery!=invalid_socket) net_close(discovery); lan_listener=discovery=invalid_socket; };
     while (should_run()) {
@@ -200,9 +210,9 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                 bind(lan_listener,reinterpret_cast<sockaddr*>(&tcp),sizeof(tcp))==0 && listen(lan_listener,32)==0 && net_nonblocking(lan_listener) &&
                 bind(discovery,reinterpret_cast<sockaddr*>(&udp),sizeof(udp))==0 && net_nonblocking(discovery);
             if(!ok) {close_lan();lan->status=-1;lan->requested=false;std::cerr<<"LAN bind failed: TCP "<<lan->tcp_port<<" or UDP 27021 unavailable"<<std::endl;}
-            else {lan->status=1;std::cout<<"LAN OPEN TCP "<<lan->tcp_port<<" UDP 27021 (NO AUTHENTICATION)"<<std::endl;}
+            else {lan->status=1;log.write("lan_open",{{"warning","unencrypted and unauthenticated"}});std::cout<<"LAN OPEN TCP "<<lan->tcp_port<<" UDP 27021 (NO AUTHENTICATION)"<<std::endl;}
         } else if(lan && !lan->requested && lan_listener!=invalid_socket) {
-            close_lan();lan->status=0;
+            close_lan();lan->status=0;log.write("lan_closed");
             for(auto& c:clients) if(c.lan_peer) c.alive=false;
         }
         std::vector<NetPoll> fds{{listener, POLLIN, 0}};
@@ -281,7 +291,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             }
         } else if(!scene->has_activity()) next_tick=now+std::chrono::milliseconds(50);
         for (auto it = clients.begin(); it != clients.end();) {
-            if (!it->alive) { if(it->fd!=invalid_socket) net_close(it->fd); it = clients.erase(it); } else ++it;
+            if (!it->alive) { log.write("disconnect",{{"peer",it->peer}}); if(it->fd!=invalid_socket) net_close(it->fd); it = clients.erase(it); } else ++it;
         }
         if(lan_listener!=invalid_socket && (fds[2].revents & POLLIN)) {
             char query[64];sockaddr_in peer{};NetSockLen size=sizeof(peer);
@@ -294,10 +304,13 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         }
         if(local_active) local->wait_for_request(std::chrono::milliseconds(5));
         for(std::size_t k=0;k<(lan_listener==invalid_socket?1u:2u);++k) if (fds[k].revents & POLLIN) {
-            Socket fd = accept(k==0?listener:lan_listener, nullptr, nullptr);
+            sockaddr_in peer{};NetSockLen peer_size=sizeof(peer);
+            Socket fd = accept(k==0?listener:lan_listener, reinterpret_cast<sockaddr*>(&peer), &peer_size);
             if (fd != invalid_socket) {
                 if (clients.size() >= max_clients || !net_nonblocking(fd)) net_close(fd);
-                else { clients.push_back({fd, {}, {}, true, false}); clients.back().lan_peer=(k==1); }
+                else { clients.push_back({fd, {}, {}, true, false}); clients.back().lan_peer=(k==1);
+                    char ip[INET_ADDRSTRLEN]{};if(inet_ntop(AF_INET,&peer.sin_addr,ip,sizeof(ip)))clients.back().peer=ip;else clients.back().peer="unknown";
+                    log.write("connect",{{"peer",clients.back().peer}}); }
             }
         }
     }
@@ -305,5 +318,6 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
     for (auto& c : clients) if(c.fd!=invalid_socket) net_close(c.fd);
     close_lan(); if(lan) lan->status=0;
     net_close(listener);
+    log.write("server_stop",{{"result",std::to_string(result)}});
     return result;
 }

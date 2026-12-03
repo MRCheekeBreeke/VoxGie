@@ -2,6 +2,7 @@
 #include "voxgie/player.hpp"
 #include "voxgie/server.hpp"
 #include "voxgie/local_transport.hpp"
+#include "voxgie/session_log.hpp"
 #include "voxgie/settings.hpp"
 #include "voxgie/chunk_order.hpp"
 #include "voxgie/cache_prune.hpp"
@@ -338,8 +339,9 @@ class Network {
     unsigned port_;
     std::string host_;
     std::shared_ptr<LocalTransport> local_;
+    SessionLog* log_;
     std::string message_ = "CONNECTING";
-    void fail(const std::string& m) { std::lock_guard lock(mutex_); message_=m; connected_=false; }
+    void fail(const std::string& m) { if(log_)log_->write("network_error",{{"message",m}}); std::lock_guard lock(mutex_); message_=m; connected_=false; }
     void run() {
         Socket fd=invalid_socket;
         if(!local_) {
@@ -361,7 +363,7 @@ class Network {
         }
         auto close_fd=[&] {if(local_) local_->close(); if(fd!=invalid_socket) {net_close(fd);fd=invalid_socket;}};
         std::string pending;
-        auto request=[&](const std::string& cmd, std::string& response) {
+        auto raw_request=[&](const std::string& cmd, std::string& response) {
             if(local_) return local_->request(cmd,response);
             std::string s=cmd+"\n"; std::size_t sent=0;
             while (sent<s.size()) { auto n=send(fd,s.data()+sent,s.size()-sent,0); if (n<=0) return false; sent+=static_cast<std::size_t>(n); }
@@ -370,6 +372,11 @@ class Network {
                 pending.append(buf,static_cast<std::size_t>(n)); if (pending.size()>65536) return false;
             }
             auto end=pending.find('\n'); response=pending.substr(0,end); pending.erase(0,end+1); return true;
+        };
+        auto request=[&](const std::string& cmd,std::string& response) {
+            response.clear();bool ok=raw_request(cmd,response);
+            if(log_)log_->request("client",local_?"local":host_,cmd,ok?response:std::string{});
+            return ok;
         };
         std::string response;
         if (!request("HELLO 11",response)) { close_fd(); fail("PROTOCOL ERROR"); return; }
@@ -604,7 +611,7 @@ class Network {
         close_fd(); connected_=false;
     }
 public:
-    explicit Network(unsigned port,std::string host="127.0.0.1",std::shared_ptr<LocalTransport> local={}) : port_(port),host_(std::move(host)),local_(std::move(local)) { thread_=std::thread(&Network::run,this); }
+    explicit Network(unsigned port,std::string host="127.0.0.1",std::shared_ptr<LocalTransport> local={},SessionLog* log=nullptr) : port_(port),host_(std::move(host)),local_(std::move(local)),log_(log) { thread_=std::thread(&Network::run,this); }
     ~Network() { running_=false; if(local_) local_->close(); if (thread_.joinable()) thread_.join(); }
     void update(Vec3 c, Point p, int radius) { std::lock_guard lock(mutex_); centre_=c; position_=p; radius_=radius; }
     bool take_spawn(Point& p) { std::lock_guard lock(mutex_); if(!spawn_ready_) return false; p=spawn_; spawn_ready_=false; return true; }
@@ -892,11 +899,12 @@ bool save_screenshot(SDL_Renderer* renderer, const char* path) {
 }
 int main(int argc,char** argv) {
     unsigned port=0, smoke_seconds=3; std::string screenshot, early_screenshot, host="127.0.0.1"; bool exercise=false, fly_smoke=false, graphics_smoke=false, debug_smoke=false, brush_smoke=false, jump_smoke=false, gl_smoke=false, vk_smoke=false, external=false, menu_smoke=false, loading_smoke=false, lan_smoke=false, discover_smoke=false;
-    std::filesystem::path world_path, settings_path;
+    std::filesystem::path world_path, settings_path; bool session_logging=true;
     for(int i=1;i<argc;++i) {
         std::string arg=argv[i];
         if(arg=="--port" && i+1<argc) { try { auto s=std::string(argv[++i]); std::size_t n; auto p=std::stoul(s,&n); if(n!=s.size()||p==0||p>65535) throw std::out_of_range("port"); port=static_cast<unsigned>(p); external=true; } catch(...) { std::cerr<<"Invalid port\n";return 1; } }
         else if(arg=="--host" && i+1<argc) host=argv[++i];
+        else if(arg=="--no-session-log") session_logging=false;
         else if(arg=="--world" && i+1<argc) world_path=argv[++i];
         else if(arg=="--settings" && i+1<argc) settings_path=argv[++i];
         else if(arg=="--smoke" && i+1<argc) screenshot=argv[++i];
@@ -926,8 +934,13 @@ int main(int argc,char** argv) {
         try { settings_path=executable_directory(argv[0])/"settings.cfg"; }
         catch(const std::exception& e) { std::cerr<<"Settings path: "<<e.what()<<'\n'; return 1; }
     }
+    SessionLog session_log("client",session_logging);
+    if(session_logging && !session_log.active()) std::cerr<<"Warning: cannot open client session log\n";
+    if(session_log.active()) std::cerr<<"SESSION LOG "<<session_log.path()<<std::endl;
+    session_log.write("session_start",{{"role","client"},{"privacy","contains IPs and player activity"}});
     GraphicsSettings settings=load_settings(settings_path);
     NetRuntime net; if (!net.ok) { std::cerr << "Socket initialization failed\n"; return 1; }
+    session_log.write("hardware",{{"platform",SDL_GetPlatform()},{"cpu_cores",std::to_string(SDL_GetCPUCount())},{"system_ram_mb",std::to_string(SDL_GetSystemRAM())},{"cpu_cache_line",std::to_string(SDL_GetCPUCacheLineSize())}});
     if(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_TIMER)!=0) { std::cerr<<"SDL: "<<SDL_GetError()<<'\n';return 1; }
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE,24);
     SDL_Window* win=SDL_CreateWindow("VoxGie - prototype",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,960,540,SDL_WINDOW_RESIZABLE);
@@ -982,6 +995,19 @@ int main(int argc,char** argv) {
     if(settings.renderer==1 && !try_opengl()) graphics_message="OPENGL SCENE UNAVAILABLE";
     if(!renderer) std::cerr<<"No usable GPU renderer. OpenGL is required when Vulkan is unavailable.\n";
 #endif
+    if(renderer) {
+        SDL_RendererInfo info{};
+        if(SDL_GetRendererInfo(renderer,&info)==0)session_log.write("renderer",{{"driver",info.name?info.name:"unknown"},{"max_texture_width",std::to_string(info.max_texture_width)},{"max_texture_height",std::to_string(info.max_texture_height)}});
+        if(gl_scene && SDL_GL_GetCurrentContext()) {
+            auto get_string=reinterpret_cast<decltype(&glGetString)>(SDL_GL_GetProcAddress("glGetString"));
+            if(get_string) {
+                auto value=[&](GLenum n) {auto p=get_string(n);return p?reinterpret_cast<const char*>(p):"unknown";};
+                session_log.write("gpu",{{"backend","OpenGL"},{"vendor",value(GL_VENDOR)},{"device",value(GL_RENDERER)},{"version",value(GL_VERSION)}});
+            }
+        }
+        if(vk_scene) {const auto& p=vk_scene->device_properties();session_log.write("gpu",{{"backend","Vulkan"},{"device",p.deviceName},{"vendor_id",std::to_string(p.vendorID)},{"device_id",std::to_string(p.deviceID)},{"driver_version_raw",std::to_string(p.driverVersion)},{"api_version_raw",std::to_string(p.apiVersion)}});}
+        SDL_DisplayMode mode{};if(SDL_GetCurrentDisplayMode(0,&mode)==0)session_log.write("display",{{"width",std::to_string(mode.w)},{"height",std::to_string(mode.h)},{"refresh_hz",std::to_string(mode.refresh_rate)}});
+    }
     if(!renderer) { std::cerr<<"Renderer: "<<SDL_GetError()<<'\n';SDL_DestroyWindow(win);SDL_Quit();return 1; }
     if (settings.fullscreen && SDL_SetWindowFullscreen(win,SDL_WINDOW_FULLSCREEN_DESKTOP)!=0) {
         settings.fullscreen=false; graphics_message="FULLSCREEN UNAVAILABLE";
@@ -1194,6 +1220,7 @@ int main(int argc,char** argv) {
                 rect(renderer,220,430,520,40,{53,95,77,255});text(renderer,445,442,"BACK",2,{235,245,237,255});
                 text(renderer,220,490,menu_message,1,{255,190,170,255});
             }
+            text(renderer,180,520,session_logging?"SESSION LOGS MAY INCLUDE IP CHAT AND PLAYER ACTIVITY":"SESSION LOGGING DISABLED",1,{255,190,170,255});
             SDL_RenderPresent(renderer);SDL_Delay(16);
         }
         SDL_StopTextInput();if(scan!=invalid_socket) net_close(scan);
@@ -1208,7 +1235,7 @@ int main(int argc,char** argv) {
         try {
             if (world_path.empty()) world_path=executable_directory(argv[0])/"worlds"/"default";
             std::promise<ServerStart> ready; auto future=ready.get_future();
-            local_server=std::thread([&] { run_server(0,world_path,[&]{return server_running.load();},&ready,&lan,local_transport); });
+            local_server=std::thread([&] { run_server(0,world_path,[&]{return server_running.load();},&ready,&lan,local_transport,session_logging); });
             while(future.wait_for(std::chrono::milliseconds(16))!=std::future_status::ready) {
                 SDL_Event event;while(SDL_PollEvent(&event)) if(event.type==SDL_QUIT || (event.type==SDL_KEYDOWN && event.key.keysym.sym==SDLK_ESCAPE)) {running=false;server_running=false;}
                 SDL_SetRenderDrawColor(renderer,12,28,31,255);SDL_RenderClear(renderer);
@@ -1246,7 +1273,7 @@ int main(int argc,char** argv) {
     }
     int result=0;
     {
-    Network network(port,host,local_transport); EntityInterpolation interpolation;EntitySnapshot visual_entities;
+    Network network(port,host,local_transport,&session_log); EntityInterpolation interpolation;EntitySnapshot visual_entities;
     auto last=Clock::now(), started=last; int frames=0;
     double fps=0, frame_ms=0, render_ms=0, max_frame_ms=0;
     int slow_frames=0;
@@ -1599,5 +1626,6 @@ int main(int argc,char** argv) {
     server_running=false;
     if (local_server.joinable()) local_server.join();
     vk_scene.reset(); gl_scene.reset(); SDL_DestroyTexture(tex);SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();
+    session_log.write("client_stop",{{"result",std::to_string(result)}});
     return result;
 }
