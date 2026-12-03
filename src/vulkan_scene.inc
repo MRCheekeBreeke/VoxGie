@@ -93,6 +93,7 @@ class VulkanScene {
         return x*x+y*y+z*z;
     }
     bool may_fit(Vec3 target,std::size_t bytes) {
+        if(bytes>max_mesh_bytes_)return false;
         if(bytes<=max_mesh_bytes_-mesh_bytes_)return true;
         if(!farthest_valid_) {
             farthest_distance_=0;for(const auto& [c,m]:meshes_)if(!m.vertices.empty())farthest_distance_=std::max(farthest_distance_,priority_distance(c));
