@@ -35,6 +35,13 @@ with tempfile.TemporaryDirectory() as d:
     client=list(logs.glob('client-*.jsonl')); assert len(client)==1
     events=[json.loads(line) for line in client[0].read_text(encoding='utf-8').splitlines()]
     assert any(e['event']=='hardware' and int(e['cpu_cores'])>0 for e in events)
+    timings=[e for e in events if e['event']=='frame_timing'];assert timings, 'missing frame timing summary'
+    for e in timings:
+        n=int(e['frames']);assert n>0 and e['backend'] in ('OPENGL','VULKAN','TEST','MIXED')
+        assert 0<=int(e['over_100ms'])<=int(e['over_33_3ms'])<=int(e['over_16_7ms'])<=n
+        assert 0<=int(e['loading_frames'])<=n and 0<=int(e['paused_frames'])<=n
+        for kind in ('frame','scene_cpu','present_cpu'):
+            assert 0<=float(e[kind+'_ms_mean'])<=float(e[kind+'_ms_max'])
     assert any(e['event']=='request' and e['peer']=='local' for e in events)
     assert any(e['event']=='local_chunk_snapshot_batch' and e['role']=='client' and any(row[6]=='ok' for row in e['entries']) for e in events)
     servers=list(logs.glob('server-*.jsonl'));assert len(servers)==2

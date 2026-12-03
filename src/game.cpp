@@ -1559,6 +1559,13 @@ int main(int argc,char** argv) {
     auto last=Clock::now(), started=last; int frames=0;
     double fps=0, frame_ms=0, render_ms=0, max_frame_ms=0;
     int slow_frames=0;
+    // Aggregated CPU-side timing is diagnostic, not a GPU timer. Logging can
+    // be disabled; sampling does not retain per-frame data or player input.
+    struct FrameStats {
+        unsigned count=0,over_16=0,over_33=0,over_100=0,paused=0,loading=0,backends=0;
+        double frame_sum=0,frame_max=0,scene_sum=0,scene_max=0,present_sum=0,present_max=0;
+    } frame_stats;
+    auto last_frame_log=last;
     bool sent_click=false, sent_pause=false, sent_resume=false, sent_second_pause=false;
     int graphics_stage=0, brush_stage=0, jump_stage=0, gl_stage=0, lan_stage=0, social_stage=0;
     double jump_start=0, jump_peak=-10000;
@@ -1949,7 +1956,27 @@ int main(int argc,char** argv) {
             std::cout << "Frames: " << frames << " in " << std::chrono::duration<double>(Clock::now()-started).count() << " seconds; loaded chunks: " << cache.size() << "; full chunks: " << net_stats.full_chunks << "; same chunks: " << net_stats.unchanged_chunks << "; backend: " << (gl_scene?"OPENGL":vk_scene?"VULKAN":"TEST") << "; max frame ms: " << max_frame_ms << "; frames over 100ms: " << slow_frames << "\n";
             running=false;
         }
-        SDL_RenderPresent(renderer);
+        const auto present_start=session_log.active()?Clock::now():Clock::time_point{};SDL_RenderPresent(renderer);
+        if(session_log.active() && frames>1 && dt>0) {
+            const auto present_end=Clock::now();
+            const double elapsed=dt*1000, present=std::chrono::duration<double,std::milli>(present_end-present_start).count();
+            ++frame_stats.count;frame_stats.frame_sum+=elapsed;frame_stats.frame_max=std::max(frame_stats.frame_max,elapsed);
+            frame_stats.over_16+=elapsed>16.667;frame_stats.over_33+=elapsed>33.333;frame_stats.over_100+=elapsed>100.;
+            frame_stats.scene_sum+=render_ms;frame_stats.scene_max=std::max(frame_stats.scene_max,render_ms);
+            frame_stats.present_sum+=present;frame_stats.present_max=std::max(frame_stats.present_max,present);
+            frame_stats.paused+=paused;frame_stats.loading+=loading;frame_stats.backends|=gl_scene?1u:vk_scene?2u:4u;
+            if(present_end-last_frame_log>=std::chrono::seconds(2)) {
+                const double n=frame_stats.count;
+                session_log.write("frame_timing",{{"frames",std::to_string(frame_stats.count)},
+                    {"frame_ms_mean",std::to_string(frame_stats.frame_sum/n)},{"frame_ms_max",std::to_string(frame_stats.frame_max)},
+                    {"over_16_7ms",std::to_string(frame_stats.over_16)},{"over_33_3ms",std::to_string(frame_stats.over_33)},
+                    {"over_100ms",std::to_string(frame_stats.over_100)},{"scene_cpu_ms_mean",std::to_string(frame_stats.scene_sum/n)},
+                    {"scene_cpu_ms_max",std::to_string(frame_stats.scene_max)},{"present_cpu_ms_mean",std::to_string(frame_stats.present_sum/n)},
+                    {"present_cpu_ms_max",std::to_string(frame_stats.present_max)},{"paused_frames",std::to_string(frame_stats.paused)},
+                    {"loading_frames",std::to_string(frame_stats.loading)},{"backend",frame_stats.backends==1?"OPENGL":frame_stats.backends==2?"VULKAN":frame_stats.backends==4?"TEST":"MIXED"}});
+                frame_stats={};last_frame_log=present_end;
+            }
+        }
         // Do not impose a millisecond sleep on every active frame when the
         // player asks for uncapped rendering. Yield without a fixed delay;
         // paused/loading screens retain a short sleep to reduce power usage.
