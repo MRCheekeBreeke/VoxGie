@@ -1,4 +1,4 @@
-import os, socket, subprocess, sys, tempfile, threading, time
+import os, random, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 server_bin,client_bin,game_bin,probe_bin=sys.argv[1:5]
@@ -106,6 +106,19 @@ with tempfile.TemporaryDirectory() as d:
             try:answer=plain.recv(64)
             except (ConnectionResetError,OSError):answer=b''
             assert not answer.startswith(b'OK'),answer
+        # Deterministic malformed TLS records exercise bounded pre-authentication
+        # handling and ensure a legitimate peer can still connect afterwards.
+        rng=random.Random(51973)
+        for i in range(120):
+            with socket.create_connection(('127.0.0.1',port),timeout=3) as s:
+                length=rng.randrange(5,257);data=bytes(rng.randrange(256) for _ in range(length))
+                if i%2==0:data=b'\x16\x03\x03'+(length-5).to_bytes(2,'big')+data[5:]
+                try:s.sendall(data)
+                except OSError:pass
+            if i%20==0:time.sleep(.01)
+        time.sleep(.3)
+        after_fuzz=run_client(port,key,b'HELLO\n',timeout=8)
+        assert server.poll() is None and after_fuzz.returncode==0 and after_fuzz.stdout.strip()==b'OK VOXGIE 8',(server.poll(),after_fuzz.stdout,after_fuzz.stderr)
         bad=run_client(port,wrong,b'HELLO\n');assert bad.returncode!=0 and b'handshake' in bad.stderr.lower(),bad.stderr
         pipeline=subprocess.run([probe_bin,str(port),str(key)],env=env,capture_output=True,timeout=15);assert pipeline.returncode==0,(pipeline.returncode,pipeline.stdout,pipeline.stderr)
         burst=subprocess.run([probe_bin,str(port),str(key),'--write-burst'],env=env,capture_output=True,timeout=20);assert burst.returncode==0,(burst.returncode,burst.stdout,burst.stderr)
