@@ -314,7 +314,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                 }
             }
         }
-        if(log.active())log.write("local_chunk_snapshot",{{"role","server"},{"x",std::to_string(request.coord.x)},{"y",std::to_string(request.coord.y)},{"z",std::to_string(request.coord.z)},{"known",std::to_string(request.known)},{"revision",std::to_string(reply.revision)},{"result",reply.error.empty()?(reply.same?"same":"ok"):reply.error},{"sky",request.sky?"yes":"no"}});
+        if(log.active())log.local_chunk_snapshot("server",request.coord.x,request.coord.y,request.coord.z,request.known,reply.revision,reply.error.empty()?(reply.same?"same":"ok"):reply.error,request.sky);
         return reply;
     };
     Socket lan_listener=invalid_socket, discovery=invalid_socket;

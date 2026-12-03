@@ -618,7 +618,7 @@ class Network {
             LocalChunkReply local_reply;
             if(local_ && entity_mode) {
                 if(!local_->request_chunk({target,known,missing_sky},local_reply)) {fail("CHUNK ERROR");break;}
-                if(log_ && log_->active())log_->write("local_chunk_snapshot",{{"role","client"},{"x",std::to_string(target.x)},{"y",std::to_string(target.y)},{"z",std::to_string(target.z)},{"known",std::to_string(known)},{"revision",std::to_string(local_reply.revision)},{"result",local_reply.error.empty()?(local_reply.same?"same":"ok"):local_reply.error},{"sky",missing_sky?"yes":"no"}});
+                if(log_ && log_->active())log_->local_chunk_snapshot("client",target.x,target.y,target.z,known,local_reply.revision,local_reply.error.empty()?(local_reply.same?"same":"ok"):local_reply.error,missing_sky);
                 if(!local_reply.error.empty() || local_reply.revision<0 || (local_reply.same && (known<0 || local_reply.revision!=known)) ||
                    (!local_reply.same && ((local_reply.uniform<0 && !local_reply.chunk) || local_reply.uniform>max_material || (local_reply.uniform>=0 && local_reply.chunk))) ||
                    (missing_sky && !local_reply.sky) || !entity_stream.apply_list(local_reply.entities)) {fail("CHUNK ERROR");break;}

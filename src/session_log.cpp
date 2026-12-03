@@ -7,6 +7,8 @@
 #include <iomanip>
 #include <sstream>
 #include <system_error>
+#include <charconv>
+#include <iostream>
 #ifdef _WIN32
 #include <windows.h>
 #include <fcntl.h>
@@ -53,6 +55,17 @@ std::filesystem::path log_directory() {
 #endif
     return {};
 }
+std::FILE* open_exclusive(const std::filesystem::path& path) {
+#ifdef _WIN32
+    int fd=_wopen(path.c_str(),_O_CREAT|_O_EXCL|_O_WRONLY|_O_BINARY,_S_IREAD|_S_IWRITE);
+    if(fd<0)return nullptr;
+    auto file=_fdopen(fd,"wb");if(!file)_close(fd);return file;
+#else
+    int fd=open(path.c_str(),O_CREAT|O_EXCL|O_WRONLY,0600);
+    if(fd<0)return nullptr;
+    auto file=fdopen(fd,"wb");if(!file)close(fd);return file;
+#endif
+}
 std::string timestamp() {
     auto now=std::chrono::system_clock::now();
     auto seconds=std::chrono::system_clock::to_time_t(now);std::tm tm{};
@@ -82,30 +95,68 @@ SessionLog::SessionLog(std::string_view role,bool enabled) {
     for(int attempt=0;attempt<8 && !file_;++attempt) {
         auto ticks=std::chrono::system_clock::now().time_since_epoch().count();
         path_=directory/(std::string(role)+"-"+std::to_string(ticks)+"-"+std::to_string(pid)+"-"+std::to_string(serial++)+".jsonl");
-#ifdef _WIN32
-        int fd=_wopen(path_.c_str(),_O_CREAT|_O_EXCL|_O_WRONLY|_O_BINARY,_S_IREAD|_S_IWRITE);
-        if(fd>=0) {file_=_fdopen(fd,"wb");if(!file_)_close(fd);}
-#else
-        int fd=open(path_.c_str(),O_CREAT|O_EXCL|O_WRONLY,0600);
-        if(fd>=0) {file_=fdopen(fd,"wb");if(!file_)close(fd);}
-#endif
+        file_=open_exclusive(path_);
     }
     if(!file_)path_.clear();
-    else write("log_open",{{"build",VOXGIE_BUILD_REV},{"limit_bytes",std::to_string(max_bytes)}});
+    else {
+        started_=true;
+        if(auto value=std::getenv("VOXGIE_LOG_MAX_SEGMENTS")) {
+            std::size_t n=0;auto end=value+std::char_traits<char>::length(value);
+            auto [p,e]=std::from_chars(value,end,n);
+            if(e==std::errc{} && p==end && n>=1 && n<=1024)max_segments_=n;
+        }
+        write("log_open",{{"build",VOXGIE_BUILD_REV},{"limit_bytes",std::to_string(max_bytes)},{"max_segments",std::to_string(max_segments_)}});
+    }
 }
-SessionLog::~SessionLog() {if(file_) {write("session_end");std::fclose(file_);}}
+SessionLog::~SessionLog() {
+    if(started_) {write("session_end");std::lock_guard lock(mutex_);if(file_)std::fclose(file_);}
+}
+bool SessionLog::rotate_locked() {
+    if(segment_+1>=max_segments_)return false;
+    auto name=path_.stem().string()+"-part-"+std::to_string(segment_+1)+".jsonl";
+    auto next=path_.parent_path()/name;
+    auto next_file=open_exclusive(next);
+    if(!next_file) {std::cerr<<"Warning: cannot rotate session log\n";return false;}
+    auto end="{\"time\":"+json(timestamp())+",\"event\":\"log_rotated\",\"next\":"+json(name)+"}\n";
+    if(std::fwrite(end.data(),1,end.size(),file_)!=end.size() || std::fflush(file_)!=0) {
+        std::fclose(next_file);std::cerr<<"Warning: cannot write session log\n";return false;
+    }
+    std::fclose(file_);file_=next_file;++segment_;bytes_=0;
+    auto begin="{\"time\":"+json(timestamp())+",\"event\":\"log_continued\",\"segment\":"+json(std::to_string(segment_))+"}\n";
+    if(std::fwrite(begin.data(),1,begin.size(),file_)!=begin.size() || std::fflush(file_)!=0) {
+        std::cerr<<"Warning: cannot write session log\n";return false;
+    }
+    bytes_=begin.size();return true;
+}
+void SessionLog::emit_locked(const std::string& line) {
+    if(!file_ || capped_)return;
+    // Reserve room for the segment footer. Oversized individual events are
+    // rejected rather than allowing them to overrun the per-file bound.
+    if(line.size()>max_bytes-512 || bytes_+line.size()>max_bytes-512) {
+        if(line.size()>max_bytes-512 || !rotate_locked()) {
+            auto end="{\"time\":"+json(timestamp())+",\"event\":\"log_limit_reached\"}\n";
+            (void)std::fwrite(end.data(),1,end.size(),file_);std::fflush(file_);capped_=true;
+            std::cerr<<"Warning: session log limit reached or rotation failed\n";return;
+        }
+    }
+    if(std::fwrite(line.data(),1,line.size(),file_)!=line.size() || std::fflush(file_)!=0) {
+        capped_=true;std::cerr<<"Warning: session log write failed\n";return;
+    }
+    bytes_+=line.size();
+}
+void SessionLog::flush_batch_locked() {
+    if(!batch_count_)return;
+    auto line="{\"time\":"+json(timestamp())+",\"event\":"+json(batch_event_)+
+        (batch_event_=="request_batch"?",\"direction\":"+json(batch_direction_)+",\"peer\":"+json(batch_peer_):",\"role\":"+json(batch_direction_))+
+        ",\"entries\":["+batch_entries_+"]}\n";
+    batch_entries_.clear();batch_count_=0;emit_locked(line);
+}
 void SessionLog::write(std::string_view event,std::initializer_list<std::pair<std::string_view,std::string_view>> fields) {
     std::lock_guard lock(mutex_);if(!file_ || capped_)return;
+    flush_batch_locked();
     std::string line="{\"time\":"+json(timestamp())+",\"event\":"+json(event);
     for(auto [key,value]:fields) {line+=',';line+=json(key);line+=':';line+=json(value);}
-    line+="}\n";
-    if(bytes_+line.size()>max_bytes-128) {
-        line="{\"time\":"+json(timestamp())+",\"event\":\"log_limit_reached\"}\n";capped_=true;
-    }
-    if(std::fwrite(line.data(),1,line.size(),file_)!=line.size()) {capped_=true;return;}
-    bytes_+=line.size();
-    // Keep diagnostics useful on process failure. Never run this on the render thread per frame.
-    std::fflush(file_);
+    line+="}\n";emit_locked(line);
 }
 void SessionLog::request(std::string_view direction,std::string_view peer,std::string_view command,std::string_view response) {
     const auto separator=command.find(' ');auto verb=command.substr(0,separator);
@@ -121,7 +172,35 @@ void SessionLog::request(std::string_view direction,std::string_view peer,std::s
         logged=std::string(verb)+" "+(ok?decoded:"[invalid redacted]");
     }
     auto outcome=response.starts_with("ERR ") ? response.substr(0,128) : response.empty()?std::string_view("transport error"):std::string_view("ok");
-    write("request",{{"direction",direction},{"peer",peer},{"command",logged},{"result",outcome},{"response_bytes",std::to_string(response.size())}});
-}
+    // Keep every successful high-volume chunk request but batch the records:
+    // [UTC epoch milliseconds, command, result, response bytes]. Errors and
+    // other operations remain individual records and flush preceding batches.
+    const bool bulk=(verb=="CHUNK" || verb=="CHUNK_IF" || verb=="CHUNK_PACK" || verb=="CHUNK_ENTITY" || verb=="CHUNK_SKY_ENTITY") && outcome=="ok";
+    if(bulk) {
+        std::lock_guard lock(mutex_);if(!file_ || capped_)return;
+        auto now=std::chrono::steady_clock::now();
+        if(batch_count_ && (batch_event_!="request_batch" || batch_direction_!=direction || batch_peer_!=peer || batch_count_>=256 || now-batch_started_>=std::chrono::seconds(1)))flush_batch_locked();
+        if(capped_)return;
+        if(!batch_count_) {batch_event_="request_batch";batch_direction_=direction;batch_peer_=peer;batch_started_=now;}
+        auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        if(batch_count_)batch_entries_+=',';
+        batch_entries_+='['+std::to_string(ms)+','+json(logged)+','+json(outcome)+','+std::to_string(response.size())+']';++batch_count_;
+    } else write("request",{{"direction",direction},{"peer",peer},{"command",logged},{"result",outcome},{"response_bytes",std::to_string(response.size())}});
 
+}
+void SessionLog::local_chunk_snapshot(std::string_view role,std::int64_t x,std::int64_t y,std::int64_t z,std::int64_t known,std::int64_t revision,std::string_view result,bool sky) {
+    if(result!="ok" && result!="same") {
+        write("local_chunk_snapshot",{{"role",role},{"x",std::to_string(x)},{"y",std::to_string(y)},{"z",std::to_string(z)},{"known",std::to_string(known)},{"revision",std::to_string(revision)},{"result",result},{"sky",sky?"yes":"no"}});return;
+    }
+    std::lock_guard lock(mutex_);if(!file_ || capped_)return;
+    auto now=std::chrono::steady_clock::now();
+    if(batch_count_ && (batch_event_!="local_chunk_snapshot_batch" || batch_direction_!=role || batch_count_>=256 || now-batch_started_>=std::chrono::seconds(1)))flush_batch_locked();
+    if(capped_)return;
+    if(!batch_count_) {batch_event_="local_chunk_snapshot_batch";batch_direction_=role;batch_started_=now;}
+    auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    if(batch_count_)batch_entries_+=',';
+    batch_entries_+='['+std::to_string(ms)+','+std::to_string(x)+','+std::to_string(y)+','+std::to_string(z)+','+std::to_string(known)+','+std::to_string(revision)+','+json(result)+','+(sky?"true":"false")+']';++batch_count_;
+
+
+}
 }
