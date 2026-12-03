@@ -30,7 +30,7 @@ class VulkanScene {
     VkBuffer material_buffer_=VK_NULL_HANDLE;
     VkDeviceMemory material_memory_=VK_NULL_HANDLE;
     VkPipelineLayout layout_=VK_NULL_HANDLE;
-    VkPipeline pipeline_=VK_NULL_HANDLE;
+    VkPipeline pipeline_=VK_NULL_HANDLE,terrain_pipeline_=VK_NULL_HANDLE;
     VkImage color_=VK_NULL_HANDLE,depth_=VK_NULL_HANDLE;
     VkDeviceMemory color_memory_=VK_NULL_HANDLE,depth_memory_=VK_NULL_HANDLE;
     VkImageView color_view_=VK_NULL_HANDLE,depth_view_=VK_NULL_HANDLE;
@@ -213,6 +213,8 @@ class VulkanScene {
             VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};cb.attachmentCount=1;cb.pAttachments=&ca;
             VkGraphicsPipelineCreateInfo pi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};pi.stageCount=2;pi.pStages=stages;pi.pVertexInputState=&vi;pi.pInputAssemblyState=&ia;pi.pViewportState=&vp;pi.pRasterizationState=&raster;pi.pMultisampleState=&ms;pi.pDepthStencilState=&ds;pi.pColorBlendState=&cb;pi.layout=layout_;pi.renderPass=pass_;pi.subpass=0;
             require(vkCreateGraphicsPipelines_(device_,VK_NULL_HANDLE,1,&pi,nullptr,&pipeline_),"create graphics pipeline");
+            raster.cullMode=VK_CULL_MODE_BACK_BIT;
+            require(vkCreateGraphicsPipelines_(device_,VK_NULL_HANDLE,1,&pi,nullptr,&terrain_pipeline_),"create terrain pipeline");
         } catch(...) { if(vert) vkDestroyShaderModule_(device_,vert,nullptr);if(frag) vkDestroyShaderModule_(device_,frag,nullptr);throw; }
         vkDestroyShaderModule_(device_,vert,nullptr);vkDestroyShaderModule_(device_,frag,nullptr);
     }
@@ -289,6 +291,7 @@ public:
         if(device_) {
             for(int i=0;i<2;++i)if(readback_data_[i] && vkUnmapMemory_)vkUnmapMemory_(device_,readback_memory_[i]);
             if(vertex_data_ && vkUnmapMemory_) vkUnmapMemory_(device_,vertex_memory_);
+            if(terrain_pipeline_ && vkDestroyPipeline_) vkDestroyPipeline_(device_,terrain_pipeline_,nullptr);
             if(pipeline_ && vkDestroyPipeline_) vkDestroyPipeline_(device_,pipeline_,nullptr);
             if(layout_ && vkDestroyPipelineLayout_) vkDestroyPipelineLayout_(device_,layout_,nullptr);
             if(material_pool_ && vkDestroyDescriptorPool_) vkDestroyDescriptorPool_(device_,material_pool_,nullptr);
@@ -496,7 +499,7 @@ public:
             VkClearValue clear[2]{};clear[0].color.float32[0]=.59f;clear[0].color.float32[1]=.72f;clear[0].color.float32[2]=.80f;clear[0].color.float32[3]=1;clear[1].depthStencil={1,0};
             VkRenderPassBeginInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};rp.renderPass=pass_;rp.framebuffer=framebuffer_;rp.renderArea={{0,0},{width,height}};rp.clearValueCount=2;rp.pClearValues=clear;
             vkCmdBeginRenderPass_(command_,&rp,VK_SUBPASS_CONTENTS_INLINE);
-            vkCmdBindPipeline_(command_,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline_);
+            vkCmdBindPipeline_(command_,VK_PIPELINE_BIND_POINT_GRAPHICS,terrain_pipeline_);
             vkCmdBindDescriptorSets_(command_,VK_PIPELINE_BIND_POINT_GRAPHICS,layout_,0,1,&material_set_,0,nullptr);
             vkCmdPushConstants_(command_,layout_,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(push),&push);
             if(size) {
@@ -509,6 +512,8 @@ public:
                     vkCmdPushConstants_(command_,layout_,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(push),&push);
                     vkCmdDraw_(command_,static_cast<uint32_t>(mesh.vertices.size()),1,mesh.first_vertex,0);
                 }
+                // Dynamic objects and avatars retain the two-sided pipeline.
+                vkCmdBindPipeline_(command_,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline_);
                 push.chunk_offset[0]=push.chunk_offset[1]=push.chunk_offset[2]=0;
                 vkCmdPushConstants_(command_,layout_,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(push),&push);
                 const auto dynamic_count=entity_frame_.size()+sun_frame_.size()+avatar_cache_.size();

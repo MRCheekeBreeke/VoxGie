@@ -16,7 +16,7 @@ class GLScene {
 #define GL_BASE_LIST(X) \
     X(glGetIntegerv) X(glGetError) X(glPushAttrib) X(glPopAttrib) X(glPushClientAttrib) X(glPopClientAttrib) \
     X(glMatrixMode) X(glPushMatrix) X(glPopMatrix) X(glLoadIdentity) X(glLoadMatrixd) X(glTranslated) X(glRotated) X(glFrustum) X(glViewport) \
-    X(glClear) X(glClearColor) X(glEnable) X(glDisable) X(glDepthFunc) X(glDepthMask) X(glBlendFunc) \
+    X(glClear) X(glClearColor) X(glEnable) X(glDisable) X(glFrontFace) X(glCullFace) X(glDepthFunc) X(glDepthMask) X(glBlendFunc) \
     X(glFogf) X(glFogi) X(glFogfv) X(glPolygonOffset) X(glEnableClientState) X(glDisableClientState) X(glVertexPointer) X(glColorPointer) X(glNormalPointer) X(glTexCoordPointer) X(glDrawArrays) \
     X(glGenTextures) X(glDeleteTextures) X(glBindTexture) X(glTexParameteri) X(glTexImage2D)
 #define DECLARE_GL(name) decltype(&::name) name##_ = nullptr;
@@ -221,6 +221,9 @@ public:
         glDepthMask_(GL_TRUE); glDepthFunc_(GL_LEQUAL); glClearColor_(0.59f,0.72f,0.80f,1); glClear_(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
         glEnable_(GL_FOG); glFogi_(GL_FOG_MODE,GL_LINEAR); GLfloat fog[]={.59f,.72f,.80f,1}; glFogfv_(GL_FOG_COLOR,fog);
         glFogf_(GL_FOG_START,float(maxdist*.5)); glFogf_(GL_FOG_END,float(maxdist));
+        // The +Z-forward camera reflects the view basis, so outward terrain
+        // winding appears clockwise in the OpenGL framebuffer.
+        glEnable_(GL_CULL_FACE);glCullFace_(GL_BACK);glFrontFace_(GL_CW);
         client_active_texture_(GL_TEXTURE0);
         glEnableClientState_(GL_VERTEX_ARRAY); glEnableClientState_(GL_COLOR_ARRAY);glEnableClientState_(GL_NORMAL_ARRAY);glEnableClientState_(GL_TEXTURE_COORD_ARRAY);
         active_texture_(GL_TEXTURE0);glBindTexture_(GL_TEXTURE_2D,material_texture_);use_(program_);
@@ -325,7 +328,7 @@ public:
             draw_vertices(m.buffer,m.count);glPopMatrix_();
         }
         // Player boxes and brush overlay use the compatibility path.
-        use_(0);glDisableClientState_(GL_NORMAL_ARRAY);glDisableClientState_(GL_TEXTURE_COORD_ARRAY);
+        glDisable_(GL_CULL_FACE);use_(0);glDisableClientState_(GL_NORMAL_ARRAY);glDisableClientState_(GL_TEXTURE_COORD_ARRAY);
         std::vector<Vertex> extra;
         // Distant sun uses the depth buffer, so terrain naturally occludes it.
         glDisable_(GL_FOG);

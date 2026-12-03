@@ -405,6 +405,18 @@ int main(int argc, char** argv) {
                 else for(int i=0;i<3;++i) if(std::abs(int((pixel>>(16-8*i))&255)-int(((expected_color>>(8*i))&255)*0.84))>4) {std::cerr<<"OpenGL large-Y world texture mismatch\n";return 1;}
                 if(run==6 && (lit_pixel[0]<=int((pixel>>16)&255)+5 || std::abs(lit_pixel[1]-int((pixel>>8)&255))>2 || std::abs(lit_pixel[2]-int(pixel&255))>2)) {std::cerr<<"OpenGL RGB rendering/removal mismatch\n";return 1;}
             }
+            // All six outward voxel faces must survive back-face culling.
+            {
+                GLScene faces(win);if(!faces.init())return 1;
+                auto world=std::make_shared<Cache>();auto block=std::make_shared<CachedChunk>();block->empty=false;block->blocks[index(8,8,8)]=stone;world->set({0,0,0},block);
+                auto empty=std::make_shared<Cache>();auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                struct View {Vector eye;double yaw,pitch;};constexpr double half_pi=1.5707963267948966;
+                const View views[]={{{8.5,8.5,3},0,0},{{8.5,8.5,14},2*half_pi,0},{{3,8.5,8.5},half_pi,0},{{14,8.5,8.5},-half_pi,0},{{8.5,3,8.5},0,half_pi},{{8.5,14,8.5},0,-half_pi}};
+                for(auto v:views) {
+                    auto pixel=[&](const std::shared_ptr<Cache>& c) {SDL_RenderFlush(renderer);faces.render(c,{},{},v.eye,v.yaw,v.pitch,64,Hit{},0,order);SDL_Rect r{480,270,1,1};std::uint32_t p=0;if(SDL_RenderReadPixels(renderer,&r,SDL_PIXELFORMAT_ARGB8888,&p,4)!=0)std::abort();return p;};
+                    if(pixel(world)==pixel(empty)) {std::cerr<<"OpenGL culled an outward voxel face\n";return 1;}
+                }
+            }
             // Production mode builds off-thread. A stale result may never
             // replace a newer edit, and unloading must remove the mesh.
             {
@@ -562,6 +574,18 @@ int main(int argc, char** argv) {
                     auto changed=std::make_shared<Cache>(*scene);auto edited=std::make_shared<CachedChunk>();edited->empty=false;
                     changed->set({0,0,0},edited);gpu.render(changed,{},{},Vector{8,8.2,8},0,0,64,Hit{},0,order);
                     if(gpu.signature_checks()==checks) {std::cerr<<"Vulkan changed snapshot not checked\n";return 1;}
+                }
+            }
+            // All six outward voxel faces must survive back-face culling.
+            {
+                VulkanScene faces;if(!faces.init())return 1;
+                auto world=std::make_shared<Cache>();auto block=std::make_shared<CachedChunk>();block->empty=false;block->blocks[index(8,8,8)]=stone;world->set({0,0,0},block);
+                auto empty=std::make_shared<Cache>();auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                struct View {Vector eye;double yaw,pitch;};constexpr double half_pi=1.5707963267948966;
+                const View views[]={{{8.5,8.5,3},0,0},{{8.5,8.5,14},2*half_pi,0},{{3,8.5,8.5},half_pi,0},{{14,8.5,8.5},-half_pi,0},{{8.5,3,8.5},0,half_pi},{{8.5,14,8.5},0,-half_pi}};
+                for(auto v:views) {
+                    auto pixel=[&](const std::shared_ptr<Cache>& c) {auto frame=static_cast<const unsigned char*>(faces.render(c,{},{},v.eye,v.yaw,v.pitch,64,Hit{},0,order));if(!frame)std::abort();auto p=frame+(270*960+480)*4;return std::array<unsigned char,3>{p[0],p[1],p[2]};};
+                    if(pixel(world)==pixel(empty)) {std::cerr<<"Vulkan culled an outward voxel face\n";return 1;}
                 }
             }
             // Async mesh generation must discard old snapshots and converge
