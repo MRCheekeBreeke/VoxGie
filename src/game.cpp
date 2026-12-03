@@ -255,8 +255,8 @@ public:
     }
 };
 RgbLight light_sample(const LightCells& cells,Vec3 p) {auto it=cells.find(p);return it==cells.end()?RgbLight{}:it->second;}
-// Cell directly outside a unit face; a lit mesh disables merging so its light
-// may vary independently at each visible block face.
+// Sample the outside cell. Merged faces are guaranteed to share the same
+// sunlight and RGB key across their entire area.
 std::uint8_t face_sky(const SkyField* field,const MeshQuad& face,Vec3 chunk) {
     if(!field)return 15;
     auto p=face.corners[0];Vec3 world{chunk.x*16+p.x,chunk.y*16+p.y,chunk.z*16+p.z};
@@ -268,6 +268,40 @@ RgbLight face_light(const LightCells& cells,const MeshQuad& face,Vec3 chunk) {
     if(face.direction<0) {if(face.axis==0)--world.x;else if(face.axis==1)--world.y;else --world.z;}
     return light_sample(cells,world);
 }
+// Packed equality key: never merge faces with different RGB or skylight.
+std::uint32_t mesh_light_key(const LightCells& cells,const SkyField* sky,Vec3 chunk,Vec3 p) {
+    Vec3 world{chunk.x*16+p.x,chunk.y*16+p.y,chunk.z*16+p.z};
+    auto rgb=light_sample(cells,world);auto sun=sky?sky->at(world):std::uint8_t(15);
+    return std::uint32_t(sun)|(std::uint32_t(rgb.r)<<4)|(std::uint32_t(rgb.g)<<8)|(std::uint32_t(rgb.b)<<12);
+}
+
+// Delay the expensive 46-cubed sky flood until a face actually needs indirect
+// light. Direct level 15 is final whenever its chunk/sky column is loaded.
+class MeshLighting {
+    const Cache& cache_;Vec3 chunk_;const LightCells& rgb_;
+    std::shared_ptr<const SkyField> sky_;bool attempted_=false,has_column_;
+public:
+    MeshLighting(const Cache& cache,Vec3 chunk,const LightCells& rgb):cache_(cache),chunk_(chunk),rgb_(rgb),has_column_(cache.sky_column(chunk)!=nullptr) {}
+    std::uint8_t sun(Vec3 p) {
+        if(!has_column_)return 15; // same bright fallback as a missing SkyField
+        Vec3 world{chunk_.x*16+p.x,chunk_.y*16+p.y,chunk_.z*16+p.z};
+        if(attempted_)return sky_?sky_->at(world):std::uint8_t(15);
+        if(valid_voxel_position(world)) {
+            auto a=address_of(world);auto chunk=cache_.get(a.chunk);
+            if(chunk && cache_.sky_column(a.chunk)) {
+                auto block=chunk->blocks[index(a.x,a.y,a.z)];
+                if((block==air || is_foliage(block)) && cache_.direct_sky_level(world)==15)return 15;
+            }
+        }
+        if(!attempted_) {sky_=cache_.sky_chunk(chunk_);attempted_=true;}
+        return sky_?sky_->at(world):std::uint8_t(15);
+    }
+    std::uint32_t key(Vec3 p) {
+        Vec3 world{chunk_.x*16+p.x,chunk_.y*16+p.y,chunk_.z*16+p.z};auto rgb=light_sample(rgb_,world);
+        return std::uint32_t(sun(p))|(std::uint32_t(rgb.r)<<4)|(std::uint32_t(rgb.g)<<8)|(std::uint32_t(rgb.b)<<12);
+    }
+    bool used_field() const {return attempted_;}
+};
 
 namespace {
 struct Vector { double x,y,z; };

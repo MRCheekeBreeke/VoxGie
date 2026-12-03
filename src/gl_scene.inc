@@ -94,12 +94,15 @@ class GLScene {
             return sample(cache,world,false);
         };
         auto lights=cache.light_chunk(c);
-        auto sky=cache.sky_chunk(c);
+        MeshLighting lighting(cache,c,*lights);
         ++mesh_builds_;
-        auto faces=mesh_chunk(current->blocks,outside,lights->empty(),[&](Vec3 p){return sky?sky->at({c.x*16+p.x,c.y*16+p.y,c.z*16+p.z}):std::uint8_t(15);});
+        auto faces=mesh_chunk(current->blocks,outside,true,[&](Vec3 p){return lighting.key(p);});
         if(faces.empty()) { meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_}); return true; }
         std::vector<Vertex> vertices; vertices.reserve(faces.size()*6);
-        for(auto& face:faces) quad(vertices,face,face_light(*lights,face,c),face_sky(sky.get(),face,c)/15.0f);
+        for(auto& face:faces) {
+            auto key=face.light_key;
+            quad(vertices,face,RgbLight{std::uint8_t((key>>4)&15),std::uint8_t((key>>8)&15),std::uint8_t((key>>12)&15)},float(key&15)/15.0f);
+        }
         std::size_t bytes=vertices.size()*sizeof(Vertex);
         if(bytes>budget_-gpu_bytes_) {meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_,true,memory_generation_});++rejected_meshes_;return true;}
         for(int i=0;i<16 && glGetError_()!=GL_NO_ERROR;++i) {} // Discard pre-existing SDL errors.

@@ -60,6 +60,47 @@ int main(int argc, char** argv) {
         if(trace_scene(cache,entities,eye,dir,20).voxel || entity_solid(entities,{8,8,12}))return 7;
         std::cout<<"Separate entity CPU render, depth, pose, collision and local picking verified\n";return 0;
     }
+    if(argc==2 && std::string(argv[1])=="--mesh-sky-benchmark") {
+        auto make=[] {
+            Cache scene;auto empty=std::make_shared<CachedChunk>();auto ground=std::make_shared<CachedChunk>();ground->empty=false;
+            for(int z=0;z<16;++z)for(int x=0;x<16;++x)ground->blocks[index(x,2,z)]=stone;
+            for(int y=-1;y<=1;++y)for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x)scene.set({x,y,z},x==0 && y==0 && z==0?ground:empty);
+            auto col=std::make_shared<SkyColumn>();col->heights.fill(-1000);
+            for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x)scene.set_sky({x,0,z},col);
+            return scene;
+        };
+        std::vector<Cache> eager,lazy;for(int i=0;i<20;++i) {eager.push_back(make());lazy.push_back(make());}
+        double times[2]{};std::uint64_t checksums[2]{};
+        for(int mode=0;mode<2;++mode) {
+            auto start=Clock::now();
+            for(auto& sample:mode?lazy:eager) {
+                auto light=sample.light_chunk({0,0,0});auto sky=mode?std::shared_ptr<const SkyField>{}:sample.sky_chunk({0,0,0});
+                MeshLighting fast(sample,{0,0,0},*light);auto block=sample.get({0,0,0});
+                auto faces=mesh_chunk(block->blocks,[&](Vec3 p){return voxgie::Voxel(sample.get(address_of(p).chunk)?sample.get(address_of(p).chunk)->blocks[index(address_of(p).x,address_of(p).y,address_of(p).z)]:air);},true,
+                    [&](Vec3 p){return mode?fast.key(p):mesh_light_key(*light,sky.get(),{0,0,0},p);});
+                if(mode && fast.used_field())return 1;
+                checksums[mode]+=faces.size();for(auto& q:faces)checksums[mode]+=q.corners[0].x+q.corners[0].y+q.corners[0].z+q.material+q.ambient[0];
+            }
+            times[mode]=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+        }
+        if(checksums[0]!=checksums[1])return 2;
+        std::cout<<"20 open-sky chunk meshes: eager "<<times[0]<<" ms; lazy "<<times[1]<<" ms; checksum "<<checksums[0]<<"\n";return 0;
+    }
+    if(argc==2 && std::string(argv[1])=="--mesh-sky-equivalence") {
+        for(int mode=0;mode<4;++mode) {
+            Cache scene;auto empty=std::make_shared<CachedChunk>();auto solid=std::make_shared<CachedChunk>();solid->empty=false;
+            for(int z=0;z<16;++z)for(int x=0;x<16;++x)solid->blocks[index(x,2,z)]=stone;
+            for(int y=-1;y<=1;++y)for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x)if(!(mode==3 && x==1 && z==1))scene.set({x,y,z},x==0 && y==0 && z==0?solid:empty);
+            auto col=std::make_shared<SkyColumn>();col->filtered=true;col->heights.fill(mode==0?-1000:mode==1?10:100);col->solid.fill(mode==1?-1000:mode==2?100:-1000);
+            for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x)if(!(mode==3 && x==1 && z==1))scene.set_sky({x,0,z},col);
+            auto rgb=scene.light_chunk({0,0,0});MeshLighting fast(scene,{0,0,0},*rgb);auto eager=scene.sky_chunk({0,0,0});if(!eager)return 1;
+            for(int y=-1;y<=16;++y)for(int z=-1;z<=16;++z)for(int x=-1;x<=16;++x) {
+                Vec3 p{x,y,z};if(fast.sun(p)!=eager->at(p)) {std::cerr<<"Lazy skylight mismatch at "<<x<<","<<y<<","<<z<<" mode="<<mode<<"\n";return 2;}
+            }
+        }
+        Cache unknown;LightCells none;MeshLighting fallback(unknown,{0,0,0},none);if(fallback.sun({0,0,0})!=15 || fallback.used_field())return 3;
+        std::cout<<"Lazy skylight matches eager fields, foliage, roofs and missing chunks\n";return 0;
+    }
     if(argc==2 && std::string(argv[1])=="--sunlight-benchmark") {
         Cache scene;Vec3 c{0,0,0};
         for(int y=-1;y<=1;++y)for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x) {
@@ -183,6 +224,24 @@ int main(int argc, char** argv) {
         std::vector<std::uint32_t> a(1),b(1);Vector eye{8.5,8.5,8};
         render_scene(a,1,1,unlit,{},{},eye,0,0,64,{},0);render_scene(b,1,1,lit,{},{},eye,0,0,64,{},0);
         if(((b[0]>>16)&255)<=((a[0]>>16)&255) || (b[0]&0xffff)!=(a[0]&0xffff))return 9;
+        // Real propagated RGB values remain constant across every merged face.
+        Cache lamps;auto floor=make();floor->empty=false;floor->uniform=-1;
+        for(int z=0;z<16;++z)for(int x=0;x<16;++x)floor->blocks[index(x,5,z)]=stone;
+        floor->blocks[index(8,8,8)]=red_lamp;floor->index_lamps();lamps.set({0,0,0},floor);
+        auto actual_lights=lamps.light_chunk({0,0,0});
+        auto outside=[&](Vec3 p){return sample(lamps,p,false);};
+        auto key=[&](Vec3 p){return mesh_light_key(*actual_lights,nullptr,{0,0,0},p);};
+        auto unit=mesh_chunk(floor->blocks,outside,false,key),greedy=mesh_chunk(floor->blocks,outside,true,key);
+        if(greedy.size()>=unit.size())return 10;
+        auto component=[](MeshPoint p,int a){return a==0?p.x:a==1?p.y:p.z;};
+        for(const auto& q:greedy) {
+            auto p=q.corners[0];int a[3]={p.x,p.y,p.z};if(q.direction<0)--a[q.axis];
+            auto expected=key({a[0],a[1],a[2]});if(q.light_key!=expected)return 12;int u=(q.axis+1)%3,v=(q.axis+2)%3;
+            int u0=16,u1=0,v0=16,v1=0;
+            for(auto corner:q.corners) {u0=std::min(u0,component(corner,u));u1=std::max(u1,component(corner,u));v0=std::min(v0,component(corner,v));v1=std::max(v1,component(corner,v));}
+            for(int j=v0;j<v1;++j)for(int i=u0;i<u1;++i) {a[u]=i;a[v]=j;if(key({a[0],a[1],a[2]})!=expected)return 11;}
+        }
+        std::cout<<"RGB scene quads "<<unit.size()<<" unmerged -> "<<greedy.size()<<" greedy; all light boundaries preserved\n";
         std::cout<<"RGB loaded chunks, occlusion, mixing, faces, snapshot, invalidation and CPU rendering verified\n";return 0;
     }
     if(argc==2 && std::string(argv[1])=="--gl-height") {

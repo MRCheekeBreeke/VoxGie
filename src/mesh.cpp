@@ -2,13 +2,13 @@
 #include "voxgie/ambient.hpp"
 #include <array>
 namespace voxgie {
-std::vector<MeshQuad> mesh_chunk(const Chunk& chunk, const NeighborQuery& outside, bool merge,const std::function<std::uint8_t(Vec3)>& face_level) {
+std::vector<MeshQuad> mesh_chunk(const Chunk& chunk, const NeighborQuery& outside, bool merge,const std::function<std::uint32_t(Vec3)>& face_level) {
     std::vector<MeshQuad> result;
     for(int axis=0;axis<3;++axis) for(int dir : {-1,1}) {
         const int u=(axis+1)%3, v=(axis+2)%3;
         for(int slice=0;slice<chunk_edge;++slice) {
             std::array<Voxel,chunk_edge*chunk_edge> mask{};
-            std::array<std::uint8_t,chunk_edge*chunk_edge> light{};
+            std::array<std::uint32_t,chunk_edge*chunk_edge> light{};
             std::array<std::array<unsigned char,4>,chunk_edge*chunk_edge> shades{};
             auto query=[&](Vec3 p)->Voxel {
                 return p.x>=0 && p.x<16 && p.y>=0 && p.y<16 && p.z>=0 && p.z<16
@@ -43,7 +43,7 @@ std::vector<MeshQuad> mesh_chunk(const Chunk& chunk, const NeighborQuery& outsid
                     int p[3]{}; p[axis]=slice+(dir>0?1:0); p[u]=a+du; p[v]=b+dv;
                     return MeshPoint{p[0],p[1],p[2]};
                 };
-                MeshQuad quad{}; quad.material=material; quad.axis=axis; quad.direction=dir;
+                MeshQuad quad{}; quad.material=material; quad.light_key=light[a+chunk_edge*b];quad.axis=axis; quad.direction=dir;
                 if(dir>0) {quad.corners={point(0,0),point(width,0),point(width,height),point(0,height)};quad.ambient=shade;}
                 else {quad.corners={point(0,0),point(0,height),point(width,height),point(width,0)};quad.ambient={shade[0],shade[3],shade[2],shade[1]};}
                 result.push_back(quad);

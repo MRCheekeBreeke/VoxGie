@@ -1,6 +1,7 @@
 #pragma once
 #include <cstddef>
 #include <map>
+#include <iterator>
 #include <optional>
 
 namespace voxgie {

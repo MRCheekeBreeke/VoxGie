@@ -92,17 +92,18 @@ class VulkanScene {
             if(enclosed) { meshes_.emplace(c,Mesh{sig,{},cache_epoch_}); return false; }
         }
         auto lights=cache.light_chunk(c);
-        auto sky=cache.sky_chunk(c);
+        MeshLighting lighting(cache,c,*lights);
         ++mesh_builds_;
-        auto faces=mesh_chunk(current->blocks,[&](Vec3 p){ return sample(cache,{c.x*16+p.x,c.y*16+p.y,c.z*16+p.z},false); },lights->empty(),[&](Vec3 p){return sky?sky->at({c.x*16+p.x,c.y*16+p.y,c.z*16+p.z}):std::uint8_t(15);});
+        auto faces=mesh_chunk(current->blocks,[&](Vec3 p){ return sample(cache,{c.x*16+p.x,c.y*16+p.y,c.z*16+p.z},false); },true,[&](Vec3 p){return lighting.key(p);});
         std::size_t bytes=faces.size()*6*sizeof(Vertex);
         if(bytes>max_mesh_bytes_-mesh_bytes_) {meshes_.emplace(c,Mesh{sig,{},cache_epoch_,0,true,memory_generation_});++rejected_meshes_;return true;}
         std::vector<Vertex> out; out.reserve(faces.size()*6);
         for(auto& q:faces) {
-            auto light=face_light(*lights,q,c);
+            auto key=q.light_key;
+            RgbLight light{std::uint8_t((key>>4)&15),std::uint8_t((key>>8)&15),std::uint8_t((key>>12)&15)};
             constexpr std::array<int,6> standard={0,1,2,0,2,3}, flipped={1,2,3,1,3,0};
             const auto& triangles=q.ambient[0]+q.ambient[2]>q.ambient[1]+q.ambient[3] ? flipped : standard;
-            for(int i : triangles) { auto p=q.corners[i]; out.push_back({float(p.x),float(p.y),float(p.z),float(q.material),ambient_factor(q.ambient[i]),face_sky(sky.get(),q,c)/15.0f,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0),light.r/15.0f,light.g/15.0f,light.b/15.0f}); }
+            for(int i : triangles) { auto p=q.corners[i]; out.push_back({float(p.x),float(p.y),float(p.z),float(q.material),ambient_factor(q.ambient[i]),float(key&15)/15.0f,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0),light.r/15.0f,light.g/15.0f,light.b/15.0f}); }
         }
         auto pos=arena_.allocate(out.size());
         if(!pos) {compact_arena();pos=arena_.allocate(out.size());}

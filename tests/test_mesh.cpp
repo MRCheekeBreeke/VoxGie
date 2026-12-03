@@ -18,6 +18,19 @@ int main() {
         CHECK(right<=8 || left>=8);
     }
     CHECK(top_quads==2);
+    // RGB and sunlight participate together in greedy merging. This formerly
+    // produced 1536 individual quads whenever any lamp was nearby.
+    auto light_key=[](Vec3 p)->std::uint32_t {return 15u | (p.x<8?std::uint32_t(4)<<4:std::uint32_t(4)<<8);};
+    auto unmerged=mesh_chunk(c,air_outside,false,light_key),merged=mesh_chunk(c,air_outside,true,light_key);
+    CHECK(unmerged.size()==1536);CHECK(merged.size()==10);
+    for(const auto& q:merged) {
+        auto p=q.corners[0];int coord[3]={p.x,p.y,p.z};if(q.direction<0)--coord[q.axis];
+        auto expected=light_key({coord[0],coord[1],coord[2]});int u=(q.axis+1)%3,v=(q.axis+2)%3;
+        int min_u=16,max_u=0,min_v=16,max_v=0;
+        for(auto corner:q.corners) {min_u=std::min(min_u,component(corner,u));max_u=std::max(max_u,component(corner,u));min_v=std::min(min_v,component(corner,v));max_v=std::max(max_v,component(corner,v));}
+        for(int y=min_v;y<max_v;++y)for(int x=min_u;x<max_u;++x) {coord[u]=x;coord[v]=y;CHECK(light_key({coord[0],coord[1],coord[2]})==expected);}
+    }
+
     auto neighbor=[](Vec3 p) { return p.x==16 ? Voxel(stone) : Voxel(air); };
     auto adjacent=mesh_chunk(c,neighbor); int area=0;
     for(auto q:adjacent) {
