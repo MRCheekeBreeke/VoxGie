@@ -515,6 +515,21 @@ int main(int argc, char** argv) {
                 if(limited.entity_budget_hit() || !limited.gpu_bytes()) {std::cerr<<"OpenGL entity budget recovery failed\n";return 1;}
                 draw(empty,{});if(limited.budget_hit() || limited.gpu_bytes())return 1;
             }
+            // When a budget is full, nearby terrain displaces distant terrain;
+            // changing camera chunk makes the displaced mesh eligible again.
+            {
+                GLScene limited(win,1400,true);if(!limited.init())return 1;
+                auto block=std::make_shared<CachedChunk>();block->empty=false;block->blocks[index(8,8,8)]=stone;
+                auto far_only=std::make_shared<Cache>();far_only->set({0,0,2},block);auto both=std::make_shared<Cache>(*far_only);both->set({0,0,0},block);
+                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0},{0,0,2}});
+                auto wait=[&](const std::shared_ptr<Cache>& world,Vector eye,Vec3 want) {
+                    auto until=Clock::now()+std::chrono::seconds(10);
+                    do {SDL_RenderFlush(renderer);limited.render(world,{},{},eye,0,0,64,Hit{},0,order);if(limited.has_chunk_geometry(want))return true;std::this_thread::sleep_for(std::chrono::milliseconds(1));}while(Clock::now()<until);
+                    return false;
+                };
+                if(!wait(far_only,{8,8,2},{0,0,2}) || !wait(both,{8,8,2},{0,0,0}) || limited.has_chunk_geometry({0,0,2})) {std::cerr<<"OpenGL near mesh priority failed\n";return 1;}
+                if(!wait(both,{8,8,40},{0,0,2}) || limited.has_chunk_geometry({0,0,0})) {std::cerr<<"OpenGL moving mesh priority failed\n";return 1;}
+            }
             // Sun must be visible overhead and occluded by a solid roof.
             {
                 auto world=std::make_shared<Cache>();world->set({0,0,0},std::make_shared<CachedChunk>());
@@ -768,6 +783,21 @@ int main(int argc, char** argv) {
                 if(!draw(world,entities) || !limited.entity_budget_hit())return 1;
                 auto empty=std::make_shared<Cache>();if(!draw(empty,entities) || limited.entity_budget_hit() || !limited.mesh_bytes()) {std::cerr<<"Vulkan entity budget recovery failed\n";return 1;}
                 if(!draw(empty,{}) || limited.budget_hit() || limited.mesh_bytes())return 1;
+            }
+            // A nearby terrain mesh may displace a farther one under budget
+            // pressure; walking toward the displaced mesh restores it.
+            {
+                VulkanScene limited(2200,960,false,true);if(!limited.init())return 1;
+                auto block=std::make_shared<CachedChunk>();block->empty=false;block->blocks[index(8,8,8)]=stone;
+                auto far_only=std::make_shared<Cache>();far_only->set({0,0,2},block);auto both=std::make_shared<Cache>(*far_only);both->set({0,0,0},block);
+                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0},{0,0,2}});
+                auto wait=[&](const std::shared_ptr<Cache>& world,Vector eye,Vec3 want) {
+                    auto until=Clock::now()+std::chrono::seconds(10);
+                    do {if(!limited.render(world,{},{},eye,0,0,64,Hit{},0,order))return false;if(limited.has_chunk_geometry(want))return true;std::this_thread::sleep_for(std::chrono::milliseconds(1));}while(Clock::now()<until);
+                    return false;
+                };
+                if(!wait(far_only,{8,8,2},{0,0,2}) || !wait(both,{8,8,2},{0,0,0}) || limited.has_chunk_geometry({0,0,2})) {std::cerr<<"Vulkan near mesh priority failed\n";return 1;}
+                if(!wait(both,{8,8,40},{0,0,2}) || limited.has_chunk_geometry({0,0,0})) {std::cerr<<"Vulkan moving mesh priority failed\n";return 1;}
             }
             // Sun must be visible overhead and occluded by a solid roof.
             {

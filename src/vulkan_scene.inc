@@ -52,7 +52,7 @@ class VulkanScene {
             :x(x_),y(y_),z(z_),r(r_),g(g_),b(b_),nx(nx_),ny(ny_),nz(nz_),lr(light(lr_)),lg(light(lg_)),lb(light(lb_)) {}
     };
     static_assert(sizeof(Vertex)==40);
-    struct Mesh { std::array<std::uint64_t,36> signature{}; std::vector<Vertex> vertices; std::uint64_t checked_epoch=0; std::uint32_t first_vertex=0; bool rejected=false; std::uint64_t memory_generation=0; bool dirty=false; };
+    struct Mesh { std::array<std::uint64_t,36> signature{}; std::vector<Vertex> vertices; std::uint64_t checked_epoch=0; std::uint32_t first_vertex=0; bool rejected=false; std::uint64_t memory_generation=0; bool dirty=false; std::uint64_t priority_generation=0; };
     std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
     MeshArena arena_;
     std::unique_ptr<TerrainMeshWorker<Vertex>> worker_;
@@ -71,7 +71,8 @@ class VulkanScene {
     std::shared_ptr<const std::vector<Vec3>> order_;
     std::shared_ptr<const Cache> previous_cache_;
     std::size_t cursor_=0, mesh_bytes_=0;
-    std::uint64_t cache_epoch_=0,signature_checks_=0,memory_generation_=0,mesh_builds_=0;
+    std::uint64_t cache_epoch_=0,signature_checks_=0,memory_generation_=0,mesh_builds_=0,priority_generation_=0;
+    Vector priority_eye_{};Vec3 priority_chunk_{std::numeric_limits<std::int64_t>::min(),0,0};
     std::size_t rejected_meshes_=0;
     std::uint64_t geometry_uploads_=0, geometry_upload_bytes_=0, upload_bytes_=0;
     Vec3 cached_origin_{std::numeric_limits<std::int64_t>::min(),0,0};
@@ -86,6 +87,21 @@ class VulkanScene {
         if(bytes) {if(!arena_.release(it->second.first_vertex,it->second.vertices.size()))throw std::runtime_error("invalid mesh arena release");++memory_generation_;}
         if(it->second.rejected)--rejected_meshes_;
         meshes_.erase(it);
+    }
+    double priority_distance(Vec3 c) const {
+        double x=c.x*16.0+8-priority_eye_.x,y=c.y*16.0+8-priority_eye_.y,z=c.z*16.0+8-priority_eye_.z;
+        return x*x+y*y+z*z;
+    }
+    void evict_farther(Vec3 target,std::size_t bytes) {
+        if(bytes<=max_mesh_bytes_-mesh_bytes_)return;
+        std::vector<MeshEvictionCandidate> candidates;candidates.reserve(meshes_.size());
+        for(const auto& [coord,mesh]:meshes_)if(!mesh.vertices.empty())candidates.push_back({coord,priority_distance(coord),mesh.vertices.size()*sizeof(Vertex)});
+        auto plan=mesh_eviction_plan(std::move(candidates),priority_distance(target),bytes-(max_mesh_bytes_-mesh_bytes_));
+        for(auto coord:plan) {
+            auto it=meshes_.find(coord);if(it==meshes_.end())continue;
+            auto sig=it->second.signature;erase(it);
+            meshes_.emplace(coord,Mesh{sig,{},0,0,true,memory_generation_,false,priority_generation_});++rejected_meshes_;
+        }
     }
     void compact_arena() {
         arena_.clear();dirty_meshes_.clear();
@@ -117,7 +133,8 @@ class VulkanScene {
     void install_mesh(Vec3 c,const std::array<std::uint64_t,36>& sig,std::vector<Vertex> out) {
         auto it=meshes_.find(c);if(it!=meshes_.end())erase(it);
         std::size_t bytes=out.size()*sizeof(Vertex);
-        if(bytes>max_mesh_bytes_-mesh_bytes_) {meshes_.emplace(c,Mesh{sig,{},cache_epoch_,0,true,memory_generation_});++rejected_meshes_;return;}
+        evict_farther(c,bytes);
+        if(bytes>max_mesh_bytes_-mesh_bytes_) {meshes_.emplace(c,Mesh{sig,{},cache_epoch_,0,true,memory_generation_,false,priority_generation_});++rejected_meshes_;return;}
         auto pos=arena_.allocate(out.size());
         if(!pos) {compact_arena();pos=arena_.allocate(out.size());}
         if(!pos) throw std::runtime_error("mesh arena exhausted");
@@ -130,7 +147,7 @@ class VulkanScene {
         auto current=cache.get(c);auto it=meshes_.find(c);
         if(!current || current->empty) {if(it!=meshes_.end())erase(it);return false;}
         auto sig=signature(cache,c);
-        if(it!=meshes_.end() && it->second.signature==sig && (!it->second.rejected || it->second.memory_generation==memory_generation_)) {it->second.checked_epoch=cache_epoch_;return false;}
+        if(it!=meshes_.end() && it->second.signature==sig && (!it->second.rejected || (it->second.memory_generation==memory_generation_ && it->second.priority_generation==priority_generation_))) {it->second.checked_epoch=cache_epoch_;return false;}
         ++mesh_builds_;auto faces=build_terrain_mesh(cache,c);install_mesh(c,sig,encode_mesh(faces));return true;
     }
     void require(VkResult r,const char* what) { if(r!=VK_SUCCESS) throw std::runtime_error(std::string(what)+" ("+std::to_string(r)+")"); }
@@ -277,6 +294,7 @@ public:
     }
     const std::string& error() const { return error_; }
     std::size_t mesh_count() const { return meshes_.size(); }
+    bool has_chunk_geometry(Vec3 c) const {auto it=meshes_.find(c);return it!=meshes_.end() && !it->second.vertices.empty();}
     std::uint64_t signature_checks() const {return signature_checks_;}
     bool budget_hit() const { return rejected_meshes_>0 || rejected_entities_>0; }
     std::uint64_t mesh_builds() const {return mesh_builds_;}
@@ -320,6 +338,8 @@ public:
     const void* render(const std::shared_ptr<const Cache>& snapshot,const EntitySnapshot& entities,const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist,Hit selected,int brush,const std::shared_ptr<const std::vector<Vec3>>& order) {
         try {
             const Cache& cache=*snapshot;
+            priority_eye_=eye;Vec3 eye_chunk{std::int64_t(std::floor(eye.x/16)),std::int64_t(std::floor(eye.y/16)),std::int64_t(std::floor(eye.z/16))};
+            if(!(eye_chunk==priority_chunk_)) {priority_chunk_=eye_chunk;++priority_generation_;}
             if(previous_cache_!=snapshot) {++cache_epoch_;if(worker_)worker_->discard_stale(cache);}
             if(order_!=order) {order_=order;cursor_=0;}
             static const std::vector<Vec3> none; const auto& ordered=order_?*order_:none;
@@ -340,7 +360,7 @@ public:
                 auto current=cache.get(pos);auto it=meshes_.find(pos);
                 if(!current || current->empty) {if(it!=meshes_.end())erase(it);return;}
                 if(it==meshes_.end()) {built+=request(pos);return;}
-                if(it->second.rejected && it->second.memory_generation!=memory_generation_) {built+=request(pos);return;}
+                if(it->second.rejected && (it->second.memory_generation!=memory_generation_ || it->second.priority_generation!=priority_generation_)) {built+=request(pos);return;}
                 if(it->second.checked_epoch==cache_epoch_)return;
                 if(it->second.signature!=signature(cache,pos))built+=request(pos);
                 else it->second.checked_epoch=cache_epoch_;

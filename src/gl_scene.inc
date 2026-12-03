@@ -12,7 +12,7 @@ class GLScene {
             :x(x_),y(y_),z(z_),r(color(r_)),g(color(g_)),b(color(b_)),a(color(a_)),nx(normal(nx_)),ny(normal(ny_)),nz(normal(nz_)),lr(lr_),lg(lg_),lb(lb_) {}
     };
     static_assert(sizeof(Vertex)==32);
-    struct Mesh { GLuint buffer=0; int count=0; std::array<std::uint64_t,36> signature{}; std::uint64_t checked_epoch=0; bool rejected=false; std::uint64_t memory_generation=0; };
+    struct Mesh { GLuint buffer=0; int count=0; std::array<std::uint64_t,36> signature{}; std::uint64_t checked_epoch=0; bool rejected=false; std::uint64_t memory_generation=0,priority_generation=0; };
 #define GL_BASE_LIST(X) \
     X(glGetIntegerv) X(glGetError) X(glPushAttrib) X(glPopAttrib) X(glPushClientAttrib) X(glPopClientAttrib) \
     X(glMatrixMode) X(glPushMatrix) X(glPopMatrix) X(glLoadIdentity) X(glLoadMatrixd) X(glTranslated) X(glRotated) X(glFrustum) X(glViewport) \
@@ -61,7 +61,8 @@ class GLScene {
     std::shared_ptr<const std::vector<Vec3>> order_;
     std::shared_ptr<const Cache> previous_cache_;
     std::size_t cursor_=0, gpu_bytes_=0;
-    std::uint64_t cache_epoch_=0,signature_checks_=0,memory_generation_=0,mesh_builds_=0;
+    std::uint64_t cache_epoch_=0,signature_checks_=0,memory_generation_=0,mesh_builds_=0,priority_generation_=0;
+    Vector priority_eye_{};Vec3 priority_chunk_{std::numeric_limits<std::int64_t>::min(),0,0};
     std::size_t rejected_meshes_=0;
     std::size_t rejected_entities_=0;
     std::size_t budget_=256u*1024u*1024u;
@@ -72,6 +73,21 @@ class GLScene {
         if(it->second.buffer) { del_(1,&it->second.buffer); gpu_bytes_-=std::size_t(it->second.count)*sizeof(Vertex);++memory_generation_; }
         if(it->second.rejected)--rejected_meshes_;
         meshes_.erase(it);
+    }
+    double priority_distance(Vec3 c) const {
+        double x=c.x*16.0+8-priority_eye_.x,y=c.y*16.0+8-priority_eye_.y,z=c.z*16.0+8-priority_eye_.z;
+        return x*x+y*y+z*z;
+    }
+    void evict_farther(Vec3 target,std::size_t bytes) {
+        if(bytes<=budget_-gpu_bytes_)return;
+        std::vector<MeshEvictionCandidate> candidates;candidates.reserve(meshes_.size());
+        for(const auto& [coord,mesh]:meshes_)if(mesh.buffer)candidates.push_back({coord,priority_distance(coord),std::size_t(mesh.count)*sizeof(Vertex)});
+        auto plan=mesh_eviction_plan(std::move(candidates),priority_distance(target),bytes-(budget_-gpu_bytes_));
+        for(auto coord:plan) {
+            auto it=meshes_.find(coord);if(it==meshes_.end())continue;
+            auto sig=it->second.signature;erase(it);
+            meshes_.emplace(coord,Mesh{0,0,sig,0,true,memory_generation_,priority_generation_});++rejected_meshes_;
+        }
     }
     static void quad(std::vector<Vertex>& vertices,const MeshQuad& q,RgbLight light,float sunlight=1) {
         constexpr std::array<int,6> standard={0,1,2,0,2,3}, flipped={1,2,3,1,3,0};
@@ -112,18 +128,19 @@ class GLScene {
         auto it=meshes_.find(c);if(it!=meshes_.end())erase(it);
         if(vertices.empty()) { meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_}); return; }
         std::size_t bytes=vertices.size()*sizeof(Vertex);
-        if(bytes>budget_-gpu_bytes_) {meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_,true,memory_generation_});++rejected_meshes_;return;}
+        evict_farther(c,bytes);
+        if(bytes>budget_-gpu_bytes_) {meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_,true,memory_generation_,priority_generation_});++rejected_meshes_;return;}
         for(int i=0;i<16 && glGetError_()!=GL_NO_ERROR;++i) {} // Discard pre-existing SDL errors.
         GLuint buffer=0; gen_(1,&buffer); bind_(GL_ARRAY_BUFFER,buffer);
         data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(bytes),vertices.data(),GL_STATIC_DRAW);
-        if(!buffer || glGetError_()!=GL_NO_ERROR) {if(buffer)del_(1,&buffer);meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_,true,memory_generation_});++rejected_meshes_;return;}
+        if(!buffer || glGetError_()!=GL_NO_ERROR) {if(buffer)del_(1,&buffer);meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_,true,memory_generation_,priority_generation_});++rejected_meshes_;return;}
         gpu_bytes_+=bytes; meshes_.emplace(c,Mesh{buffer,static_cast<int>(vertices.size()),sig,cache_epoch_});
     }
     bool update_one(const Cache& cache,Vec3 c) {
         auto current=cache.get(c);auto it=meshes_.find(c);
         if(!current || current->empty) {if(it!=meshes_.end())erase(it);return false;}
         auto sig=signature(cache,c);
-        if(it!=meshes_.end() && it->second.signature==sig && (!it->second.rejected || it->second.memory_generation==memory_generation_)) {it->second.checked_epoch=cache_epoch_;return false;}
+        if(it!=meshes_.end() && it->second.signature==sig && (!it->second.rejected || (it->second.memory_generation==memory_generation_ && it->second.priority_generation==priority_generation_))) {it->second.checked_epoch=cache_epoch_;return false;}
         ++mesh_builds_;auto faces=build_terrain_mesh(cache,c);install_mesh(c,sig,encode_mesh(faces));return true;
     }
     void draw_vertices(GLuint buffer,int count) {
@@ -193,6 +210,7 @@ public:
         if(program_ && delete_program_) delete_program_(program_);
     }
     std::size_t mesh_count() const { return meshes_.size(); }
+    bool has_chunk_geometry(Vec3 c) const {auto it=meshes_.find(c);return it!=meshes_.end() && it->second.buffer!=0;}
     std::uint64_t signature_checks() const {return signature_checks_;}
     bool budget_hit() const { return rejected_meshes_>0 || rejected_entities_>0; }
     std::uint64_t mesh_builds() const {return mesh_builds_;}
@@ -200,6 +218,8 @@ public:
     bool entity_budget_hit() const {return rejected_entities_>0;}
     void render(const std::shared_ptr<const Cache>& cache_snapshot, const EntitySnapshot& entities,const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist, Hit selected,int brush, const std::shared_ptr<const std::vector<Vec3>>& order) {
         const Cache& cache=*cache_snapshot;
+        priority_eye_=eye;Vec3 eye_chunk{std::int64_t(std::floor(eye.x/16)),std::int64_t(std::floor(eye.y/16)),std::int64_t(std::floor(eye.z/16))};
+        if(!(eye_chunk==priority_chunk_)) {priority_chunk_=eye_chunk;++priority_generation_;}
         // SDL's renderer state is restored exactly so its HUD can be queued afterward.
         glPushAttrib_(GL_ALL_ATTRIB_BITS); glPushClientAttrib_(GL_CLIENT_ALL_ATTRIB_BITS);
         GLint old_program=0; glGetIntegerv_(GL_CURRENT_PROGRAM,&old_program); use_(0);
@@ -251,7 +271,7 @@ public:
             auto current=cache.get(pos);auto it=meshes_.find(pos);
             if(!current || current->empty) {if(it!=meshes_.end())erase(it);return;}
             if(it==meshes_.end()) {built+=request(pos);return;}
-            if(it->second.rejected && it->second.memory_generation!=memory_generation_) {built+=request(pos);return;}
+            if(it->second.rejected && (it->second.memory_generation!=memory_generation_ || it->second.priority_generation!=priority_generation_)) {built+=request(pos);return;}
             if(it->second.checked_epoch==cache_epoch_)return;
             if(it->second.signature!=signature(cache,pos))built+=request(pos);
             else it->second.checked_epoch=cache_epoch_;

@@ -1,4 +1,5 @@
 #include "voxgie/mesh_arena.hpp"
+#include "voxgie/mesh_eviction.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <iostream>
@@ -7,6 +8,11 @@
 #define CHECK(x) do { if(!(x)) {std::cerr<<"FAIL "<<__LINE__<<" "<<#x<<'\n';return 1;} } while(0)
 int main() {
     using namespace voxgie;
+    std::vector<MeshEvictionCandidate> candidates{{{1,0,0},100,50},{{2,0,0},400,30},{{3,0,0},900,40},{{4,0,0},25,90}};
+    auto plan=mesh_eviction_plan(candidates,100,60);
+    CHECK(plan.size()==2 && plan[0]==(Vec3{3,0,0}) && plan[1]==(Vec3{2,0,0}));
+    CHECK(mesh_eviction_plan(candidates,100,71).empty()); // do not displace equal or nearer chunks
+    CHECK(mesh_eviction_plan(candidates,100,0).empty());
     MeshArena arena(128);CHECK(arena.allocate(40)==0);CHECK(arena.allocate(40)==40);CHECK(arena.allocate(48)==80);
     CHECK(!arena.allocate(1));CHECK(arena.release(40,40));CHECK(!arena.release(40,40));
     CHECK(arena.allocate(20)==40);CHECK(arena.allocate(20)==60);CHECK(arena.release(60,20));
