@@ -1570,7 +1570,10 @@ int main(int argc,char** argv) {
             running=false;
         }
         SDL_RenderPresent(renderer);
-        SDL_Delay(1);
+        // Do not impose a millisecond sleep on every active frame when the
+        // player asks for uncapped rendering. Yield without a fixed delay;
+        // paused/loading screens retain a short sleep to reduce power usage.
+        SDL_Delay(paused || loading ? 1 : 0);
     }
     } // network client closes while the embedded server is still running
     server_running=false;
