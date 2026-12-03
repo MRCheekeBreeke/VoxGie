@@ -1,5 +1,6 @@
 #include "voxgie/scene.hpp"
 #include "voxgie/rotation_motion.hpp"
+#include "voxgie/structural_load.hpp"
 #include "voxgie/protocol.hpp"
 #include <chrono>
 #include <cmath>
@@ -78,6 +79,58 @@ int main() {
         for(int i=0;i<60;++i)scene.tick(.05,[](Vec3){return false;},true);
         CHECK(!scene.has_rotation() && scene.bodies()[0].body.origin().y==200);
     }
+    // General load failure: a weak lamp bond carries a cantilevered stone
+    // column. It splits without deleting or changing any voxel, revisions
+    // invalidate stale edits, and the detached stone continues falling.
+    auto loaded=dir/"loaded";fs::create_directories(loaded);
+    {
+        World w;Storage s(loaded);s.load(w);std::string error;
+        CHECK(s.set(w,{700,199,0},stone,error));std::vector<BodyCell> cells={{{0,0,0},red_lamp}};
+        for(int y=0;y<30;++y)cells.push_back({{1,y,0},stone});
+        auto body=VoxelBody::create({700,200,0},cells);CHECK(body && s.set_scene(w,{},{{1,*body}},error));
+        Scene scene(w,s);auto old_rev=scene.entity_geometry(1)->revision;
+        CHECK(scene.tick(.05,[](Vec3){return false;},true));CHECK(scene.bodies().size()==2);
+        CHECK(scene.break_entity(1,old_rev,{0,0,0},0)=="ERR stale\n");
+        std::size_t stone_count=0,lamp_count=0;std::uint64_t falling_id=0;
+        for(const auto& b:scene.bodies())for(auto [p,v]:b.body.cells()) {(void)p;stone_count+=v==stone;lamp_count+=v==red_lamp;if(v==stone)falling_id=b.id;}
+        CHECK(stone_count==30 && lamp_count==1 && falling_id!=0);
+        CHECK(w.get({701,200,0})==air && w.view_get({701,200,0})==stone);
+        CHECK(scene.tick(.05,[](Vec3){return false;},true));
+        for(const auto& b:scene.bodies())if(b.id==falling_id)CHECK(b.body.offset_y()>0 && b.body.offset_y()<1);
+        CHECK(scene.checkpoint(error));
+    }
+    {World w;Storage s(loaded);s.load(w);Scene scene(w,s);CHECK(scene.bodies().size()==2);
+        std::size_t count=0;for(const auto& b:scene.bodies())count+=b.body.cells().size();CHECK(count==31);}
+    // If too many pieces would exceed the scene budget, do not publish a
+    // partial split or drop any material.
+    auto load_capacity=dir/"load-capacity";fs::create_directories(load_capacity);
+    {
+        World w;Storage s(load_capacity);s.load(w);std::string error;std::vector<BodyCell> cells;
+        for(int x=0;x<20;++x)for(int z=0;z<14;++z)cells.push_back({{x,0,z},red_lamp});
+        for(int x=0;x<20;x+=2)for(int z=0;z<14;z+=2)for(int y=1;y<=50;++y)cells.push_back({{x,y,z},stone});
+        auto body=VoxelBody::create({800,200,0},cells);CHECK(body && s.set_scene(w,{},{{1,*body}},error));Scene scene(w,s);
+        auto revision=scene.entity_geometry(1)->revision;
+        auto floor=[](Vec3 p){return p.y==199 && p.x>=800 && p.x<820 && p.z>=0 && p.z<14;};
+        auto overloaded=plan_static_load(*body,floor,default_voxel_mass_grams,default_bond_strength);
+        CHECK(overloaded.status==LoadStatus::split && overloaded.components.size()==71);
+        scene.tick(.05,floor,true);CHECK(scene.bodies().size()==1 && scene.bodies()[0].body.cells()==body->cells());
+        CHECK(scene.entity_geometry(1)->revision==revision && !scene.has_rotation() && !s.poisoned());
+    }
+    // A failed publication after the load fracture journal must recover the
+    // complete split before serving, with no partial or lost geometry.
+    auto load_recovery=dir/"load-recovery";fs::create_directories(load_recovery);
+    {
+        World w;Storage s(load_recovery);s.load(w);std::string error;CHECK(s.set(w,{720,199,0},stone,error));
+        std::vector<BodyCell> cells={{{0,0,0},red_lamp}};for(int y=0;y<30;++y)cells.push_back({{1,y,0},stone});
+        auto body=VoxelBody::create({720,200,0},cells);CHECK(body && s.set_scene(w,{},{{1,*body}},error));
+        Scene scene(w,s);fs::remove(load_recovery/"bodies.vgo");fs::create_directory(load_recovery/"bodies.vgo");
+        bool failed=false;try{scene.tick(.05,[](Vec3){return false;},true);}catch(const std::exception&){failed=true;}
+        CHECK(failed && s.poisoned() && fs::exists(load_recovery/".transaction.vgj"));
+    }
+    fs::remove(load_recovery/"bodies.vgo");
+    {World w;Storage s(load_recovery);s.load(w);Scene scene(w,s);CHECK(scene.bodies().size()==2);
+        std::size_t count=0;for(const auto& b:scene.bodies())count+=b.body.cells().size();CHECK(count==31);
+        CHECK(!fs::exists(load_recovery/".transaction.vgj"));}
     // Overlapping fall paths remain disjoint, and an external player-sized
     // obstacle stops bodies before their cells enter it.
     auto collision=dir/"collision";fs::create_directories(collision);

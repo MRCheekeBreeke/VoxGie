@@ -152,4 +152,35 @@ with tempfile.TemporaryDirectory() as directory:
             assert req(client,stream,'HELLO 11')=='OK VOXGIE 11'
             items=entities(client,stream);assert len(items)==1 and int(items[0][7])==12,items
     finally:stop(proc)
+# Static overload must split non-tree materials on the authoritative server;
+# all geometry remains separately streamed and survives restart.
+with tempfile.TemporaryDirectory() as directory:
+    with socket.socket() as p:p.bind(('127.0.0.1',0));port=p.getsockname()[1]
+    proc,client=start(directory,port)
+    try:
+        with client,client.makefile('rb') as stream:
+            assert req(client,stream,'HELLO 11')=='OK VOXGIE 11'
+            assert req(client,stream,'SET 700 199 0 3')=='OK'
+            assert req(client,stream,'SET 700 200 0 7')=='OK'
+            assert req(client,stream,'SET 700 201 0 22')=='OK'
+            for y in range(201,231):assert req(client,stream,f'SET 701 {y} 0 3')=='OK'
+            assert req(client,stream,'BREAK 700 200 0 0')=='OK 1'
+            deadline=time.monotonic()+8;pieces=[]
+            while time.monotonic()<deadline:
+                pieces=entities(client,stream)
+                if len(pieces)==2:break
+                time.sleep(.03)
+            assert len(pieces)==2 and sum(int(p[7]) for p in pieces)==31,pieces
+            mats=[]
+            for p in pieces:
+                page=req(client,stream,f'ENTITY_PAGE {p[0]} {p[1]} 0 128').split()
+                mats.extend(int(page[9+i*4]) for i in range(int(page[4])))
+            assert mats.count(3)==30 and mats.count(22)==1,mats
+    finally:stop(proc)
+    proc,client=start(directory,port)
+    try:
+        with client,client.makefile('rb') as stream:
+            assert req(client,stream,'HELLO 11')=='OK VOXGIE 11'
+            pieces=entities(client,stream);assert len(pieces)==2 and sum(int(p[7]) for p in pieces)==31,pieces
+    finally:stop(proc)
 print('Server rotation, v10 streaming, legacy gating, oriented edits and restart verified')

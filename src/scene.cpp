@@ -1,5 +1,6 @@
 #include "voxgie/scene.hpp"
 #include "voxgie/water.hpp"
+#include "voxgie/structural_load.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -83,6 +84,8 @@ void Scene::refresh_entities() {
         }
     }
     entity_geometry_=std::move(next);
+    // Geometry edits can change loads and old IDs must not accumulate.
+    next_load_check_.clear();
     for(auto it=occupancy_cache_.begin();it!=occupancy_cache_.end();)if(!entity_geometry_.contains(it->first))it=occupancy_cache_.erase(it);else ++it;
 }
 void Scene::refresh_view() {
@@ -334,6 +337,33 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
             // Conservative broad phase retains old and new positions until next tick.
             add_body(b);
         }
+    }
+    // One static load plan per tick, limited and round-robin. A split is
+    // persisted atomically as independent bodies before the new view is
+    // published. This first model applies only to aligned supported bodies.
+    for(std::size_t i=0;i<bodies_.size();++i) {
+        const auto n=(load_cursor_+i)%bodies_.size();auto& b=bodies_[n];
+        if(!supported[n] || b.rotation || b.body.cells().size()<2 ||
+           (next_load_check_.contains(b.id) && grain_tick_<next_load_check_[b.id]))continue;
+        load_cursor_=(n+1)%bodies_.size();next_load_check_[b.id]=grain_tick_+20;
+        auto blocked=[&](Vec3 p){auto it=occupied.find(p);return terrain(p) || external_blocked(p) ||
+            (it!=occupied.end() && std::any_of(it->second.begin(),it->second.end(),[&](auto id){return id!=b.id;}));};
+        auto plan=plan_static_load(b.body,blocked,default_voxel_mass_grams,default_bond_strength);
+        if(plan.status==LoadStatus::split && plan.components.size()<=body_limit-(bodies_.size()-1) &&
+           plan.components.size()-1<=std::numeric_limits<std::uint64_t>::max()-next_id_) {
+            std::vector<StoredBody> next;next.reserve(bodies_.size()-1+plan.components.size());
+            for(const auto& other:bodies_)if(other.id!=b.id)next.push_back(other);
+            auto new_id=next_id_;bool first=true;
+            for(const auto& part:plan.components) {
+                auto body=VoxelBody::restore(b.body.origin(),part,b.body.offset_y(),b.body.velocity_y());
+                if(!body)throw std::runtime_error("Invalid load fragment");
+                next.push_back({first?b.id:new_id++,std::move(*body)});first=false;
+            }
+            std::string error;if(!storage_.set_scene(world_,{},next,error))throw std::runtime_error("Load fracture transaction failed: "+error);
+            bodies_=std::move(next);next_id_=new_id;dirty_=false;refresh_entities();refresh_view();
+            next_topple_.clear();next_load_check_.clear();return true;
+        }
+        break;
     }
     // One bounded rotation step per tick, round-robin with backoff.
     for(std::size_t i=0;i<bodies_.size();++i) {

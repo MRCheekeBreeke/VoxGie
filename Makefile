@@ -1,8 +1,8 @@
 CXX ?= c++
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Wpedantic
 CPPFLAGS += -Iinclude
-CORE = src/rotation_motion.cpp src/world.cpp src/protocol.cpp src/storage.cpp src/rigid_body.cpp src/body_storage.cpp
-CORE_HEADERS = include/voxgie/rotation_motion.hpp include/voxgie/body_storage.hpp include/voxgie/rigid_body.hpp
+CORE = src/structural_load.cpp src/rotation_motion.cpp src/world.cpp src/protocol.cpp src/storage.cpp src/rigid_body.cpp src/body_storage.cpp
+CORE_HEADERS = include/voxgie/structural_load.hpp include/voxgie/rotation_motion.hpp include/voxgie/body_storage.hpp include/voxgie/rigid_body.hpp
 .PHONY: all test clean
 all: build/voxgie_server build/voxgie_client build/voxgie_viewer
 build:
@@ -33,6 +33,8 @@ build/voxgie_transaction_tests: tests/test_transaction.cpp $(CORE) $(CORE_HEADER
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_transaction.cpp $(CORE) -o $@
 build/voxgie_rotation_motion_tests: tests/test_rotation_motion.cpp src/rotation_motion.cpp src/rigid_body.cpp src/world.cpp include/voxgie/rotation_motion.hpp include/voxgie/rigid_body.hpp include/voxgie/world.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_rotation_motion.cpp src/rotation_motion.cpp src/rigid_body.cpp src/world.cpp -o $@
+build/voxgie_structural_load_tests: tests/test_structural_load.cpp src/structural_load.cpp src/fragments.cpp src/rigid_body.cpp src/world.cpp include/voxgie/structural_load.hpp | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_structural_load.cpp src/structural_load.cpp src/fragments.cpp src/rigid_body.cpp src/world.cpp -o $@
 build/voxgie_rigid_body_tests: tests/test_rigid_body.cpp src/rigid_body.cpp src/world.cpp include/voxgie/rigid_body.hpp include/voxgie/world.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_rigid_body.cpp src/rigid_body.cpp src/world.cpp -o $@
 build/voxgie_light_tests: tests/test_light.cpp src/light.cpp src/world.cpp include/voxgie/light.hpp include/voxgie/world.hpp | build
@@ -45,7 +47,7 @@ build/voxgie_mesh_tests: tests/test_mesh.cpp src/mesh.cpp src/world.cpp include/
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_mesh.cpp src/mesh.cpp src/world.cpp -o $@
 build/voxgie_player_tests: tests/test_player.cpp src/player.cpp include/voxgie/player.hpp include/voxgie/world.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_player.cpp src/player.cpp -o $@
-test: all build/voxgie_rotation_motion_tests build/voxgie_entity_interpolation_tests build/voxgie_entity_mesh_tests build/voxgie_entity_stream_tests build/voxgie_entity_replica_tests build/voxgie_scene_tests build/voxgie_fragment_tests build/voxgie_body_storage_tests build/voxgie_rigid_body_tests build/voxgie_transaction_tests build/voxgie_tests build/voxgie_player_tests build/voxgie_mesh_tests build/voxgie_biome_tests build/voxgie_water_tests build/voxgie_light_tests
+test: all build/voxgie_structural_load_tests build/voxgie_rotation_motion_tests build/voxgie_entity_interpolation_tests build/voxgie_entity_mesh_tests build/voxgie_entity_stream_tests build/voxgie_entity_replica_tests build/voxgie_scene_tests build/voxgie_fragment_tests build/voxgie_body_storage_tests build/voxgie_rigid_body_tests build/voxgie_transaction_tests build/voxgie_tests build/voxgie_player_tests build/voxgie_mesh_tests build/voxgie_biome_tests build/voxgie_water_tests build/voxgie_light_tests
 	./build/voxgie_tests
 	./build/voxgie_entity_replica_tests
 	./build/voxgie_entity_stream_tests
@@ -55,6 +57,7 @@ test: all build/voxgie_rotation_motion_tests build/voxgie_entity_interpolation_t
 	./build/voxgie_fragment_tests
 	./build/voxgie_body_storage_tests
 	./build/voxgie_rigid_body_tests
+	./build/voxgie_structural_load_tests
 	./build/voxgie_rotation_motion_tests
 	./build/voxgie_transaction_tests
 	./build/voxgie_biome_tests
