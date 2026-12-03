@@ -13,6 +13,18 @@ int main() {
     CHECK(plan.size()==2 && plan[0]==(Vec3{3,0,0}) && plan[1]==(Vec3{2,0,0}));
     CHECK(mesh_eviction_plan(candidates,100,71).empty()); // do not displace equal or nearer chunks
     CHECK(mesh_eviction_plan(candidates,100,0).empty());
+    std::mt19937 policy_rng(65432);
+    for(int trial=0;trial<2000;++trial) {
+        std::vector<MeshEvictionCandidate> options;std::size_t possible=0;
+        double target=double(policy_rng()%1000);std::size_t deficit=1+policy_rng()%3000;
+        for(int i=0;i<50;++i) {double d=double(policy_rng()%1000);std::size_t bytes=policy_rng()%100;
+            options.push_back({{i,0,0},d,bytes});if(d>target)possible+=bytes;}
+        auto chosen=mesh_eviction_plan(options,target,deficit);
+        CHECK(chosen.empty()==(possible<deficit));std::size_t freed=0;double previous=1001;
+        for(auto c:chosen) {CHECK(c.x>=0 && c.x<50);const auto& item=options[std::size_t(c.x)];
+            CHECK(item.distance2>target && item.bytes && item.distance2<=previous);previous=item.distance2;freed+=item.bytes;}
+        if(!chosen.empty())CHECK(freed>=deficit);
+    }
     MeshArena arena(128);CHECK(arena.allocate(40)==0);CHECK(arena.allocate(40)==40);CHECK(arena.allocate(48)==80);
     CHECK(!arena.allocate(1));CHECK(arena.release(40,40));CHECK(!arena.release(40,40));
     CHECK(arena.allocate(20)==40);CHECK(arena.allocate(20)==60);CHECK(arena.release(60,20));
