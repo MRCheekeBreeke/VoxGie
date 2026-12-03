@@ -1,5 +1,5 @@
 // Experimental offscreen Vulkan renderer. Vulkan handles geometry, shading and
-// depth. SDL presents a synchronized readback; this is not a swapchain backend.
+// depth. SDL presents a pipelined readback; this is not a swapchain backend.
 static constexpr std::uint32_t scene_vert_spv[]={
 #include "vulkan_vert_spv.inc"
 };
@@ -34,9 +34,11 @@ class VulkanScene {
     VkImage color_=VK_NULL_HANDLE,depth_=VK_NULL_HANDLE;
     VkDeviceMemory color_memory_=VK_NULL_HANDLE,depth_memory_=VK_NULL_HANDLE;
     VkImageView color_view_=VK_NULL_HANDLE,depth_view_=VK_NULL_HANDLE;
-    VkBuffer readback_=VK_NULL_HANDLE,vertices_=VK_NULL_HANDLE;
-    VkDeviceMemory readback_memory_=VK_NULL_HANDLE,vertex_memory_=VK_NULL_HANDLE;
-    void* readback_data_=nullptr;
+    VkBuffer readback_[2]{VK_NULL_HANDLE,VK_NULL_HANDLE},vertices_=VK_NULL_HANDLE;
+    VkDeviceMemory readback_memory_[2]{VK_NULL_HANDLE,VK_NULL_HANDLE},vertex_memory_=VK_NULL_HANDLE;
+    void* readback_data_[2]{nullptr,nullptr};
+    bool asynchronous_=false;
+    int submitted_readback_=-1,next_readback_=0;
     void* vertex_data_=nullptr;
     VkDeviceSize vertex_capacity_=0;
     VkPhysicalDeviceMemoryProperties memory_properties_{};
@@ -194,8 +196,8 @@ class VulkanScene {
         vkDestroyShaderModule_(device_,vert,nullptr);vkDestroyShaderModule_(device_,frag,nullptr);
     }
 public:
-    explicit VulkanScene(std::size_t budget=128u*1024u*1024u,int frame_width=960)
-        :width(static_cast<std::uint32_t>(frame_width)),height(static_cast<std::uint32_t>(frame_width*9/16)),max_mesh_bytes_(budget),arena_(budget/sizeof(Vertex)) {}
+    explicit VulkanScene(std::size_t budget=128u*1024u*1024u,int frame_width=960,bool asynchronous=false)
+        :asynchronous_(asynchronous),width(static_cast<std::uint32_t>(frame_width)),height(static_cast<std::uint32_t>(frame_width*9/16)),max_mesh_bytes_(budget),arena_(budget/sizeof(Vertex)) {}
     bool init() {
         try {
 #ifdef _WIN32
@@ -243,8 +245,10 @@ public:
             require(vkAllocateCommandBuffers_(device_,&ac,&command_),"allocate command buffer");
             VkFenceCreateInfo fc{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};fc.flags=VK_FENCE_CREATE_SIGNALED_BIT;
             require(vkCreateFence_(device_,&fc,nullptr,&fence_),"create fence");
-            buffer(width*height*4,VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,readback_,readback_memory_);
-            require(vkMapMemory_(device_,readback_memory_,0,VK_WHOLE_SIZE,0,&readback_data_),"map readback");
+            for(int i=0;i<(asynchronous_?2:1);++i) {
+                buffer(width*height*4,VK_BUFFER_USAGE_TRANSFER_DST_BIT,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,readback_[i],readback_memory_[i]);
+                require(vkMapMemory_(device_,readback_memory_[i],0,VK_WHOLE_SIZE,0,&readback_data_[i]),"map readback");
+            }
             create_pipeline(); return true;
         } catch(const std::exception& e) { error_=e.what();return false; }
     }
@@ -261,7 +265,7 @@ public:
     ~VulkanScene() {
         if(device_ && vkDeviceWaitIdle_) vkDeviceWaitIdle_(device_);
         if(device_) {
-            if(readback_data_ && vkUnmapMemory_) vkUnmapMemory_(device_,readback_memory_);
+            for(int i=0;i<2;++i)if(readback_data_[i] && vkUnmapMemory_)vkUnmapMemory_(device_,readback_memory_[i]);
             if(vertex_data_ && vkUnmapMemory_) vkUnmapMemory_(device_,vertex_memory_);
             if(pipeline_ && vkDestroyPipeline_) vkDestroyPipeline_(device_,pipeline_,nullptr);
             if(layout_ && vkDestroyPipelineLayout_) vkDestroyPipelineLayout_(device_,layout_,nullptr);
@@ -275,11 +279,11 @@ public:
             if(depth_view_ && vkDestroyImageView_) vkDestroyImageView_(device_,depth_view_,nullptr);
             if(color_ && vkDestroyImage_) vkDestroyImage_(device_,color_,nullptr);
             if(depth_ && vkDestroyImage_) vkDestroyImage_(device_,depth_,nullptr);
-            if(readback_ && vkDestroyBuffer_) vkDestroyBuffer_(device_,readback_,nullptr);
+            for(int i=0;i<2;++i)if(readback_[i] && vkDestroyBuffer_)vkDestroyBuffer_(device_,readback_[i],nullptr);
             if(vertices_ && vkDestroyBuffer_) vkDestroyBuffer_(device_,vertices_,nullptr);
             if(color_memory_ && vkFreeMemory_) vkFreeMemory_(device_,color_memory_,nullptr);
             if(depth_memory_ && vkFreeMemory_) vkFreeMemory_(device_,depth_memory_,nullptr);
-            if(readback_memory_ && vkFreeMemory_) vkFreeMemory_(device_,readback_memory_,nullptr);
+            for(int i=0;i<2;++i)if(readback_memory_[i] && vkFreeMemory_)vkFreeMemory_(device_,readback_memory_[i],nullptr);
             if(vertex_memory_ && vkFreeMemory_) vkFreeMemory_(device_,vertex_memory_,nullptr);
             if(fence_ && vkDestroyFence_) vkDestroyFence_(device_,fence_,nullptr);
             if(pool_ && vkDestroyCommandPool_) vkDestroyCommandPool_(device_,pool_,nullptr);
@@ -456,15 +460,26 @@ public:
             }
             vkCmdEndRenderPass_(command_);
             VkBufferImageCopy copy{};copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.imageExtent={width,height,1};
-            vkCmdCopyImageToBuffer_(command_,color_,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,readback_,1,&copy);
+            const int write_slot=asynchronous_?next_readback_:0;
+            vkCmdCopyImageToBuffer_(command_,color_,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,readback_[write_slot],1,&copy);
             VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
             vkCmdPipelineBarrier_(command_,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,nullptr,0,nullptr);
             require(vkEndCommandBuffer_(command_),"end command buffer");
             require(vkResetFences_(device_,1,&fence_),"reset fence");
             VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&command_;
             require(vkQueueSubmit_(queue_,1,&submit,fence_),"submit frame");
-            require(vkWaitForFences_(device_,1,&fence_,VK_TRUE,UINT64_MAX),"read frame");
-            return readback_data_;
+            if(!asynchronous_) {
+                require(vkWaitForFences_(device_,1,&fence_,VK_TRUE,UINT64_MAX),"read frame");
+                return readback_data_[write_slot];
+            }
+            // The fence waited above protects the previous mapped buffer. The
+            // GPU now writes the other buffer while SDL consumes that frame.
+            int completed=submitted_readback_;submitted_readback_=write_slot;next_readback_=1-write_slot;
+            if(completed<0) {
+                require(vkWaitForFences_(device_,1,&fence_,VK_TRUE,UINT64_MAX),"read first frame");
+                completed=write_slot;
+            }
+            return readback_data_[completed];
         } catch(const std::exception& e) {error_=e.what();return nullptr;}
     }
     int frame_width() const {return static_cast<int>(width);}

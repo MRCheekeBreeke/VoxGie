@@ -797,7 +797,7 @@ int main(int argc,char** argv) {
     }
     if(!renderer && settings.renderer==1) { settings.renderer=0; graphics_message="OPENGL SCENE UNAVAILABLE"; renderer=create_renderer(false); }
     if(renderer && settings.renderer==2) {
-        vk_scene=std::make_unique<VulkanScene>(128u*1024u*1024u,settings.vulkan_width);
+        vk_scene=std::make_unique<VulkanScene>(128u*1024u*1024u,settings.vulkan_width,true);
         if(!vk_scene->init()) { std::cerr<<"Vulkan: "<<vk_scene->error()<<'\n'; vk_scene.reset();settings.renderer=0;graphics_message="VULKAN SCENE UNAVAILABLE"; }
     }
 #else
@@ -812,7 +812,7 @@ int main(int argc,char** argv) {
     auto try_vulkan = [&] {
         renderer=create_renderer(false);
         if(!renderer)return false;
-        vk_scene=std::make_unique<VulkanScene>(128u*1024u*1024u,settings.vulkan_width);
+        vk_scene=std::make_unique<VulkanScene>(128u*1024u*1024u,settings.vulkan_width,true);
         if(vk_scene->init())return true;
         std::cerr<<"Vulkan: "<<vk_scene->error()<<'\n';vk_scene.reset();
         SDL_DestroyRenderer(renderer);renderer=nullptr;return false;
@@ -841,7 +841,7 @@ int main(int argc,char** argv) {
 #ifndef VOXGIE_HEADLESS_TEST
         int next=settings.vulkan_width==960?640:settings.vulkan_width==640?480:960;
         if(vk_scene) {
-            auto replacement=std::make_unique<VulkanScene>(128u*1024u*1024u,next);
+            auto replacement=std::make_unique<VulkanScene>(128u*1024u*1024u,next,true);
             if(!replacement->init()) {graphics_message="VULKAN RESOLUTION FAILED";return;}
             SDL_Texture* texture=SDL_CreateTexture(renderer,SDL_PIXELFORMAT_RGBA32,SDL_TEXTUREACCESS_STREAMING,replacement->frame_width(),replacement->frame_height());
             if(!texture) {graphics_message="TEXTURE CREATION FAILED";return;}
@@ -881,7 +881,7 @@ int main(int argc,char** argv) {
             if(!gl_scene->init()) { gl_scene.reset(); SDL_DestroyRenderer(renderer);renderer=nullptr; }
         }
         if(renderer && mode==2) {
-            vk_scene=std::make_unique<VulkanScene>(128u*1024u*1024u,settings.vulkan_width);
+            vk_scene=std::make_unique<VulkanScene>(128u*1024u*1024u,settings.vulkan_width,true);
             if(!vk_scene->init()) { std::cerr<<"Vulkan: "<<vk_scene->error()<<'\n';vk_scene.reset();mode=0; }
         }
         if(!renderer) { mode=0; renderer=create_renderer(false); }

@@ -35,6 +35,9 @@ jobs:
           SDL_VIDEODRIVER=dummy build/voxgie_ray_tests --vulkan-height >vk-height-log.txt 2>&1 || { cat vk-height-log.txt; while IFS= read -r line; do echo "::error::$line"; done < vk-height-log.txt; exit 1; }
           cat vk-height-log.txt
           if grep -E 'Validation Error|VUID-' vk-height-log.txt; then echo '::error::Vulkan validation reported an error'; exit 1; fi
+          SDL_VIDEODRIVER=dummy build/voxgie_ray_tests --vulkan-benchmark >vk-bench-log.txt 2>&1 || { cat vk-bench-log.txt; exit 1; }
+          cat vk-bench-log.txt
+          while IFS= read -r line; do echo "::notice::$line"; done < vk-bench-log.txt
   windows:
     needs: linux
     runs-on: windows-latest

@@ -281,6 +281,27 @@ int main(int argc, char** argv) {
         }
         SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();std::cout<<"OpenGL large positive/negative height, material and separate entity rendering verified\n";return 0;
     }
+    if(argc==2 && std::string(argv[1])=="--vulkan-benchmark") {
+        if(SDL_Init(SDL_INIT_VIDEO)!=0)return 1;
+        auto world=std::make_shared<Cache>();auto block=std::make_shared<CachedChunk>();block->empty=false;
+        for(int y=2;y<15;++y)for(int x=1;x<15;++x)block->blocks[index(x,y,12)]=stone;
+        world->set({0,0,0},block);auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+        std::uint64_t checksum[2]{};double elapsed[2]{};
+        for(int mode=0;mode<2;++mode) {
+            VulkanScene gpu(128u*1024u*1024u,480,mode!=0);if(!gpu.init())return 2;
+            std::vector<unsigned char> destination(480*270*4);
+            for(int i=0;i<4;++i)if(!gpu.render(world,{},{},Vector{8,8.2,8},0,0,64,Hit{},0,order))return 3;
+            auto start=Clock::now();
+            for(int i=0;i<100;++i) {
+                auto frame=gpu.render(world,{},{},Vector{8,8.2,8},0,0,64,Hit{},0,order);if(!frame)return 4;
+                std::memcpy(destination.data(),frame,destination.size());
+                for(std::size_t n=0;n<destination.size();n+=1024)checksum[mode]+=destination[n];
+            }
+            elapsed[mode]=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+        }
+        SDL_Quit();if(checksum[0]!=checksum[1])return 5;
+        std::cout<<"Vulkan offscreen 480x270, 100 static frames + CPU copies: sync "<<elapsed[0]<<" ms; pipelined "<<elapsed[1]<<" ms; checksum "<<checksum[0]<<"\n";return 0;
+    }
     if(argc==2 && std::string(argv[1])=="--vulkan-height") {
         if(SDL_Init(SDL_INIT_VIDEO)!=0) return 1;
         {
@@ -324,6 +345,22 @@ int main(int argc, char** argv) {
                     changed->set({0,0,0},edited);gpu.render(changed,{},{},Vector{8,8.2,8},0,0,64,Hit{},0,order);
                     if(gpu.signature_checks()==checks) {std::cerr<<"Vulkan changed snapshot not checked\n";return 1;}
                 }
+            }
+            // Two readback buffers overlap the next GPU frame with SDL's
+            // consumption of the previous one, without racing mapped memory.
+            {
+                VulkanScene pipelined(128u*1024u*1024u,960,true);if(!pipelined.init())return 1;
+                auto world=std::make_shared<Cache>();auto wall=std::make_shared<CachedChunk>();wall->empty=false;
+                for(int y=6;y<=10;++y)for(int x=7;x<=10;++x)wall->blocks[index(x,y,12)]=stone;
+                world->set({0,0,0},wall);auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                auto pixel=[&](const std::shared_ptr<Cache>& c) {
+                    auto frame=static_cast<const unsigned char*>(pipelined.render(c,{},{},Vector{8,8.2,8},0,0,64,Hit{},0,order));
+                    if(!frame)std::abort();auto p=frame+(300*960+520)*4;return std::array<unsigned char,3>{p[0],p[1],p[2]};
+                };
+                auto solid=pixel(world);auto cleared=std::make_shared<Cache>(*world);cleared->set({0,0,0},std::make_shared<CachedChunk>());
+                auto previous=pixel(cleared),sky=pixel(cleared);
+                if(previous!=solid || sky==solid) {std::cerr<<"Vulkan asynchronous readback sequence failed\n";return 1;}
+                for(int i=0;i<5;++i)if(pixel(cleared)!=sky)return 1;
             }
             // An isolated edit must upload its own range, not reupload every
             // unchanged mesh. Camera movement also keeps those ranges stable.
