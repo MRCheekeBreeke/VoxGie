@@ -8,21 +8,26 @@
 #include <string>
 
 int main(int argc, char** argv) {
-    bool enable_log=true;std::string host="127.0.0.1",port="27020";int positional=0;std::filesystem::path secure_key;
+    bool enable_log=true;std::string host="127.0.0.1",port="27020";int positional=0;std::filesystem::path secure_key;std::string secure_identity;
     for(int i=1;i<argc;++i) {
         std::string arg=argv[i];
         if(arg=="--secure-key") {
             if(i+1>=argc || !secure_key.empty() || !argv[i+1][0] || std::string(argv[i+1]).starts_with("--")) {std::cerr<<"--secure-key requires one key file\n";return 1;}
             secure_key=argv[++i];
         }
+        else if(arg=="--identity") {
+            if(i+1>=argc || !secure_identity.empty() || !voxgie::valid_secure_identity(argv[i+1])) {std::cerr<<"--identity requires one valid identity\n";return 1;}
+            secure_identity=argv[++i];
+        }
         else if(arg=="--no-session-log") enable_log=false;
         else if(arg.starts_with("--")) {std::cerr<<"Unknown option: "<<arg<<'\n';return 1;}
         else if(positional==0) {host=arg;++positional;}
         else if(positional==1) {port=arg;++positional;}
-        else {std::cerr<<"Usage: voxgie_client [host] [port] [--secure-key FILE] [--no-session-log]\n";return 1;}
+        else {std::cerr<<"Usage: voxgie_client [host] [port] [--secure-key FILE] [--identity NAME] [--no-session-log]\n";return 1;}
     }
+    if(!secure_identity.empty() && secure_key.empty()) {std::cerr<<"--identity requires --secure-key\n";return 1;}
     std::shared_ptr<voxgie::SecureConfig> secure;
-    if(!secure_key.empty()) {std::string error;secure=voxgie::SecureConfig::load(secure_key,false,error);if(!secure){std::cerr<<"Secure mode: "<<error<<'\n';return 1;}}
+    if(!secure_key.empty()) {std::string error;secure=voxgie::SecureConfig::load(secure_key,false,error,secure_identity);if(!secure){std::cerr<<"Secure mode: "<<error<<'\n';return 1;}}
     voxgie::SessionLog log("client",enable_log);
     if(enable_log && !log.active())std::cerr<<"Warning: cannot open client session log\n";
     log.write("session_start",{{"role","command_line_client"},{"privacy","contains IPs and player activity"}});

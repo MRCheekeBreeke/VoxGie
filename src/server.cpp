@@ -42,7 +42,7 @@ struct Client {
     std::unique_ptr<std::string> tls_pending_write;std::chrono::steady_clock::time_point tls_deadline{};
     std::chrono::steady_clock::time_point last_progress{},partial_since{};
     voxgie::RateBucket edit_budget{20,20},request_budget{512,256};
-    bool pending_command=false;
+    bool pending_command=false,can_edit=true;std::string auth_identity;
 };
 std::string player_request(Client& client, const std::vector<Client>& clients, const std::string& line, std::uint64_t& next_id, const voxgie::World& world) {
     std::istringstream in(line); std::string cmd,extra; in >> cmd;
@@ -50,10 +50,11 @@ std::string player_request(Client& client, const std::vector<Client>& clients, c
         if (in >> extra) return "ERR arguments\n";
         if (client.joined) return "ERR joined\n";
         client.joined=true; client.id=next_id++;
-        client.nickname="P"+std::to_string(client.id);
+        client.nickname=client.auth_identity.empty()?"P"+std::to_string(client.id):client.auth_identity;
         for(unsigned suffix=1;;++suffix) {
             bool used=false;for(const auto& c:clients)if(&c!=&client && c.joined && c.alive && !c.read_closed && voxgie::social_nickname_key(c.nickname)==voxgie::social_nickname_key(client.nickname))used=true;
             if(!used)break;
+            if(!client.auth_identity.empty()) {client.joined=false;return "ERR identity\n";}
             client.nickname="P"+std::to_string(client.id)+"_"+std::to_string(suffix);
         }
         client.x=8.0+double((client.id % 8)*10); client.z=8.0+double(((client.id / 8)%8)*10);
@@ -88,6 +89,7 @@ std::string social_request(Client& client,const std::vector<Client>& clients,Soc
     if(cmd=="SOCIAL_NICK") {
         std::string name;
         if(!(in>>arg) || (in>>extra) || !voxgie::social_unhex(arg,name,voxgie::social_nick_bytes) || !voxgie::valid_nickname(name))return "ERR nickname\n";
+        if(!client.auth_identity.empty() && name!=client.auth_identity)return "ERR nickname_locked\n";
         for(const auto& c:clients)if(&c!=&client && c.joined && c.alive && !c.read_closed && voxgie::social_nickname_key(c.nickname)==voxgie::social_nickname_key(name))return "ERR nickname_taken\n";
         client.nickname=std::move(name);return "OK\n";
     }
@@ -149,6 +151,11 @@ std::string entity_request(voxgie::Scene& scene,const std::string& line,bool ena
         return scene.break_entity(id,revision,{x,y,z},static_cast<int>(radius));
     }
     return "ERR command\n";
+}
+bool viewer_allowed(const std::string& command) {
+    static const std::array<std::string_view,19> allowed={"HELLO","WORLD_INFO","JOIN","STATE","STATE_ENTITY","SOCIAL_NICK","SOCIAL_CHAT","SOCIAL_POLL","REVISION","CHANGES","GET","WATER","CHUNK","CHUNK_IF","CHUNK_PACK","CHUNK_ENTITY","CHUNK_SKY_ENTITY","ENTITY_LIST","ENTITY_PAGE"};
+    if(command=="SKY" || command=="SKY2" || command=="STATS")return true;
+    return std::find(allowed.begin(),allowed.end(),command)!=allowed.end();
 }
 double request_cost(const std::string& line) {
     std::istringstream in(line);std::string cmd;in>>cmd;
@@ -295,7 +302,8 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         std::string response;
         if(c.tls) {
             std::istringstream command_stream(c.input);std::string command;command_stream>>command;
-            if(command=="SET" || command=="PLACE" || command=="BREAK" || command=="ENTITY_BREAK") {
+            if(!c.can_edit && !viewer_allowed(command))response="ERR forbidden\n";
+            else if(command=="SET" || command=="PLACE" || command=="BREAK" || command=="ENTITY_BREAK") {
                 auto now=std::chrono::steady_clock::now();
                 if(!c.edit_budget.ready(now) || !global_edit_budget.ready(now))response="ERR rate\n";
                 else {c.edit_budget.take();global_edit_budget.take();}
@@ -423,7 +431,12 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                 if(std::chrono::steady_clock::now()>=c.tls_deadline || (events & POLLHUP)) {c.alive=false;continue;}
                 if(events & (c.tls_wait==secure_want_write?POLLOUT:POLLIN)) {
                     int result=c.tls->handshake();
-                    if(result==1) {c.tls_ready=true;c.tls_read_wait=secure_want_read;log.write("secure_connected",{{"peer",c.peer},{"protocol","TLS1.2 ECDHE-PSK CHACHA20-POLY1305"}});}
+                    if(result==1) {
+                        auto identity=c.tls->identity();bool duplicate=false;
+                        if(!identity.empty())for(const auto& other:clients)if(&other!=&c && other.alive && other.tls_ready && other.auth_identity==identity) {duplicate=true;break;}
+                        if(duplicate) {log.write("secure_rejected",{{"peer",c.peer},{"reason","identity_in_use"}});c.alive=false;}
+                        else {c.tls_ready=true;c.tls_read_wait=secure_want_read;c.auth_identity=std::move(identity);c.can_edit=c.tls->can_edit();log.write("secure_connected",{{"peer",c.peer},{"identity",c.auth_identity},{"protocol","TLS1.2 ECDHE-PSK CHACHA20-POLY1305"}});}
+                    }
                     else if(result==secure_want_read || result==secure_want_write)c.tls_wait=result;
                     else {log.write("secure_rejected",{{"peer",c.peer}});c.alive=false;}
                 }

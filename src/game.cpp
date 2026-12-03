@@ -641,7 +641,8 @@ class Network {
                 if(entity_mode) last_entities=Clock::time_point{};
                 if (response!="OK" && !response.starts_with("OK ")) {
                     std::lock_guard lock(mutex_);
-                    if(response=="ERR rate") message_="EDIT RATE LIMITED - TRY AGAIN";
+                    if(response=="ERR forbidden") message_="READ ONLY - EDIT DENIED";
+                    else if(response=="ERR rate") message_="EDIT RATE LIMITED - TRY AGAIN";
                     else if(response=="ERR capacity") message_="EDIT BLOCKED - WORLD OR BODY LIMIT";
                     else if(response=="ERR moving") message_="EDIT BLOCKED - ROTATED BODY";
                     else message_="EDIT FAILED - SERVER ERROR";
@@ -1117,7 +1118,7 @@ bool save_screenshot(SDL_Renderer* renderer, const char* path) {
 }
 int main(int argc,char** argv) {
     unsigned port=0, smoke_seconds=3; std::string screenshot, early_screenshot, host="127.0.0.1"; bool exercise=false, fly_smoke=false, graphics_smoke=false, debug_smoke=false, brush_smoke=false, jump_smoke=false, gl_smoke=false, vk_smoke=false, external=false, menu_smoke=false, loading_smoke=false, lan_smoke=false, discover_smoke=false, social_smoke=false, social_menu_smoke=false;
-    std::filesystem::path world_path, settings_path, secure_key; std::string nickname_override; bool session_logging=true;
+    std::filesystem::path world_path, settings_path, secure_key; std::string nickname_override,secure_identity; bool session_logging=true;
     for(int i=1;i<argc;++i) {
         std::string arg=argv[i];
         if(arg=="--port" && i+1<argc) { try { auto s=std::string(argv[++i]); std::size_t n; auto p=std::stoul(s,&n); if(n!=s.size()||p==0||p>65535) throw std::out_of_range("port"); port=static_cast<unsigned>(p); external=true; } catch(...) { std::cerr<<"Invalid port\n";return 1; } }
@@ -1125,6 +1126,10 @@ int main(int argc,char** argv) {
         else if(arg=="--secure-key") {
             if(i+1>=argc || !secure_key.empty() || !argv[i+1][0] || std::string(argv[i+1]).starts_with("--")) {std::cerr<<"--secure-key requires one key file\n";return 1;}
             secure_key=argv[++i];
+        }
+        else if(arg=="--identity") {
+            if(i+1>=argc || !secure_identity.empty() || !voxgie::valid_secure_identity(argv[i+1])) {std::cerr<<"--identity requires one valid identity\n";return 1;}
+            secure_identity=argv[++i];
         }
         else if(arg=="--nickname" && i+1<argc) {nickname_override=argv[++i];if(!valid_nickname(nickname_override)) {std::cerr<<"Invalid nickname\n";return 1;}}
         else if(arg=="--no-session-log") session_logging=false;
@@ -1156,8 +1161,9 @@ int main(int argc,char** argv) {
     if(host!="127.0.0.1" && !external) { std::cerr<<"--host requires --port\n";return 1; }
     if (external && !world_path.empty()) { std::cerr << "--world cannot be used with --port\n"; return 1; }
     if(!secure_key.empty() && !external) {std::cerr<<"--secure-key requires --port\n";return 1;}
+    if(!secure_identity.empty() && secure_key.empty()) {std::cerr<<"--identity requires --secure-key\n";return 1;}
     std::shared_ptr<SecureConfig> secure;
-    if(!secure_key.empty()) {std::string error;secure=SecureConfig::load(secure_key,false,error);if(!secure){std::cerr<<"Secure mode: "<<error<<'\n';return 1;}}
+    if(!secure_key.empty()) {std::string error;secure=SecureConfig::load(secure_key,false,error,secure_identity);if(!secure){std::cerr<<"Secure mode: "<<error<<'\n';return 1;}}
     if (settings_path.empty()) {
         try { settings_path=executable_directory(argv[0])/"settings.cfg"; }
         catch(const std::exception& e) { std::cerr<<"Settings path: "<<e.what()<<'\n'; return 1; }
