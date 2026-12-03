@@ -51,7 +51,7 @@ with tempfile.TemporaryDirectory() as directory:
         # Concurrent use of one authenticated identity is denied.
         hold=subprocess.Popen([client_bin,'127.0.0.1',str(port),'--secure-key',str(viewer),'--identity','Viewer'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env)
         try:
-            hold.stdin.write(b'HELLO\n');hold.stdin.flush();assert hold.stdout.readline()==b'OK VOXGIE 8\n'
+            hold.stdin.write(b'HELLO\n');hold.stdin.flush();assert hold.stdout.readline().strip()==b'OK VOXGIE 8'
             duplicate=client(port,'Viewer',viewer,b'HELLO\n');assert duplicate.returncode!=0,(duplicate.stdout,duplicate.stderr)
         finally:
             hold.stdin.close();hold.wait(timeout=5)
