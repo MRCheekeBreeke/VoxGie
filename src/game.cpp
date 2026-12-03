@@ -81,7 +81,9 @@ class Cache {
     std::shared_ptr<SkyMemo> sky_memo_=std::make_shared<SkyMemo>();
     static constexpr int page_edge=8;
     struct Page { std::array<std::shared_ptr<const CachedChunk>,page_edge*page_edge> chunks{}; std::size_t used=0; };
-    struct Slice { std::unordered_map<Vec3,std::shared_ptr<Page>,Vec3Hash> pages; };
+    using Pages=std::unordered_map<Vec3,std::shared_ptr<Page>,Vec3Hash>;
+    static constexpr std::size_t page_shards=64;
+    struct Slice {std::array<std::shared_ptr<Pages>,page_shards> shards{};std::size_t pages=0;};
     std::unordered_map<std::int64_t,std::shared_ptr<Slice>> slices_;
     using EmptyCounts=std::unordered_map<Vec3,unsigned short,Vec3Hash>;
     static constexpr std::size_t empty_shards=64;
@@ -102,7 +104,8 @@ public:
     const CachedChunk* get(Vec3 c) const {
         if(!valid_chunk_position(c)) return nullptr;
         auto y=slices_.find(c.y);if(y==slices_.end()) return nullptr;
-        auto page=y->second->pages.find(page_key(c));if(page==y->second->pages.end()) return nullptr;
+        auto key=page_key(c);const auto& shard=y->second->shards[Vec3Hash{}(key)%page_shards];if(!shard)return nullptr;
+        auto page=shard->find(key);if(page==shard->end())return nullptr;
         return page->second->chunks[slot(c)].get();
     }
     bool empty_group(Vec3 c) const {
@@ -115,9 +118,12 @@ public:
         auto y=slices_.find(c.y);
         if(y==slices_.end()) {if(!p)return;y=slices_.emplace(c.y,std::make_shared<Slice>()).first;}
         else if(y->second.use_count()!=1) y->second=std::make_shared<Slice>(*y->second);
-        auto key=page_key(c); auto page=y->second->pages.find(key);
-        if(page==y->second->pages.end()) {if(!p)return;page=y->second->pages.emplace(key,std::make_shared<Page>()).first;}
-        else if(page->second.use_count()!=1) page->second=std::make_shared<Page>(*page->second);
+        auto key=page_key(c);auto& shard=y->second->shards[Vec3Hash{}(key)%page_shards];
+        if(!shard) {if(!p)return;shard=std::make_shared<Pages>();}
+        else if(shard.use_count()!=1)shard=std::make_shared<Pages>(*shard);
+        auto page=shard->find(key);
+        if(page==shard->end()) {if(!p)return;page=shard->emplace(key,std::make_shared<Page>()).first;++y->second->pages;}
+        else if(page->second.use_count()!=1)page->second=std::make_shared<Page>(*page->second);
         auto& entry=page->second->chunks[slot(c)];
         if(!entry && p) {++count_;++page->second->used;} else if(entry && !p) {--count_;--page->second->used;}
         const bool was_empty=entry && entry->empty, is_empty=p && p->empty;
@@ -127,7 +133,7 @@ public:
             else ++counts[g];
         }
         entry=std::move(p);
-        if(!page->second->used) {y->second->pages.erase(page);if(y->second->pages.empty())slices_.erase(y);}
+        if(!page->second->used) {shard->erase(page);--y->second->pages;if(shard->empty())shard.reset();if(!y->second->pages)slices_.erase(y);}
     }
     std::size_t size() const {return count_;}
     bool empty() const {return count_==0;}

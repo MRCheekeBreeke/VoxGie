@@ -51,6 +51,33 @@ int main(int argc, char** argv) {
         if(cache.sky_keys().size()>4096)return 7;
         std::cout<<"Sky snapshots survive randomized edits, deletion and bounded eviction\n";return 0;
     }
+    if(argc==2 && std::string(argv[1])=="--page-snapshot-isolation") {
+        Cache cache;auto a=std::make_shared<CachedChunk>();auto b=std::make_shared<CachedChunk>();b->empty=false;
+        std::mt19937 rng(1908);std::vector<Vec3> points;
+        for(int i=0;i<1200;++i)points.push_back({(int(rng()%100)-50)*8+int(rng()%8),int(rng()%9)-4,(int(rng()%100)-50)*8+int(rng()%8)});
+        using Expected=std::unordered_map<Vec3,const CachedChunk*,Vec3Hash>;
+        Expected reference;std::vector<std::pair<Cache,Expected>> saved;
+        for(int step=0;step<7000;++step) {
+            auto p=points[rng()%points.size()];auto found=reference.find(p);const CachedChunk* old=found==reference.end()?nullptr:found->second;
+            Cache frozen=cache;std::shared_ptr<const CachedChunk> next;
+            switch(rng()%3) {case 0:next=a;break;case 1:next=b;break;default:break;}
+            cache.set(p,next);if(next)reference[p]=next.get();else reference.erase(p);
+            if(frozen.get(p)!=old || cache.get(p)!=next.get() || cache.size()!=reference.size())return 1;
+            if(step%1000==0)saved.emplace_back(cache,reference);
+        }
+        for(const auto& [snapshot,expected]:saved) {
+            if(snapshot.size()!=expected.size())return 2;
+            for(auto p:points) {
+                auto it=expected.find(p);auto wanted=it==expected.end()?nullptr:it->second;
+                if(snapshot.get(p)!=wanted)return 3;
+            }
+        }
+        // Erase the last page of every slice while saved snapshots remain live.
+        for(auto p:points)cache.set(p,{});
+        if(!cache.empty() || cache.size()!=0)return 4;
+        for(const auto& [snapshot,expected]:saved)for(const auto& [p,chunk]:expected)if(snapshot.get(p)!=chunk)return 5;
+        std::cout<<"Sharded page snapshots, replacements and complete deletion verified\n";return 0;
+    }
     if(argc==2 && std::string(argv[1])=="--empty-group-snapshot-isolation") {
         Cache cache;auto empty=std::make_shared<CachedChunk>();auto solid=std::make_shared<CachedChunk>();solid->empty=false;
         std::unordered_map<Vec3,std::shared_ptr<const CachedChunk>,Vec3Hash> reference;std::mt19937 rng(125);
