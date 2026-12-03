@@ -50,7 +50,7 @@ class VulkanScene {
     std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
     MeshArena arena_;
     std::vector<Vec3> dirty_meshes_;
-    struct EntityMeshCache {std::uint64_t revision{};Vec3 anchor{};std::vector<Vertex> vertices;};
+    struct EntityMeshCache {std::uint64_t revision{};Vec3 anchor{};std::vector<Vertex> vertices;bool rejected=false;std::uint64_t memory_generation=0;};
     std::unordered_map<std::uint64_t,EntityMeshCache> entity_meshes_;
     std::vector<Vertex> entity_frame_;
     std::shared_ptr<const std::vector<Vec3>> order_;
@@ -62,7 +62,7 @@ class VulkanScene {
     Vec3 cached_origin_{std::numeric_limits<std::int64_t>::min(),0,0};
     std::vector<Point> cached_players_;
     std::vector<Vertex> avatar_cache_;
-    bool entity_budget_hit_=false;
+    std::size_t rejected_entities_=0;
     static constexpr std::array<Vec3,6> neighbors={Vec3{-1,0,0},Vec3{1,0,0},Vec3{0,-1,0},Vec3{0,1,0},Vec3{0,0,-1},Vec3{0,0,1}};
     static Vec3 add(Vec3 a,Vec3 b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
     std::array<std::uint64_t,36> signature(const Cache& cache,Vec3 c) {++signature_checks_;return cache.mesh_signature(c);}
@@ -256,10 +256,10 @@ public:
     const std::string& error() const { return error_; }
     std::size_t mesh_count() const { return meshes_.size(); }
     std::uint64_t signature_checks() const {return signature_checks_;}
-    bool budget_hit() const { return rejected_meshes_>0 || entity_budget_hit_; }
+    bool budget_hit() const { return rejected_meshes_>0 || rejected_entities_>0; }
     std::uint64_t mesh_builds() const {return mesh_builds_;}
     std::size_t mesh_bytes() const {return mesh_bytes_;}
-    bool entity_budget_hit() const {return entity_budget_hit_;}
+    bool entity_budget_hit() const {return rejected_entities_>0;}
     std::uint64_t geometry_uploads() const { return geometry_uploads_; }
     std::uint64_t geometry_upload_bytes() const {return geometry_upload_bytes_;}
     std::uint64_t upload_bytes() const { return upload_bytes_; }
@@ -343,11 +343,14 @@ public:
             // edits to other chunks. Only changed ranges need GPU uploads.
             for(auto it=entity_meshes_.begin();it!=entity_meshes_.end();) {
                 auto found=std::find_if(entities.begin(),entities.end(),[&](const auto& e){return e->id()==it->first && e->revision()==it->second.revision;});
-                if(found==entities.end()) {auto bytes=it->second.vertices.size()*sizeof(Vertex);mesh_bytes_-=bytes;if(bytes)++memory_generation_;it=entity_meshes_.erase(it);}else ++it;
+                if(found==entities.end()) {auto bytes=it->second.vertices.size()*sizeof(Vertex);mesh_bytes_-=bytes;if(bytes)++memory_generation_;if(it->second.rejected)--rejected_entities_;it=entity_meshes_.erase(it);}else ++it;
             }
             entity_frame_.clear();bool built_entity=false;
             for(const auto& e:entities) {
                 auto it=entity_meshes_.find(e->id());
+                if(it!=entity_meshes_.end() && it->second.rejected && it->second.memory_generation!=memory_generation_ && !built_entity) {
+                    --rejected_entities_;entity_meshes_.erase(it);it=entity_meshes_.end();
+                }
                 if(it==entity_meshes_.end() && !built_entity) {
                     built_entity=true;auto mesh=mesh_entity(*e);EntityMeshCache out{e->revision(),mesh.anchor,{}};
                     auto bytes=mesh.quads.size()*6*sizeof(Vertex);
@@ -359,7 +362,7 @@ public:
                             for(int i:triangles) {auto p=q.corners[i];out.vertices.push_back({float(p.x),float(p.y),float(p.z),float(q.material),ambient_factor(q.ambient[i]),1,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0),0,0,0});}
                         }
                         mesh_bytes_+=bytes;
-                    } else {entity_budget_hit_=true;}
+                    } else {out.rejected=true;out.memory_generation=memory_generation_;++rejected_entities_;}
                     it=entity_meshes_.emplace(e->id(),std::move(out)).first;
                 }
                 if(it==entity_meshes_.end())continue;

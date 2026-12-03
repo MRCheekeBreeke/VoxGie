@@ -48,10 +48,11 @@ class GLScene {
     GLint x_phase_=-1, y_phase_=-1, z_phase_=-1, max_distance_=-1;
     SDL_Window* window_;
     std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
-    struct EntityGpu {std::uint64_t revision=0;Vec3 anchor{};GLuint buffer=0;int count=0;};
+    struct EntityGpu {std::uint64_t revision=0;Vec3 anchor{};GLuint buffer=0;int count=0;bool rejected=false;std::uint64_t memory_generation=0;};
     std::unordered_map<std::uint64_t,EntityGpu> entity_meshes_;
     void erase_entity(decltype(entity_meshes_)::iterator it) {
         if(it->second.buffer) {del_(1,&it->second.buffer);gpu_bytes_-=std::size_t(it->second.count)*sizeof(Vertex);++memory_generation_;}
+        if(it->second.rejected)--rejected_entities_;
         entity_meshes_.erase(it);
     }
     std::shared_ptr<const std::vector<Vec3>> order_;
@@ -59,7 +60,7 @@ class GLScene {
     std::size_t cursor_=0, gpu_bytes_=0;
     std::uint64_t cache_epoch_=0,signature_checks_=0,memory_generation_=0,mesh_builds_=0;
     std::size_t rejected_meshes_=0;
-    bool entity_budget_hit_=false;
+    std::size_t rejected_entities_=0;
     std::size_t budget_=256u*1024u*1024u;
     static constexpr std::array<Vec3,6> neighbors={Vec3{-1,0,0},Vec3{1,0,0},Vec3{0,-1,0},Vec3{0,1,0},Vec3{0,0,-1},Vec3{0,0,1}};
     static Vec3 add(Vec3 a, Vec3 b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
@@ -176,10 +177,10 @@ public:
     }
     std::size_t mesh_count() const { return meshes_.size(); }
     std::uint64_t signature_checks() const {return signature_checks_;}
-    bool budget_hit() const { return rejected_meshes_>0 || entity_budget_hit_; }
+    bool budget_hit() const { return rejected_meshes_>0 || rejected_entities_>0; }
     std::uint64_t mesh_builds() const {return mesh_builds_;}
     std::size_t gpu_bytes() const {return gpu_bytes_;}
-    bool entity_budget_hit() const {return entity_budget_hit_;}
+    bool entity_budget_hit() const {return rejected_entities_>0;}
     void render(const std::shared_ptr<const Cache>& cache_snapshot, const EntitySnapshot& entities,const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist, Hit selected,int brush, const std::shared_ptr<const std::vector<Vec3>>& order) {
         const Cache& cache=*cache_snapshot;
         // SDL's renderer state is restored exactly so its HUD can be queued afterward.
@@ -260,6 +261,9 @@ public:
         bool built_entity=false;
         for(const auto& e:entities) {
             auto it=entity_meshes_.find(e->id());
+            if(it!=entity_meshes_.end() && it->second.rejected && it->second.memory_generation!=memory_generation_ && !built_entity) {
+                erase_entity(it);it=entity_meshes_.end();
+            }
             if(it==entity_meshes_.end() && !built_entity) {
                 built_entity=true;auto mesh=mesh_entity(*e);std::size_t bytes=mesh.quads.size()*6*sizeof(Vertex);
                 EntityGpu gpu{e->revision(),mesh.anchor,0,0};
@@ -270,8 +274,9 @@ public:
                     gen_(1,&gpu.buffer);bind_(GL_ARRAY_BUFFER,gpu.buffer);
                     data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(bytes),vertices.data(),GL_STATIC_DRAW);
                     if(gpu.buffer && glGetError_()==GL_NO_ERROR) {gpu.count=static_cast<int>(vertices.size());gpu_bytes_+=bytes;}
-                    else {if(gpu.buffer)del_(1,&gpu.buffer);gpu.buffer=0;entity_budget_hit_=true;}
-                } else {entity_budget_hit_=true;}
+                    else {if(gpu.buffer)del_(1,&gpu.buffer);gpu.buffer=0;gpu.rejected=true;}
+                } else {gpu.rejected=true;}
+                if(gpu.rejected) {gpu.memory_generation=memory_generation_;++rejected_entities_;}
                 it=entity_meshes_.emplace(e->id(),gpu).first;
             }
             if(it==entity_meshes_.end() || !it->second.buffer)continue;

@@ -309,6 +309,22 @@ int main(int argc, char** argv) {
                 auto moved=std::make_shared<Cache>(*world);moved->set({0,0,0},{});draw(moved);
                 if(limited.budget_hit() || !limited.gpu_bytes() || limited.mesh_builds()!=builds+1) {std::cerr<<"OpenGL budget recovery failed\n";return 1;}
             }
+            // Rejected entity geometry recovers once another mesh releases the budget.
+            {
+                GLScene limited(win,1400);if(!limited.init())return 1;
+                auto block=std::make_shared<CachedChunk>();block->empty=false;block->blocks[index(8,8,8)]=stone;
+                auto world=std::make_shared<Cache>();world->set({0,0,0},block);
+                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                auto obj=EntityReplica::create(99,1,{0,0,0},0,{{{8,8,10},stone}});if(!obj)return 1;
+                EntitySnapshot entities{std::make_shared<const EntityReplica>(*obj)};
+                auto draw=[&](const std::shared_ptr<Cache>& c,const EntitySnapshot& e){SDL_RenderFlush(renderer);limited.render(c,e,{},Vector{8,8,2},0,0,64,Hit{},0,order);};
+                draw(world,entities);if(!limited.entity_budget_hit())return 1;
+                draw(world,{});if(limited.entity_budget_hit())return 1;
+                draw(world,entities);if(!limited.entity_budget_hit())return 1;
+                auto empty=std::make_shared<Cache>();draw(empty,entities);
+                if(limited.entity_budget_hit() || !limited.gpu_bytes()) {std::cerr<<"OpenGL entity budget recovery failed\n";return 1;}
+                draw(empty,{});if(limited.budget_hit() || limited.gpu_bytes())return 1;
+            }
             // Sun must be visible overhead and occluded by a solid roof.
             {
                 auto world=std::make_shared<Cache>();world->set({0,0,0},std::make_shared<CachedChunk>());
@@ -459,6 +475,21 @@ int main(int argc, char** argv) {
                 if(limited.mesh_builds()!=builds) {std::cerr<<"Vulkan remeshed rejected chunks\n";return 1;}
                 auto moved=std::make_shared<Cache>(*world);moved->set({0,0,0},{});
                 if(!draw(moved) || limited.budget_hit() || !limited.mesh_bytes() || limited.mesh_builds()!=builds+1) {std::cerr<<"Vulkan budget recovery failed\n";return 1;}
+            }
+            // Rejected entity geometry recovers after terrain is released.
+            {
+                VulkanScene limited(2200);if(!limited.init())return 1;
+                auto block=std::make_shared<CachedChunk>();block->empty=false;block->blocks[index(8,8,8)]=stone;
+                auto world=std::make_shared<Cache>();world->set({0,0,0},block);
+                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                auto obj=EntityReplica::create(99,1,{0,0,0},0,{{{8,8,10},stone}});if(!obj)return 1;
+                EntitySnapshot entities{std::make_shared<const EntityReplica>(*obj)};
+                auto draw=[&](const std::shared_ptr<Cache>& c,const EntitySnapshot& e){return limited.render(c,e,{},Vector{8,8,2},0,0,64,Hit{},0,order);};
+                if(!draw(world,entities) || !limited.entity_budget_hit())return 1;
+                if(!draw(world,{}) || limited.entity_budget_hit())return 1;
+                if(!draw(world,entities) || !limited.entity_budget_hit())return 1;
+                auto empty=std::make_shared<Cache>();if(!draw(empty,entities) || limited.entity_budget_hit() || !limited.mesh_bytes()) {std::cerr<<"Vulkan entity budget recovery failed\n";return 1;}
+                if(!draw(empty,{}) || limited.budget_hit() || limited.mesh_bytes())return 1;
             }
             // Sun must be visible overhead and occluded by a solid roof.
             {
