@@ -3,6 +3,7 @@
 #include "voxgie/player_interpolation.hpp"
 #include "voxgie/server.hpp"
 #include "voxgie/local_transport.hpp"
+#include "voxgie/secure_transport.hpp"
 #include "voxgie/session_log.hpp"
 #include "voxgie/social.hpp"
 #include "voxgie/settings.hpp"
@@ -335,6 +336,7 @@ class Network {
     unsigned port_;
     std::string host_;
     std::shared_ptr<LocalTransport> local_;
+    std::shared_ptr<SecureConfig> secure_;
     SessionLog* log_;
     std::string message_ = "CONNECTING";
     void fail(const std::string& m) { if(log_)log_->write("network_error",{{"message",m}}); std::lock_guard lock(mutex_); message_=m; connected_=false; }
@@ -356,16 +358,36 @@ class Network {
                     if(n<0 && !net_retry(net_error())) break;
                 }
             }
-            if(rc!=0 || !net_blocking(fd)) { net_close(fd); fail("SERVER UNAVAILABLE"); return; }
+            if(rc!=0 || (!secure_ && !net_blocking(fd))) { net_close(fd); fail("SERVER UNAVAILABLE"); return; }
         }
         auto close_fd=[&] {if(local_) local_->close(); if(fd!=invalid_socket) {net_close(fd);fd=invalid_socket;}};
+        std::unique_ptr<SecureStream> tls;
+        if(secure_) {
+            tls=std::make_unique<SecureStream>(secure_,fd);
+            if(!tls->valid()) {close_fd();fail("SECURE SETUP FAILED");return;}
+            auto deadline=Clock::now()+std::chrono::seconds(8);bool ready=false;
+            while(running_ && Clock::now()<deadline) {
+                int rc=tls->handshake();if(rc==1){ready=true;break;}
+                if((rc!=secure_want_read && rc!=secure_want_write) || !secure_wait(fd,rc,100))break;
+            }
+            if(!ready) {close_fd();fail("SECURE HANDSHAKE FAILED");return;}
+            if(log_)log_->write("secure_connected",{{"peer",host_},{"protocol","TLS1.2 ECDHE-PSK CHACHA20-POLY1305"}});
+        }
+        auto secure_io=[&](auto operation) {
+            auto deadline=Clock::now()+std::chrono::seconds(5);
+            while(running_ && Clock::now()<deadline) {
+                int n=operation();if(n>=0)return n;
+                if((n!=secure_want_read && n!=secure_want_write) || !secure_wait(fd,n,100))return secure_error;
+            }
+            return secure_error;
+        };
         std::string pending;
         auto raw_request=[&](const std::string& cmd, std::string& response) {
             if(local_) return local_->request(cmd,response);
             std::string s=cmd+"\n"; std::size_t sent=0;
-            while (sent<s.size()) { auto n=send(fd,s.data()+sent,s.size()-sent,0); if (n<=0) return false; sent+=static_cast<std::size_t>(n); }
+            while (sent<s.size()) { auto n=tls?secure_io([&]{return tls->write(s.data()+sent,s.size()-sent);}):static_cast<int>(send(fd,s.data()+sent,s.size()-sent,0)); if (n<=0) return false; sent+=static_cast<std::size_t>(n); }
             while (pending.find('\n')==std::string::npos) {
-                char buf[4096]; auto n=recv(fd,buf,sizeof(buf),0); if(n<=0) return false;
+                char buf[4096]; auto n=tls?secure_io([&]{return tls->read(buf,sizeof(buf));}):static_cast<int>(recv(fd,buf,sizeof(buf),0)); if(n<=0) return false;
                 pending.append(buf,static_cast<std::size_t>(n)); if (pending.size()>65536) return false;
             }
             auto end=pending.find('\n'); response=pending.substr(0,end); pending.erase(0,end+1); return true;
@@ -708,7 +730,7 @@ class Network {
         close_fd(); connected_=false;
     }
 public:
-    explicit Network(unsigned port,std::string host="127.0.0.1",std::shared_ptr<LocalTransport> local={},SessionLog* log=nullptr,std::string nickname={}) : nickname_(std::move(nickname)),port_(port),host_(std::move(host)),local_(std::move(local)),log_(log) { thread_=std::thread(&Network::run,this); }
+    explicit Network(unsigned port,std::string host="127.0.0.1",std::shared_ptr<LocalTransport> local={},SessionLog* log=nullptr,std::string nickname={},std::shared_ptr<SecureConfig> secure={}) : nickname_(std::move(nickname)),port_(port),host_(std::move(host)),local_(std::move(local)),secure_(std::move(secure)),log_(log) { thread_=std::thread(&Network::run,this); }
     ~Network() { running_=false; if(local_) local_->close(); if (thread_.joinable()) thread_.join(); }
     void update(Vec3 c, Point p, int radius) { std::lock_guard lock(mutex_); centre_=c; position_=p; radius_=radius; }
     bool take_spawn(Point& p) { std::lock_guard lock(mutex_); if(!spawn_ready_) return false; p=spawn_; spawn_ready_=false; return true; }
@@ -1074,11 +1096,15 @@ bool save_screenshot(SDL_Renderer* renderer, const char* path) {
 }
 int main(int argc,char** argv) {
     unsigned port=0, smoke_seconds=3; std::string screenshot, early_screenshot, host="127.0.0.1"; bool exercise=false, fly_smoke=false, graphics_smoke=false, debug_smoke=false, brush_smoke=false, jump_smoke=false, gl_smoke=false, vk_smoke=false, external=false, menu_smoke=false, loading_smoke=false, lan_smoke=false, discover_smoke=false, social_smoke=false, social_menu_smoke=false;
-    std::filesystem::path world_path, settings_path; std::string nickname_override; bool session_logging=true;
+    std::filesystem::path world_path, settings_path, secure_key; std::string nickname_override; bool session_logging=true;
     for(int i=1;i<argc;++i) {
         std::string arg=argv[i];
         if(arg=="--port" && i+1<argc) { try { auto s=std::string(argv[++i]); std::size_t n; auto p=std::stoul(s,&n); if(n!=s.size()||p==0||p>65535) throw std::out_of_range("port"); port=static_cast<unsigned>(p); external=true; } catch(...) { std::cerr<<"Invalid port\n";return 1; } }
         else if(arg=="--host" && i+1<argc) host=argv[++i];
+        else if(arg=="--secure-key") {
+            if(i+1>=argc || !secure_key.empty() || !argv[i+1][0] || std::string(argv[i+1]).starts_with("--")) {std::cerr<<"--secure-key requires one key file\n";return 1;}
+            secure_key=argv[++i];
+        }
         else if(arg=="--nickname" && i+1<argc) {nickname_override=argv[++i];if(!valid_nickname(nickname_override)) {std::cerr<<"Invalid nickname\n";return 1;}}
         else if(arg=="--no-session-log") session_logging=false;
         else if(arg=="--world" && i+1<argc) world_path=argv[++i];
@@ -1108,6 +1134,9 @@ int main(int argc,char** argv) {
     if ((exercise || fly_smoke || graphics_smoke || debug_smoke || brush_smoke || jump_smoke || gl_smoke || vk_smoke || menu_smoke || loading_smoke || lan_smoke || discover_smoke || social_smoke || !early_screenshot.empty()) && screenshot.empty()) { std::cerr << "--exercise requires --smoke\n"; return 1; }
     if(host!="127.0.0.1" && !external) { std::cerr<<"--host requires --port\n";return 1; }
     if (external && !world_path.empty()) { std::cerr << "--world cannot be used with --port\n"; return 1; }
+    if(!secure_key.empty() && !external) {std::cerr<<"--secure-key requires --port\n";return 1;}
+    std::shared_ptr<SecureConfig> secure;
+    if(!secure_key.empty()) {std::string error;secure=SecureConfig::load(secure_key,false,error);if(!secure){std::cerr<<"Secure mode: "<<error<<'\n';return 1;}}
     if (settings_path.empty()) {
         try { settings_path=executable_directory(argv[0])/"settings.cfg"; }
         catch(const std::exception& e) { std::cerr<<"Settings path: "<<e.what()<<'\n'; return 1; }
@@ -1473,7 +1502,7 @@ int main(int argc,char** argv) {
     }
     int result=0;
     {
-    Network network(port,host,local_transport,&session_log,settings.nickname); EntityInterpolation interpolation;PlayerInterpolation player_interpolation;EntitySnapshot visual_entities;
+    Network network(port,host,local_transport,&session_log,settings.nickname,secure); EntityInterpolation interpolation;PlayerInterpolation player_interpolation;EntitySnapshot visual_entities;
     auto last=Clock::now(), started=last; int frames=0;
     double fps=0, frame_ms=0, render_ms=0, max_frame_ms=0;
     int slow_frames=0;

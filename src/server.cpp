@@ -3,6 +3,7 @@
 #include "voxgie/server.hpp"
 #include "voxgie/local_transport.hpp"
 #include "voxgie/session_log.hpp"
+#include "voxgie/secure_transport.hpp"
 #include "voxgie/social.hpp"
 #include "voxgie/scene.hpp"
 #include <chrono>
@@ -32,6 +33,10 @@ constexpr bool physics_enabled=false;
 struct Client {
     Socket fd; std::string input, output; bool alive = true; bool read_closed = false;
     std::uint64_t id=0; bool joined=false; double x=0,y=0,z=0; bool lan_peer=false; bool entity_mode=false; bool angular_mode=false; bool large_angular=false; std::string peer; std::string nickname; int ping=-1; std::chrono::steady_clock::time_point last_chat{};
+    std::unique_ptr<voxgie::SecureStream> tls;bool tls_ready=false,tls_check_pending=true;
+    int tls_wait=voxgie::secure_want_read,tls_read_wait=voxgie::secure_want_read,tls_write_wait=voxgie::secure_want_write;
+    // Heap allocation remains stable if the client vector moves during a pending TLS write.
+    std::unique_ptr<std::string> tls_pending_write;std::chrono::steady_clock::time_point tls_deadline{};
 };
 std::string player_request(Client& client, const std::vector<Client>& clients, const std::string& line, std::uint64_t& next_id, const voxgie::World& world) {
     std::istringstream in(line); std::string cmd,extra; in >> cmd;
@@ -142,7 +147,7 @@ std::string entity_request(voxgie::Scene& scene,const std::string& line,bool ena
 constexpr std::size_t max_clients = 32, max_line = 256, max_output = 65536;
 }
 int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
-                       const std::function<bool()>& should_run, std::promise<ServerStart>* ready, LanControl* lan, std::shared_ptr<LocalTransport> local, bool enable_log) {
+                       const std::function<bool()>& should_run, std::promise<ServerStart>* ready, LanControl* lan, std::shared_ptr<LocalTransport> local, bool enable_log, std::shared_ptr<SecureConfig> secure) {
     voxgie::SessionLog log("server",enable_log);
     if(enable_log && !log.active()) std::cerr << "Warning: cannot open server session log" << std::endl;
     log.write("session_start",{{"role","server"},{"privacy","contains IPs and player activity"}});
@@ -166,14 +171,14 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
     if (listener == invalid_socket) return fail("Socket creation failed");
     int yes = 1; setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
     sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_port = htons(static_cast<uint16_t>(port));
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); // Prototype has no authentication: local access only.
+    addr.sin_addr.s_addr = htonl(secure?INADDR_ANY:INADDR_LOOPBACK); // Internet exposure only in explicit authenticated mode.
     if (bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 || listen(listener, 32) < 0 || !net_nonblocking(listener)) {
         net_close(listener); return fail("Server bind/listen failed");
     }
     NetSockLen addrlen=sizeof(addr);
     if (getsockname(listener,reinterpret_cast<sockaddr*>(&addr),&addrlen)!=0) { net_close(listener); return fail("Server address query failed"); }
     port=ntohs(addr.sin_port);
-    std::cout << "VoxGie server on 127.0.0.1:" << port << " world: " << storage->path() << std::endl;
+    std::cout << "VoxGie server on " << (secure?"0.0.0.0":"127.0.0.1") << ":" << port << " world: " << storage->path() << std::endl;
     if (ready) { ready->set_value({port,{}}); ready=nullptr; }
     std::vector<Client> clients;
     if(local) {clients.push_back({invalid_socket, {}, {}, true, false});clients.back().peer="local";log.write("connect",{{"peer","local"}});}
@@ -320,6 +325,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
     Socket lan_listener=invalid_socket, discovery=invalid_socket;
     auto close_lan=[&] { if(lan_listener!=invalid_socket) net_close(lan_listener); if(discovery!=invalid_socket) net_close(discovery); lan_listener=discovery=invalid_socket; };
     while (should_run()) {
+        if(secure && lan && lan->requested) {lan->requested=false;lan->status=-1;log.write("error",{{"message","insecure LAN listener disabled in secure mode"}});}
         if(lan && lan->requested && lan_listener==invalid_socket) {
             lan_listener=socket(AF_INET,SOCK_STREAM,0); discovery=socket(AF_INET,SOCK_DGRAM,0);
             if(lan_listener!=invalid_socket) {
@@ -343,7 +349,17 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         std::vector<NetPoll> fds{{listener, POLLIN, 0}};
         if(lan_listener!=invalid_socket) {fds.push_back({lan_listener,POLLIN,0});fds.push_back({discovery,POLLIN,0});}
         const std::size_t client_offset=fds.size();
-        for (const auto& c : clients) if(c.fd!=invalid_socket) fds.push_back({c.fd, static_cast<short>((c.read_closed ? 0 : POLLIN) | (!c.output.empty() ? POLLOUT : 0)), 0});
+        bool buffered_tls=false;
+        for (const auto& c : clients) if(c.fd!=invalid_socket) {
+            short events=0;
+            if(c.tls) {
+                const bool writing=c.tls_pending_write || !c.output.empty();
+                int wait=!c.tls_ready?c.tls_wait:writing?c.tls_write_wait:c.tls_read_wait;
+                if(!c.read_closed || writing)events=static_cast<short>(wait==secure_want_write?POLLOUT:POLLIN);
+                if(c.tls_ready && !writing && c.tls_check_pending && c.tls->pending())buffered_tls=true;
+            } else events=static_cast<short>((c.read_closed ? 0 : POLLIN) | (!c.output.empty() ? POLLOUT : 0));
+            fds.push_back({c.fd,events,0});
+        }
         if(local && !clients.empty() && clients[0].fd==invalid_socket) {
             auto& c=clients[0]; LocalRequest command;
             if(local->closed()) c.alive=false;
@@ -360,7 +376,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             }
         }
         const bool local_active=local && !clients.empty() && clients[0].fd==invalid_socket && clients[0].alive;
-        int ready = net_poll(fds.data(), fds.size(), local_active?0:(physics_enabled && scene->has_activity())?50:250);
+        int ready = net_poll(fds.data(), fds.size(), (local_active || buffered_tls)?0:(physics_enabled && scene->has_activity())?50:250);
         if (ready < 0) { if (net_retry(net_error())) continue; log.write("error",{{"message","poll failed"},{"code",std::to_string(net_error())}}); std::perror("poll"); result=1; break; }
         const auto existing = clients.size();
         std::size_t socket_index=client_offset;
@@ -368,20 +384,30 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             auto& c = clients[i]; if(c.fd==invalid_socket) continue;
             auto events = fds[socket_index++].revents;
             if (events & (POLLERR | POLLNVAL)) { c.alive = false; continue; }
-            if (!c.read_closed && (events & (POLLIN | POLLHUP))) {
-                char buf[4096]; auto n = recv(c.fd, buf, sizeof(buf), 0);
-                if (n == 0) c.read_closed = true;
-                else if (n < 0 && !net_retry(net_error())) c.alive = false;
+            if(c.tls && !c.tls_ready) {
+                if(std::chrono::steady_clock::now()>=c.tls_deadline || (events & POLLHUP)) {c.alive=false;continue;}
+                if(events & (c.tls_wait==secure_want_write?POLLOUT:POLLIN)) {
+                    int result=c.tls->handshake();
+                    if(result==1) {c.tls_ready=true;c.tls_read_wait=secure_want_read;log.write("secure_connected",{{"peer",c.peer},{"protocol","TLS1.2 ECDHE-PSK CHACHA20-POLY1305"}});}
+                    else if(result==secure_want_read || result==secure_want_write)c.tls_wait=result;
+                    else {log.write("secure_rejected",{{"peer",c.peer}});c.alive=false;}
+                }
+                continue;
+            }
+            const bool read_event=c.tls ? c.output.empty() && !c.tls_pending_write && ((events & (c.tls_read_wait==secure_want_write?POLLOUT:POLLIN)) || (c.tls_check_pending && c.tls->pending()) || (events & POLLHUP)) : (events & (POLLIN | POLLHUP));
+            if (!c.read_closed && read_event) {
+                char buf[4096];int n=c.tls?c.tls->read(buf,sizeof(buf)):static_cast<int>(recv(c.fd,buf,sizeof(buf),0));
+                if(c.tls && (n==secure_want_read || n==secure_want_write)) {c.tls_read_wait=n;c.tls_check_pending=false;}
+                else if (n == 0) c.read_closed = true;
+                else if (n < 0 && (c.tls || !net_retry(net_error()))) c.alive = false;
                 else if (n > 0) {
-                    for (decltype(n) j = 0; j < n && c.alive; ++j) {
+                    if(c.tls){c.tls_read_wait=secure_want_read;c.tls_check_pending=true;}
+                    for (int j = 0; j < n && c.alive; ++j) {
                         if (buf[j] == '\n') {
                             if (!c.input.empty() && c.input.back() == '\r') c.input.pop_back();
                             c.output += dispatch(c);
                             c.input.clear();
                             if(c.read_closed) break;
-                            // A published transaction can be partially applied only
-                            // after an I/O failure. Stop before any other request can
-                            // observe it; startup recovery finishes the transaction.
                             if(storage->poisoned()) { result=1; c.alive=false; break; }
                             if (c.output.size() > max_output) c.alive = false;
                         } else {
@@ -391,12 +417,24 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                     }
                 }
             }
-            if (c.alive && (events & POLLOUT) && !c.output.empty()) {
-                auto n = send(c.fd, c.output.data(), c.output.size(), 0);
-                if (n > 0) c.output.erase(0, static_cast<std::size_t>(n));
-                else if (n < 0 && !net_retry(net_error())) c.alive = false;
+            const bool write_event=c.tls ? (events & (c.tls_write_wait==secure_want_read?POLLIN:POLLOUT)) : (events & POLLOUT);
+            if (c.alive && write_event && (!c.output.empty() || c.tls_pending_write)) {
+                if(c.tls && !c.tls_pending_write) {
+                    auto len=std::min<std::size_t>(c.output.size(),16384);
+                    c.tls_pending_write=std::make_unique<std::string>(c.output.data(),len);
+                    c.output.erase(0,len);
+                }
+                int n=c.tls?c.tls->write(c.tls_pending_write->data(),c.tls_pending_write->size()):static_cast<int>(send(c.fd,c.output.data(),c.output.size(),0));
+                if(c.tls && (n==secure_want_read || n==secure_want_write))c.tls_write_wait=n;
+                else if (n > 0) {
+                    if(c.tls) {
+                        c.tls_pending_write->erase(0,static_cast<std::size_t>(n));
+                        if(c.tls_pending_write->empty())c.tls_pending_write.reset();
+                        c.tls_write_wait=secure_want_write;c.tls_check_pending=true;
+                    } else c.output.erase(0,static_cast<std::size_t>(n));
+                } else if (n<=0 && (c.tls || !net_retry(net_error()))) c.alive = false;
             }
-            if (c.read_closed && c.output.empty()) c.alive = false;
+            if (c.read_closed && c.output.empty() && !c.tls_pending_write) c.alive = false;
         }
         if(storage->poisoned()) {log.write("error",{{"message","transaction recovery required"}});std::cerr<<"Stopping server; transaction recovery required"<<std::endl;break;}
         auto now=SimClock::now();
@@ -434,8 +472,10 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             sockaddr_in peer{};NetSockLen peer_size=sizeof(peer);
             Socket fd = accept(k==0?listener:lan_listener, reinterpret_cast<sockaddr*>(&peer), &peer_size);
             if (fd != invalid_socket) {
-                if (clients.size() >= max_clients || !net_nonblocking(fd)) net_close(fd);
+                auto handshakes=std::count_if(clients.begin(),clients.end(),[](const Client& c){return c.alive && c.tls && !c.tls_ready;});
+                if (clients.size() >= max_clients || (secure && handshakes>=8) || !net_nonblocking(fd)) net_close(fd);
                 else { (void)net_low_latency(fd); clients.push_back({fd, {}, {}, true, false}); clients.back().lan_peer=(k==1);
+                    if(secure) {clients.back().tls=std::make_unique<SecureStream>(secure,fd);clients.back().tls_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);if(!clients.back().tls->valid())clients.back().alive=false;}
                     char ip[INET_ADDRSTRLEN]{};if(inet_ntop(AF_INET,&peer.sin_addr,ip,sizeof(ip)))clients.back().peer=ip;else clients.back().peer="unknown";
                     log.write("connect",{{"peer",clients.back().peer}}); }
             }

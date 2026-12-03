@@ -54,8 +54,9 @@ contain IP addresses, player activity and (when implemented) chat; warn players
 and review files before sharing. Logs are not uploaded automatically. Stop the
 program before deleting them. Add --no-session-log to disable logging for that
 process (the game's option also disables its embedded server log). The remote
-server's operator controls its own log. Each file stops at 8 MiB; collection is
-incomplete, not a full audit. See docs/session-logs.md for details and privacy.
+server's operator controls its own log. Each segment is limited to 8 MiB;
+a session rotates through up to 32 segments by default. Collection is incomplete,
+not a full audit. See docs/session-logs.md for details and privacy.
 
 In the main menu click NICK to set a nickname (empty means automatic); Enter
 saves, Escape cancels. Hold Tab for the player list and estimated ping; press T
@@ -63,5 +64,6 @@ for chat, Enter to send, Escape to cancel. Latin and Russian characters are
 supported; emoji and other alphabets are not yet supported. Text is displayed
 in uppercase. Chat/nicknames and IP addresses can be stored in session logs.
 Servers without this extension do not support the list or chat. There is no
-nickname authentication; ping is client-reported. Network traffic is still
-UNENCRYPTED. Use only trusted networks and do not expose ports to the internet.
+nickname authentication; ping is client-reported. Legacy LAN and connections without --secure-key remain UNENCRYPTED.
+For the separate authenticated TLS-PSK server, key provisioning, risks and
+command-line instructions, see docs/protocol.md. Never share keys with logs.

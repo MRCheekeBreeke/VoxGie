@@ -88,6 +88,7 @@ jobs:
           Copy-Item build/Release/voxgie_game.exe,build/Release/voxgie_server.exe,build/Release/voxgie_client.exe,build/Release/voxgie_viewer.exe -Destination package/
           Copy-Item PLAY.bat,SERVER.bat,WINDOWS.txt,README.md -Destination package/
           Copy-Item docs -Destination package/docs -Recurse
+          Copy-Item licenses -Destination package/licenses -Recurse
           Compress-Archive -Path package/* -DestinationPath VoxGie-dev-windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:
