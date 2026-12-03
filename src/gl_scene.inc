@@ -245,7 +245,7 @@ public:
         // Drop meshes outside the cache when the player moves or distance shrinks.
         if(previous_cache_!=cache_snapshot) {
             for(auto it=meshes_.begin();it!=meshes_.end();) {
-                auto c=it->first; if(!cache.get(c)) { auto doomed=it++; erase(doomed); } else ++it;
+                auto c=it->first;auto chunk=cache.get(c);if(!chunk || chunk->empty) {auto doomed=it++;erase(doomed);} else ++it;
             }
             previous_cache_=cache_snapshot;
         }

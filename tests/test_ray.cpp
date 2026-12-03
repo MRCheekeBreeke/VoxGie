@@ -323,7 +323,7 @@ int main(int argc, char** argv) {
                 auto wall=[](Voxel v) {auto c=std::make_shared<CachedChunk>();c->empty=false;for(int y=6;y<=10;++y)for(int x=7;x<=10;++x)c->blocks[index(x,y,12)]=v;return c;};
                 auto old=std::make_shared<Cache>();old->set({0,0,0},wall(stone));
                 auto changed=std::make_shared<Cache>(*old);changed->set({0,0,0},wall(snow));
-                auto cleared=std::make_shared<Cache>();auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                auto cleared=std::make_shared<Cache>();cleared->set({0,0,0},std::make_shared<CachedChunk>());auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
                 auto pixel=[&](GLScene& scene,const std::shared_ptr<Cache>& c) {
                     SDL_RenderFlush(renderer);scene.render(c,{},{},Vector{8,8.2,8},0,0,64,Hit{},0,order);
                     SDL_Rect r{520,300,1,1};std::uint32_t v=0;if(SDL_RenderReadPixels(renderer,&r,SDL_PIXELFORMAT_ARGB8888,&v,4)!=0)std::abort();return v;
@@ -469,7 +469,7 @@ int main(int argc, char** argv) {
                 auto wall=[](Voxel v) {auto c=std::make_shared<CachedChunk>();c->empty=false;for(int y=6;y<=10;++y)for(int x=7;x<=10;++x)c->blocks[index(x,y,12)]=v;return c;};
                 auto old=std::make_shared<Cache>();old->set({0,0,0},wall(stone));
                 auto changed=std::make_shared<Cache>(*old);changed->set({0,0,0},wall(snow));
-                auto cleared=std::make_shared<Cache>();auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                auto cleared=std::make_shared<Cache>();cleared->set({0,0,0},std::make_shared<CachedChunk>());auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
                 auto pixel=[&](VulkanScene& scene,const std::shared_ptr<Cache>& c) {
                     auto frame=static_cast<const unsigned char*>(scene.render(c,{},{},Vector{8,8.2,8},0,0,64,Hit{},0,order));
                     if(!frame)std::abort();auto p=frame+(300*960+520)*4;return std::array<unsigned char,3>{p[0],p[1],p[2]};
@@ -507,12 +507,12 @@ int main(int argc, char** argv) {
                 auto draw=[&](const std::shared_ptr<Cache>& world) {return arena.render(world,{},{},Vector{8,8,2},0,0,64,Hit{},0,order);};
                 for(int i=0;i<10 && arena.mesh_count()<2;++i)if(!draw(scene))return 1;
                 if(arena.mesh_count()!=2)return 1;
-                auto initial=arena.geometry_upload_bytes();if(initial!=2*36*48)return 1;
+                auto initial=arena.geometry_upload_bytes();if(initial!=2*36*40)return 1;
                 auto changed=std::make_shared<Cache>(*scene);auto replacement=std::make_shared<CachedChunk>();replacement->empty=false;replacement->blocks[index(9,8,8)]=stone;
                 changed->set({0,0,0},replacement);
                 auto builds=arena.mesh_builds();for(int i=0;i<10 && arena.mesh_builds()==builds;++i)if(!draw(changed))return 1;
                 auto delta=arena.geometry_upload_bytes()-initial;
-                if(delta!=36*48) {std::cerr<<"Vulkan chunk upload was "<<delta<<" instead of 1728 bytes\n";return 1;}
+                if(delta!=36*40) {std::cerr<<"Vulkan chunk upload was "<<delta<<" instead of 1440 bytes\n";return 1;}
                 auto before=arena.geometry_upload_bytes();if(!draw(changed) || arena.geometry_upload_bytes()!=before)return 1;
             }
             {

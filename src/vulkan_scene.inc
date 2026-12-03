@@ -45,7 +45,13 @@ class VulkanScene {
     std::string error_;
     std::uint32_t width=960, height=540;
     std::size_t max_mesh_bytes_=128u*1024u*1024u;
-    struct Vertex { float x,y,z,r,g,b,nx,ny,nz,lr,lg,lb; };
+    struct Vertex {
+        float x,y,z,r,g,b,nx,ny,nz;std::uint8_t lr,lg,lb,pad=0;
+        static std::uint8_t light(float v) {return static_cast<std::uint8_t>(std::lround(std::clamp(v,0.f,1.f)*255.f));}
+        Vertex(float x_,float y_,float z_,float r_,float g_,float b_,float nx_,float ny_,float nz_,float lr_=0,float lg_=0,float lb_=0)
+            :x(x_),y(y_),z(z_),r(r_),g(g_),b(b_),nx(nx_),ny(ny_),nz(nz_),lr(light(lr_)),lg(light(lg_)),lb(light(lb_)) {}
+    };
+    static_assert(sizeof(Vertex)==40);
     struct Mesh { std::array<std::uint64_t,36> signature{}; std::vector<Vertex> vertices; std::uint64_t checked_epoch=0; std::uint32_t first_vertex=0; bool rejected=false; std::uint64_t memory_generation=0; bool dirty=false; };
     std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
     MeshArena arena_;
@@ -180,7 +186,7 @@ class VulkanScene {
             for(auto& s:stages) { s.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;s.pName="main"; }
             stages[0].stage=VK_SHADER_STAGE_VERTEX_BIT;stages[0].module=vert;stages[1].stage=VK_SHADER_STAGE_FRAGMENT_BIT;stages[1].module=frag;
             VkVertexInputBindingDescription binding{0,sizeof(Vertex),VK_VERTEX_INPUT_RATE_VERTEX};
-            VkVertexInputAttributeDescription attrs[]={{0,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,x)},{1,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,r)},{2,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,nx)},{3,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,lr)}};
+            VkVertexInputAttributeDescription attrs[]={{0,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,x)},{1,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,r)},{2,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,nx)},{3,0,VK_FORMAT_R8G8B8A8_UNORM,offsetof(Vertex,lr)}};
             VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};vi.vertexBindingDescriptionCount=1;vi.pVertexBindingDescriptions=&binding;vi.vertexAttributeDescriptionCount=4;vi.pVertexAttributeDescriptions=attrs;
             VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};ia.topology=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
             VkViewport viewport{0,0,float(width),float(height),0,1};VkRect2D scissor{{0,0},{width,height}};
@@ -333,7 +339,7 @@ public:
                 consider(ordered[cursor_++]);++scanned;
             }
             if(previous_cache_!=snapshot) {
-                for(auto it=meshes_.begin();it!=meshes_.end();) if(!cache.get(it->first)) {auto old=it++;erase(old);} else ++it;
+                for(auto it=meshes_.begin();it!=meshes_.end();) {auto chunk=cache.get(it->first);if(!chunk || chunk->empty) {auto old=it++;erase(old);} else ++it;}
                 previous_cache_=snapshot;
             }
             Vector f=look(yaw,pitch),right{std::cos(yaw),0,-std::sin(yaw)};
