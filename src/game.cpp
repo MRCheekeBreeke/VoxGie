@@ -5,6 +5,7 @@
 #include "voxgie/chunk_order.hpp"
 #include "voxgie/cache_prune.hpp"
 #include "voxgie/mesh.hpp"
+#include "voxgie/mesh_arena.hpp"
 #include "voxgie/entity_stream.hpp"
 #include "voxgie/entity_interpolation.hpp"
 #include "voxgie/entity_mesh.hpp"

@@ -325,6 +325,25 @@ int main(int argc, char** argv) {
                     if(gpu.signature_checks()==checks) {std::cerr<<"Vulkan changed snapshot not checked\n";return 1;}
                 }
             }
+            // An isolated edit must upload its own range, not reupload every
+            // unchanged mesh. Camera movement also keeps those ranges stable.
+            {
+                VulkanScene arena;if(!arena.init())return 1;
+                auto scene=std::make_shared<Cache>();auto a=std::make_shared<CachedChunk>();a->empty=false;a->blocks[index(8,8,8)]=stone;
+                auto b=std::make_shared<CachedChunk>();b->empty=false;b->blocks[index(8,8,8)]=stone;
+                scene->set({0,0,0},a);scene->set({2,0,0},b);
+                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0},{2,0,0}});
+                auto draw=[&](const std::shared_ptr<Cache>& world) {return arena.render(world,{},{},Vector{8,8,2},0,0,64,Hit{},0,order);};
+                for(int i=0;i<10 && arena.mesh_count()<2;++i)if(!draw(scene))return 1;
+                if(arena.mesh_count()!=2)return 1;
+                auto initial=arena.geometry_upload_bytes();if(initial!=2*36*48)return 1;
+                auto changed=std::make_shared<Cache>(*scene);auto replacement=std::make_shared<CachedChunk>();replacement->empty=false;replacement->blocks[index(9,8,8)]=stone;
+                changed->set({0,0,0},replacement);
+                auto builds=arena.mesh_builds();for(int i=0;i<10 && arena.mesh_builds()==builds;++i)if(!draw(changed))return 1;
+                auto delta=arena.geometry_upload_bytes()-initial;
+                if(delta!=36*48) {std::cerr<<"Vulkan chunk upload was "<<delta<<" instead of 1728 bytes\n";return 1;}
+                auto before=arena.geometry_upload_bytes();if(!draw(changed) || arena.geometry_upload_bytes()!=before)return 1;
+            }
             {
                 VulkanScene scaled(128u*1024u*1024u,480);if(!scaled.init() || scaled.frame_width()!=480 || scaled.frame_height()!=270)return 1;
                 auto scene=std::make_shared<Cache>();scene->set({0,0,0},std::make_shared<CachedChunk>());

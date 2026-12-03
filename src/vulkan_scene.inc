@@ -44,8 +44,10 @@ class VulkanScene {
     std::uint32_t width=960, height=540;
     std::size_t max_mesh_bytes_=128u*1024u*1024u;
     struct Vertex { float x,y,z,r,g,b,nx,ny,nz,lr,lg,lb; };
-    struct Mesh { std::array<std::uint64_t,36> signature{}; std::vector<Vertex> vertices; std::uint64_t checked_epoch=0; std::uint32_t first_vertex=0; bool rejected=false; std::uint64_t memory_generation=0; };
+    struct Mesh { std::array<std::uint64_t,36> signature{}; std::vector<Vertex> vertices; std::uint64_t checked_epoch=0; std::uint32_t first_vertex=0; bool rejected=false; std::uint64_t memory_generation=0; bool dirty=false; };
     std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
+    MeshArena arena_;
+    std::vector<Vec3> dirty_meshes_;
     struct EntityMeshCache {std::uint64_t revision{};Vec3 anchor{};std::vector<Vertex> vertices;};
     std::unordered_map<std::uint64_t,EntityMeshCache> entity_meshes_;
     std::vector<Vertex> entity_frame_;
@@ -54,18 +56,28 @@ class VulkanScene {
     std::size_t cursor_=0, mesh_bytes_=0;
     std::uint64_t cache_epoch_=0,signature_checks_=0,memory_generation_=0,mesh_builds_=0;
     std::size_t rejected_meshes_=0;
-    std::uint64_t mesh_generation_=0, cached_generation_=~std::uint64_t{0}, geometry_uploads_=0, upload_bytes_=0;
+    std::uint64_t geometry_uploads_=0, geometry_upload_bytes_=0, upload_bytes_=0;
     Vec3 cached_origin_{std::numeric_limits<std::int64_t>::min(),0,0};
     std::vector<Point> cached_players_;
-    std::vector<Vertex> geometry_cache_, avatar_cache_;
+    std::vector<Vertex> avatar_cache_;
     bool entity_budget_hit_=false;
     static constexpr std::array<Vec3,6> neighbors={Vec3{-1,0,0},Vec3{1,0,0},Vec3{0,-1,0},Vec3{0,1,0},Vec3{0,0,-1},Vec3{0,0,1}};
     static Vec3 add(Vec3 a,Vec3 b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
     std::array<std::uint64_t,36> signature(const Cache& cache,Vec3 c) {++signature_checks_;return cache.mesh_signature(c);}
     void erase(typename std::unordered_map<Vec3,Mesh,Vec3Hash>::iterator it) {
-        auto bytes=it->second.vertices.size()*sizeof(Vertex);mesh_bytes_-=bytes;if(bytes)++memory_generation_;
+        auto bytes=it->second.vertices.size()*sizeof(Vertex);mesh_bytes_-=bytes;
+        if(bytes) {if(!arena_.release(it->second.first_vertex,it->second.vertices.size()))throw std::runtime_error("invalid mesh arena release");++memory_generation_;}
         if(it->second.rejected)--rejected_meshes_;
-        meshes_.erase(it);++mesh_generation_;
+        meshes_.erase(it);
+    }
+    void compact_arena() {
+        arena_.clear();dirty_meshes_.clear();
+        for(auto& [coord,mesh]:meshes_) {
+            if(mesh.vertices.empty())continue;
+            auto pos=arena_.allocate(mesh.vertices.size());
+            if(!pos)throw std::runtime_error("mesh arena compaction failed");
+            mesh.first_vertex=static_cast<std::uint32_t>(*pos);mesh.dirty=true;dirty_meshes_.push_back(coord);
+        }
     }
     bool update_one(const Cache& cache,Vec3 c) {
         auto current=cache.get(c); auto it=meshes_.find(c);
@@ -75,7 +87,7 @@ class VulkanScene {
         if(it!=meshes_.end()) erase(it);
         if(current->uniform>0) {
             bool enclosed=true; for(auto d:neighbors) { auto p=cache.get(add(c,d)); if(!p || p->uniform<=0) { enclosed=false;break; } }
-            if(enclosed) { meshes_.emplace(c,Mesh{sig,{},cache_epoch_}); ++mesh_generation_; return false; }
+            if(enclosed) { meshes_.emplace(c,Mesh{sig,{},cache_epoch_}); return false; }
         }
         auto lights=cache.light_chunk(c);
         auto sky=cache.sky_chunk(c);
@@ -90,7 +102,13 @@ class VulkanScene {
             const auto& triangles=q.ambient[0]+q.ambient[2]>q.ambient[1]+q.ambient[3] ? flipped : standard;
             for(int i : triangles) { auto p=q.corners[i]; out.push_back({float(p.x),float(p.y),float(p.z),float(q.material),ambient_factor(q.ambient[i]),face_sky(sky.get(),q,c)/15.0f,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0),light.r/15.0f,light.g/15.0f,light.b/15.0f}); }
         }
-        mesh_bytes_+=bytes; meshes_.emplace(c,Mesh{sig,std::move(out),cache_epoch_}); ++mesh_generation_; return true;
+        auto pos=arena_.allocate(out.size());
+        if(!pos) {compact_arena();pos=arena_.allocate(out.size());}
+        if(!pos) throw std::runtime_error("mesh arena exhausted");
+        const bool dirty=!out.empty();
+        mesh_bytes_+=bytes;meshes_.emplace(c,Mesh{sig,std::move(out),cache_epoch_,static_cast<std::uint32_t>(*pos),false,0,dirty});
+        if(dirty)dirty_meshes_.push_back(c);
+        return true;
     }
     void require(VkResult r,const char* what) { if(r!=VK_SUCCESS) throw std::runtime_error(std::string(what)+" ("+std::to_string(r)+")"); }
     uint32_t memory_type(uint32_t bits,VkMemoryPropertyFlags flags) {
@@ -177,7 +195,7 @@ class VulkanScene {
     }
 public:
     explicit VulkanScene(std::size_t budget=128u*1024u*1024u,int frame_width=960)
-        :width(static_cast<std::uint32_t>(frame_width)),height(static_cast<std::uint32_t>(frame_width*9/16)),max_mesh_bytes_(budget) {}
+        :width(static_cast<std::uint32_t>(frame_width)),height(static_cast<std::uint32_t>(frame_width*9/16)),max_mesh_bytes_(budget),arena_(budget/sizeof(Vertex)) {}
     bool init() {
         try {
 #ifdef _WIN32
@@ -238,6 +256,7 @@ public:
     std::size_t mesh_bytes() const {return mesh_bytes_;}
     bool entity_budget_hit() const {return entity_budget_hit_;}
     std::uint64_t geometry_uploads() const { return geometry_uploads_; }
+    std::uint64_t geometry_upload_bytes() const {return geometry_upload_bytes_;}
     std::uint64_t upload_bytes() const { return upload_bytes_; }
     ~VulkanScene() {
         if(device_ && vkDeviceWaitIdle_) vkDeviceWaitIdle_(device_);
@@ -315,18 +334,8 @@ public:
             }
             Vec3 origin{static_cast<std::int64_t>(x_origin),static_cast<std::int64_t>(y_origin),static_cast<std::int64_t>(z_origin)};
             bool origin_changed=!(origin==cached_origin_);
-            // Keep all chunk-local terrain vertices in the GPU buffer. Camera
-            // turns and crossing chunk boundaries only change draw offsets;
-            // they no longer rebuild and upload every visible vertex.
-            bool geometry_changed=mesh_generation_!=cached_generation_;
-            if(geometry_changed) {
-                geometry_cache_.clear();geometry_cache_.reserve(mesh_bytes_/sizeof(Vertex));
-                for(auto& [c,mesh]:meshes_) {
-                    (void)c;mesh.first_vertex=static_cast<std::uint32_t>(geometry_cache_.size());
-                    geometry_cache_.insert(geometry_cache_.end(),mesh.vertices.begin(),mesh.vertices.end());
-                }
-                cached_generation_=mesh_generation_;
-            }
+            // Chunk-local terrain ranges stay fixed across camera motion and
+            // edits to other chunks. Only changed ranges need GPU uploads.
             for(auto it=entity_meshes_.begin();it!=entity_meshes_.end();) {
                 auto found=std::find_if(entities.begin(),entities.end(),[&](const auto& e){return e->id()==it->first && e->revision()==it->second.revision;});
                 if(found==entities.end()) {auto bytes=it->second.vertices.size()*sizeof(Vertex);mesh_bytes_-=bytes;if(bytes)++memory_generation_;it=entity_meshes_.erase(it);}else ++it;
@@ -380,7 +389,7 @@ public:
              for(int i:{0,1,2,0,2,3})entity_frame_.push_back({p[i][0],p[i][1],p[i][2],1,.945f,.698f,0,0,0});}
             cached_origin_=origin;
             require(vkWaitForFences_(device_,1,&fence_,VK_TRUE,UINT64_MAX),"wait for frame");
-            const std::size_t geometry_size=geometry_cache_.size()*sizeof(Vertex), entity_size=entity_frame_.size()*sizeof(Vertex), avatar_size=avatar_cache_.size()*sizeof(Vertex);
+            const std::size_t geometry_size=arena_.extent()*sizeof(Vertex), entity_size=entity_frame_.size()*sizeof(Vertex), avatar_size=avatar_cache_.size()*sizeof(Vertex);
             VkDeviceSize size=geometry_size+entity_size+avatar_size; bool reallocated=false;
             if(size>vertex_capacity_) {
                 if(vertex_data_) {vkUnmapMemory_(device_,vertex_memory_);vertex_data_=nullptr;}
@@ -391,9 +400,20 @@ public:
                 require(vkMapMemory_(device_,vertex_memory_,0,vertex_capacity_,0,&vertex_data_),"map vertices");
                 reallocated=true;
             }
-            if(geometry_size && (geometry_changed || reallocated)) {
-                std::memcpy(vertex_data_,geometry_cache_.data(),geometry_size); ++geometry_uploads_;upload_bytes_+=geometry_size;
+            std::size_t copied=0;
+            auto upload_mesh=[&](Mesh& mesh) {
+                if(mesh.vertices.empty())return;
+                auto bytes=mesh.vertices.size()*sizeof(Vertex);
+                std::memcpy(static_cast<char*>(vertex_data_)+std::size_t(mesh.first_vertex)*sizeof(Vertex),mesh.vertices.data(),bytes);
+                mesh.dirty=false;copied+=bytes;
+            };
+            if(reallocated) {
+                for(auto& [coord,mesh]:meshes_) {(void)coord;upload_mesh(mesh);}
+            } else {
+                for(auto coord:dirty_meshes_) {auto it=meshes_.find(coord);if(it!=meshes_.end() && it->second.dirty)upload_mesh(it->second);}
             }
+            dirty_meshes_.clear();
+            if(copied) {++geometry_uploads_;geometry_upload_bytes_+=copied;upload_bytes_+=copied;}
             if(entity_size) {std::memcpy(static_cast<char*>(vertex_data_)+geometry_size,entity_frame_.data(),entity_size);upload_bytes_+=entity_size;}
             // Entity size can change each frame, shifting the avatar range.
             if(avatar_size) {
@@ -432,7 +452,7 @@ public:
                 push.chunk_offset[0]=push.chunk_offset[1]=push.chunk_offset[2]=0;
                 vkCmdPushConstants_(command_,layout_,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(push),&push);
                 const auto dynamic_count=entity_frame_.size()+avatar_cache_.size();
-                if(dynamic_count)vkCmdDraw_(command_,static_cast<uint32_t>(dynamic_count),1,static_cast<uint32_t>(geometry_cache_.size()),0);
+                if(dynamic_count)vkCmdDraw_(command_,static_cast<uint32_t>(dynamic_count),1,static_cast<uint32_t>(arena_.extent()),0);
             }
             vkCmdEndRenderPass_(command_);
             VkBufferImageCopy copy{};copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};copy.imageExtent={width,height,1};
