@@ -81,9 +81,19 @@ class Cache {
     std::shared_ptr<SkyMemo> sky_memo_=std::make_shared<SkyMemo>();
     static constexpr int page_edge=8;
     struct Page { std::array<std::shared_ptr<const CachedChunk>,page_edge*page_edge> chunks{}; std::size_t used=0; };
-    struct Slice { std::unordered_map<Vec3,std::shared_ptr<Page>,Vec3Hash> pages; };
+    using Pages=std::unordered_map<Vec3,std::shared_ptr<Page>,Vec3Hash>;
+    static constexpr std::size_t page_shards=64;
+    struct Slice {std::array<std::shared_ptr<Pages>,page_shards> shards{};std::size_t pages=0;};
     std::unordered_map<std::int64_t,std::shared_ptr<Slice>> slices_;
-    std::unordered_map<Vec3,unsigned short,Vec3Hash> empty_counts_;
+    using EmptyCounts=std::unordered_map<Vec3,unsigned short,Vec3Hash>;
+    static constexpr std::size_t empty_shards=64;
+    std::array<std::shared_ptr<EmptyCounts>,empty_shards> empty_counts_{};
+    EmptyCounts& writable_empty_counts(std::size_t shard) {
+        auto& p=empty_counts_[shard];
+        if(!p)p=std::make_shared<EmptyCounts>();
+        else if(p.use_count()!=1)p=std::make_shared<EmptyCounts>(*p);
+        return *p;
+    }
     std::size_t count_=0;
     static std::int64_t divide8(std::int64_t v) {auto q=v/8,r=v%8;return q-(r<0);}
     static Vec3 page_key(Vec3 c) {return {divide8(c.x),0,divide8(c.z)};}
@@ -94,28 +104,36 @@ public:
     const CachedChunk* get(Vec3 c) const {
         if(!valid_chunk_position(c)) return nullptr;
         auto y=slices_.find(c.y);if(y==slices_.end()) return nullptr;
-        auto page=y->second->pages.find(page_key(c));if(page==y->second->pages.end()) return nullptr;
+        auto key=page_key(c);const auto& shard=y->second->shards[Vec3Hash{}(key)%page_shards];if(!shard)return nullptr;
+        auto page=shard->find(key);if(page==shard->end())return nullptr;
         return page->second->chunks[slot(c)].get();
     }
     bool empty_group(Vec3 c) const {
         if(!valid_chunk_position(c)) return false;
-        auto it=empty_counts_.find(group(c));return it!=empty_counts_.end() && it->second==512;
+        auto g=group(c);const auto& shard=empty_counts_[Vec3Hash{}(g)%empty_shards];
+        if(!shard)return false;auto it=shard->find(g);return it!=shard->end() && it->second==512;
     }
     void set(Vec3 c,std::shared_ptr<const CachedChunk> p) {
         if(!valid_chunk_position(c)) return;
         auto y=slices_.find(c.y);
         if(y==slices_.end()) {if(!p)return;y=slices_.emplace(c.y,std::make_shared<Slice>()).first;}
         else if(y->second.use_count()!=1) y->second=std::make_shared<Slice>(*y->second);
-        auto key=page_key(c); auto page=y->second->pages.find(key);
-        if(page==y->second->pages.end()) {if(!p)return;page=y->second->pages.emplace(key,std::make_shared<Page>()).first;}
-        else if(page->second.use_count()!=1) page->second=std::make_shared<Page>(*page->second);
+        auto key=page_key(c);auto& shard=y->second->shards[Vec3Hash{}(key)%page_shards];
+        if(!shard) {if(!p)return;shard=std::make_shared<Pages>();}
+        else if(shard.use_count()!=1)shard=std::make_shared<Pages>(*shard);
+        auto page=shard->find(key);
+        if(page==shard->end()) {if(!p)return;page=shard->emplace(key,std::make_shared<Page>()).first;++y->second->pages;}
+        else if(page->second.use_count()!=1)page->second=std::make_shared<Page>(*page->second);
         auto& entry=page->second->chunks[slot(c)];
         if(!entry && p) {++count_;++page->second->used;} else if(entry && !p) {--count_;--page->second->used;}
-        auto g=group(c);
-        if(entry && entry->empty) {auto n=empty_counts_.find(g);if(--n->second==0)empty_counts_.erase(n);}
-        if(p && p->empty) ++empty_counts_[g];
+        const bool was_empty=entry && entry->empty, is_empty=p && p->empty;
+        if(was_empty!=is_empty) {
+            auto g=group(c);auto& counts=writable_empty_counts(Vec3Hash{}(g)%empty_shards);
+            if(was_empty) {auto n=counts.find(g);if(--n->second==0)counts.erase(n);}
+            else ++counts[g];
+        }
         entry=std::move(p);
-        if(!page->second->used) {y->second->pages.erase(page);if(y->second->pages.empty())slices_.erase(y);}
+        if(!page->second->used) {shard->erase(page);--y->second->pages;if(shard->empty())shard.reset();if(!y->second->pages)slices_.erase(y);}
     }
     std::size_t size() const {return count_;}
     bool empty() const {return count_==0;}
@@ -1541,6 +1559,13 @@ int main(int argc,char** argv) {
     auto last=Clock::now(), started=last; int frames=0;
     double fps=0, frame_ms=0, render_ms=0, max_frame_ms=0;
     int slow_frames=0;
+    // Aggregated CPU-side timing is diagnostic, not a GPU timer. Logging can
+    // be disabled; sampling does not retain per-frame data or player input.
+    struct FrameStats {
+        unsigned count=0,over_16=0,over_33=0,over_100=0,paused=0,loading=0,backends=0;
+        double frame_sum=0,frame_max=0,scene_sum=0,scene_max=0,present_sum=0,present_max=0;
+    } frame_stats;
+    auto last_frame_log=last;
     bool sent_click=false, sent_pause=false, sent_resume=false, sent_second_pause=false;
     int graphics_stage=0, brush_stage=0, jump_stage=0, gl_stage=0, lan_stage=0, social_stage=0;
     double jump_start=0, jump_peak=-10000;
@@ -1931,7 +1956,27 @@ int main(int argc,char** argv) {
             std::cout << "Frames: " << frames << " in " << std::chrono::duration<double>(Clock::now()-started).count() << " seconds; loaded chunks: " << cache.size() << "; full chunks: " << net_stats.full_chunks << "; same chunks: " << net_stats.unchanged_chunks << "; backend: " << (gl_scene?"OPENGL":vk_scene?"VULKAN":"TEST") << "; max frame ms: " << max_frame_ms << "; frames over 100ms: " << slow_frames << "\n";
             running=false;
         }
-        SDL_RenderPresent(renderer);
+        const auto present_start=session_log.active()?Clock::now():Clock::time_point{};SDL_RenderPresent(renderer);
+        if(session_log.active() && frames>1 && dt>0) {
+            const auto present_end=Clock::now();
+            const double elapsed=dt*1000, present=std::chrono::duration<double,std::milli>(present_end-present_start).count();
+            ++frame_stats.count;frame_stats.frame_sum+=elapsed;frame_stats.frame_max=std::max(frame_stats.frame_max,elapsed);
+            frame_stats.over_16+=elapsed>16.667;frame_stats.over_33+=elapsed>33.333;frame_stats.over_100+=elapsed>100.;
+            frame_stats.scene_sum+=render_ms;frame_stats.scene_max=std::max(frame_stats.scene_max,render_ms);
+            frame_stats.present_sum+=present;frame_stats.present_max=std::max(frame_stats.present_max,present);
+            frame_stats.paused+=paused;frame_stats.loading+=loading;frame_stats.backends|=gl_scene?1u:vk_scene?2u:4u;
+            if(present_end-last_frame_log>=std::chrono::seconds(2)) {
+                const double n=frame_stats.count;
+                session_log.write("frame_timing",{{"frames",std::to_string(frame_stats.count)},
+                    {"frame_ms_mean",std::to_string(frame_stats.frame_sum/n)},{"frame_ms_max",std::to_string(frame_stats.frame_max)},
+                    {"over_16_7ms",std::to_string(frame_stats.over_16)},{"over_33_3ms",std::to_string(frame_stats.over_33)},
+                    {"over_100ms",std::to_string(frame_stats.over_100)},{"scene_cpu_ms_mean",std::to_string(frame_stats.scene_sum/n)},
+                    {"scene_cpu_ms_max",std::to_string(frame_stats.scene_max)},{"present_cpu_ms_mean",std::to_string(frame_stats.present_sum/n)},
+                    {"present_cpu_ms_max",std::to_string(frame_stats.present_max)},{"paused_frames",std::to_string(frame_stats.paused)},
+                    {"loading_frames",std::to_string(frame_stats.loading)},{"backend",frame_stats.backends==1?"OPENGL":frame_stats.backends==2?"VULKAN":frame_stats.backends==4?"TEST":"MIXED"}});
+                frame_stats={};last_frame_log=present_end;
+            }
+        }
         // Do not impose a millisecond sleep on every active frame when the
         // player asks for uncapped rendering. Yield without a fixed delay;
         // paused/loading screens retain a short sleep to reduce power usage.
