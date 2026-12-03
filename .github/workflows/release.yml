@@ -1,7 +1,15 @@
-name: Publish 0.0.3a prerelease Windows package
+name: Publish tested Windows prerelease package
 on:
-  push:
-    branches: [arena/c9f0882b-voxgie]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing draft prerelease tag
+        required: true
+        type: string
+      commit:
+        description: Exact 40-character tested commit
+        required: true
+        type: string
 permissions:
   contents: write
 jobs:
@@ -9,47 +17,54 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
-      # Only attach a build to the explicitly created prerelease and exact source.
-      - name: Check prerelease target
-        id: check
+      # A draft prevents a launcher from discovering a release before its
+      # Windows asset is present. Publication remains an explicit final step.
+      - name: Verify draft target and asset
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_COMMIT: ${{ inputs.commit }}
         run: |
-          $json = gh release view 0.0.3a --json isPrerelease,targetCommitish,assets 2>$null
-          if ($LASTEXITCODE -ne 0) { Write-Output 'No prerelease; skipping.'; exit 0 }
+          if ($env:RELEASE_TAG -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$') { throw 'Invalid tag' }
+          if ($env:RELEASE_COMMIT -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid commit' }
+          $json = gh release view "$env:RELEASE_TAG" --json tagName,isDraft,isPrerelease,targetCommitish,assets
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot read draft release' }
           $release = $json | ConvertFrom-Json
-          $asset = $release.assets | Where-Object { $_.name -eq 'VoxGie-0.0.3a-windows-x64.zip' }
-          if (-not $release.isPrerelease -or $release.targetCommitish -ne 'ac952472cc46ebb5e409e2d8c723dbbcd4603be2' -or $asset) { Write-Output 'Not the expected prerelease, or asset already present; skipping.'; exit 0 }
-          'publish=true' >> $env:GITHUB_OUTPUT
+          if (-not $release.isDraft -or -not $release.isPrerelease -or $release.tagName -cne $env:RELEASE_TAG -or $release.targetCommitish -cne $env:RELEASE_COMMIT) { throw 'Draft or target does not match' }
+          $name = "VoxGie-$env:RELEASE_TAG-windows-x64.zip"
+          if ($release.assets | Where-Object { $_.name -eq $name }) { throw 'Asset already exists; refusing to overwrite' }
       - uses: actions/checkout@v4
-        if: steps.check.outputs.publish == 'true'
         with:
-          ref: 0.0.3a
-      - name: Verify tag commit
-        if: steps.check.outputs.publish == 'true'
+          ref: ${{ inputs.commit }}
+      - name: Verify checkout
         shell: pwsh
+        env:
+          RELEASE_COMMIT: ${{ inputs.commit }}
         run: |
-          if ((git rev-parse HEAD) -ne 'ac952472cc46ebb5e409e2d8c723dbbcd4603be2') { throw 'Tag does not match the tested release commit' }
+          if ((git rev-parse HEAD) -cne $env:RELEASE_COMMIT) { throw 'Checkout does not match release target' }
       - name: Configure
-        if: steps.check.outputs.publish == 'true'
         run: cmake -S . -B build -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
       - name: Build
-        if: steps.check.outputs.publish == 'true'
         run: cmake --build build --config Release --parallel 4
       - name: Test
-        if: steps.check.outputs.publish == 'true'
         run: ctest --test-dir build -C Release --output-on-failure
-      - name: Package and attach to prerelease
-        if: steps.check.outputs.publish == 'true'
+      - name: Package and attach to draft
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
           New-Item -ItemType Directory -Path package | Out-Null
           Copy-Item build/Release/voxgie_game.exe,build/Release/voxgie_server.exe,build/Release/voxgie_client.exe,build/Release/voxgie_viewer.exe -Destination package/
-          Copy-Item PLAY.bat,SERVER.bat,WINDOWS.txt -Destination package/
-          Compress-Archive -Path package/* -DestinationPath VoxGie-0.0.3a-windows-x64.zip
-          gh release upload 0.0.3a VoxGie-0.0.3a-windows-x64.zip
+          Copy-Item PLAY.bat,SERVER.bat,WINDOWS.txt,README.md -Destination package/
+          Copy-Item docs -Destination package/docs -Recurse
+          foreach ($file in @('voxgie_game.exe','voxgie_server.exe','voxgie_client.exe','voxgie_viewer.exe','PLAY.bat','SERVER.bat','WINDOWS.txt','README.md')) {
+            if (-not (Test-Path -Path "package/$file" -PathType Leaf)) { throw "Missing package file $file" }
+          }
+          $name = "VoxGie-$env:RELEASE_TAG-windows-x64.zip"
+          Compress-Archive -Path package/* -DestinationPath $name
+          Write-Output "SHA256 $((Get-FileHash -Algorithm SHA256 $name).Hash)"
+          gh release upload "$env:RELEASE_TAG" "$name"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
