@@ -76,6 +76,26 @@ int main(int argc, char** argv) {
         for(auto p:points)cache.set(p,{});
         if(!cache.empty() || cache.size()!=0)return 4;
         for(const auto& [snapshot,expected]:saved)for(const auto& [p,chunk]:expected)if(snapshot.get(p)!=chunk)return 5;
+        // Readers use an immutable published snapshot while the writer
+        // repeatedly clones shared slice, shard and page structures.
+        Cache live;
+        for(int y=0;y<8;++y)for(int z=0;z<8;++z)for(int x=0;x<8;++x)live.set({x,y,z},a);
+        for(int x=0;x<512;++x)live.set({x*8,0,160},a);
+        const Cache published=live;std::atomic<bool> done{false},bad{false};std::atomic<int> ready{0};
+        std::vector<std::thread> readers;
+        for(int i=0;i<4;++i)readers.emplace_back([&] {
+            ++ready;
+            do {
+                if(published.size()!=1024 || !published.empty_group({0,0,0}))bad=true;
+                for(int j=0;j<512;++j)if(published.get({j*8,0,160})!=a.get())bad=true;
+            } while(!done.load());
+        });
+        while(ready.load()!=4)std::this_thread::yield();
+        for(int n=0;n<4000;++n) {
+            Vec3 p=n%2?Vec3{n%8,(n/8)%8,(n/64)%8}:Vec3{(n%512)*8,0,160};
+            live.set(p,n%3?b:std::shared_ptr<const CachedChunk>{});
+        }
+        done=true;for(auto& t:readers)t.join();if(bad)return 6;
         std::cout<<"Sharded page snapshots, replacements and complete deletion verified\n";return 0;
     }
     if(argc==2 && std::string(argv[1])=="--empty-group-snapshot-isolation") {
