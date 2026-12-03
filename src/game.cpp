@@ -1,6 +1,7 @@
 #include "voxgie/world.hpp"
 #include "voxgie/player.hpp"
 #include "voxgie/server.hpp"
+#include "voxgie/local_transport.hpp"
 #include "voxgie/settings.hpp"
 #include "voxgie/chunk_order.hpp"
 #include "voxgie/cache_prune.hpp"
@@ -336,26 +337,32 @@ class Network {
     std::thread thread_;
     unsigned port_;
     std::string host_;
+    std::shared_ptr<LocalTransport> local_;
     std::string message_ = "CONNECTING";
     void fail(const std::string& m) { std::lock_guard lock(mutex_); message_=m; connected_=false; }
     void run() {
-        Socket fd=socket(AF_INET,SOCK_STREAM,0);
-        if (fd == invalid_socket) { fail("SOCKET ERROR"); return; }
-        net_timeout(fd,2000);
-        sockaddr_in a{}; a.sin_family=AF_INET; a.sin_port=htons(static_cast<uint16_t>(port_));
-        if(inet_pton(AF_INET,host_.c_str(),&a.sin_addr)!=1 || !net_nonblocking(fd)) {net_close(fd);fail("INVALID IPV4 ADDRESS");return;}
-        int rc=connect(fd,reinterpret_cast<sockaddr*>(&a),sizeof(a));
-        if(rc!=0 && net_connect_pending(net_error())) {
-            auto deadline=Clock::now()+std::chrono::seconds(5); rc=-1;
-            while(running_ && Clock::now()<deadline) {
-                NetPoll pollfd{fd,POLLOUT,0}; int n=net_poll(&pollfd,1,100);
-                if(n>0) {int error=0;NetSockLen len=sizeof(error); if(getsockopt(fd,SOL_SOCKET,SO_ERROR,reinterpret_cast<char*>(&error),&len)==0 && error==0) rc=0; break;}
-                if(n<0 && !net_retry(net_error())) break;
+        Socket fd=invalid_socket;
+        if(!local_) {
+            fd=socket(AF_INET,SOCK_STREAM,0);
+            if (fd == invalid_socket) { fail("SOCKET ERROR"); return; }
+            net_timeout(fd,2000);
+            sockaddr_in a{}; a.sin_family=AF_INET; a.sin_port=htons(static_cast<uint16_t>(port_));
+            if(inet_pton(AF_INET,host_.c_str(),&a.sin_addr)!=1 || !net_nonblocking(fd)) {net_close(fd);fail("INVALID IPV4 ADDRESS");return;}
+            int rc=connect(fd,reinterpret_cast<sockaddr*>(&a),sizeof(a));
+            if(rc!=0 && net_connect_pending(net_error())) {
+                auto deadline=Clock::now()+std::chrono::seconds(5); rc=-1;
+                while(running_ && Clock::now()<deadline) {
+                    NetPoll pollfd{fd,POLLOUT,0}; int n=net_poll(&pollfd,1,100);
+                    if(n>0) {int error=0;NetSockLen len=sizeof(error); if(getsockopt(fd,SOL_SOCKET,SO_ERROR,reinterpret_cast<char*>(&error),&len)==0 && error==0) rc=0; break;}
+                    if(n<0 && !net_retry(net_error())) break;
+                }
             }
+            if(rc!=0 || !net_blocking(fd)) { net_close(fd); fail("SERVER UNAVAILABLE"); return; }
         }
-        if(rc!=0 || !net_blocking(fd)) { net_close(fd); fail("SERVER UNAVAILABLE"); return; }
+        auto close_fd=[&] {if(local_) local_->close(); if(fd!=invalid_socket) {net_close(fd);fd=invalid_socket;}};
         std::string pending;
         auto request=[&](const std::string& cmd, std::string& response) {
+            if(local_) return local_->request(cmd,response);
             std::string s=cmd+"\n"; std::size_t sent=0;
             while (sent<s.size()) { auto n=send(fd,s.data()+sent,s.size()-sent,0); if (n<=0) return false; sent+=static_cast<std::size_t>(n); }
             while (pending.find('\n')==std::string::npos) {
@@ -365,26 +372,26 @@ class Network {
             auto end=pending.find('\n'); response=pending.substr(0,end); pending.erase(0,end+1); return true;
         };
         std::string response;
-        if (!request("HELLO 11",response)) { net_close(fd); fail("PROTOCOL ERROR"); return; }
+        if (!request("HELLO 11",response)) { close_fd(); fail("PROTOCOL ERROR"); return; }
         if(response!="OK VOXGIE 11" && response!="OK VOXGIE 10" && response!="OK VOXGIE 9" && response!="OK VOXGIE 8")
-            if(!request("HELLO 10",response)) { net_close(fd); fail("PROTOCOL ERROR"); return; }
+            if(!request("HELLO 10",response)) { close_fd(); fail("PROTOCOL ERROR"); return; }
         bool angular_mode=response=="OK VOXGIE 11" || response=="OK VOXGIE 10";
         if(!angular_mode && response!="OK VOXGIE 9" && response!="OK VOXGIE 8")
-            if(!request("HELLO 9",response)) {net_close(fd);fail("PROTOCOL ERROR");return;}
+            if(!request("HELLO 9",response)) {close_fd();fail("PROTOCOL ERROR");return;}
         const bool entity_mode=angular_mode || response=="OK VOXGIE 9";
         if(!entity_mode && response!="OK VOXGIE 8") {
-            if(!request("HELLO",response) || response!="OK VOXGIE 8") { net_close(fd); fail("PROTOCOL ERROR"); return; }
+            if(!request("HELLO",response) || response!="OK VOXGIE 8") { close_fd(); fail("PROTOCOL ERROR"); return; }
         }
         {std::lock_guard lock(mutex_); entities_ready_=!entity_mode;}
-        if(!request("WORLD_INFO",response)) {net_close(fd);fail("WORLD INFO ERROR");return;}
+        if(!request("WORLD_INFO",response)) {close_fd();fail("WORLD INFO ERROR");return;}
         if(response.starts_with("OK ")) {
             int version=0;auto [end,error]=std::from_chars(response.data()+3,response.data()+response.size(),version);
-            if(error!=std::errc{} || end!=response.data()+response.size() || version<1 || version>7) {net_close(fd);fail("WORLD INFO ERROR");return;}
+            if(error!=std::errc{} || end!=response.data()+response.size() || version<1 || version>7) {close_fd();fail("WORLD INFO ERROR");return;}
             std::lock_guard lock(mutex_);terrain_version_=version;
-        } else if(response!="ERR command") {net_close(fd);fail("WORLD INFO ERROR");return;}
-        if (!request("JOIN",response)) { net_close(fd); fail("JOIN FAILED"); return; }
+        } else if(response!="ERR command") {close_fd();fail("WORLD INFO ERROR");return;}
+        if (!request("JOIN",response)) { close_fd(); fail("JOIN FAILED"); return; }
         std::istringstream join(response); std::string ok; std::uint64_t id; Point spawn;
-        if (!(join>>ok>>id>>spawn.x>>spawn.y>>spawn.z) || ok!="OK") { net_close(fd); fail("JOIN FAILED"); return; }
+        if (!(join>>ok>>id>>spawn.x>>spawn.y>>spawn.z) || ok!="OK") { close_fd(); fail("JOIN FAILED"); return; }
         { std::lock_guard lock(mutex_); spawn_=position_=spawn; spawn_ready_=true; connected_=true; message_="CONNECTED"; }
         auto last_state=Clock::time_point{}, last_revision_check=Clock::time_point{},last_entities=Clock::time_point{};
         EntityStream entity_stream(angular_mode);
@@ -594,11 +601,11 @@ class Network {
                 std::lock_guard lock(mutex_);chunks_[target]={chunk,Clock::now(),revision};live_cache_.set(target,chunk);++stats_.full_chunks;++cache_generation_;
             }
         }
-        net_close(fd); connected_=false;
+        close_fd(); connected_=false;
     }
 public:
-    explicit Network(unsigned port,std::string host="127.0.0.1") : port_(port),host_(std::move(host)) { thread_=std::thread(&Network::run,this); }
-    ~Network() { running_=false; if (thread_.joinable()) thread_.join(); }
+    explicit Network(unsigned port,std::string host="127.0.0.1",std::shared_ptr<LocalTransport> local={}) : port_(port),host_(std::move(host)),local_(std::move(local)) { thread_=std::thread(&Network::run,this); }
+    ~Network() { running_=false; if(local_) local_->close(); if (thread_.joinable()) thread_.join(); }
     void update(Vec3 c, Point p, int radius) { std::lock_guard lock(mutex_); centre_=c; position_=p; radius_=radius; }
     bool take_spawn(Point& p) { std::lock_guard lock(mutex_); if(!spawn_ready_) return false; p=spawn_; spawn_ready_=false; return true; }
     std::shared_ptr<const Cache> snapshot(std::string& message, std::vector<Point>* players=nullptr, NetworkStats* stats=nullptr, std::shared_ptr<const EntitySnapshot>* entities=nullptr, bool* ready=nullptr) {
@@ -1196,11 +1203,12 @@ int main(int argc,char** argv) {
     LanControl lan; if(lan_smoke) lan.tcp_port=27023;
     std::atomic<bool> server_running{true};
     std::thread local_server;
+    auto local_transport = external ? std::shared_ptr<LocalTransport>{} : std::make_shared<LocalTransport>();
     if (!external) {
         try {
             if (world_path.empty()) world_path=executable_directory(argv[0])/"worlds"/"default";
             std::promise<ServerStart> ready; auto future=ready.get_future();
-            local_server=std::thread([&] { run_server(0,world_path,[&]{return server_running.load();},&ready,&lan); });
+            local_server=std::thread([&] { run_server(0,world_path,[&]{return server_running.load();},&ready,&lan,local_transport); });
             while(future.wait_for(std::chrono::milliseconds(16))!=std::future_status::ready) {
                 SDL_Event event;while(SDL_PollEvent(&event)) if(event.type==SDL_QUIT || (event.type==SDL_KEYDOWN && event.key.keysym.sym==SDLK_ESCAPE)) {running=false;server_running=false;}
                 SDL_SetRenderDrawColor(renderer,12,28,31,255);SDL_RenderClear(renderer);
@@ -1229,6 +1237,7 @@ int main(int argc,char** argv) {
             }
             port=started.port;
             std::cout << "LOCAL SERVER PORT " << port << std::endl;
+            std::cout << "LOCAL CLIENT TRANSPORT IN-PROCESS" << std::endl;
         } catch (const std::exception& e) {
             server_running=false; if(local_server.joinable()) local_server.join();
             vk_scene.reset(); gl_scene.reset(); SDL_DestroyTexture(tex);SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();
@@ -1237,7 +1246,7 @@ int main(int argc,char** argv) {
     }
     int result=0;
     {
-    Network network(port,host); EntityInterpolation interpolation;EntitySnapshot visual_entities;
+    Network network(port,host,local_transport); EntityInterpolation interpolation;EntitySnapshot visual_entities;
     auto last=Clock::now(), started=last; int frames=0;
     double fps=0, frame_ms=0, render_ms=0, max_frame_ms=0;
     int slow_frames=0;

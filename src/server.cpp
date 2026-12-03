@@ -1,6 +1,7 @@
 #include "voxgie/protocol.hpp"
 #include "voxgie/storage.hpp"
 #include "voxgie/server.hpp"
+#include "voxgie/local_transport.hpp"
 #include "voxgie/scene.hpp"
 #include <chrono>
 #include <memory>
@@ -98,7 +99,8 @@ std::string entity_request(voxgie::Scene& scene,const std::string& line,bool ena
 constexpr std::size_t max_clients = 32, max_line = 256, max_output = 65536;
 }
 int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
-                       const std::function<bool()>& should_run, std::promise<ServerStart>* ready, LanControl* lan) {
+                       const std::function<bool()>& should_run, std::promise<ServerStart>* ready, LanControl* lan, std::shared_ptr<LocalTransport> local) {
+    struct CloseLocal { std::shared_ptr<LocalTransport> p; ~CloseLocal() { if(p) p->close(); } } close_local{local};
     auto fail = [&](const std::string& message) {
         std::cerr << message << std::endl;
         if (ready) { ready->set_value({0,message}); ready=nullptr; }
@@ -127,10 +129,59 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
     std::cout << "VoxGie server on 127.0.0.1:" << port << " world: " << storage->path() << std::endl;
     if (ready) { ready->set_value({port,{}}); ready=nullptr; }
     std::vector<Client> clients;
+    if(local) clients.push_back({invalid_socket, {}, {}, true, false});
     std::uint64_t next_id=0;
     int result=0;
     using SimClock=std::chrono::steady_clock;
     auto next_tick=SimClock::now()+std::chrono::milliseconds(50),last_checkpoint=SimClock::now();
+    auto dispatch=[&](Client& c) -> std::string {
+        // Legacy clients cannot represent a non-lattice pose.
+        // Refuse them before they can see or edit a false overlay.
+        if((scene->has_rotation() && !c.angular_mode && c.input!="HELLO 10" && c.input!="HELLO 11") ||
+           (scene->has_rotation_over(4096) && !c.large_angular && c.input!="HELLO 11")) {
+            c.read_closed=true;return std::string("ERR protocol\n");
+        }
+        auto response=player_request(c, clients, c.input, next_id, world);
+        if(response.empty()) {
+            std::istringstream hello(c.input);std::string cmd,version,extra;
+            if((hello>>cmd>>version) && cmd=="HELLO" && (version=="9" || version=="10" || version=="11") && !(hello>>extra)) {
+                if((version=="9" && scene->has_rotation()) || (version!="11" && scene->has_rotation_over(4096)))response="ERR protocol\n";
+                else {c.entity_mode=true;c.angular_mode=version!="9";c.large_angular=version=="11";response="OK VOXGIE "+version+"\n";}
+            } else if(c.angular_mode && c.input=="HELLO")response=c.large_angular?"OK VOXGIE 11\n":"OK VOXGIE 10\n";
+        }
+        if(response.empty())response=entity_request(*scene,c.input,c.entity_mode,c.angular_mode);
+        if(response.empty()) {
+            std::istringstream query(c.input);std::string cmd;query>>cmd;
+            if(cmd=="CHUNK_ENTITY") {
+                if(!c.entity_mode)response="ERR protocol\n";
+                else {
+                    std::string rest;std::getline(query,rest);
+                    auto chunk=voxgie::handle_request(world,"CHUNK_PACK"+rest,storage.get(),false);
+                    auto entities=entity_request(*scene,"ENTITY_LIST",true,c.angular_mode);
+                    if(chunk.empty() || entities.empty() || chunk.back()!='\n' || entities.back()!='\n')response="ERR internal\n";
+                    else {chunk.pop_back();entities.pop_back();response="C "+chunk+" | "+entities+"\n";}
+                }
+            }
+        }
+        if(response.empty()) {
+            std::istringstream input(c.input);std::string cmd,sx,sy,sz,sr,extra;
+            input>>cmd;std::int64_t x=0,y=0,z=0,r=0;
+            auto parse=[](const std::string& s,std::int64_t& value){auto [end,ec]=std::from_chars(s.data(),s.data()+s.size(),value);return ec==std::errc{} && end==s.data()+s.size();};
+            if(cmd=="BREAK" && input>>sx>>sy>>sz>>sr && !(input>>extra) && parse(sx,x) && parse(sy,y) && parse(sz,z) && parse(sr,r)) {
+                if(r<0 || r>5)response="ERR radius\n";
+                else response=scene->break_blocks({x,y,z},static_cast<int>(r),!c.entity_mode);
+            }
+        }
+        // Terrain writes must not be committed against an older
+        // body snapshot (e.g. placing into its previous position).
+        if(response.empty()) {
+            std::istringstream cmdline(c.input);std::string cmd;cmdline>>cmd;
+            if(cmd=="SET" || cmd=="PLACE") {
+                std::string error;if(!scene->checkpoint(error))response="ERR storage\n";
+            }
+        }
+        return response.empty() ? voxgie::handle_request(world, c.input, storage.get(),!c.entity_mode) : response;
+    };
     Socket lan_listener=invalid_socket, discovery=invalid_socket;
     auto close_lan=[&] { if(lan_listener!=invalid_socket) net_close(lan_listener); if(discovery!=invalid_socket) net_close(discovery); lan_listener=discovery=invalid_socket; };
     while (should_run()) {
@@ -157,12 +208,28 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         std::vector<NetPoll> fds{{listener, POLLIN, 0}};
         if(lan_listener!=invalid_socket) {fds.push_back({lan_listener,POLLIN,0});fds.push_back({discovery,POLLIN,0});}
         const std::size_t client_offset=fds.size();
-        for (const auto& c : clients) fds.push_back({c.fd, static_cast<short>((c.read_closed ? 0 : POLLIN) | (!c.output.empty() ? POLLOUT : 0)), 0});
-        int ready = net_poll(fds.data(), fds.size(), (physics_enabled && scene->has_activity())?50:250);
+        for (const auto& c : clients) if(c.fd!=invalid_socket) fds.push_back({c.fd, static_cast<short>((c.read_closed ? 0 : POLLIN) | (!c.output.empty() ? POLLOUT : 0)), 0});
+        if(local && !clients.empty() && clients[0].fd==invalid_socket) {
+            auto& c=clients[0]; std::string command;
+            if(local->closed()) c.alive=false;
+            else if(local->take(command)) {
+                c.input=std::move(command);
+                auto reply=c.input.size()>max_line ? std::string("ERR arguments\n") : dispatch(c);
+                c.input.clear();
+                if(!reply.empty() && reply.back()=='\n') reply.pop_back();
+                local->respond(std::move(reply));
+                if(storage->poisoned()) result=1;
+                if(c.read_closed || storage->poisoned()) {c.alive=false;local->close();}
+            }
+        }
+        const bool local_active=local && !clients.empty() && clients[0].fd==invalid_socket && clients[0].alive;
+        int ready = net_poll(fds.data(), fds.size(), local_active?0:(physics_enabled && scene->has_activity())?50:250);
         if (ready < 0) { if (net_retry(net_error())) continue; std::perror("poll"); result=1; break; }
         const auto existing = clients.size();
+        std::size_t socket_index=client_offset;
         for (std::size_t i = 0; i < existing; ++i) {
-            auto& c = clients[i]; auto events = fds[i + client_offset].revents;
+            auto& c = clients[i]; if(c.fd==invalid_socket) continue;
+            auto events = fds[socket_index++].revents;
             if (events & (POLLERR | POLLNVAL)) { c.alive = false; continue; }
             if (!c.read_closed && (events & (POLLIN | POLLHUP))) {
                 char buf[4096]; auto n = recv(c.fd, buf, sizeof(buf), 0);
@@ -172,53 +239,9 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                     for (decltype(n) j = 0; j < n && c.alive; ++j) {
                         if (buf[j] == '\n') {
                             if (!c.input.empty() && c.input.back() == '\r') c.input.pop_back();
-                            // Legacy clients cannot represent a non-lattice pose.
-                            // Refuse them before they can see or edit a false overlay.
-                            if((scene->has_rotation() && !c.angular_mode && c.input!="HELLO 10" && c.input!="HELLO 11") ||
-                               (scene->has_rotation_over(4096) && !c.large_angular && c.input!="HELLO 11")) {
-                                c.output+="ERR protocol\n";c.read_closed=true;c.input.clear();break;
-                            }
-                            auto response=player_request(c, clients, c.input, next_id, world);
-                            if(response.empty()) {
-                                std::istringstream hello(c.input);std::string cmd,version,extra;
-                                if((hello>>cmd>>version) && cmd=="HELLO" && (version=="9" || version=="10" || version=="11") && !(hello>>extra)) {
-                                    if((version=="9" && scene->has_rotation()) || (version!="11" && scene->has_rotation_over(4096)))response="ERR protocol\n";
-                                    else {c.entity_mode=true;c.angular_mode=version!="9";c.large_angular=version=="11";response="OK VOXGIE "+version+"\n";}
-                                } else if(c.angular_mode && c.input=="HELLO")response=c.large_angular?"OK VOXGIE 11\n":"OK VOXGIE 10\n";
-                            }
-                            if(response.empty())response=entity_request(*scene,c.input,c.entity_mode,c.angular_mode);
-                            if(response.empty()) {
-                                std::istringstream query(c.input);std::string cmd;query>>cmd;
-                                if(cmd=="CHUNK_ENTITY") {
-                                    if(!c.entity_mode)response="ERR protocol\n";
-                                    else {
-                                        std::string rest;std::getline(query,rest);
-                                        auto chunk=voxgie::handle_request(world,"CHUNK_PACK"+rest,storage.get(),false);
-                                        auto entities=entity_request(*scene,"ENTITY_LIST",true,c.angular_mode);
-                                        if(chunk.empty() || entities.empty() || chunk.back()!='\n' || entities.back()!='\n')response="ERR internal\n";
-                                        else {chunk.pop_back();entities.pop_back();response="C "+chunk+" | "+entities+"\n";}
-                                    }
-                                }
-                            }
-                            if(response.empty()) {
-                                std::istringstream input(c.input);std::string cmd,sx,sy,sz,sr,extra;
-                                input>>cmd;std::int64_t x=0,y=0,z=0,r=0;
-                                auto parse=[](const std::string& s,std::int64_t& value){auto [end,ec]=std::from_chars(s.data(),s.data()+s.size(),value);return ec==std::errc{} && end==s.data()+s.size();};
-                                if(cmd=="BREAK" && input>>sx>>sy>>sz>>sr && !(input>>extra) && parse(sx,x) && parse(sy,y) && parse(sz,z) && parse(sr,r)) {
-                                    if(r<0 || r>5)response="ERR radius\n";
-                                    else response=scene->break_blocks({x,y,z},static_cast<int>(r),!c.entity_mode);
-                                }
-                            }
-                            // Terrain writes must not be committed against an older
-                            // body snapshot (e.g. placing into its previous position).
-                            if(response.empty()) {
-                                std::istringstream cmdline(c.input);std::string cmd;cmdline>>cmd;
-                                if(cmd=="SET" || cmd=="PLACE") {
-                                    std::string error;if(!scene->checkpoint(error))response="ERR storage\n";
-                                }
-                            }
-                            c.output += response.empty() ? voxgie::handle_request(world, c.input, storage.get(),!c.entity_mode) : response;
+                            c.output += dispatch(c);
                             c.input.clear();
+                            if(c.read_closed) break;
                             // A published transaction can be partially applied only
                             // after an I/O failure. Stop before any other request can
                             // observe it; startup recovery finishes the transaction.
@@ -258,7 +281,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             }
         } else if(!scene->has_activity()) next_tick=now+std::chrono::milliseconds(50);
         for (auto it = clients.begin(); it != clients.end();) {
-            if (!it->alive) { net_close(it->fd); it = clients.erase(it); } else ++it;
+            if (!it->alive) { if(it->fd!=invalid_socket) net_close(it->fd); it = clients.erase(it); } else ++it;
         }
         if(lan_listener!=invalid_socket && (fds[2].revents & POLLIN)) {
             char query[64];sockaddr_in peer{};NetSockLen size=sizeof(peer);
@@ -269,6 +292,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                 sendto(discovery,response.data(),static_cast<int>(response.size()),0,reinterpret_cast<sockaddr*>(&peer),size);
             }
         }
+        if(local_active) local->wait_for_request(std::chrono::milliseconds(5));
         for(std::size_t k=0;k<(lan_listener==invalid_socket?1u:2u);++k) if (fds[k].revents & POLLIN) {
             Socket fd = accept(k==0?listener:lan_listener, nullptr, nullptr);
             if (fd != invalid_socket) {
@@ -278,7 +302,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         }
     }
     if(result==0) {std::string error;if(!scene->checkpoint(error)){std::cerr<<"Final body checkpoint failed: "<<error<<std::endl;result=1;}}
-    for (auto& c : clients) net_close(c.fd);
+    for (auto& c : clients) if(c.fd!=invalid_socket) net_close(c.fd);
     close_lan(); if(lan) lan->status=0;
     net_close(listener);
     return result;
