@@ -108,6 +108,37 @@ int main(int argc, char** argv) {
         if(trace_scene(cache,entities,eye,dir,20).voxel || entity_solid(entities,{8,8,12}))return 7;
         std::cout<<"Separate entity CPU render, depth, pose, collision and local picking verified\n";return 0;
     }
+    if(argc==2 && std::string(argv[1])=="--terrain-worker-benchmark") {
+        auto make=[] {
+            auto scene=std::make_shared<Cache>();
+            for(int y=-1;y<=1;++y)for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x) {
+                auto chunk=std::make_shared<CachedChunk>();chunk->empty=false;
+                for(int i=0;i<4096;++i)chunk->blocks[i]=((i*13+x*7+y*5+z*11+99)%23<3)?Voxel(stone):Voxel(air);
+                if(!x && !y && !z) {chunk->blocks[index(8,8,8)]=red_lamp;chunk->index_lamps();}
+                scene->set({x,y,z},chunk);
+            }
+            auto col=std::make_shared<SkyColumn>();col->heights.fill(100);col->solid.fill(100);col->filtered=true;
+            for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x)scene->set_sky({x,0,z},col);
+            return scene;
+        };
+        auto checksum=[](const std::vector<MeshQuad>& faces) {
+            std::uint64_t sum=faces.size();for(const auto& q:faces)sum=sum*131+q.material+q.light_key+q.corners[0].x+q.corners[0].y+q.corners[0].z;return sum;
+        };
+        double sync_ms=0,submit_ms=0,complete_ms=0;std::uint64_t sum=0;
+        TerrainMeshWorker<MeshQuad> worker([](const std::vector<MeshQuad>& faces){return faces;});
+        for(int i=0;i<5;++i) {
+            auto sync=make(),async=make();auto start=Clock::now();auto expected=build_terrain_mesh(*sync,{0,0,0});auto end=Clock::now();
+            sync_ms+=std::chrono::duration<double,std::milli>(end-start).count();
+            auto sig=async->mesh_signature({0,0,0});start=Clock::now();if(!worker.submit({0,0,0},sig,async))return 1;end=Clock::now();
+            submit_ms+=std::chrono::duration<double,std::milli>(end-start).count();
+            TerrainMeshWorker<MeshQuad>::Result result;auto deadline=Clock::now()+std::chrono::seconds(10);
+            while(!worker.pop(result) && Clock::now()<deadline)std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            complete_ms+=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+            if(result.error || result.signature!=sig || checksum(expected)!=checksum(result.vertices))return 2;sum+=checksum(result.vertices);
+        }
+        std::cout<<"5 complex chunk meshes: synchronous CPU "<<sync_ms<<" ms; worker enqueue CPU "<<submit_ms
+                 <<" ms; worker completion wall "<<complete_ms<<" ms; checksum "<<sum<<" (not FPS)\n";return 0;
+    }
     if(argc==2 && std::string(argv[1])=="--mesh-sky-benchmark") {
         auto make=[] {
             Cache scene;auto empty=std::make_shared<CachedChunk>();auto ground=std::make_shared<CachedChunk>();ground->empty=false;

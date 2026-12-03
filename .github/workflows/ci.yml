@@ -20,6 +20,12 @@ jobs:
             exit 1
           }
           cat ctest-log.txt
+      - name: Terrain worker benchmark (not FPS)
+        shell: bash
+        run: |
+          set -o pipefail
+          build/voxgie_ray_tests --terrain-worker-benchmark | tee terrain-bench-log.txt
+          while IFS= read -r line; do echo "::notice::$line"; done < terrain-bench-log.txt
       - name: OpenGL scene on Mesa software rasterizer
         run: |
           xvfb-run -a -s '-screen 0 1024x768x24' python3 tests/test_opengl.py build/voxgie_server build/voxgie_game
