@@ -677,7 +677,9 @@ bool entity_solid(const EntitySnapshot& entities,Vec3 p) {
     for(const auto& entity:entities)if(entity->intersects_cell(p))return true;
     return false;
 }
+#ifdef VOXGIE_HEADLESS_TEST
 std::uint32_t rgb(int r,int g,int b) { return 0xff000000u|(std::uint32_t(std::clamp(r,0,255))<<16)|(std::uint32_t(std::clamp(g,0,255))<<8)|std::clamp(b,0,255); }
+#endif
 #include "gl_scene.inc"
 #include "vulkan_scene.inc"
 #ifdef VOXGIE_HEADLESS_TEST
@@ -793,7 +795,7 @@ int main(int argc,char** argv) {
     }
     if(!renderer && settings.renderer==1) { settings.renderer=0; graphics_message="OPENGL SCENE UNAVAILABLE"; renderer=create_renderer(false); }
     if(renderer && settings.renderer==2) {
-        vk_scene=std::make_unique<VulkanScene>();
+        vk_scene=std::make_unique<VulkanScene>(128u*1024u*1024u,settings.vulkan_width);
         if(!vk_scene->init()) { std::cerr<<"Vulkan: "<<vk_scene->error()<<'\n'; vk_scene.reset();settings.renderer=0;graphics_message="VULKAN SCENE UNAVAILABLE"; }
     }
 #else
@@ -808,7 +810,7 @@ int main(int argc,char** argv) {
     auto try_vulkan = [&] {
         renderer=create_renderer(false);
         if(!renderer)return false;
-        vk_scene=std::make_unique<VulkanScene>();
+        vk_scene=std::make_unique<VulkanScene>(128u*1024u*1024u,settings.vulkan_width);
         if(vk_scene->init())return true;
         std::cerr<<"Vulkan: "<<vk_scene->error()<<'\n';vk_scene.reset();
         SDL_DestroyRenderer(renderer);renderer=nullptr;return false;
@@ -824,15 +826,26 @@ int main(int argc,char** argv) {
         settings.fullscreen=false; graphics_message="FULLSCREEN UNAVAILABLE";
     }
     int rw=settings.resolution,rh=rw*9/16;
-    auto make_texture = [&](bool vulkan) { return SDL_CreateTexture(renderer,vulkan?SDL_PIXELFORMAT_RGBA32:SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_STREAMING,vulkan?VulkanScene::frame_width():rw,vulkan?VulkanScene::frame_height():rh); };
+    auto make_texture = [&](bool vulkan) { return SDL_CreateTexture(renderer,vulkan?SDL_PIXELFORMAT_RGBA32:SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_STREAMING,vulkan?vk_scene->frame_width():rw,vulkan?vk_scene->frame_height():rh); };
     SDL_Texture* tex=make_texture(bool(vk_scene));
     if(!tex) { std::cerr<<"Texture: "<<SDL_GetError()<<'\n';vk_scene.reset();gl_scene.reset();SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();return 1; }
-    std::vector<std::uint32_t> pixels(static_cast<std::size_t>(rw)*rh); Player player; double yaw=0,pitch=-0.12;
+#ifdef VOXGIE_HEADLESS_TEST
+    std::vector<std::uint32_t> pixels(static_cast<std::size_t>(rw)*rh);
+#endif
+    Player player; double yaw=0,pitch=-0.12;
     bool paused=false, graphics=false, debug=false, running=true, dragging_slider=false, renderer_menu=false, jump_requested=false; int brush_radius=0; Voxel selected_lamp=red_lamp; SDL_SetRelativeMouseMode(SDL_TRUE);
     auto save_config = [&] { std::string error; if(!save_settings(settings_path,settings,error)) { graphics_message="SETTINGS SAVE FAILED"; std::cerr<<error<<'\n'; } };
     auto set_quality = [&] {
 #ifndef VOXGIE_HEADLESS_TEST
-        return;
+        int next=settings.vulkan_width==960?640:settings.vulkan_width==640?480:960;
+        if(vk_scene) {
+            auto replacement=std::make_unique<VulkanScene>(128u*1024u*1024u,next);
+            if(!replacement->init()) {graphics_message="VULKAN RESOLUTION FAILED";return;}
+            SDL_Texture* texture=SDL_CreateTexture(renderer,SDL_PIXELFORMAT_RGBA32,SDL_TEXTUREACCESS_STREAMING,replacement->frame_width(),replacement->frame_height());
+            if(!texture) {graphics_message="TEXTURE CREATION FAILED";return;}
+            SDL_RenderFlush(renderer);SDL_DestroyTexture(tex);tex=texture;vk_scene=std::move(replacement);
+        }
+        settings.vulkan_width=next;graphics_message.clear();save_config();
 #else
         int next = settings.resolution==240 ? 320 : settings.resolution==320 ? 400 : 240;
         int nh=next*9/16;
@@ -861,7 +874,7 @@ int main(int argc,char** argv) {
             if(!gl_scene->init()) { gl_scene.reset(); SDL_DestroyRenderer(renderer);renderer=nullptr; }
         }
         if(renderer && mode==2) {
-            vk_scene=std::make_unique<VulkanScene>();
+            vk_scene=std::make_unique<VulkanScene>(128u*1024u*1024u,settings.vulkan_width);
             if(!vk_scene->init()) { std::cerr<<"Vulkan: "<<vk_scene->error()<<'\n';vk_scene.reset();mode=0; }
         }
         if(!renderer) { mode=0; renderer=create_renderer(false); }
@@ -996,7 +1009,7 @@ int main(int argc,char** argv) {
 #ifdef VOXGIE_HEADLESS_TEST
                 text(renderer,275,212,"R  RESOLUTION " + std::to_string(settings.resolution),2,{235,245,237,255});
 #else
-                text(renderer,275,212,"VULKAN 960 X 540",2,{235,245,237,255});
+                text(renderer,275,212,"R  VULKAN " + std::to_string(settings.vulkan_width) + " X " + std::to_string(settings.vulkan_width*9/16),2,{235,245,237,255});
 #endif
                 text(renderer,275,267,settings.fullscreen?"F  FULLSCREEN ON":"F  FULLSCREEN OFF",2,{235,245,237,255});
                 text(renderer,275,322,std::string("V  RENDERER ")+(settings.renderer==2?"VULKAN":settings.renderer==1?"OPENGL":"TEST"),2,{235,245,237,255});
@@ -1115,7 +1128,12 @@ int main(int argc,char** argv) {
             else if(gl_stage==1 && elapsed>800) { click(480,336);++gl_stage; }
             else if(gl_stage==2 && elapsed>1100) { click(480,325);++gl_stage; }
             else if(gl_stage==3 && elapsed>1400) { click(480,vk_smoke?360:390);++gl_stage; }
-            else if(gl_stage==4 && elapsed>1700) { press(SDLK_f);++gl_stage; }
+            else if(gl_stage==4 && elapsed>1700) {
+#ifndef VOXGIE_HEADLESS_TEST
+                if(vk_smoke)press(SDLK_r);
+#endif
+                press(SDLK_f);++gl_stage;
+            }
             else if(gl_stage==5 && elapsed>2000) { click(480,475);++gl_stage; }
             else if(gl_stage==6 && elapsed>2300) { click(480,280);++gl_stage; }
         }
@@ -1277,7 +1295,7 @@ int main(int argc,char** argv) {
             if(vk_scene->entity_budget_hit()) {
                 std::cerr<<"Vulkan entity mesh limit; switching to raycast\n";
                 set_backend(0);graphics_message="ENTITY MESH LIMIT - RAYCAST";
-            } else if(frame) SDL_UpdateTexture(tex,nullptr,frame,VulkanScene::frame_width()*4);
+            } else if(frame) SDL_UpdateTexture(tex,nullptr,frame,vk_scene->frame_width()*4);
             else { std::cerr<<"Vulkan frame: "<<vk_scene->error()<<'\n';set_backend(0);graphics_message="VULKAN FRAME FAILED"; }
         }
         if(!running) break;
@@ -1290,7 +1308,7 @@ int main(int argc,char** argv) {
         } else if(vk_scene) {
             auto frame=vk_scene->render(cache_snapshot,visual_entities,others,eye,yaw,pitch,settings.distance*double(chunk_edge),selected,brush_radius,network.order_snapshot());
             if(vk_scene->entity_budget_hit()) graphics_message="VULKAN ENTITY MESH LIMIT";
-            if(frame) SDL_UpdateTexture(tex,nullptr,frame,VulkanScene::frame_width()*4);
+            if(frame) SDL_UpdateTexture(tex,nullptr,frame,vk_scene->frame_width()*4);
             else {std::cerr<<"Vulkan frame: "<<vk_scene->error()<<'\n';set_backend(1);graphics_message="VULKAN FRAME FAILED - OPENGL";}
         }
         if(!running)break;
@@ -1348,7 +1366,7 @@ int main(int argc,char** argv) {
 #ifdef VOXGIE_HEADLESS_TEST
                 text(renderer,270,229,"R  CPU RESOLUTION " + std::to_string(rw) + " X " + std::to_string(rh),2,{230,244,233,255});
 #else
-                text(renderer,270,229,"VULKAN 960 X 540",2,{230,244,233,255});
+                text(renderer,270,229,"R  VULKAN " + std::to_string(settings.vulkan_width) + " X " + std::to_string(settings.vulkan_width*9/16),2,{230,244,233,255});
 #endif
                 rect(renderer,255,260,450,40,{47,72,67,255});
                 text(renderer,270,274,settings.fullscreen?"F  FULLSCREEN ON":"F  FULLSCREEN OFF",2,{230,244,233,255});

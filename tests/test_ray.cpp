@@ -243,7 +243,8 @@ int main(int argc, char** argv) {
                 world->set({0,0,0},block);world->set({1,0,0},block);
                 auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0},{1,0,0}});
                 auto draw=[&](const std::shared_ptr<Cache>& scene) {SDL_RenderFlush(renderer);limited.render(scene,{},{},Vector{8,8,2},0,0,64,Hit{},0,order);};
-                draw(world);if(!limited.budget_hit() || !limited.gpu_bytes())return 1;
+                for(int i=0;i<10 && !limited.budget_hit();++i)draw(world);
+                if(!limited.budget_hit() || !limited.gpu_bytes())return 1;
                 auto builds=limited.mesh_builds();for(int i=0;i<3;++i)draw(world);
                 if(limited.mesh_builds()!=builds) {std::cerr<<"OpenGL remeshed rejected chunks\n";return 1;}
                 auto moved=std::make_shared<Cache>(*world);moved->set({0,0,0},{});draw(moved);
@@ -325,13 +326,20 @@ int main(int argc, char** argv) {
                 }
             }
             {
+                VulkanScene scaled(128u*1024u*1024u,480);if(!scaled.init() || scaled.frame_width()!=480 || scaled.frame_height()!=270)return 1;
+                auto scene=std::make_shared<Cache>();scene->set({0,0,0},std::make_shared<CachedChunk>());
+                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                if(!scaled.render(scene,{},{},Vector{8,8,8},0,0,64,Hit{},0,order))return 1;
+            }
+            {
                 VulkanScene limited(2200);if(!limited.init())return 1;
                 auto world=std::make_shared<Cache>();
                 auto block=std::make_shared<CachedChunk>();block->empty=false;block->blocks[index(8,8,8)]=stone;
                 world->set({0,0,0},block);world->set({1,0,0},block);
                 auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0},{1,0,0}});
                 auto draw=[&](const std::shared_ptr<Cache>& scene) {return limited.render(scene,{},{},Vector{8,8,2},0,0,64,Hit{},0,order);};
-                if(!draw(world) || !limited.budget_hit() || !limited.mesh_bytes())return 1;
+                for(int i=0;i<10 && !limited.budget_hit();++i)if(!draw(world))return 1;
+                if(!limited.budget_hit() || !limited.mesh_bytes())return 1;
                 auto builds=limited.mesh_builds();for(int i=0;i<3;++i)if(!draw(world))return 1;
                 if(limited.mesh_builds()!=builds) {std::cerr<<"Vulkan remeshed rejected chunks\n";return 1;}
                 auto moved=std::make_shared<Cache>(*world);moved->set({0,0,0},{});

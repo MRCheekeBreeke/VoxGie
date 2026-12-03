@@ -12,6 +12,7 @@ inline int effective_distance(int n) { return std::min(n,max_effective_distance)
 struct GraphicsSettings {
     int distance = 4; // requested radius; actual streaming has a temporary cap
     int resolution = 320; // raycast width, 240/320/400
+    int vulkan_width = 960; // 480, 640 or 960; lower resolution reduces readback cost
     bool fullscreen = false;
     bool opengl_present = false; // legacy SDL presentation preference
 #ifdef VOXGIE_HEADLESS_TEST

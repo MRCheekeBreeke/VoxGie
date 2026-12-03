@@ -220,7 +220,12 @@ public:
             if(it->second.signature!=signature(cache,pos))built+=update_one(cache,pos);
             else it->second.checked_epoch=cache_epoch_;
         };
-        for(std::size_t i=0;i<std::min<std::size_t>(343,ordered.size()) && built<8;++i)consider(ordered[i]);
+        for(std::size_t i=0;i<std::min<std::size_t>(343,ordered.size()) && built<8;++i) {
+            // A single mesh can exceed the budget, but do not start another
+            // expensive build in the same frame after that happens.
+            if(built && Clock::now()-start>=std::chrono::milliseconds(4))break;
+            consider(ordered[i]);
+        }
         std::size_t scanned=0;
         while(!ordered.empty() && scanned<4096 && built<8 && Clock::now()-start<std::chrono::milliseconds(4)) {
             if(cursor_>=ordered.size())cursor_=0;

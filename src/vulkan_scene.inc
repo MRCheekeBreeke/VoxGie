@@ -41,7 +41,7 @@ class VulkanScene {
     VkDeviceSize vertex_capacity_=0;
     VkPhysicalDeviceMemoryProperties memory_properties_{};
     std::string error_;
-    static constexpr int width=960, height=540;
+    int width=960, height=540;
     std::size_t max_mesh_bytes_=128u*1024u*1024u;
     struct Vertex { float x,y,z,r,g,b,nx,ny,nz,lr,lg,lb; };
     struct Mesh { std::array<std::uint64_t,36> signature{}; std::vector<Vertex> vertices; std::uint64_t checked_epoch=0; std::uint32_t first_vertex=0; bool rejected=false; std::uint64_t memory_generation=0; };
@@ -176,7 +176,8 @@ class VulkanScene {
         vkDestroyShaderModule_(device_,vert,nullptr);vkDestroyShaderModule_(device_,frag,nullptr);
     }
 public:
-    explicit VulkanScene(std::size_t budget=128u*1024u*1024u):max_mesh_bytes_(budget) {}
+    explicit VulkanScene(std::size_t budget=128u*1024u*1024u,int frame_width=960)
+        :width(frame_width),height(frame_width*9/16),max_mesh_bytes_(budget) {}
     bool init() {
         try {
 #ifdef _WIN32
@@ -284,7 +285,12 @@ public:
                 if(it->second.signature!=signature(cache,pos))built+=update_one(cache,pos);
                 else it->second.checked_epoch=cache_epoch_;
             };
-            for(std::size_t i=0;i<std::min<std::size_t>(343,ordered.size()) && built<8;++i)consider(ordered[i]);
+            for(std::size_t i=0;i<std::min<std::size_t>(343,ordered.size()) && built<8;++i) {
+                // A single mesh can exceed the budget, but do not start another
+                // expensive build in the same frame after that happens.
+                if(built && Clock::now()-start>=std::chrono::milliseconds(4))break;
+                consider(ordered[i]);
+            }
             std::size_t scanned=0;
             while(!ordered.empty() && scanned<4096 && built<8 && Clock::now()-start<std::chrono::milliseconds(4)) {
                 if(cursor_>=ordered.size())cursor_=0;
@@ -441,8 +447,8 @@ public:
             return readback_data_;
         } catch(const std::exception& e) {error_=e.what();return nullptr;}
     }
-    static constexpr int frame_width() {return width;}
-    static constexpr int frame_height() {return height;}
+    int frame_width() const {return width;}
+    int frame_height() const {return height;}
 #undef VK_GLOBAL
 #undef VK_INSTANCE
 #undef VK_DEVICE
