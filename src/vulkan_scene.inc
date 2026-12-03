@@ -56,6 +56,7 @@ class VulkanScene {
     std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
     MeshArena arena_;
     std::unique_ptr<TerrainMeshWorker<Vertex>> worker_;
+    std::unique_ptr<EntityMeshWorker<Vertex>> entity_worker_;
     std::vector<Vec3> dirty_meshes_;
     struct EntityMeshCache {std::uint64_t revision{};Vec3 anchor{};std::vector<Vertex> vertices;bool rejected=false;std::uint64_t memory_generation=0;};
     std::unordered_map<std::uint64_t,EntityMeshCache> entity_meshes_;
@@ -98,6 +99,13 @@ class VulkanScene {
             for(int i : triangles) { auto p=q.corners[i]; out.push_back({float(p.x),float(p.y),float(p.z),float(q.material),ambient_factor(q.ambient[i]),float(key&15)/15.0f,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0),light.r/15.0f,light.g/15.0f,light.b/15.0f}); }
         }
         return out;
+    }
+    static std::vector<Vertex> encode_entity(const EntityMesh& mesh) {return encode_mesh(mesh.quads);}
+    void install_entity(std::uint64_t id,std::uint64_t revision,Vec3 anchor,std::vector<Vertex> vertices) {
+        EntityMeshCache out{revision,anchor,{}};auto bytes=vertices.size()*sizeof(Vertex);
+        if(bytes<=max_mesh_bytes_-mesh_bytes_) {out.vertices=std::move(vertices);mesh_bytes_+=bytes;}
+        else {out.rejected=true;out.memory_generation=memory_generation_;++rejected_entities_;}
+        entity_meshes_.emplace(id,std::move(out));
     }
     void install_mesh(Vec3 c,const std::array<std::uint64_t,36>& sig,std::vector<Vertex> out) {
         auto it=meshes_.find(c);if(it!=meshes_.end())erase(it);
@@ -203,7 +211,7 @@ class VulkanScene {
     }
 public:
     explicit VulkanScene(std::size_t budget=128u*1024u*1024u,int frame_width=960,bool asynchronous=false,bool async_mesh=false)
-        :asynchronous_(asynchronous),width(static_cast<std::uint32_t>(frame_width)),height(static_cast<std::uint32_t>(frame_width*9/16)),max_mesh_bytes_(budget),arena_(budget/sizeof(Vertex)),worker_(async_mesh?std::make_unique<TerrainMeshWorker<Vertex>>(encode_mesh):nullptr) {}
+        :asynchronous_(asynchronous),width(static_cast<std::uint32_t>(frame_width)),height(static_cast<std::uint32_t>(frame_width*9/16)),max_mesh_bytes_(budget),arena_(budget/sizeof(Vertex)),worker_(async_mesh?std::make_unique<TerrainMeshWorker<Vertex>>(encode_mesh):nullptr),entity_worker_(async_mesh?std::make_unique<EntityMeshWorker<Vertex>>(encode_entity):nullptr) {}
     bool init() {
         try {
 #ifdef _WIN32
@@ -269,7 +277,7 @@ public:
     std::uint64_t geometry_upload_bytes() const {return geometry_upload_bytes_;}
     std::uint64_t upload_bytes() const { return upload_bytes_; }
     ~VulkanScene() {
-        worker_.reset();
+        worker_.reset();entity_worker_.reset();
         if(device_ && vkDeviceWaitIdle_) vkDeviceWaitIdle_(device_);
         if(device_) {
             for(int i=0;i<2;++i)if(readback_data_[i] && vkUnmapMemory_)vkUnmapMemory_(device_,readback_memory_[i]);
@@ -360,9 +368,19 @@ public:
             bool origin_changed=!(origin==cached_origin_);
             // Chunk-local terrain ranges stay fixed across camera motion and
             // edits to other chunks. Only changed ranges need GPU uploads.
+            std::unordered_map<std::uint64_t,std::uint64_t> entity_revisions;
+            entity_revisions.reserve(entities.size());for(const auto& e:entities)entity_revisions[e->id()]=e->revision();
             for(auto it=entity_meshes_.begin();it!=entity_meshes_.end();) {
-                auto found=std::find_if(entities.begin(),entities.end(),[&](const auto& e){return e->id()==it->first && e->revision()==it->second.revision;});
-                if(found==entities.end()) {auto bytes=it->second.vertices.size()*sizeof(Vertex);mesh_bytes_-=bytes;if(bytes)++memory_generation_;if(it->second.rejected)--rejected_entities_;it=entity_meshes_.erase(it);}else ++it;
+                auto found=entity_revisions.find(it->first);
+                if(found==entity_revisions.end() || found->second!=it->second.revision) {auto bytes=it->second.vertices.size()*sizeof(Vertex);mesh_bytes_-=bytes;if(bytes)++memory_generation_;if(it->second.rejected)--rejected_entities_;it=entity_meshes_.erase(it);}else ++it;
+            }
+            if(entity_worker_) {
+                auto entity_start=Clock::now();EntityMeshWorker<Vertex>::Result result;
+                while(Clock::now()-entity_start<std::chrono::milliseconds(4) && entity_worker_->pop(result)) {
+                    if(result.error)std::rethrow_exception(result.error);
+                    auto found=entity_revisions.find(result.id);
+                    if(found!=entity_revisions.end() && found->second==result.revision)install_entity(result.id,result.revision,result.anchor,std::move(result.vertices));
+                }
             }
             entity_frame_.clear();bool built_entity=false;
             for(const auto& e:entities) {
@@ -371,18 +389,8 @@ public:
                     --rejected_entities_;entity_meshes_.erase(it);it=entity_meshes_.end();
                 }
                 if(it==entity_meshes_.end() && !built_entity) {
-                    built_entity=true;auto mesh=mesh_entity(*e);EntityMeshCache out{e->revision(),mesh.anchor,{}};
-                    auto bytes=mesh.quads.size()*6*sizeof(Vertex);
-                    if(bytes<=max_mesh_bytes_-mesh_bytes_) {
-                        out.vertices.reserve(mesh.quads.size()*6);
-                        for(const auto& q:mesh.quads) {
-                            constexpr std::array<int,6> standard={0,1,2,0,2,3},flipped={1,2,3,1,3,0};
-                            const auto& triangles=q.ambient[0]+q.ambient[2]>q.ambient[1]+q.ambient[3]?flipped:standard;
-                            for(int i:triangles) {auto p=q.corners[i];out.vertices.push_back({float(p.x),float(p.y),float(p.z),float(q.material),ambient_factor(q.ambient[i]),1,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0),0,0,0});}
-                        }
-                        mesh_bytes_+=bytes;
-                    } else {out.rejected=true;out.memory_generation=memory_generation_;++rejected_entities_;}
-                    it=entity_meshes_.emplace(e->id(),std::move(out)).first;
+                    if(entity_worker_) {if(entity_worker_->submit(e))built_entity=true;}
+                    else {built_entity=true;auto mesh=mesh_entity(*e);install_entity(e->id(),e->revision(),mesh.anchor,encode_entity(mesh));it=entity_meshes_.find(e->id());}
                 }
                 if(it==entity_meshes_.end())continue;
                 const auto& m=it->second;auto o=e->origin();auto first=entity_frame_.size();

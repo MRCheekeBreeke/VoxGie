@@ -695,6 +695,39 @@ public:
         result=std::move(ready_.front());ready_.pop_front();pending_.erase(result.coord);return true;
     }
 };
+// Separate bounded queue so a large saved body cannot block terrain jobs.
+// Geometry and revisions are immutable; poses are applied on the render thread.
+template<class Vertex> class EntityMeshWorker {
+public:
+    struct Result {std::uint64_t id=0,revision=0;Vec3 anchor{};std::vector<Vertex> vertices;std::exception_ptr error;};
+private:
+    static constexpr std::size_t limit=4;
+    std::mutex mutex_;std::condition_variable wake_;
+    std::deque<std::shared_ptr<const EntityReplica>> jobs_;std::deque<Result> ready_;
+    std::unordered_set<std::uint64_t> pending_;bool stopping_=false;
+    std::function<std::vector<Vertex>(const EntityMesh&)> encode_;std::thread thread_;
+    void run() {
+        for(;;) {
+            std::shared_ptr<const EntityReplica> entity;
+            {std::unique_lock lock(mutex_);wake_.wait(lock,[&]{return stopping_ || !jobs_.empty();});
+             if(stopping_)return;entity=std::move(jobs_.front());jobs_.pop_front();}
+            Result result;result.id=entity->id();result.revision=entity->revision();
+            try {auto mesh=mesh_entity(*entity);result.anchor=mesh.anchor;result.vertices=encode_(mesh);}catch(...) {result.error=std::current_exception();}
+            {std::lock_guard lock(mutex_);if(stopping_)return;ready_.push_back(std::move(result));}
+        }
+    }
+public:
+    explicit EntityMeshWorker(std::function<std::vector<Vertex>(const EntityMesh&)> encode):encode_(std::move(encode)),thread_(&EntityMeshWorker::run,this) {}
+    ~EntityMeshWorker() {{std::lock_guard lock(mutex_);stopping_=true;jobs_.clear();}wake_.notify_one();thread_.join();}
+    bool submit(std::shared_ptr<const EntityReplica> e) {
+        std::lock_guard lock(mutex_);if(pending_.size()>=limit || pending_.contains(e->id()))return false;
+        pending_.insert(e->id());jobs_.push_back(std::move(e));wake_.notify_one();return true;
+    }
+    bool pop(Result& result) {
+        std::lock_guard lock(mutex_);if(ready_.empty())return false;
+        result=std::move(ready_.front());ready_.pop_front();pending_.erase(result.id);return true;
+    }
+};
 struct Hit { Voxel voxel=air; Vec3 cell{}; Vector normal{}; double dist=0; const EntityReplica* entity=nullptr; Vec3 local{},local_normal{}; };
 Hit trace(const Cache& cache, Vector pos, Vector dir, double maxdist) {
     std::int64_t x=std::floor(pos.x),y=std::floor(pos.y),z=std::floor(pos.z);

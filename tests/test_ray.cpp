@@ -73,6 +73,16 @@ int main(int argc, char** argv) {
             }
             if(count!=3 || !saw_snow)return 14;
         }
+        {
+            auto obj=EntityReplica::create(101,3,{0,0,0},0,{{{3,4,5},snow}});if(!obj)return 15;
+            auto entity=std::make_shared<const EntityReplica>(*obj);
+            EntityMeshWorker<MeshQuad> bodies([](const EntityMesh& mesh){return mesh.quads;});
+            if(!bodies.submit(entity) || bodies.submit(entity))return 16;
+            EntityMeshWorker<MeshQuad>::Result item;auto end=Clock::now()+std::chrono::seconds(5);
+            while(!bodies.pop(item) && Clock::now()<end)std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if(item.error || item.id!=101 || item.revision!=3 || item.vertices.size()!=6 || item.anchor!=Vec3{3,4,5})return 17;
+            for(const auto& q:item.vertices)if(q.material!=snow)return 18;
+        }
         std::cout<<"Bounded asynchronous terrain jobs preserve snapshots, deduplicate and retry changed chunks\n";return 0;
     }
     if(argc==2 && std::string(argv[1])=="--entity-render") {
@@ -389,6 +399,19 @@ int main(int argc, char** argv) {
                 do {actual=pixel(async,changed);if(actual==expected)break;std::this_thread::sleep_for(std::chrono::milliseconds(2));}while(Clock::now()<deadline);
                 if(actual!=expected) {std::cerr<<"OpenGL asynchronous mesh did not converge to latest snapshot\n";return 1;}
                 for(int i=0;i<20;++i) {if(pixel(async,cleared)!=empty) {std::cerr<<"OpenGL stale mesh after unload\n";return 1;}std::this_thread::sleep_for(std::chrono::milliseconds(1));}
+                std::vector<BodyCell> body_old,body_new;for(int y=6;y<=10;++y)for(int x=7;x<=10;++x) {body_old.push_back({{x,y,12},stone});body_new.push_back({{x,y,12},snow});}
+                auto a=EntityReplica::create(123,1,{0,0,0},0,body_old),b=EntityReplica::create(123,2,{0,0,0},0,body_new);if(!a || !b)return 1;
+                EntitySnapshot ea{std::make_shared<const EntityReplica>(*a)},eb{std::make_shared<const EntityReplica>(*b)};
+                auto entity_pixel=[&](GLScene& scene,const EntitySnapshot& e) {
+                    SDL_RenderFlush(renderer);scene.render(cleared,e,{},Vector{8,8.2,8},0,0,64,Hit{},0,order);
+                    SDL_Rect r{520,300,1,1};std::uint32_t v=0;if(SDL_RenderReadPixels(renderer,&r,SDL_PIXELFORMAT_ARGB8888,&v,4)!=0)std::abort();return v;
+                };
+                auto body_expected=entity_pixel(control,eb);if(body_expected==empty)return 1;
+                entity_pixel(async,ea);deadline=Clock::now()+std::chrono::seconds(10);
+                do {actual=entity_pixel(async,eb);if(actual==body_expected)break;std::this_thread::sleep_for(std::chrono::milliseconds(2));}while(Clock::now()<deadline);
+                if(actual!=body_expected) {std::cerr<<"OpenGL asynchronous entity did not converge\n";return 1;}
+                for(int i=0;i<10;++i)if(entity_pixel(async,{})!=empty)return 1;
+
             }
             // A full VBO budget must not remesh the same rejected chunk every
             // frame. Releasing another chunk must make it eligible again.
@@ -535,6 +558,19 @@ int main(int argc, char** argv) {
                 do {actual=pixel(async,changed);if(actual==expected)break;std::this_thread::sleep_for(std::chrono::milliseconds(2));}while(Clock::now()<deadline);
                 if(actual!=expected) {std::cerr<<"Vulkan asynchronous mesh did not converge to latest snapshot\n";return 1;}
                 for(int i=0;i<20;++i) {if(pixel(async,cleared)!=empty) {std::cerr<<"Vulkan stale mesh after unload\n";return 1;}std::this_thread::sleep_for(std::chrono::milliseconds(1));}
+                std::vector<BodyCell> body_old,body_new;for(int y=6;y<=10;++y)for(int x=7;x<=10;++x) {body_old.push_back({{x,y,12},stone});body_new.push_back({{x,y,12},snow});}
+                auto a=EntityReplica::create(123,1,{0,0,0},0,body_old),b=EntityReplica::create(123,2,{0,0,0},0,body_new);if(!a || !b)return 1;
+                EntitySnapshot ea{std::make_shared<const EntityReplica>(*a)},eb{std::make_shared<const EntityReplica>(*b)};
+                auto entity_pixel=[&](VulkanScene& scene,const EntitySnapshot& e) {
+                    auto frame=static_cast<const unsigned char*>(scene.render(cleared,e,{},Vector{8,8.2,8},0,0,64,Hit{},0,order));
+                    if(!frame)std::abort();auto p=frame+(300*960+520)*4;return std::array<unsigned char,3>{p[0],p[1],p[2]};
+                };
+                auto body_expected=entity_pixel(control,eb);if(body_expected==empty)return 1;
+                entity_pixel(async,ea);deadline=Clock::now()+std::chrono::seconds(10);
+                do {actual=entity_pixel(async,eb);if(actual==body_expected)break;std::this_thread::sleep_for(std::chrono::milliseconds(2));}while(Clock::now()<deadline);
+                if(actual!=body_expected) {std::cerr<<"Vulkan asynchronous entity did not converge\n";return 1;}
+                for(int i=0;i<10;++i)if(entity_pixel(async,{})!=empty)return 1;
+
             }
             // Two readback buffers overlap the next GPU frame with SDL's
             // consumption of the previous one, without racing mapped memory.

@@ -48,6 +48,7 @@ class GLScene {
     GLint x_phase_=-1, y_phase_=-1, z_phase_=-1, max_distance_=-1, atlas_location_=-1;
     SDL_Window* window_;
     std::unique_ptr<TerrainMeshWorker<Vertex>> worker_;
+    std::unique_ptr<EntityMeshWorker<Vertex>> entity_worker_;
     std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
     struct EntityGpu {std::uint64_t revision=0;Vec3 anchor{};GLuint buffer=0;int count=0;bool rejected=false;std::uint64_t memory_generation=0;};
     std::unordered_map<std::uint64_t,EntityGpu> entity_meshes_;
@@ -86,6 +87,26 @@ class GLScene {
         }
         return vertices;
     }
+    static std::vector<Vertex> encode_entity(const EntityMesh& mesh) {
+        std::vector<Vertex> vertices;vertices.reserve(mesh.quads.size()*6);
+        for(const auto& q:mesh.quads)quad(vertices,q,{});
+        return vertices;
+    }
+    void install_entity(std::uint64_t id,std::uint64_t revision,Vec3 anchor,const std::vector<Vertex>& vertices) {
+        auto it=entity_meshes_.find(id);if(it!=entity_meshes_.end())erase_entity(it);
+        const auto bytes=vertices.size()*sizeof(Vertex);EntityGpu gpu{revision,anchor,0,0};
+        if(bytes<=budget_-gpu_bytes_) {
+            if(bytes) {
+                for(int i=0;i<16 && glGetError_()!=GL_NO_ERROR;++i) {}
+                gen_(1,&gpu.buffer);bind_(GL_ARRAY_BUFFER,gpu.buffer);
+                data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(bytes),vertices.data(),GL_STATIC_DRAW);
+                if(gpu.buffer && glGetError_()==GL_NO_ERROR) {gpu.count=static_cast<int>(vertices.size());gpu_bytes_+=bytes;}
+                else {if(gpu.buffer)del_(1,&gpu.buffer);gpu.buffer=0;gpu.rejected=true;}
+            }
+        } else gpu.rejected=true;
+        if(gpu.rejected) {gpu.memory_generation=memory_generation_;++rejected_entities_;}
+        entity_meshes_.emplace(id,gpu);
+    }
     void install_mesh(Vec3 c,const std::array<std::uint64_t,36>& sig,const std::vector<Vertex>& vertices) {
         auto it=meshes_.find(c);if(it!=meshes_.end())erase(it);
         if(vertices.empty()) { meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_}); return; }
@@ -121,7 +142,7 @@ class GLScene {
         draw_vertices(stream_buffer_,static_cast<int>(vertices.size()));
     }
 public:
-    explicit GLScene(SDL_Window* window,std::size_t budget=256u*1024u*1024u,bool async_mesh=false): window_(window),worker_(async_mesh?std::make_unique<TerrainMeshWorker<Vertex>>(encode_mesh):nullptr),budget_(budget) {}
+    explicit GLScene(SDL_Window* window,std::size_t budget=256u*1024u*1024u,bool async_mesh=false): window_(window),worker_(async_mesh?std::make_unique<TerrainMeshWorker<Vertex>>(encode_mesh):nullptr),entity_worker_(async_mesh?std::make_unique<EntityMeshWorker<Vertex>>(encode_entity):nullptr),budget_(budget) {}
     bool init() {
 #define LOAD_GL(name) name##_ = reinterpret_cast<decltype(name##_)>(SDL_GL_GetProcAddress(#name)); if(!name##_) return false;
         GL_BASE_LIST(LOAD_GL)
@@ -163,7 +184,7 @@ public:
         return glGetError_()==GL_NO_ERROR;
     }
     ~GLScene() {
-        worker_.reset();
+        worker_.reset();entity_worker_.reset();
         if(del_) for(auto& [_,mesh]:meshes_) if(mesh.buffer) del_(1,&mesh.buffer);
         if(del_) for(auto& [_,mesh]:entity_meshes_) if(mesh.buffer) del_(1,&mesh.buffer);
         if(stream_buffer_ && del_)del_(1,&stream_buffer_);
@@ -260,11 +281,21 @@ public:
             uniform1f_(z_phase_,float(static_cast<std::uint64_t>(c.z*16)&63u));
             glPushMatrix_(); glTranslated_(double(c.x*16)-x_origin,double(c.y*16)-y_origin,double(c.z*16)-z_origin); draw_vertices(m.buffer,m.count); glPopMatrix_();
         }
-        // Entity VBOs are keyed by immutable geometry revision and never enter
-        // terrain mesh caches. Pose changes only update the model transform.
+        // Entity VBOs are keyed by immutable geometry revision; the worker
+        // prepares geometry while the render thread owns all GL resources.
+        std::unordered_map<std::uint64_t,std::uint64_t> entity_revisions;
+        entity_revisions.reserve(entities.size());for(const auto& e:entities)entity_revisions[e->id()]=e->revision();
         for(auto it=entity_meshes_.begin();it!=entity_meshes_.end();) {
-            auto found=std::find_if(entities.begin(),entities.end(),[&](const auto& e){return e->id()==it->first && e->revision()==it->second.revision;});
-            if(found==entities.end()) {auto old=it++;erase_entity(old);} else ++it;
+            auto found=entity_revisions.find(it->first);
+            if(found==entity_revisions.end() || found->second!=it->second.revision) {auto old=it++;erase_entity(old);} else ++it;
+        }
+        if(entity_worker_) {
+            auto entity_start=Clock::now();EntityMeshWorker<Vertex>::Result result;
+            while(Clock::now()-entity_start<std::chrono::milliseconds(4) && entity_worker_->pop(result)) {
+                if(result.error)std::rethrow_exception(result.error);
+                auto found=entity_revisions.find(result.id);
+                if(found!=entity_revisions.end() && found->second==result.revision)install_entity(result.id,result.revision,result.anchor,result.vertices);
+            }
         }
         bool built_entity=false;
         for(const auto& e:entities) {
@@ -273,19 +304,8 @@ public:
                 erase_entity(it);it=entity_meshes_.end();
             }
             if(it==entity_meshes_.end() && !built_entity) {
-                built_entity=true;auto mesh=mesh_entity(*e);std::size_t bytes=mesh.quads.size()*6*sizeof(Vertex);
-                EntityGpu gpu{e->revision(),mesh.anchor,0,0};
-                if(bytes<=budget_-gpu_bytes_) {
-                    std::vector<Vertex> vertices;vertices.reserve(mesh.quads.size()*6);
-                    for(const auto& q:mesh.quads)quad(vertices,q,{});
-                    for(int i=0;i<16 && glGetError_()!=GL_NO_ERROR;++i) {}
-                    gen_(1,&gpu.buffer);bind_(GL_ARRAY_BUFFER,gpu.buffer);
-                    data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(bytes),vertices.data(),GL_STATIC_DRAW);
-                    if(gpu.buffer && glGetError_()==GL_NO_ERROR) {gpu.count=static_cast<int>(vertices.size());gpu_bytes_+=bytes;}
-                    else {if(gpu.buffer)del_(1,&gpu.buffer);gpu.buffer=0;gpu.rejected=true;}
-                } else {gpu.rejected=true;}
-                if(gpu.rejected) {gpu.memory_generation=memory_generation_;++rejected_entities_;}
-                it=entity_meshes_.emplace(e->id(),gpu).first;
+                if(entity_worker_) {if(entity_worker_->submit(e))built_entity=true;}
+                else {built_entity=true;auto mesh=mesh_entity(*e);install_entity(e->id(),e->revision(),mesh.anchor,encode_entity(mesh));it=entity_meshes_.find(e->id());}
             }
             if(it==entity_meshes_.end() || !it->second.buffer)continue;
             const auto& m=it->second;auto o=e->origin();
