@@ -723,6 +723,16 @@ public:
         std::lock_guard lock(mutex_);if(pending_.size()>=limit || pending_.contains(e->id()))return false;
         pending_.insert(e->id());jobs_.push_back(std::move(e));wake_.notify_one();return true;
     }
+    void discard_stale(const std::unordered_map<std::uint64_t,std::uint64_t>& revisions) {
+        std::lock_guard lock(mutex_);
+        auto valid=[&](std::uint64_t id,std::uint64_t revision) {auto it=revisions.find(id);return it!=revisions.end() && it->second==revision;};
+        for(auto it=jobs_.begin();it!=jobs_.end();) {
+            if(!valid((*it)->id(),(*it)->revision())) {pending_.erase((*it)->id());it=jobs_.erase(it);}else ++it;
+        }
+        for(auto it=ready_.begin();it!=ready_.end();) {
+            if(!valid(it->id,it->revision)) {pending_.erase(it->id);it=ready_.erase(it);}else ++it;
+        }
+    }
     bool pop(Result& result) {
         std::lock_guard lock(mutex_);if(ready_.empty())return false;
         result=std::move(ready_.front());ready_.pop_front();pending_.erase(result.id);return true;

@@ -375,6 +375,7 @@ public:
                 if(found==entity_revisions.end() || found->second!=it->second.revision) {auto bytes=it->second.vertices.size()*sizeof(Vertex);mesh_bytes_-=bytes;if(bytes)++memory_generation_;if(it->second.rejected)--rejected_entities_;it=entity_meshes_.erase(it);}else ++it;
             }
             if(entity_worker_) {
+                entity_worker_->discard_stale(entity_revisions);
                 auto entity_start=Clock::now();EntityMeshWorker<Vertex>::Result result;
                 while(Clock::now()-entity_start<std::chrono::milliseconds(4) && entity_worker_->pop(result)) {
                     if(result.error)std::rethrow_exception(result.error);

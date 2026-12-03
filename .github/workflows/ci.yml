@@ -51,7 +51,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Configure
-        run: cmake -S . -B build -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+        shell: pwsh
+        run: |
+          cmake -S . -B build -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded 2>&1 | Tee-Object -FilePath configure-log.txt
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            Get-Content configure-log.txt | Select-Object -Last 30 | ForEach-Object { Write-Output "::error::$_" }
+            exit $code
+          }
       - name: Build
         shell: pwsh
         run: |

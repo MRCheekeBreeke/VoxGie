@@ -83,6 +83,29 @@ int main(int argc, char** argv) {
             if(item.error || item.id!=101 || item.revision!=3 || item.vertices.size()!=6 || item.anchor!=Vec3{3,4,5})return 17;
             for(const auto& q:item.vertices)if(q.material!=snow)return 18;
         }
+        {
+            std::mutex mutex;std::condition_variable cv;bool running=false,release=false;
+            EntityMeshWorker<MeshQuad> bodies([&](const EntityMesh& mesh) {
+                std::unique_lock lock(mutex);running=true;cv.notify_one();cv.wait(lock,[&]{return release;});return mesh.quads;
+            });
+            auto a=EntityReplica::create(101,1,{0,0,0},0,{{{3,4,5},stone}});
+            auto old=EntityReplica::create(102,1,{0,0,0},0,{{{3,4,5},stone}});
+            auto latest=EntityReplica::create(102,2,{0,0,0},0,{{{3,4,5},snow}});if(!a || !old || !latest)return 19;
+            if(!bodies.submit(std::make_shared<const EntityReplica>(*a)))return 20;
+            {std::unique_lock lock(mutex);if(!cv.wait_for(lock,std::chrono::seconds(5),[&]{return running;})) {release=true;cv.notify_one();return 21;}}
+            bool ok=bodies.submit(std::make_shared<const EntityReplica>(*old));
+            bodies.discard_stale({{101,1},{102,2}});
+            ok=ok && bodies.submit(std::make_shared<const EntityReplica>(*latest));
+            {std::lock_guard lock(mutex);release=true;}cv.notify_one();if(!ok)return 22;
+            int count=0;bool saw_new=false;auto end=Clock::now()+std::chrono::seconds(5);
+            while(count<2 && Clock::now()<end) {
+                EntityMeshWorker<MeshQuad>::Result item;if(!bodies.pop(item)) {std::this_thread::sleep_for(std::chrono::milliseconds(1));continue;}
+                if(item.error)return 23;
+                if(item.id==102) {if(item.revision!=2 || item.vertices.empty() || item.vertices[0].material!=snow)return 24;saw_new=true;}
+                ++count;
+            }
+            if(count!=2 || !saw_new)return 25;
+        }
         std::cout<<"Bounded asynchronous terrain jobs preserve snapshots, deduplicate and retry changed chunks\n";return 0;
     }
     if(argc==2 && std::string(argv[1])=="--entity-render") {

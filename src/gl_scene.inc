@@ -290,6 +290,7 @@ public:
             if(found==entity_revisions.end() || found->second!=it->second.revision) {auto old=it++;erase_entity(old);} else ++it;
         }
         if(entity_worker_) {
+            entity_worker_->discard_stale(entity_revisions);
             auto entity_start=Clock::now();EntityMeshWorker<Vertex>::Result result;
             while(Clock::now()-entity_start<std::chrono::milliseconds(4) && entity_worker_->pop(result)) {
                 if(result.error)std::rethrow_exception(result.error);
