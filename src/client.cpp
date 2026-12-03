@@ -28,6 +28,7 @@ int main(int argc, char** argv) {
         fd = invalid_socket;
     }
     freeaddrinfo(addresses);
+    if(fd!=invalid_socket) (void)net_low_latency(fd);
     if (fd == invalid_socket) { std::perror("connect"); return 1; }
     std::cerr << "Connected. Commands: HELLO, GET x y z, SET x y z material, CHUNK x y z, STATS; Ctrl-D to exit.\n";
     std::string line, pending;

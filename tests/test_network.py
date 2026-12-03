@@ -52,6 +52,23 @@ with tempfile.TemporaryDirectory() as directory:
             assert bf.readline() == b'ERR range\n'
             assert bf.readline() == b'ERR range\n'
             assert bf.readline() == b'ERR material\n'
+        with socket.create_connection(('127.0.0.1', pn), timeout=2) as bundle:
+            bundle.settimeout(10); f=bundle.makefile('rb')
+            def request(command):
+                bundle.sendall((command+'\n').encode())
+                return f.readline().decode().rstrip('\n')
+            assert request('CHUNK_SKY_ENTITY 0 6 0 -1')=='ERR protocol'
+            assert request('HELLO 11')=='OK VOXGIE 11'
+            assert request('CHUNK_SKY_ENTITY 0 6 0')=='ERR arguments'
+            assert request('CHUNK_SKY_ENTITY 0 6 0 -1 extra')=='ERR arguments'
+            assert request('CHUNK_SKY_ENTITY bad 6 0 -1')=='ERR arguments'
+            assert request('CHUNK_SKY_ENTITY 524288 6 0 -1')=='ERR range'
+            packed=request('CHUNK_PACK 0 6 0 -1'); sky=request('SKY2 0 0'); entities=request('ENTITY_LIST')
+            result=request('CHUNK_SKY_ENTITY 0 6 0 -1')
+            assert result=='B '+packed+' | '+sky+' | '+entities
+            assert len(result.encode())+1<=65536
+            revision=packed.split()[1]
+            assert request('CHUNK_SKY_ENTITY 0 6 0 '+revision)=='B SAME | '+sky+' | '+entities
         with socket.create_connection(('127.0.0.1', pn), timeout=2) as lamp:
             lamp.settimeout(3); f=lamp.makefile('rb')
             lamp.sendall(b'PLACE 15 1000000 16 22\nPLACE 15 1000000 16 23\nPLACE 16 1000000 16 24\nPLACE 17 1000000 16 3\nGET 15 1000000 16\nGET 16 1000000 16\n')

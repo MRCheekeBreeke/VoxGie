@@ -356,6 +356,7 @@ class Network {
             fd=socket(AF_INET,SOCK_STREAM,0);
             if (fd == invalid_socket) { fail("SOCKET ERROR"); return; }
             net_timeout(fd,2000);
+            (void)net_low_latency(fd);
             sockaddr_in a{}; a.sin_family=AF_INET; a.sin_port=htons(static_cast<uint16_t>(port_));
             if(inet_pton(AF_INET,host_.c_str(),&a.sin_addr)!=1 || !net_nonblocking(fd)) {net_close(fd);fail("INVALID IPV4 ADDRESS");return;}
             int rc=connect(fd,reinterpret_cast<sockaddr*>(&a),sizeof(a));
@@ -419,12 +420,27 @@ class Network {
         auto last_social=Clock::time_point{},last_chat_send=Clock::time_point{};
         auto last_state=Clock::time_point{}, last_revision_check=Clock::time_point{},last_entities=Clock::time_point{};
         EntityStream entity_stream(angular_mode);
-        bool chunk_entity_supported=entity_mode;
+        bool chunk_entity_supported=entity_mode,chunk_sky_supported=entity_mode;
         std::unordered_map<Vec3,std::shared_ptr<const CachedChunk>,Vec3Hash> pending_chunks;
+        struct PendingSky {Vec3 chunk;std::shared_ptr<const SkyColumn> column;bool dirty=false;};
+        std::unordered_map<Vec3,PendingSky,Vec3Hash> pending_sky;
         bool sky_supported=true,sky2_supported=true;
         std::deque<Vec3> sky_refresh;
         std::unordered_set<Vec3,Vec3Hash> sky_queued;
         auto queue_sky=[&](Vec3 c) {c.y=0;if(sky_queued.insert(c).second)sky_refresh.push_back(c);};
+        auto parse_sky=[&](const std::string& data,bool filtered) -> std::shared_ptr<const SkyColumn> {
+            std::istringstream in(data);std::string tag,extra;auto column=std::make_shared<SkyColumn>();
+            if(!(in>>tag) || tag!="OK")return {};
+            auto read_heights=[&](auto& values) {for(auto& h:values)if(!(in>>h) || h < -vertical_coordinate_limit-1 || h>=vertical_coordinate_limit)return false;return true;};
+            if(!read_heights(column->heights))return {};
+            if(filtered) {
+                if(!read_heights(column->solid))return {};
+                for(std::size_t i=0;i<256;++i)if(column->solid[i]>column->heights[i])return {};
+                column->filtered=true;
+            }
+            if(in>>extra)return {};
+            return column;
+        };
         auto refresh_sky=[&](Vec3 c) {
             if(!sky_supported)return true;
             auto args=" "+std::to_string(c.x)+" "+std::to_string(c.z);
@@ -433,16 +449,7 @@ class Network {
                 sky2_supported=false;if(!request("SKY"+args,response))return false;
             }
             if(response=="ERR command") {sky_supported=false;sky_refresh.clear();sky_queued.clear();return true;}
-            std::istringstream in(response);std::string tag,extra;auto column=std::make_shared<SkyColumn>();
-            if(!(in>>tag) || tag!="OK")return false;
-            auto read_heights=[&](auto& values) {for(auto& h:values)if(!(in>>h) || h < -vertical_coordinate_limit-1 || h>=vertical_coordinate_limit)return false;return true;};
-            if(!read_heights(column->heights))return false;
-            if(sky2_supported) {
-                if(!read_heights(column->solid))return false;
-                for(std::size_t i=0;i<256;++i)if(column->solid[i]>column->heights[i])return false;
-                column->filtered=true;
-            }
-            if(in>>extra)return false;
+            auto column=parse_sky(response,sky2_supported);if(!column)return false;
             std::lock_guard lock(mutex_);live_cache_.set_sky(c,std::move(column));++cache_generation_;return true;
         };
         auto publish_entities=[&] {
@@ -457,8 +464,12 @@ class Network {
             }
             if(geometry_changed && sky_supported)for(auto c:live_cache_.sky_keys())queue_sky(c);
             for(const auto& [coord,chunk]:pending_chunks) if(chunks_.contains(coord)) {live_cache_.set(coord,chunk);++cache_generation_;}
-            if(!pending_chunks.empty()) {
-                pending_chunks.clear();
+            for(const auto& [coord,sky]:pending_sky) if(chunks_.contains(sky.chunk)) {
+                live_cache_.set_sky(coord,sky.column);++cache_generation_;
+                if(sky_supported && (geometry_changed || sky.dirty))queue_sky(coord);
+            }
+            if(!pending_chunks.empty() || !pending_sky.empty()) {
+                pending_chunks.clear();pending_sky.clear();
                 if(geometry_changed) {snapshot_=std::make_shared<Cache>(live_cache_);snapshot_generation_=cache_generation_;last_snapshot_=Clock::now();}
             }
             entities_=std::move(objects);
@@ -520,14 +531,14 @@ class Network {
                     if (!(changes>>tag>>next) || next<world_revision) { fail("REVISION ERROR"); break; }
                     if(tag=="RESET") {
                         if(changes>>extra) { fail("REVISION ERROR"); break; }
-                        std::lock_guard lock(mutex_); if(sky_supported)for(auto c:live_cache_.sky_keys())queue_sky(c); for(auto& [coord,entry]:chunks_) if(entry.updated!=Clock::time_point{}) { entry.updated=Clock::time_point{}; refresh.push_back(coord); }
+                        std::lock_guard lock(mutex_); if(sky_supported)for(auto c:live_cache_.sky_keys())queue_sky(c); for(auto& [coord,sky]:pending_sky)sky.dirty=true; for(auto& [coord,entry]:chunks_) if(entry.updated!=Clock::time_point{}) { entry.updated=Clock::time_point{}; refresh.push_back(coord); }
                     } else if(tag=="OK") {
                         unsigned count=0; if(!(changes>>count) || count>change_history_limit) { fail("REVISION ERROR"); break; }
                         std::vector<Vec3> changed; changed.reserve(count); bool valid=true;
                         for(unsigned i=0;i<count;++i) { Vec3 c; if(!(changes>>c.x>>c.y>>c.z) || !valid_chunk_position(c)) { valid=false; break; } changed.push_back(c); }
                         if(!valid || (changes>>extra)) { fail("REVISION ERROR"); break; }
                         std::lock_guard lock(mutex_);
-                        for(auto c:changed) { if(sky_supported && live_cache_.sky_column(c))queue_sky(c); auto it=chunks_.find(c); if(it!=chunks_.end() && it->second.updated!=Clock::time_point{}) { it->second.updated=Clock::time_point{}; refresh.push_back(c); } }
+                        for(auto c:changed) { if(sky_supported && live_cache_.sky_column(c))queue_sky(c); auto sky=pending_sky.find({c.x,0,c.z});if(sky!=pending_sky.end())sky->second.dirty=true; auto it=chunks_.find(c); if(it!=chunks_.end() && it->second.updated!=Clock::time_point{}) { it->second.updated=Clock::time_point{}; refresh.push_back(c); } }
                     } else { fail("REVISION ERROR"); break; }
                     world_revision=next;
                 }
@@ -554,7 +565,7 @@ class Network {
                 scan_centre=current_centre; scan_radius=current_radius;
                 order=std::make_shared<const std::vector<Vec3>>(chunk_order(scan_centre,scan_radius)); cursor=0;
                 std::lock_guard lock(mutex_); order_snapshot_=order;
-                prune_cached_chunks(chunks_,old_centre,old_radius,scan_centre,scan_radius,[&](Vec3 c) {live_cache_.set(c,{});pending_chunks.erase(c);++cache_generation_;});
+                prune_cached_chunks(chunks_,old_centre,old_radius,scan_centre,scan_radius,[&](Vec3 c) {live_cache_.set(c,{});pending_chunks.erase(c);auto sky=pending_sky.find({c.x,0,c.z});if(sky!=pending_sky.end() && sky->second.chunk==c)pending_sky.erase(sky);++cache_generation_;});
             }
             Vec3 target{}; int edit_radius=0; Voxel edit_material=air; std::uint64_t edit_entity=0,edit_revision=0; bool have=false, editing=false, scan_pending=false;
             {
@@ -589,25 +600,40 @@ class Network {
                 if(edit_entity)continue;
                 target=address_of(target).chunk;
             }
-            if(sky_supported) {
-                bool missing;{std::lock_guard lock(mutex_);missing=!live_cache_.sky_column(target);}
-                if(missing && !refresh_sky(target)) {fail("SKY ERROR");break;}
-            }
+            bool missing_sky=false;
+            if(sky_supported) {std::lock_guard lock(mutex_);missing_sky=!live_cache_.sky_column(target);}
             std::int64_t known=-1;
             { std::lock_guard lock(mutex_); auto it=chunks_.find(target); if (it!=chunks_.end()) known=it->second.revision; }
             auto args=" "+std::to_string(target.x)+" "+std::to_string(target.y)+" "+std::to_string(target.z)+" "+std::to_string(known);
-            if(!request(std::string(chunk_entity_supported?"CHUNK_ENTITY":"CHUNK_PACK")+args,response)) {fail("CHUNK ERROR");break;}
-            if(chunk_entity_supported && response=="ERR command") {
-                chunk_entity_supported=false;
-                if(!request("CHUNK_PACK"+args,response)) {fail("CHUNK ERROR");break;}
+            bool bundled=false;std::shared_ptr<const SkyColumn> bundled_sky;
+            if(missing_sky && sky2_supported && chunk_sky_supported && chunk_entity_supported) {
+                if(!request("CHUNK_SKY_ENTITY"+args,response)) {fail("CHUNK ERROR");break;}
+                if(response=="ERR command" || response=="ERR capacity")chunk_sky_supported=false;
+                else {
+                    auto first=response.find(" | ");auto second=first==std::string::npos?std::string::npos:response.find(" | ",first+3);
+                    if(!response.starts_with("B ") || first==std::string::npos || second==std::string::npos || response.find(" | ",second+3)!=std::string::npos) {fail("CHUNK BUNDLE ERROR");break;}
+                    bundled_sky=parse_sky(response.substr(first+3,second-first-3),true);
+                    if(!bundled_sky || !entity_stream.apply_list(response.substr(second+3))) {fail("CHUNK BUNDLE ERROR");break;}
+                    response=response.substr(2,first-2);last_entities=Clock::now();bundled=true;
+                }
             }
-            if(chunk_entity_supported) {
-                auto separator=response.find(" | ");
-                if(!response.starts_with("C ") || separator==std::string::npos || !entity_stream.apply_list(response.substr(separator+3))) {fail("ENTITY LIST ERROR");break;}
-                response=response.substr(2,separator-2);last_entities=Clock::now();
+            if(!bundled) {
+                if(missing_sky && !refresh_sky(target)) {fail("SKY ERROR");break;}
+                if(!request(std::string(chunk_entity_supported?"CHUNK_ENTITY":"CHUNK_PACK")+args,response)) {fail("CHUNK ERROR");break;}
+                if(chunk_entity_supported && response=="ERR command") {
+                    chunk_entity_supported=false;
+                    if(!request("CHUNK_PACK"+args,response)) {fail("CHUNK ERROR");break;}
+                }
+                if(chunk_entity_supported) {
+                    auto separator=response.find(" | ");
+                    if(!response.starts_with("C ") || separator==std::string::npos || !entity_stream.apply_list(response.substr(separator+3))) {fail("ENTITY LIST ERROR");break;}
+                    response=response.substr(2,separator-2);last_entities=Clock::now();
+                }
             }
             if (response=="SAME") {
+                if(known<0) {fail("CHUNK ERROR");break;}
                 {std::lock_guard lock(mutex_); auto it=chunks_.find(target);
+                 if(bundled_sky)pending_sky[{target.x,0,target.z}]={target,bundled_sky};
                  if (it!=chunks_.end()) it->second.updated=Clock::now();
                  ++stats_.unchanged_chunks;}
                 if(chunk_entity_supported)publish_entities();
@@ -647,7 +673,7 @@ class Network {
                     if(!request("ENTITY_LIST",response) || !entity_stream.apply_list(response)) {fail("ENTITY LIST ERROR");break;}
                     last_entities=Clock::now();
                 }
-                {std::lock_guard lock(mutex_);chunks_[target]={chunk,Clock::now(),revision};pending_chunks[target]=chunk;++stats_.full_chunks;}
+                {std::lock_guard lock(mutex_);if(bundled_sky)pending_sky[{target.x,0,target.z}]={target,bundled_sky};chunks_[target]={chunk,Clock::now(),revision};pending_chunks[target]=chunk;++stats_.full_chunks;}
                 publish_entities();
             } else {
                 std::lock_guard lock(mutex_);chunks_[target]={chunk,Clock::now(),revision};live_cache_.set(target,chunk);++stats_.full_chunks;++cache_generation_;

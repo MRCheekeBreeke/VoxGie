@@ -200,6 +200,28 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         if(response.empty())response=entity_request(*scene,c.input,c.entity_mode,c.angular_mode);
         if(response.empty()) {
             std::istringstream query(c.input);std::string cmd;query>>cmd;
+            if(cmd=="CHUNK_SKY_ENTITY") {
+                if(!c.entity_mode)response="ERR protocol\n";
+                else {
+                    std::string x,y,z,rev,extra;
+                    if(!(query>>x>>y>>z>>rev) || (query>>extra))response="ERR arguments\n";
+                    else {
+                        auto chunk=voxgie::handle_request(world,"CHUNK_PACK "+x+" "+y+" "+z+" "+rev,storage.get(),false);
+                        if(chunk.starts_with("ERR "))response=chunk;
+                        else {
+                            auto sky=voxgie::handle_request(world,"SKY2 "+x+" "+z,storage.get(),false);
+                            if(sky.starts_with("ERR ")) {response=sky;return response;}
+                            auto entities=entity_request(*scene,"ENTITY_LIST",true,c.angular_mode);
+                            if(chunk.empty() || sky.empty() || entities.empty() || chunk.back()!='\n' || sky.back()!='\n' || entities.back()!='\n')response="ERR internal\n";
+                            else {
+                                chunk.pop_back();sky.pop_back();entities.pop_back();
+                                response="B "+chunk+" | "+sky+" | "+entities+"\n";
+                                if(response.size()>max_output)response="ERR capacity\n";
+                            }
+                        }
+                    }
+                }
+            }
             if(cmd=="CHUNK_ENTITY") {
                 if(!c.entity_mode)response="ERR protocol\n";
                 else {
@@ -351,7 +373,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             Socket fd = accept(k==0?listener:lan_listener, reinterpret_cast<sockaddr*>(&peer), &peer_size);
             if (fd != invalid_socket) {
                 if (clients.size() >= max_clients || !net_nonblocking(fd)) net_close(fd);
-                else { clients.push_back({fd, {}, {}, true, false}); clients.back().lan_peer=(k==1);
+                else { (void)net_low_latency(fd); clients.push_back({fd, {}, {}, true, false}); clients.back().lan_peer=(k==1);
                     char ip[INET_ADDRSTRLEN]{};if(inet_ntop(AF_INET,&peer.sin_addr,ip,sizeof(ip)))clients.back().peer=ip;else clients.back().peer="unknown";
                     log.write("connect",{{"peer",clients.back().peer}}); }
             }

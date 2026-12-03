@@ -912,6 +912,19 @@ int main(int argc, char** argv) {
         if(!object.intersects_cell({std::int64_t(std::floor(inside.x)),std::int64_t(std::floor(inside.y)),std::int64_t(std::floor(inside.z))}))return 5;
         std::cout<<"v10 rotated pose, immutable geometry, occupancy and picking verified\n";return 0;
     }
+    if(argc==3 && (std::string(argv[2])=="--bundle-probe" || std::string(argv[2])=="--bundle-error")) {
+        const bool expect_error=std::string(argv[2])=="--bundle-error";
+        NetRuntime net;if(!net.ok)return 1;Network client(static_cast<unsigned>(std::stoul(argv[1])));
+        client.update({0,6,0},{8,100,8},3);
+        auto deadline=Clock::now()+std::chrono::seconds(12);
+        while(Clock::now()<deadline) {
+            std::string status;auto cache=client.snapshot(status);
+            if(expect_error && (status=="CHUNK BUNDLE ERROR" || status=="CHUNK ERROR")) {std::cout<<status<<std::endl;return 0;}
+            if(!expect_error && cache->get({0,6,0}) && cache->sky_column({0,6,0})) {std::cout<<"READY"<<std::endl;return 0;}
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        std::cerr<<"Bundle probe timed out\n";return 1;
+    }
     if(argc==3 && std::string(argv[2])=="--entity-handoff") {
         NetRuntime net;if(!net.ok)return 1;Network client(static_cast<unsigned>(std::stoul(argv[1])));
         client.update({0,6,0},{8,100,8},3);std::string status;bool ready=false;std::shared_ptr<const EntitySnapshot> entities;
