@@ -528,6 +528,9 @@ int main(int argc, char** argv) {
                     return false;
                 };
                 if(!wait(far_only,{8,8,2},{0,0,2}) || !wait(both,{8,8,2},{0,0,0}) || limited.has_chunk_geometry({0,0,2})) {std::cerr<<"OpenGL near mesh priority failed\n";return 1;}
+                auto builds=limited.mesh_builds();
+                for(int i=0;i<10;++i) {SDL_RenderFlush(renderer);limited.render(both,{},{},Vector{8,24,2},0,0,64,Hit{},0,order);}
+                if(limited.mesh_builds()!=builds) {std::cerr<<"OpenGL rebuilt a still-distant rejected mesh\n";return 1;}
                 if(!wait(both,{8,8,40},{0,0,2}) || limited.has_chunk_geometry({0,0,0})) {std::cerr<<"OpenGL moving mesh priority failed\n";return 1;}
             }
             // Sun must be visible overhead and occluded by a solid roof.
@@ -797,6 +800,9 @@ int main(int argc, char** argv) {
                     return false;
                 };
                 if(!wait(far_only,{8,8,2},{0,0,2}) || !wait(both,{8,8,2},{0,0,0}) || limited.has_chunk_geometry({0,0,2})) {std::cerr<<"Vulkan near mesh priority failed\n";return 1;}
+                auto builds=limited.mesh_builds();
+                for(int i=0;i<10;++i)if(!limited.render(both,{},{},Vector{8,24,2},0,0,64,Hit{},0,order))return 1;
+                if(limited.mesh_builds()!=builds) {std::cerr<<"Vulkan rebuilt a still-distant rejected mesh\n";return 1;}
                 if(!wait(both,{8,8,40},{0,0,2}) || limited.has_chunk_geometry({0,0,0})) {std::cerr<<"Vulkan moving mesh priority failed\n";return 1;}
             }
             // Sun must be visible overhead and occluded by a solid roof.
