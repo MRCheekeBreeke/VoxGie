@@ -417,6 +417,20 @@ int main(int argc, char** argv) {
                     if(pixel(world)==pixel(empty)) {std::cerr<<"OpenGL culled an outward voxel face\n";return 1;}
                 }
             }
+            // Shader chunk offsets must work away from the camera origin in
+            // both positive and negative directions, not only in its own chunk.
+            {
+                GLScene offsets(win);if(!offsets.init())return 1;
+                auto world=std::make_shared<Cache>();auto wall=std::make_shared<CachedChunk>();wall->empty=false;
+                for(int y=6;y<=10;++y)for(int x=7;x<=10;++x)wall->blocks[index(x,y,8)]=stone;
+                world->set({0,0,2},wall);world->set({0,0,-2},wall);auto empty=std::make_shared<Cache>();
+                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,2},{0,0,-2}});
+                for(double yaw:{0.0,3.141592653589793}) {
+                    auto pixel=[&](const std::shared_ptr<Cache>& c) {SDL_RenderFlush(renderer);offsets.render(c,{},{},Vector{8.5,8.5,8},yaw,0,64,Hit{},0,order);SDL_Rect r{480,270,1,1};std::uint32_t p=0;if(SDL_RenderReadPixels(renderer,&r,SDL_PIXELFORMAT_ARGB8888,&p,4)!=0)std::abort();return p;};
+                    for(int i=0;i<10 && offsets.mesh_count()<2;++i)pixel(world);
+                    if(offsets.mesh_count()!=2 || pixel(world)==pixel(empty)) {std::cerr<<"OpenGL chunk transform offset failed\n";return 1;}
+                }
+            }
             // Production mode builds off-thread. A stale result may never
             // replace a newer edit, and unloading must remove the mesh.
             {
@@ -586,6 +600,20 @@ int main(int argc, char** argv) {
                 for(auto v:views) {
                     auto pixel=[&](const std::shared_ptr<Cache>& c) {auto frame=static_cast<const unsigned char*>(faces.render(c,{},{},v.eye,v.yaw,v.pitch,64,Hit{},0,order));if(!frame)std::abort();auto p=frame+(270*960+480)*4;return std::array<unsigned char,3>{p[0],p[1],p[2]};};
                     if(pixel(world)==pixel(empty)) {std::cerr<<"Vulkan culled an outward voxel face\n";return 1;}
+                }
+            }
+            // Push-constant offsets must distinguish chunks on both sides of
+            // the camera while preserving the other scene constants.
+            {
+                VulkanScene offsets;if(!offsets.init())return 1;
+                auto world=std::make_shared<Cache>();auto wall=std::make_shared<CachedChunk>();wall->empty=false;
+                for(int y=6;y<=10;++y)for(int x=7;x<=10;++x)wall->blocks[index(x,y,8)]=stone;
+                world->set({0,0,2},wall);world->set({0,0,-2},wall);auto empty=std::make_shared<Cache>();
+                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,2},{0,0,-2}});
+                for(double yaw:{0.0,3.141592653589793}) {
+                    auto pixel=[&](const std::shared_ptr<Cache>& c) {auto frame=static_cast<const unsigned char*>(offsets.render(c,{},{},Vector{8.5,8.5,8},yaw,0,64,Hit{},0,order));if(!frame)std::abort();auto p=frame+(270*960+480)*4;return std::array<unsigned char,3>{p[0],p[1],p[2]};};
+                    for(int i=0;i<10 && offsets.mesh_count()<2;++i)pixel(world);
+                    if(offsets.mesh_count()!=2 || pixel(world)==pixel(empty)) {std::cerr<<"Vulkan chunk push offset failed\n";return 1;}
                 }
             }
             // Async mesh generation must discard old snapshots and converge
