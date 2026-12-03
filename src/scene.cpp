@@ -43,6 +43,9 @@ Scene::Scene(World& world,Storage& storage):world_(world),storage_(storage),bodi
 bool Scene::has_rotation() const noexcept {
     return std::any_of(bodies_.begin(),bodies_.end(),[](const StoredBody& b){return bool(b.rotation);});
 }
+bool Scene::has_rotation_over(std::size_t limit) const noexcept {
+    return std::any_of(bodies_.begin(),bodies_.end(),[&](const StoredBody& b){return b.rotation && b.body.cells().size()>limit;});
+}
 const std::vector<Vec3>& Scene::body_occupancy(const StoredBody& b) {
     const auto* geometry=entity_geometry(b.id);if(!geometry)throw std::runtime_error("Missing body geometry");
     int axis=-1,sign=0;Vec3 pivot{};double angle=0;
@@ -295,7 +298,7 @@ std::string Scene::break_entity(std::uint64_t id,std::uint64_t revision,Vec3 loc
     bodies_=std::move(next);next_id_=next_id;dirty_=false;refresh_entities();refresh_view();next_topple_.clear();
     return "OK "+std::to_string(edits.size())+"\n";
 }
-bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,bool angular_enabled) {
+bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,bool angular_enabled,std::size_t max_angular_voxels) {
     if(bodies_.empty() && world_.grains().empty() && world_.waters().empty())return false;
     std::unordered_map<Vec3,std::vector<std::uint64_t>,Vec3Hash> occupied;
     auto record=[&](Vec3 q,std::uint64_t id) {auto& ids=occupied[q];if(std::find(ids.begin(),ids.end(),id)==ids.end())ids.push_back(id);};
@@ -322,6 +325,7 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
     // One bounded rotation step per tick, round-robin with backoff.
     for(std::size_t i=0;i<bodies_.size();++i) {
         const auto n=(rotation_cursor_+i)%bodies_.size();auto& b=bodies_[n];
+        if(angular_enabled && b.body.cells().size()>max_angular_voxels)continue;
         if(b.rotation && (!angular_enabled || b.rotation->stopped() || std::abs(b.rotation->angle())>=1.57079632679489661923))continue;
         if(!b.rotation && (!supported[n] || (next_topple_.contains(b.id) && grain_tick_<next_topple_[b.id])))continue;
         rotation_cursor_=(n+1)%bodies_.size();next_topple_[b.id]=grain_tick_+20;

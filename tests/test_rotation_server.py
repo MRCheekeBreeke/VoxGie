@@ -1,4 +1,4 @@
-import socket, subprocess, sys, tempfile, time
+import socket, struct, subprocess, sys, tempfile, time
 from pathlib import Path
 
 
@@ -101,5 +101,30 @@ with tempfile.TemporaryDirectory() as directory:
                 if angles:break
                 time.sleep(.04)
             assert angles, 'body did not resume angular simulation after legacy disconnect'
+    finally:stop(proc)
+# A persisted body above v10's 4096-voxel angular limit must never be sent
+# to an old v10 replica. v11 uses the same fields with the raised limit.
+with tempfile.TemporaryDirectory() as directory:
+    data=bytearray(b'VGO02')+struct.pack('>I',1)
+    data+=struct.pack('>QqqqddI',1,0,200,0,0.0,0.0,5000)
+    data+=struct.pack('>BBBqqqdB',1,0,1,0,0,0,-.01,1)
+    for x in range(5000):data+=struct.pack('>qqqB',x,0,0,7)
+    checksum=2166136261
+    for byte in data:checksum=((checksum^byte)*16777619)&0xffffffff
+    data+=struct.pack('>I',checksum)
+    Path(directory,'generator.txt').write_text('biomes-7+objects-1+rotation-1\n')
+    Path(directory,'bodies.vgo').write_bytes(data)
+    with socket.socket() as p:p.bind(('127.0.0.1',0));port=p.getsockname()[1]
+    proc,client=start(directory,port)
+    try:
+        with client, client.makefile('rb') as stream:
+            assert req(client,stream,'HELLO 11')=='OK VOXGIE 11'
+            bodies=entities(client,stream);assert len(bodies)==1 and int(bodies[0][7])==5000 and int(bodies[0][8])==0,bodies
+            if len(sys.argv)>2:
+                observed=subprocess.run([sys.argv[2],str(port),'--live-rotation'],capture_output=True,text=True,timeout=30)
+                assert observed.returncode==0,(observed.returncode,observed.stdout,observed.stderr)
+            for hello in ('HELLO 10','HELLO 9','HELLO'):
+                with socket.create_connection(('127.0.0.1',port),timeout=2) as old,old.makefile('rb') as stream_old:
+                    old.settimeout(4);assert req(old,stream_old,hello)=='ERR protocol'
     finally:stop(proc)
 print('Server rotation, v10 streaming, legacy gating, oriented edits and restart verified')

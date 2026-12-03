@@ -83,7 +83,7 @@ std::optional<std::vector<VoxelBody>> VoxelBody::edited(const std::vector<BodyCe
     return result;
 }
 std::optional<RotationPivot> VoxelBody::tipping_pivot(const Blocked& blocked,const std::function<std::uint64_t(Voxel)>& mass,int impact_direction) const {
-    if(offset_y_!=0 || velocity_y_!=0 || cells_.empty() || cells_.size()>4096)return std::nullopt;
+    if(offset_y_!=0 || velocity_y_!=0 || cells_.empty() || cells_.size()>max_rotating_voxels)return std::nullopt;
     long double sum_x=0,sum_z=0,total=0;
     std::vector<Vec3> supports;supports.reserve(cells_.size());
     for(const auto& [p,v]:cells_) {
@@ -122,7 +122,7 @@ RotationCheck VoxelBody::sweep_rotation(const RotationPivot& pivot,double from,d
     constexpr double pi=3.14159265358979323846;
     if((pivot.axis!=0 && pivot.axis!=2) || (pivot.sign!=1 && pivot.sign!=-1) ||
        !std::isfinite(from) || !std::isfinite(to) || from < -pi/2 || from > pi/2 ||
-       to < -pi/2 || to > pi/2 || offset_y_!=0 || cells_.empty() || cells_.size()>4096 || !max_checks)
+       to < -pi/2 || to > pi/2 || offset_y_!=0 || cells_.empty() || cells_.size()>max_rotating_voxels || !max_checks)
         return RotationCheck::invalid;
     const int axis=pivot.axis;const auto edge=axis==0?pivot.pivot.x:pivot.pivot.z;const auto pivot_y=pivot.pivot.y;
     // Connected geometry is bounded, but arbitrary input pivots are not.
@@ -140,22 +140,26 @@ RotationCheck VoxelBody::sweep_rotation(const RotationPivot& pivot,double from,d
     for(int step=0;step<steps;++step) {
         double t0=from+(to-from)*double(step)/steps,t1=from+(to-from)*double(step+1)/steps;
         double lo=std::min(t0,t1),hi=std::max(t0,t1);
+        auto sine=[&](double t)->long double {return t==0?0:t==pi/2?1:t==-pi/2?-1:std::sin(static_cast<long double>(t));};
+        auto cosine=[&](double t)->long double {return t==0?1:t==pi/2 || t==-pi/2?0:std::cos(static_cast<long double>(t));};
+        const auto c0=cosine(lo),s0=sine(lo),c1=cosine(hi),s1=sine(hi);
         for(const auto& [p,v]:cells_) {
             (void)v;auto h=axis==0?p.x:p.z;
             long double xmin=std::numeric_limits<long double>::infinity(),xmax=-xmin,ymin=xmin,ymax=-xmin;
-            auto add_point=[&](long double a,long double b,double t) {
-                // Preserve exact lattice alignment at the endpoints; near-zero
-                // penetrations at any other angle must not be rounded away.
-                long double c=t==0?1:t==pi/2 || t==-pi/2?0:std::cos(static_cast<long double>(t));
-                long double sn=t==0?0:t==pi/2?1:t==-pi/2?-1:std::sin(static_cast<long double>(t));
+            auto add_point=[&](long double a,long double b,long double c,long double sn) {
                 long double x=a*c-b*sn,y=a*sn+b*c;
                 xmin=std::min(xmin,x);xmax=std::max(xmax,x);ymin=std::min(ymin,y);ymax=std::max(ymax,y);
             };
             for(int dh=0;dh<=1;++dh)for(int dy=0;dy<=1;++dy) {
                 double a=double(h-edge+dh),b=double(p.y-pivot_y+dy);
-                add_point(a,b,lo);add_point(a,b,hi);
-                for(double base:{std::atan2(-b,a),std::atan2(a,b)})for(int k=-2;k<=2;++k) {
-                    double t=base+k*pi;if(t>lo && t<hi)add_point(a,b,t);
+                // Endpoints are shared by every voxel; static occupancy is
+                // especially common on clients and needs no critical points.
+                add_point(a,b,c0,s0);
+                if(lo!=hi) {
+                    add_point(a,b,c1,s1);
+                    for(double base:{std::atan2(-b,a),std::atan2(a,b)})for(int k=-2;k<=2;++k) {
+                        double t=base+k*pi;if(t>lo && t<hi)add_point(a,b,cosine(t),sine(t));
+                    }
                 }
             }
             auto h0=static_cast<std::int64_t>(std::floor(xmin)),h1=static_cast<std::int64_t>(std::ceil(xmax))-1;

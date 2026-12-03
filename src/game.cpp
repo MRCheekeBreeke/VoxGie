@@ -213,8 +213,10 @@ class Network {
             auto end=pending.find('\n'); response=pending.substr(0,end); pending.erase(0,end+1); return true;
         };
         std::string response;
-        if (!request("HELLO 10",response)) { net_close(fd); fail("PROTOCOL ERROR"); return; }
-        bool angular_mode=response=="OK VOXGIE 10";
+        if (!request("HELLO 11",response)) { net_close(fd); fail("PROTOCOL ERROR"); return; }
+        if(response!="OK VOXGIE 11" && response!="OK VOXGIE 10" && response!="OK VOXGIE 9" && response!="OK VOXGIE 8")
+            if(!request("HELLO 10",response)) { net_close(fd); fail("PROTOCOL ERROR"); return; }
+        bool angular_mode=response=="OK VOXGIE 11" || response=="OK VOXGIE 10";
         if(!angular_mode && response!="OK VOXGIE 9" && response!="OK VOXGIE 8")
             if(!request("HELLO 9",response)) {net_close(fd);fail("PROTOCOL ERROR");return;}
         const bool entity_mode=angular_mode || response=="OK VOXGIE 9";

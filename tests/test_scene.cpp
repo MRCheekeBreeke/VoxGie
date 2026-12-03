@@ -347,5 +347,37 @@ int main() {
         scene.tick(.05,[](Vec3){return false;},true);b=find_active();
         CHECK(b && b->rotation && (b->rotation->angle()!=active_angle || b->rotation->stopped()));
     }
+    // Real generator fixtures: broadleaf crowns exceed the previous 4096
+    // voxel limit. Cut through the centre of the trunk, not one edge/root.
+    // Every species must create a separate body and reach an intermediate
+    // authoritative pose; ground contact may stop it before 90 degrees.
+    const std::array<std::pair<int,int>,5> species_fixtures={{{-6,-15},{0,-11},{9,-15},{0,-15},{-13,-15}}};
+    for(std::size_t species=0;species<species_fixtures.size();++species) {
+        auto [gx,gz]=species_fixtures[species];auto tree=generate_biome_tree(gx,gz);
+        CHECK(!tree.blocks.empty());Vec3 base{};bool found=false;
+        for(auto [p,v]:tree.blocks)if(v==oak_bark||v==oak_wood||v==spruce_bark||v==spruce_wood||v==pine_bark||v==pine_wood||v==birch_bark||v==birch_wood||v==maple_bark||v==maple_wood) {
+            CHECK((v-oak_bark)/3==species);
+            if(!found||p.y<base.y){base=p;found=true;}
+        }
+        CHECK(found);base.y+=3;std::int64_t sx=0,sz=0,count=0;
+        for(auto [p,v]:tree.blocks)if(p.y==base.y && (v==oak_bark||v==oak_wood||v==spruce_bark||v==spruce_wood||v==pine_bark||v==pine_wood||v==birch_bark||v==birch_wood||v==maple_bark||v==maple_wood)){sx+=p.x;sz+=p.z;++count;}
+        CHECK(count);base.x=sx/count;base.z=sz/count;
+        auto path=dir/("species-"+std::to_string(species));fs::create_directories(path);
+        {
+            World w;Storage s(path);s.load(w);Scene scene(w,s);
+            CHECK(scene.break_blocks(base,5).starts_with("OK ") && scene.has_bodies());
+            if(species==0) {
+                CHECK(scene.bodies()[0].body.cells().size()>4096);
+                // Old v10 replicas cannot represent large rotated bodies.
+                for(int i=0;i<60;++i)scene.tick(.05,[](Vec3){return false;},true,4096);
+                CHECK(!scene.has_rotation());
+            }
+            for(int i=0;i<140 && !scene.has_rotation();++i)scene.tick(.05,[](Vec3){return false;},true);
+            CHECK(scene.has_rotation());bool angled=false;
+            for(auto& b:scene.bodies())if(b.rotation && std::abs(b.rotation->angle())>.001)angled=true;
+            CHECK(angled);std::string error;CHECK(scene.checkpoint(error));
+        }
+        {World w;Storage s(path);s.load(w);Scene scene(w,s);CHECK(scene.has_rotation());}
+    }
     fs::remove_all(dir);std::cout<<"Authoritative tree extraction, falling, splitting, view and restart verified\n";
 }

@@ -16,9 +16,10 @@ public:
     std::string break_entity(std::uint64_t id,std::uint64_t revision,Vec3 local,int radius);
     struct EntityGeometry {std::uint64_t revision=0;std::vector<BodyCell> cells;};
     const EntityGeometry* entity_geometry(std::uint64_t id) const;
-    bool tick(double dt,const std::function<bool(Vec3)>& external_blocked,bool angular_enabled=false);
+    bool tick(double dt,const std::function<bool(Vec3)>& external_blocked,bool angular_enabled=false,std::size_t max_angular_voxels=VoxelBody::max_rotating_voxels);
     bool checkpoint(std::string& error);
     bool has_rotation() const noexcept;
+    bool has_rotation_over(std::size_t limit) const noexcept;
     bool has_bodies() const noexcept {return !bodies_.empty();}
     bool has_activity() const noexcept {return !bodies_.empty() || !world_.grains().empty() || !world_.waters().empty();}
     const std::vector<StoredBody>& bodies() const noexcept {return bodies_;}

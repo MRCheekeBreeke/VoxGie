@@ -36,6 +36,8 @@ enum class RotationCheck {clear, blocked, limit, invalid};
 class VoxelBody {
 public:
     static constexpr std::size_t max_voxels=65536;
+    // A separate bound keeps conservative angular collision work predictable.
+    static constexpr std::size_t max_rotating_voxels=32768;
     using Cells=std::unordered_map<Vec3,Voxel,Vec3Hash>;
     using Blocked=std::function<bool(Vec3)>;
     // Input must form one face-connected component, without duplicate or air cells.

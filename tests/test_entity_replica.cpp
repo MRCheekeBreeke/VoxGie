@@ -84,6 +84,15 @@ int main() {
         CHECK(rotated.set_rotation(std::nullopt));
         CHECK(rotated.set_pose({16,100,0},0));
     }
+    // Large v11 bodies must be usable for collision and local-space edits,
+    // not merely accepted by the server's angular simulation.
+    std::vector<BodyCell> large_cells;for(int y=0;y<5000;++y)large_cells.push_back({{0,y,0},oak_wood});
+    auto large=EntityReplica::create(20,1,{100,300,100},0,large_cells);CHECK(large);
+    CHECK(large->set_rotation(RotationPivot{0,1,{1,0,0}},-.01));
+    auto q=large->world_point({.5,3500.5,.5});
+    CHECK(large->intersects_cell({std::int64_t(std::floor(q.x)),std::int64_t(std::floor(q.y)),std::int64_t(std::floor(q.z))}));
+    auto large_hit=large->trace({q.x,q.y,q.z-5},{0,0,1},10);
+    CHECK(large_hit && large_hit->local_cell==Vec3(0,3500,0));
     CHECK(!object->set_rotation(RotationPivot{0,1,{0,0,0}},-.5)); // fractional Y pose
     std::cout<<"Independent entity pose, occupancy and local-grid ray picking verified\n";
 }
