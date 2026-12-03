@@ -7,9 +7,9 @@ def free_port():
 def run_client(port,key,commands,timeout=15):
     return subprocess.run([client_bin,'127.0.0.1',str(port),'--secure-key',str(key)],input=commands,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=timeout)
 class Proxy:
-    def __init__(self,target,tamper=False):
+    def __init__(self,target,tamper=False,source=None):
         self.listener=socket.socket();self.listener.bind(('127.0.0.1',0));self.listener.listen(1);self.port=self.listener.getsockname()[1]
-        self.target=target;self.tamper=tamper;self.records=[];self.changed=False
+        self.target=target;self.tamper=tamper;self.source=source;self.records=[];self.changed=False
         self.thread=threading.Thread(target=self.serve,daemon=True);self.thread.start()
     @staticmethod
     def exact(s,n):
@@ -22,7 +22,7 @@ class Proxy:
     def serve(self):
         try:
             down,_=self.listener.accept()
-            with down,socket.create_connection(('127.0.0.1',self.target),timeout=5) as up:
+            with down,socket.create_connection(('127.0.0.1',self.target),timeout=5,source_address=self.source) as up:
                 down.settimeout(15);up.settimeout(15)
                 def pump(source,destination,client_side):
                     try:
@@ -70,6 +70,36 @@ with tempfile.TemporaryDirectory() as d:
                 if server.poll() is not None:raise AssertionError(server.stderr.read())
                 time.sleep(.02)
         else:raise AssertionError('server not ready')
+        # One source cannot hold all eight pre-authentication slots. Freeing a
+        # slot must allow a legitimate TLS handshake; authenticated sessions
+        # do not count against the per-address pending limit.
+        time.sleep(.15) # let the startup probe's closed socket be reaped
+        stalled_peers=[]
+        try:
+            for _ in range(4):stalled_peers.append(socket.create_connection(('127.0.0.1',port),timeout=3))
+            with socket.create_connection(('127.0.0.1',port),timeout=3) as excess:
+                excess.settimeout(5)
+                try:answer=excess.recv(1)
+                except ConnectionResetError:answer=b''
+                assert answer==b'', 'fifth same-address handshake not rejected'
+            # Where the platform supports a second loopback source address,
+            # an authenticated peer there still has access to the reserved slots.
+            other_address=('127.0.0.2',0)
+            try:
+                probe=socket.create_connection(('127.0.0.1',port),timeout=3,source_address=other_address)
+                probe.close()
+            except OSError:other_address=None
+            if other_address:
+                proxy=Proxy(port,source=other_address)
+                other=run_client(proxy.port,key,b'HELLO\n',timeout=5);proxy.join()
+                assert other.returncode==0 and other.stdout.strip()==b'OK VOXGIE 8',(other.stdout,other.stderr)
+            stalled_peers.pop().close()
+            time.sleep(.2) # allow server to observe closed pending socket
+            allowed=run_client(port,key,b'HELLO\n',timeout=5)
+            assert allowed.returncode==0 and allowed.stdout.strip()==b'OK VOXGIE 8',(allowed.stdout,allowed.stderr)
+        finally:
+            for peer in stalled_peers:peer.close()
+        time.sleep(.15)
         # Plaintext cannot issue commands, including world edits.
         with socket.create_connection(('127.0.0.1',port),timeout=3) as plain:
             plain.settimeout(4);plain.sendall(b'SET 1 1000000 1 22\n')

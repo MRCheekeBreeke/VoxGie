@@ -33,6 +33,7 @@ constexpr bool physics_enabled=false;
 #endif
 struct Client {
     Socket fd; std::string input, output; bool alive = true; bool read_closed = false;
+    std::uint32_t remote_ip=0; // Network-order IPv4; used only for pre-authentication limits.
     // Bounded to one socket read; work is shared fairly between peers.
     std::string inbound;
     std::uint64_t id=0; bool joined=false; double x=0,y=0,z=0; bool lan_peer=false; bool entity_mode=false; bool angular_mode=false; bool large_angular=false; std::string peer; std::string nickname; int ping=-1; std::chrono::steady_clock::time_point last_chat{};
@@ -561,8 +562,11 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             Socket fd = accept(k==0?listener:lan_listener, reinterpret_cast<sockaddr*>(&peer), &peer_size);
             if (fd != invalid_socket) {
                 auto handshakes=std::count_if(clients.begin(),clients.end(),[](const Client& c){return c.alive && c.tls && !c.tls_ready;});
-                if (clients.size() >= max_clients || (secure && handshakes>=8) || !net_nonblocking(fd)) net_close(fd);
-                else { (void)net_low_latency(fd); clients.push_back({fd, {}, {}, true, false}); clients.back().lan_peer=(k==1);
+                auto same_ip=std::count_if(clients.begin(),clients.end(),[&](const Client& c){return c.alive && c.tls && !c.tls_ready && c.remote_ip==peer.sin_addr.s_addr;});
+                // A single source must not occupy all pending handshake slots.
+                // This is a partial mitigation, not protection against distributed DoS.
+                if (clients.size() >= max_clients || (secure && (handshakes>=8 || same_ip>=4)) || !net_nonblocking(fd)) net_close(fd);
+                else { (void)net_low_latency(fd); clients.push_back({fd, {}, {}, true, false}); clients.back().lan_peer=(k==1);clients.back().remote_ip=peer.sin_addr.s_addr;
                     if(secure) {clients.back().last_progress=std::chrono::steady_clock::now();clients.back().tls=std::make_unique<SecureStream>(secure,fd);clients.back().tls_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);if(!clients.back().tls->valid())clients.back().alive=false;}
                     char ip[INET_ADDRSTRLEN]{};if(inet_ntop(AF_INET,&peer.sin_addr,ip,sizeof(ip)))clients.back().peer=ip;else clients.back().peer="unknown";
                     log.write("connect",{{"peer",clients.back().peer}}); }
