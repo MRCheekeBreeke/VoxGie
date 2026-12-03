@@ -1,4 +1,4 @@
-VoxGie 0.0.4 prerelease (prototype, Windows x64)
+VoxGie 0.0.4a prerelease (prototype, Windows x64)
 
 1. Extract the ENTIRE archive to a folder you can write to (not Program Files).
 2. Run PLAY.bat and choose Singleplayer, Servers, Settings or Quit.
@@ -41,8 +41,8 @@ Player movement and collisions still work. The experimental physics engine is no
 complete and is not active in the world.
 
 Static sunlight and RGB lamps illuminate terrain. Sunlight dims in enclosed areas
-and narrow shafts; the sun is fixed overhead. There is no night or day cycle.
-Old servers without SKY use the former constant daylight. Light propagation and
+and narrow shafts, while foliage filters some daylight; the sun is fixed overhead. There is no night or day cycle.
+Servers without SKY2 use legacy foliage shadows; servers without SKY use constant daylight. Light propagation and
 GPU lighting of saved independent bodies have limitations; see README.md.
 Saves with objects/grains/water/rotation cannot be opened by older builds.
 Back up worlds before upgrading; do not copy a running world.

@@ -3,7 +3,7 @@
 #include "gl_shaders.hpp"
 class GLScene {
     struct Vertex { float x,y,z,r,g,b,a,nx,ny,nz,lr,lg,lb; };
-    struct Mesh { GLuint buffer=0; int count=0; std::array<std::uint64_t,36> signature{}; };
+    struct Mesh { GLuint buffer=0; int count=0; std::array<std::uint64_t,36> signature{}; std::uint64_t checked_epoch=0; };
 #define GL_BASE_LIST(X) \
     X(glGetIntegerv) X(glGetError) X(glPushAttrib) X(glPopAttrib) X(glPushClientAttrib) X(glPopClientAttrib) \
     X(glMatrixMode) X(glPushMatrix) X(glPopMatrix) X(glLoadIdentity) X(glLoadMatrixd) X(glTranslated) X(glRotated) X(glFrustum) X(glViewport) \
@@ -48,11 +48,12 @@ class GLScene {
     std::shared_ptr<const std::vector<Vec3>> order_;
     std::shared_ptr<const Cache> previous_cache_;
     std::size_t cursor_=0, gpu_bytes_=0;
+    std::uint64_t cache_epoch_=0,signature_checks_=0;
     bool budget_hit_=false,entity_budget_hit_=false;
     static constexpr std::size_t budget=256u*1024u*1024u;
     static constexpr std::array<Vec3,6> neighbors={Vec3{-1,0,0},Vec3{1,0,0},Vec3{0,-1,0},Vec3{0,1,0},Vec3{0,0,-1},Vec3{0,0,1}};
     static Vec3 add(Vec3 a, Vec3 b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
-    static std::array<std::uint64_t,36> signature(const Cache& cache,Vec3 c) {return cache.mesh_signature(c);}
+    std::array<std::uint64_t,36> signature(const Cache& cache,Vec3 c) {++signature_checks_;return cache.mesh_signature(c);}
     void erase(typename std::unordered_map<Vec3,Mesh,Vec3Hash>::iterator it) {
         if(it->second.buffer) { del_(1,&it->second.buffer); gpu_bytes_-=std::size_t(it->second.count)*sizeof(Vertex); }
         meshes_.erase(it);
@@ -69,13 +70,13 @@ class GLScene {
         auto current=cache.get(c); auto it=meshes_.find(c);
         if(!current || current->empty) { if(it!=meshes_.end()) erase(it); return false; }
         auto sig=signature(cache,c);
-        if(it!=meshes_.end() && it->second.signature==sig) return false;
+        if(it!=meshes_.end() && it->second.signature==sig) {it->second.checked_epoch=cache_epoch_;return false;}
         // Rebuild when this chunk or any neighbour changes, including unloading.
         if(it!=meshes_.end()) erase(it);
         if(current->uniform>0) {
             bool enclosed=true;
             for(auto d:neighbors) { auto p=cache.get(add(c,d)); if(!p || p->uniform<=0) { enclosed=false; break; } }
-            if(enclosed) { meshes_.emplace(c,Mesh{0,0,sig}); return false; }
+            if(enclosed) { meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_}); return false; }
         }
         auto outside=[&](Vec3 p)->Voxel {
             Vec3 world{c.x*16+p.x,c.y*16+p.y,c.z*16+p.z};
@@ -84,7 +85,7 @@ class GLScene {
         auto lights=cache.light_chunk(c);
         auto sky=cache.sky_chunk(c);
         auto faces=mesh_chunk(current->blocks,outside,lights->empty(),[&](Vec3 p){return sky?sky->at({c.x*16+p.x,c.y*16+p.y,c.z*16+p.z}):std::uint8_t(15);});
-        if(faces.empty()) { meshes_.emplace(c,Mesh{0,0,sig}); return true; }
+        if(faces.empty()) { meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_}); return true; }
         std::vector<Vertex> vertices; vertices.reserve(faces.size()*6);
         for(auto& face:faces) quad(vertices,face,face_light(*lights,face,c),face_sky(sky.get(),face,c)/15.0f);
         std::size_t bytes=vertices.size()*sizeof(Vertex);
@@ -93,7 +94,7 @@ class GLScene {
         GLuint buffer=0; gen_(1,&buffer); bind_(GL_ARRAY_BUFFER,buffer);
         data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(bytes),vertices.data(),GL_STATIC_DRAW);
         if(!buffer || glGetError_()!=GL_NO_ERROR) { if(buffer) del_(1,&buffer); budget_hit_=true; return true; }
-        gpu_bytes_+=bytes; meshes_.emplace(c,Mesh{buffer,static_cast<int>(vertices.size()),sig});
+        gpu_bytes_+=bytes; meshes_.emplace(c,Mesh{buffer,static_cast<int>(vertices.size()),sig,cache_epoch_});
         return true;
     }
     void draw_vertices(GLuint buffer,int count) {
@@ -159,6 +160,7 @@ public:
         if(program_ && delete_program_) delete_program_(program_);
     }
     std::size_t mesh_count() const { return meshes_.size(); }
+    std::uint64_t signature_checks() const {return signature_checks_;}
     bool budget_hit() const { return budget_hit_; }
     bool entity_budget_hit() const {return entity_budget_hit_;}
     void render(const std::shared_ptr<const Cache>& cache_snapshot, const EntitySnapshot& entities,const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist, Hit selected,int brush, const std::shared_ptr<const std::vector<Vec3>>& order) {
@@ -189,25 +191,25 @@ public:
         glEnableClientState_(GL_VERTEX_ARRAY); glEnableClientState_(GL_COLOR_ARRAY);glEnableClientState_(GL_NORMAL_ARRAY);glEnableClientState_(GL_TEXTURE_COORD_ARRAY);
         active_texture_(GL_TEXTURE0);glBindTexture_(GL_TEXTURE_2D,material_texture_);use_(program_);
         uniform1i_(uniform_location_(program_,"atlas"),0);uniform1f_(max_distance_,float(maxdist));
+        if(previous_cache_!=cache_snapshot)++cache_epoch_;
         if(order_!=order) { order_=order; cursor_=0; }
         static const std::vector<Vec3> empty_order;
         const auto& ordered=order_ ? *order_ : empty_order;
         // Bounded work per frame; near chunks are reconsidered every frame for edits.
         auto start=Clock::now(); int built=0;
-        for(std::size_t i=0;i<std::min<std::size_t>(343,ordered.size()) && built<8;++i) {
-            auto sig=signature(cache,ordered[i]); auto it=meshes_.find(ordered[i]);
-            auto c=cache.get(ordered[i]);
-            if(!c || c->empty) { if(it!=meshes_.end()) erase(it); }
-            else if(it==meshes_.end() || it->second.signature!=sig) { built+=update_one(cache,ordered[i]); }
-        }
+        auto consider=[&](Vec3 pos) {
+            auto current=cache.get(pos);auto it=meshes_.find(pos);
+            if(!current || current->empty) {if(it!=meshes_.end())erase(it);return;}
+            if(it==meshes_.end()) {built+=update_one(cache,pos);return;}
+            if(it->second.checked_epoch==cache_epoch_)return;
+            if(it->second.signature!=signature(cache,pos))built+=update_one(cache,pos);
+            else it->second.checked_epoch=cache_epoch_;
+        };
+        for(std::size_t i=0;i<std::min<std::size_t>(343,ordered.size()) && built<8;++i)consider(ordered[i]);
         std::size_t scanned=0;
         while(!ordered.empty() && scanned<4096 && built<8 && Clock::now()-start<std::chrono::milliseconds(4)) {
-            if(cursor_>=ordered.size()) cursor_=0;
-            Vec3 c=ordered[cursor_++]; ++scanned;
-            auto current=cache.get(c); auto it=meshes_.find(c);
-            if(!current || current->empty) { if(it!=meshes_.end()) erase(it); continue; }
-            auto sig=signature(cache,c);
-            if(it==meshes_.end() || it->second.signature!=sig) { built+=update_one(cache,c); }
+            if(cursor_>=ordered.size())cursor_=0;
+            consider(ordered[cursor_++]);++scanned;
         }
         // Drop meshes outside the cache when the player moves or distance shrinks.
         if(previous_cache_!=cache_snapshot) {

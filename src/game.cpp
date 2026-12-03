@@ -57,7 +57,10 @@ struct CachedChunk {
 struct SkyColumn {
     inline static std::atomic<std::uint64_t> serial{0};
     const std::uint64_t identity=++serial;
-    std::array<std::int64_t,256> heights{};
+    std::array<std::int64_t,256> heights{},solid{};
+    bool filtered=false; // false for a legacy SKY-only server
+    SkyColumn()=default;
+    SkyColumn(const SkyColumn& other):heights(other.heights),solid(other.solid),filtered(other.filtered) {}
 };
 using EntitySnapshot = std::vector<std::shared_ptr<const EntityReplica>>;
 struct NetworkStats { std::uint64_t revision_checks=0, full_chunks=0, unchanged_chunks=0; };
@@ -120,19 +123,21 @@ public:
         auto height=[&](Vec3 q,std::int64_t fallback) {
             if(!valid_voxel_position(q))return fallback;
             auto a=address_of(q);auto col=sky_column(a.chunk);
-            return col?col->heights[std::size_t(a.x+16*a.z)]:fallback;
+            return col?(col->filtered?col->solid:col->heights)[std::size_t(a.x+16*a.z)]:fallback;
         };
         auto top=height(p,-vertical_coordinate_limit-1);
         if(p.y<=top)return 0;
+        auto a=address_of(p);auto col=sky_column(a.chunk);
+        const auto filtered=col && col->filtered && p.y<=col->heights[std::size_t(a.x+16*a.z)];
         auto rim=std::min({height({p.x-1,p.y,p.z},p.y),height({p.x+1,p.y,p.z},p.y),
                            height({p.x,p.y,p.z-1},p.y),height({p.x,p.y,p.z+1},p.y)});
         auto depth=std::clamp<std::int64_t>(rim-p.y,0,26);
-        return std::uint8_t(15-depth/2);
+        return std::min<std::uint8_t>(filtered?9:15,std::uint8_t(15-depth/2));
     }
     bool direct_sky(Vec3 p) const {return direct_sky_level(p)>0;}
     void set_sky(Vec3 c,std::shared_ptr<const SkyColumn> column) {
         c.y=0;auto old=sky_columns_->find(c);
-        if(old!=sky_columns_->end() && column && old->second->heights==column->heights)return;
+        if(old!=sky_columns_->end() && column && old->second->heights==column->heights && old->second->solid==column->solid && old->second->filtered==column->filtered)return;
         if(sky_columns_.use_count()!=1)sky_columns_=std::make_shared<SkyColumns>(*sky_columns_);
         if(column) {
             if(sky_columns_->size()>=4096 && !sky_columns_->contains(c))sky_columns_->erase(sky_columns_->begin());
@@ -160,9 +165,42 @@ public:
         Vec3 base{c.x*16,c.y*16,c.z*16};
         Vec3 lo{std::max(-coordinate_limit,base.x-15),std::max(-vertical_coordinate_limit,base.y-15),std::max(-coordinate_limit,base.z-15)};
         Vec3 hi{std::min(coordinate_limit-1,base.x+30),std::min(vertical_coordinate_limit-1,base.y+30),std::min(coordinate_limit-1,base.z+30)};
-        auto field=propagate_sky_levels(lo,int(hi.x-lo.x+1),int(hi.y-lo.y+1),int(hi.z-lo.z+1),
-            [&](Vec3 p) {auto a=address_of(p);auto chunk=get(a.chunk);return !chunk || chunk->blocks[index(a.x,a.y,a.z)]!=air;},
-            [&](Vec3 p) {auto a=address_of(p);return sky_column(a.chunk)?direct_sky_level(p):std::uint8_t(0);});
+        const int width=int(hi.x-lo.x+1),height=int(hi.y-lo.y+1),depth=int(hi.z-lo.z+1);
+        // Resolve chunk and column lookups once per axis/column, not for every
+        // voxel in the 46³ field. Snapshots are immutable during the build.
+        struct Axis {int slot,local;};
+        std::vector<Axis> xs(width),ys(height),zs(depth);
+        for(int x=0;x<width;++x) {auto a=address_of({lo.x+x,base.y,base.z});xs[x]={int(a.chunk.x-c.x+1),a.x};}
+        for(int y=0;y<height;++y) {auto a=address_of({base.x,lo.y+y,base.z});ys[y]={int(a.chunk.y-c.y+1),a.y};}
+        for(int z=0;z<depth;++z) {auto a=address_of({base.x,base.y,lo.z+z});zs[z]={int(a.chunk.z-c.z+1),a.z};}
+        std::array<const CachedChunk*,27> chunks{};
+        for(int y=0;y<3;++y)for(int z=0;z<3;++z)for(int x=0;x<3;++x)chunks[x+3*(z+3*y)]=get({c.x+x-1,c.y+y-1,c.z+z-1});
+        struct Column {std::int64_t top{},solid{},rim{};bool known=false,filtered=false,rim_known=false;};
+        std::vector<Column> columns(std::size_t(width)*depth);
+        auto lookup=[&](std::int64_t x,std::int64_t z)->std::optional<std::pair<std::int64_t,std::int64_t>> {
+            Vec3 p{x,base.y,z};if(!valid_voxel_position(p))return std::nullopt;
+            auto a=address_of(p);auto col=sky_column(a.chunk);if(!col)return std::nullopt;
+            auto i=std::size_t(a.x+16*a.z);return std::pair{col->heights[i],col->filtered?col->solid[i]:col->heights[i]};
+        };
+        for(int z=0;z<depth;++z)for(int x=0;x<width;++x) {
+            auto wx=lo.x+x,wz=lo.z+z;auto& col=columns[std::size_t(x)+std::size_t(width)*z];
+            auto centre=lookup(wx,wz);if(!centre)continue;
+            col.known=true;col.top=centre->first;col.solid=centre->second;col.filtered=col.top>col.solid;
+            auto left=lookup(wx-1,wz),right=lookup(wx+1,wz),back=lookup(wx,wz-1),front=lookup(wx,wz+1);
+            if(left && right && back && front) {col.rim_known=true;col.rim=std::min({left->second,right->second,back->second,front->second});}
+        }
+        auto field=propagate_sky_levels(lo,width,height,depth,
+            [&](Vec3 p) {
+                auto x=xs[std::size_t(p.x-lo.x)],y=ys[std::size_t(p.y-lo.y)],z=zs[std::size_t(p.z-lo.z)];
+                auto chunk=chunks[x.slot+3*(z.slot+3*y.slot)];if(!chunk)return true;
+                auto v=chunk->blocks[index(x.local,y.local,z.local)];return v!=air && !is_foliage(v);
+            },
+            [&](Vec3 p) {
+                const auto& col=columns[std::size_t(p.x-lo.x)+std::size_t(width)*std::size_t(p.z-lo.z)];
+                if(!col.known || p.y<=col.solid)return std::uint8_t(0);
+                auto d=col.rim_known?std::clamp<std::int64_t>(col.rim-p.y,0,26):0;
+                return std::min<std::uint8_t>(col.filtered && p.y<=col.top?9:15,std::uint8_t(15-d/2));
+            });
         if(!field)return {};
         auto result=std::make_shared<const SkyField>(std::move(*field));
         if(sky_memo_->chunks.size()>=128 && !sky_memo_->chunks.contains(c))sky_memo_->chunks.erase(sky_memo_->chunks.begin());
@@ -314,17 +352,27 @@ class Network {
         EntityStream entity_stream(angular_mode);
         bool chunk_entity_supported=entity_mode;
         std::unordered_map<Vec3,std::shared_ptr<const CachedChunk>,Vec3Hash> pending_chunks;
-        bool sky_supported=true;
+        bool sky_supported=true,sky2_supported=true;
         std::deque<Vec3> sky_refresh;
         std::unordered_set<Vec3,Vec3Hash> sky_queued;
         auto queue_sky=[&](Vec3 c) {c.y=0;if(sky_queued.insert(c).second)sky_refresh.push_back(c);};
         auto refresh_sky=[&](Vec3 c) {
             if(!sky_supported)return true;
-            if(!request("SKY "+std::to_string(c.x)+" "+std::to_string(c.z),response))return false;
+            auto args=" "+std::to_string(c.x)+" "+std::to_string(c.z);
+            if(!request(std::string(sky2_supported?"SKY2":"SKY")+args,response))return false;
+            if(sky2_supported && response=="ERR command") {
+                sky2_supported=false;if(!request("SKY"+args,response))return false;
+            }
             if(response=="ERR command") {sky_supported=false;sky_refresh.clear();sky_queued.clear();return true;}
             std::istringstream in(response);std::string tag,extra;auto column=std::make_shared<SkyColumn>();
             if(!(in>>tag) || tag!="OK")return false;
-            for(auto& h:column->heights)if(!(in>>h) || h < -vertical_coordinate_limit-1 || h>=vertical_coordinate_limit)return false;
+            auto read_heights=[&](auto& values) {for(auto& h:values)if(!(in>>h) || h < -vertical_coordinate_limit-1 || h>=vertical_coordinate_limit)return false;return true;};
+            if(!read_heights(column->heights))return false;
+            if(sky2_supported) {
+                if(!read_heights(column->solid))return false;
+                for(std::size_t i=0;i<256;++i)if(column->solid[i]>column->heights[i])return false;
+                column->filtered=true;
+            }
             if(in>>extra)return false;
             std::lock_guard lock(mutex_);live_cache_.set_sky(c,std::move(column));++cache_generation_;return true;
         };
@@ -685,6 +733,8 @@ void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& ca
     auto stripe = [&](int first, int last) {
     std::unordered_map<Vec3,std::shared_ptr<const LightCells>,Vec3Hash> light_chunks;
     std::unordered_map<Vec3,std::shared_ptr<const SkyField>,Vec3Hash> sky_chunks;
+    struct SurfaceLight {Vec3 chunk;RgbLight rgb;double sun;};
+    std::unordered_map<Vec3,SurfaceLight,Vec3Hash> surface_lights;surface_lights.reserve(4096);
     for(int y=first;y<last;++y) for(int x=0;x<w;++x) {
         double px=(2.0*(x+0.5)/w-1)*(double(w)/h)*0.65,py=(1-2.0*(y+0.5)/h)*0.65;
         Vector d=normalize(f+right*px+up*py); auto hit=trace_scene(cache,entities,eye,d,maxdist);
@@ -703,15 +753,19 @@ void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& ca
             auto pixel=material_pixel(hit.voxel,hit.cell,axis,direction);
             double r=double(pixel&255),g=double((pixel>>8)&255),b=double((pixel>>16)&255);
             if(hit.voxel!=255) {
-                auto c=address_of(hit.cell).chunk;auto it=light_chunks.find(c);
-                if(it==light_chunks.end())it=light_chunks.emplace(c,cache.light_chunk(c)).first;
                 Vec3 outside{hit.cell.x+std::int64_t(hit.normal.x),hit.cell.y+std::int64_t(hit.normal.y),hit.cell.z+std::int64_t(hit.normal.z)};
-                auto light=light_sample(*it->second,outside);
-                double sunlight=1.0;
-                if(cache.direct_sky_level(outside)!=15) {
-                    auto si=sky_chunks.find(c);if(si==sky_chunks.end())si=sky_chunks.emplace(c,cache.sky_chunk(c)).first;
-                    sunlight=si->second?si->second->at(outside)/15.0:1.0;
+                auto c=address_of(hit.cell).chunk;auto face=surface_lights.find(outside);
+                if(face==surface_lights.end() || !(face->second.chunk==c)) {
+                    auto it=light_chunks.find(c);
+                    if(it==light_chunks.end())it=light_chunks.emplace(c,cache.light_chunk(c)).first;
+                    auto light=light_sample(*it->second,outside);double sunlight=1.0;
+                    if(cache.direct_sky_level(outside)!=15) {
+                        auto si=sky_chunks.find(c);if(si==sky_chunks.end())si=sky_chunks.emplace(c,cache.sky_chunk(c)).first;
+                        sunlight=si->second?si->second->at(outside)/15.0:1.0;
+                    }
+                    face=surface_lights.insert_or_assign(outside,SurfaceLight{c,light,sunlight}).first;
                 }
+                auto light=face->second.rgb;double sunlight=face->second.sun;
                 r*=.08+.92*sunlight+.85*light.r/15.0;g*=.08+.92*sunlight+.85*light.g/15.0;b*=.08+.92*sunlight+.85*light.b/15.0;
             }
             double shade=hit.normal.y>0.5?1.0:hit.normal.x!=0?0.72:0.84;

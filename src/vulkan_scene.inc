@@ -44,7 +44,7 @@ class VulkanScene {
     static constexpr int width=960, height=540;
     static constexpr std::size_t max_mesh_bytes=128u*1024u*1024u;
     struct Vertex { float x,y,z,r,g,b,nx,ny,nz,lr,lg,lb; };
-    struct Mesh { std::array<std::uint64_t,36> signature{}; std::vector<Vertex> vertices; };
+    struct Mesh { std::array<std::uint64_t,36> signature{}; std::vector<Vertex> vertices; std::uint64_t checked_epoch=0; };
     std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
     struct EntityMeshCache {std::uint64_t revision{};Vec3 anchor{};std::vector<Vertex> vertices;};
     std::unordered_map<std::uint64_t,EntityMeshCache> entity_meshes_;
@@ -52,6 +52,7 @@ class VulkanScene {
     std::shared_ptr<const std::vector<Vec3>> order_;
     std::shared_ptr<const Cache> previous_cache_;
     std::size_t cursor_=0, mesh_bytes_=0;
+    std::uint64_t cache_epoch_=0,signature_checks_=0;
     std::uint64_t mesh_generation_=0, cached_generation_=~std::uint64_t{0}, geometry_uploads_=0, upload_bytes_=0;
     Vec3 cached_origin_{std::numeric_limits<std::int64_t>::min(),0,0};
     std::vector<Vec3> cached_visible_;
@@ -60,17 +61,17 @@ class VulkanScene {
     bool budget_hit_=false,entity_budget_hit_=false;
     static constexpr std::array<Vec3,6> neighbors={Vec3{-1,0,0},Vec3{1,0,0},Vec3{0,-1,0},Vec3{0,1,0},Vec3{0,0,-1},Vec3{0,0,1}};
     static Vec3 add(Vec3 a,Vec3 b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
-    static std::array<std::uint64_t,36> signature(const Cache& cache,Vec3 c) {return cache.mesh_signature(c);}
+    std::array<std::uint64_t,36> signature(const Cache& cache,Vec3 c) {++signature_checks_;return cache.mesh_signature(c);}
     void erase(typename std::unordered_map<Vec3,Mesh,Vec3Hash>::iterator it) { mesh_bytes_-=it->second.vertices.size()*sizeof(Vertex); meshes_.erase(it);++mesh_generation_; }
     bool update_one(const Cache& cache,Vec3 c) {
         auto current=cache.get(c); auto it=meshes_.find(c);
         if(!current || current->empty) { if(it!=meshes_.end()) erase(it); return false; }
         auto sig=signature(cache,c);
-        if(it!=meshes_.end() && it->second.signature==sig) return false;
+        if(it!=meshes_.end() && it->second.signature==sig) {it->second.checked_epoch=cache_epoch_;return false;}
         if(it!=meshes_.end()) erase(it);
         if(current->uniform>0) {
             bool enclosed=true; for(auto d:neighbors) { auto p=cache.get(add(c,d)); if(!p || p->uniform<=0) { enclosed=false;break; } }
-            if(enclosed) { meshes_.emplace(c,Mesh{sig,{}}); ++mesh_generation_; return false; }
+            if(enclosed) { meshes_.emplace(c,Mesh{sig,{},cache_epoch_}); ++mesh_generation_; return false; }
         }
         auto lights=cache.light_chunk(c);
         auto sky=cache.sky_chunk(c);
@@ -84,7 +85,7 @@ class VulkanScene {
             const auto& triangles=q.ambient[0]+q.ambient[2]>q.ambient[1]+q.ambient[3] ? flipped : standard;
             for(int i : triangles) { auto p=q.corners[i]; out.push_back({float(p.x),float(p.y),float(p.z),float(q.material),ambient_factor(q.ambient[i]),face_sky(sky.get(),q,c)/15.0f,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0),light.r/15.0f,light.g/15.0f,light.b/15.0f}); }
         }
-        mesh_bytes_+=bytes; meshes_.emplace(c,Mesh{sig,std::move(out)}); ++mesh_generation_; return true;
+        mesh_bytes_+=bytes; meshes_.emplace(c,Mesh{sig,std::move(out),cache_epoch_}); ++mesh_generation_; return true;
     }
     void require(VkResult r,const char* what) { if(r!=VK_SUCCESS) throw std::runtime_error(std::string(what)+" ("+std::to_string(r)+")"); }
     uint32_t memory_type(uint32_t bits,VkMemoryPropertyFlags flags) {
@@ -224,6 +225,7 @@ public:
     }
     const std::string& error() const { return error_; }
     std::size_t mesh_count() const { return meshes_.size(); }
+    std::uint64_t signature_checks() const {return signature_checks_;}
     bool budget_hit() const { return budget_hit_; }
     bool entity_budget_hit() const {return entity_budget_hit_;}
     std::uint64_t geometry_uploads() const { return geometry_uploads_; }
@@ -261,20 +263,23 @@ public:
     const void* render(const std::shared_ptr<const Cache>& snapshot,const EntitySnapshot& entities,const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist,Hit selected,int brush,const std::shared_ptr<const std::vector<Vec3>>& order) {
         try {
             const Cache& cache=*snapshot;
+            if(previous_cache_!=snapshot)++cache_epoch_;
             if(order_!=order) {order_=order;cursor_=0;}
             static const std::vector<Vec3> none; const auto& ordered=order_?*order_:none;
             auto start=Clock::now();int built=0;
-            for(std::size_t i=0;i<std::min<std::size_t>(343,ordered.size()) && built<8;++i) {
-                auto c=cache.get(ordered[i]);auto it=meshes_.find(ordered[i]);
-                if(!c || c->empty) {if(it!=meshes_.end()) erase(it);}
-                else if(it==meshes_.end() || it->second.signature!=signature(cache,ordered[i])) built+=update_one(cache,ordered[i]);
-            }
+            auto consider=[&](Vec3 pos) {
+                auto current=cache.get(pos);auto it=meshes_.find(pos);
+                if(!current || current->empty) {if(it!=meshes_.end())erase(it);return;}
+                if(it==meshes_.end()) {built+=update_one(cache,pos);return;}
+                if(it->second.checked_epoch==cache_epoch_)return;
+                if(it->second.signature!=signature(cache,pos))built+=update_one(cache,pos);
+                else it->second.checked_epoch=cache_epoch_;
+            };
+            for(std::size_t i=0;i<std::min<std::size_t>(343,ordered.size()) && built<8;++i)consider(ordered[i]);
             std::size_t scanned=0;
             while(!ordered.empty() && scanned<4096 && built<8 && Clock::now()-start<std::chrono::milliseconds(4)) {
-                if(cursor_>=ordered.size()) cursor_=0;
-                auto pos=ordered[cursor_++];++scanned;auto c=cache.get(pos);auto it=meshes_.find(pos);
-                if(!c || c->empty) {if(it!=meshes_.end()) erase(it);continue;}
-                if(it==meshes_.end() || it->second.signature!=signature(cache,pos)) built+=update_one(cache,pos);
+                if(cursor_>=ordered.size())cursor_=0;
+                consider(ordered[cursor_++]);++scanned;
             }
             if(previous_cache_!=snapshot) {
                 for(auto it=meshes_.begin();it!=meshes_.end();) if(!cache.get(it->first)) {auto old=it++;erase(old);} else ++it;

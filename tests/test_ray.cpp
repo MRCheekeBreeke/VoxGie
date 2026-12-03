@@ -60,6 +60,62 @@ int main(int argc, char** argv) {
         if(trace_scene(cache,entities,eye,dir,20).voxel || entity_solid(entities,{8,8,12}))return 7;
         std::cout<<"Separate entity CPU render, depth, pose, collision and local picking verified\n";return 0;
     }
+    if(argc==2 && std::string(argv[1])=="--sunlight-benchmark") {
+        Cache scene;Vec3 c{0,0,0};
+        for(int y=-1;y<=1;++y)for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x) {
+            auto chunk=std::make_shared<CachedChunk>();chunk->empty=false;
+            for(int k=0;k<4096;++k)chunk->blocks[k]=((k*13+x*7+z*11+y*5+99)%23<3)?Voxel(stone):((k*7+99)%29==0?Voxel(oak_leaves):Voxel(air));
+            scene.set({x,y,z},chunk);
+        }
+        for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x) {
+            auto col=std::make_shared<SkyColumn>();col->filtered=true;
+            for(int i=0;i<256;++i) {col->heights[i]=(i*17)%30-12;col->solid[i]=col->heights[i]-i%4;}
+            scene.set_sky({x,0,z},col);
+        }
+        std::vector<Cache> samples;for(int n=0;n<20;++n) {
+            auto col=std::make_shared<SkyColumn>();col->filtered=true;
+            for(int i=0;i<256;++i) {col->heights[i]=(i*17+n)%30-12;col->solid[i]=col->heights[i]-i%4;}
+            scene.set_sky({0,0,0},col);samples.push_back(scene);
+        }
+        std::uint64_t sum_reference=0,sum_fast=0;auto t0=Clock::now();
+        for(const auto& sample:samples) {
+            auto f=propagate_sky_levels({-15,-15,-15},46,46,46,
+                [&](Vec3 p){auto a=address_of(p);auto chunk=sample.get(a.chunk);if(!chunk)return true;auto v=chunk->blocks[index(a.x,a.y,a.z)];return v!=air && !is_foliage(v);},
+                [&](Vec3 p){auto a=address_of(p);return sample.sky_column(a.chunk)?sample.direct_sky_level(p):std::uint8_t(0);});
+            if(!f)return 1;for(auto n:f->levels)sum_reference+=n;
+        }
+        auto t1=Clock::now();
+        for(const auto& sample:samples) {auto f=sample.sky_chunk(c);if(!f)return 2;for(auto n:f->levels)sum_fast+=n;}
+        auto t2=Clock::now();if(sum_fast!=sum_reference)return 3;
+        std::cout<<"20 uncached 46-cube sky fields: reference "<<std::chrono::duration<double,std::milli>(t1-t0).count()
+                 <<" ms; optimized "<<std::chrono::duration<double,std::milli>(t2-t1).count()<<" ms; checksum "<<sum_fast<<"\n";return 0;
+    }
+    if(argc==2 && std::string(argv[1])=="--sunlight-equivalence") {
+        // Compare the optimized chunk-local builder with the simple reference
+        // callbacks, including incomplete streaming and coordinate limits.
+        for(Vec3 c:{Vec3{0,0,0},Vec3{-2,31,4},Vec3{world_chunks/2-1,vertical_chunk_limit-1,-world_chunks/2}}) {
+            Cache scene;Vec3 base{c.x*16,c.y*16,c.z*16};
+            for(int y=-1;y<=1;++y)for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x) {
+                Vec3 q{c.x+x,c.y+y,c.z+z};if(!valid_chunk_position(q) || (x==-1 && z==1))continue;
+                auto chunk=std::make_shared<CachedChunk>();chunk->empty=false;
+                for(int k=0;k<4096;++k)chunk->blocks[k]=((k*13+x*7+z*11+y*5+99)%23<3)?Voxel(stone):((k*7+99)%29==0?Voxel(oak_leaves):Voxel(air));
+                scene.set(q,chunk);
+            }
+            for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x) {
+                Vec3 q{c.x+x,0,c.z+z};if(!valid_chunk_position(q) || (x==-1 && z==1))continue;
+                auto col=std::make_shared<SkyColumn>();col->filtered=(x+z)%2==0;
+                for(int i=0;i<256;++i) {col->heights[i]=std::min(vertical_coordinate_limit-1,base.y+std::int64_t((i*17)%30)-12);col->solid[i]=col->heights[i]-std::int64_t(i%4);}
+                scene.set_sky(q,col);
+            }
+            auto optimized=scene.sky_chunk(c);if(!optimized)return 1;
+            auto lo=optimized->origin;
+            auto reference=propagate_sky_levels(lo,optimized->width,optimized->height,optimized->depth,
+                [&](Vec3 p){auto a=address_of(p);auto chunk=scene.get(a.chunk);if(!chunk)return true;auto v=chunk->blocks[index(a.x,a.y,a.z)];return v!=air && !is_foliage(v);},
+                [&](Vec3 p){auto a=address_of(p);return scene.sky_column(a.chunk)?scene.direct_sky_level(p):std::uint8_t(0);});
+            if(!reference || optimized->levels!=reference->levels)return 2;
+        }
+        std::cout<<"Optimized sky field matches reference callbacks, missing chunks and world edges\n";return 0;
+    }
     if(argc==2 && std::string(argv[1])=="--sunlight-cache") {
         Cache scene;
         auto empty=std::make_shared<CachedChunk>();empty->empty=true;empty->uniform=0;
@@ -82,6 +138,14 @@ int main(int argc, char** argv) {
         dark_scene.set({0,0,0},lamp);render_scene(lit,1,1,dark_scene,{},{},eye,0,0,64,{},0);
         if(((lit[0]>>16)&255)<=((dark[0]>>16)&255))return 4;
         if(scene.mesh_signature({0,0,0})==dark_scene.mesh_signature({0,0,0}))return 5;
+        // Filtered foliage transmits daylight, but a solid roof remains dark.
+        auto canopy=std::make_shared<SkyColumn>();canopy->filtered=true;canopy->heights.fill(25);canopy->solid.fill(-1000);
+        for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x)scene.set_sky({x,0,z},canopy);
+        if(scene.direct_sky_level({8,8,11})!=9)return 8;
+        auto soft=scene.sky_chunk({0,0,0});if(!soft || soft->at({8,8,11})<9)return 9;
+        auto shaded=scene;auto covered_col=std::make_shared<SkyColumn>(*canopy);covered_col->heights.fill(1000001);covered_col->solid.fill(1000000);
+        for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x)shaded.set_sky({x,0,z},covered_col);
+        if(shaded.direct_sky_level({8,8,11})!=0 || shaded.sky_chunk({0,0,0})->at({8,8,11})!=0)return 10;
         auto pit=std::make_shared<SkyColumn>();pit->heights.fill(16);pit->heights[8+16*8]=-100;
         scene.set_sky({0,0,0},pit);
         if(scene.direct_sky_level({8,14,8})!=14 || scene.direct_sky_level({8,0,8})!=7)return 6;
@@ -156,6 +220,14 @@ int main(int argc, char** argv) {
                 SDL_Rect rect{520,300,1,1};std::uint32_t pixel=0;
                 if(SDL_RenderReadPixels(renderer,&rect,SDL_PIXELFORMAT_ARGB8888,&pixel,4)!=0) {std::cerr<<SDL_GetError()<<"\n";return 1;}
                 auto expected_color=material_pixel(material,{bx+8,base+7,bz+12},2,-1);
+                if(run==0) {
+                    auto checks=gpu.signature_checks();
+                    gpu.render(scene,{},{},Vector{double(bx)+8.0,double(base)+8.2,double(bz)+8.0},0,0,64,Hit{},0,order);
+                    if(!checks || gpu.signature_checks()!=checks) {std::cerr<<"Static OpenGL mesh signature checked again\n";return 1;}
+                    auto changed=std::make_shared<Cache>(*scene);auto edited=std::make_shared<CachedChunk>();edited->empty=false;edited->blocks[index(8,7,12)]=air;
+                    changed->set({0,0,0},edited);gpu.render(changed,{},{},Vector{8,8.2,8},0,0,64,Hit{},0,order);
+                    if(gpu.signature_checks()==checks) {std::cerr<<"OpenGL changed snapshot not checked\n";return 1;}
+                }
                 if(run==5) for(int i=0;i<3;++i)lit_pixel[i]=(pixel>>(16-8*i))&255;
                 else if(run==7)for(int i=0;i<3;++i)dark_pixel[i]=(pixel>>(16-8*i))&255;
                 else if(run==8) {if(int((pixel>>16)&255)<=dark_pixel[0]*3) {std::cerr<<"OpenGL sunlight darkness mismatch\n";return 1;}}
@@ -226,8 +298,11 @@ int main(int argc, char** argv) {
                 else for(int i=0;i<3;++i) if(std::abs(int(pixel[i])-int(((expected_color>>(8*i))&255)*0.84))>4) {std::cerr<<"Vulkan large-Y world texture mismatch\n";return 1;}
                 if(run==6 && (lit_pixel[0]<=int(pixel[0])+5 || std::abs(lit_pixel[1]-int(pixel[1]))>2 || std::abs(lit_pixel[2]-int(pixel[2]))>2)) {std::cerr<<"Vulkan RGB rendering/removal mismatch\n";return 1;}
                 if(run==0) {
-                    auto uploads=gpu.geometry_uploads();
-                    if(!uploads || !gpu.render(scene,{},{},Vector{double(bx)+8.0,double(base)+8.2,double(bz)+8.0},0,0,64,Hit{},0,order) || gpu.geometry_uploads()!=uploads) {std::cerr<<"Static Vulkan geometry uploaded twice\n";return 1;}
+                    auto uploads=gpu.geometry_uploads(),checks=gpu.signature_checks();
+                    if(!uploads || !checks || !gpu.render(scene,{},{},Vector{double(bx)+8.0,double(base)+8.2,double(bz)+8.0},0,0,64,Hit{},0,order) || gpu.geometry_uploads()!=uploads || gpu.signature_checks()!=checks) {std::cerr<<"Static Vulkan mesh rechecked or uploaded twice\n";return 1;}
+                    auto changed=std::make_shared<Cache>(*scene);auto edited=std::make_shared<CachedChunk>();edited->empty=false;
+                    changed->set({0,0,0},edited);gpu.render(changed,{},{},Vector{8,8.2,8},0,0,64,Hit{},0,order);
+                    if(gpu.signature_checks()==checks) {std::cerr<<"Vulkan changed snapshot not checked\n";return 1;}
                 }
             }
             // Sun must be visible overhead and occluded by a solid roof.
@@ -393,20 +468,21 @@ int main(int argc, char** argv) {
         if(picked_snapshot->size()!=1 || (*picked_snapshot)[0]->revision()!=old_rev)return 3;
         std::cout<<"Two clients synchronize, pick and edit separate entity geometry without chunk overlays\n";return 0;
     }
-    if(argc==3 && std::string(argv[2])=="--sky-network") {
+    if(argc==3 && (std::string(argv[2])=="--sky-network" || std::string(argv[2])=="--sky-network-legacy")) {
         NetRuntime net;if(!net.ok)return 1;Network client(static_cast<unsigned>(std::stoul(argv[1])));
         client.update({0,12,0},{8,200,8},2);std::string status;
-        auto wait=[&](bool exposed) {
+        auto wait=[&](int level) {
             auto deadline=Clock::now()+std::chrono::seconds(15);
             while(Clock::now()<deadline) {
                 auto cache=client.snapshot(status);
-                if(cache->get({0,12,0}) && cache->sky_column({0,0,0}) && cache->direct_sky({8,200,8})==exposed)return true;
+                if(cache->get({0,12,0}) && cache->sky_column({0,0,0}) && cache->direct_sky_level({8,200,8})==level)return true;
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }return false;
         };
-        if(!wait(true))return 2;std::cout<<"READY"<<std::endl;std::string line;std::getline(std::cin,line);
-        if(!wait(false))return 3;std::cout<<"DARK"<<std::endl;std::getline(std::cin,line);
-        if(!wait(true))return 4;std::cout<<"Distant roof edit updates skylight on client\n";return 0;
+        if(!wait(15))return 2;std::cout<<"READY"<<std::endl;std::string line;std::getline(std::cin,line);
+        if(!wait(std::string(argv[2])=="--sky-network-legacy"?0:9))return 5;std::cout<<"FOLIAGE"<<std::endl;std::getline(std::cin,line);
+        if(!wait(0))return 3;std::cout<<"DARK"<<std::endl;std::getline(std::cin,line);
+        if(!wait(15))return 4;std::cout<<"Distant foliage and roof edits update skylight on client\n";return 0;
     }
     if(argc==3 && std::string(argv[2])=="--rgb-network") {
         NetRuntime net;if(!net.ok)return 1;

@@ -34,6 +34,13 @@ std::string handle_request(World& w, std::string_view line, Storage* storage, bo
         if(t.size()!=1)return "ERR arguments\n";
         return "OK " + std::to_string(static_cast<int>(w.terrain_version())) + "\n";
     }
+    if (!t.empty() && t[0]=="SKY2") {
+        std::int64_t x=0,z=0;
+        if(t.size()!=3 || !number(t[1],x) || !number(t[2],z))return "ERR arguments\n";
+        auto heights=w.sky_layers(x,z);if(!heights)return "ERR range\n";
+        std::string out="OK";for(auto h:heights->all)out+=" "+std::to_string(h);
+        for(auto h:heights->solid)out+=" "+std::to_string(h);return out+"\n";
+    }
     if (!t.empty() && t[0]=="SKY") {
         std::int64_t x=0,z=0;
         if(t.size()!=3 || !number(t[1],x) || !number(t[2],z))return "ERR arguments\n";

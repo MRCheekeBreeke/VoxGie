@@ -495,7 +495,7 @@ Chunk World::view_chunk(Vec3 c) const {
     if(it!=overlay_chunks_.end())for(auto [n,v]:it->second)out[n]=v;
     return out;
 }
-std::optional<std::array<std::int64_t,256>> World::sky_occluders(std::int64_t x,std::int64_t z) const {
+std::optional<SkyOccluders> World::sky_layers(std::int64_t x,std::int64_t z) const {
     if(!valid_chunk_position({x,0,z}))return std::nullopt;
     const Vec3 key{x,0,z};auto cached=sky_cache_.find(key);if(cached!=sky_cache_.end())return cached->second;
     // Generated terrain is solid below -64 and empty above chunk Y=10.
@@ -512,14 +512,16 @@ std::optional<std::array<std::int64_t,256>> World::sky_occluders(std::int64_t x,
     for(const auto& [c,cells]:overlay_chunks_) {(void)cells;add(c);}
     std::sort(heights.begin(),heights.end(),std::greater<>());
     heights.erase(std::unique(heights.begin(),heights.end()),heights.end());
-    std::array<std::int64_t,256> result;result.fill(-vertical_coordinate_limit-1);
+    SkyOccluders result;result.all.fill(-vertical_coordinate_limit-1);result.solid.fill(-vertical_coordinate_limit-1);
     std::size_t remaining=256;
     for(auto cy:heights) {
         auto cells=view_chunk({x,cy,z});
         for(int lz=0;lz<16;++lz)for(int lx=0;lx<16;++lx) {
-            auto n=std::size_t(lx+16*lz);if(result[n]!=-vertical_coordinate_limit-1)continue;
-            for(int ly=15;ly>=0;--ly)if(cells[index(lx,ly,lz)]!=air) {
-                result[n]=cy*16+ly;--remaining;break;
+            auto n=std::size_t(lx+16*lz);if(result.solid[n]!=-vertical_coordinate_limit-1)continue;
+            for(int ly=15;ly>=0;--ly) {
+                auto v=cells[index(lx,ly,lz)];if(v==air)continue;
+                if(result.all[n]==-vertical_coordinate_limit-1)result.all[n]=cy*16+ly;
+                if(!is_foliage(v)) {result.solid[n]=cy*16+ly;--remaining;break;}
             }
         }
         if(!remaining)break;
@@ -528,6 +530,9 @@ std::optional<std::array<std::int64_t,256>> World::sky_occluders(std::int64_t x,
     // The sentinel is retained if that assumption ever changes.
     if(sky_cache_.size()>=256)sky_cache_.erase(sky_cache_.begin());
     sky_cache_.emplace(key,result);return result;
+}
+std::optional<std::array<std::int64_t,256>> World::sky_occluders(std::int64_t x,std::int64_t z) const {
+    auto result=sky_layers(x,z);if(!result)return std::nullopt;return result->all;
 }
 void World::set_body_overlay(const std::unordered_map<Vec3,Voxel,Vec3Hash>& cells,const std::unordered_set<Vec3,Vec3Hash>& occupancy) {
     std::unordered_set<Vec3,Vec3Hash> dirty;

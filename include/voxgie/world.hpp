@@ -28,6 +28,9 @@ enum : Voxel { air = 0, grass = 1, dirt = 2, stone = 3, sand = 4, gravel = 5, oa
     maple_bark = 18, maple_wood = 19, maple_leaves = 20, snow = 21,
     red_lamp = 22, green_lamp = 23, blue_lamp = 24, water = 25 };
 inline constexpr Voxel max_material = water;
+constexpr bool is_foliage(Voxel v) noexcept {
+    return v==oak_leaves || v==spruce_leaves || v==pine_leaves || v==birch_leaves || v==maple_leaves;
+}
 inline constexpr Voxel water_base = 0x40; // eight stored values encode 1..8 units
 inline constexpr std::uint64_t max_water_units = 65536;
 constexpr bool is_water(Voxel v) noexcept {return v>=water_base && v<water_base+8;}
@@ -63,6 +66,9 @@ struct OrganicTree {
 };
 OrganicTree generate_organic_tree(std::int64_t grid_x,std::int64_t grid_z, bool expanded = false, bool fuller = false);
 OrganicTree generate_biome_tree(std::int64_t grid_x,std::int64_t grid_z);
+struct SkyOccluders {
+    std::array<std::int64_t,256> all{},solid{};
+};
 class World {
 public:
     explicit World(std::size_t max_modified_chunks = 4096) : max_modified_chunks_(max_modified_chunks) {}
@@ -79,6 +85,8 @@ public:
     // body overlays. Invalid horizontal chunk coordinates return no result.
     // Unedited generator bounds and all edited heights are considered.
     std::optional<std::array<std::int64_t,256>> sky_occluders(std::int64_t chunk_x,std::int64_t chunk_z) const;
+    // Also distinguishes foliage from fully opaque blocks for filtered daylight.
+    std::optional<SkyOccluders> sky_layers(std::int64_t chunk_x,std::int64_t chunk_z) const;
     void set_body_overlay(const std::unordered_map<Vec3,Voxel,Vec3Hash>& cells,const std::unordered_set<Vec3,Vec3Hash>& occupancy);
     bool has_body_voxel(Vec3 p) const { return body_occupancy_.contains(p); }
     const std::unordered_set<Vec3,Vec3Hash>& grains() const noexcept {return grains_;}
@@ -106,7 +114,7 @@ public:
 private:
     Chunk generate_chunk(Vec3 c) const;
     std::unordered_map<Vec3, Chunk, Vec3Hash> chunks_;
-    mutable std::unordered_map<Vec3,std::array<std::int64_t,256>,Vec3Hash> sky_cache_;
+    mutable std::unordered_map<Vec3,SkyOccluders,Vec3Hash> sky_cache_;
     std::unordered_set<Vec3,Vec3Hash> grains_,waters_;
     std::uint64_t water_units_=0;
     std::unordered_map<Vec3,Voxel,Vec3Hash> overlay_;

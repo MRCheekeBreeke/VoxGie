@@ -135,6 +135,13 @@ int main() {
         sky.set_body_overlay({{{-1,500000000,2},oak_wood}},{{-1,500000000,2}});
         auto body=sky.sky_occluders(-1,0);CHECK(body && (*body)[k]==500000000);
         sky.set_body_overlay({},{});
+        CHECK(sky.set({-1,1500,2},oak_leaves));
+        CHECK(sky.set({-1,1000,2},oak_wood));
+        auto layers=sky.sky_layers(-1,0);CHECK(layers && layers->all[k]==1500 && layers->solid[k]==1000);
+        CHECK(sky.set({-1,1000,2},air));
+        layers=sky.sky_layers(-1,0);CHECK(layers && layers->all[k]==1500 && layers->solid[k]==base);
+        CHECK(sky.set({-1,1500,2},air));
+        layers=sky.sky_layers(-1,0);CHECK(layers && layers->all[k]==base && layers->solid[k]==base);
         CHECK(!sky.sky_occluders(world_chunks/2,0));
         // Empty the first five solid chunks for one column. The next intact
         // generated layer, not the original baseline, supplies the occluder.
