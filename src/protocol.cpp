@@ -34,6 +34,12 @@ std::string handle_request(World& w, std::string_view line, Storage* storage, bo
         if(t.size()!=1)return "ERR arguments\n";
         return "OK " + std::to_string(static_cast<int>(w.terrain_version())) + "\n";
     }
+    if (!t.empty() && t[0]=="SKY") {
+        std::int64_t x=0,z=0;
+        if(t.size()!=3 || !number(t[1],x) || !number(t[2],z))return "ERR arguments\n";
+        auto heights=w.sky_occluders(x,z);if(!heights)return "ERR range\n";
+        std::string out="OK";for(auto h:*heights)out+=" "+std::to_string(h);return out+"\n";
+    }
     if (t.size() == 1 && t[0] == "STATS") return "OK " + std::to_string(w.modified_chunks()) + "\n";
     if (t.empty() || (t[0] != "GET" && t[0] != "WATER" && t[0] != "SET" && t[0] != "CHUNK" && t[0] != "CHUNK_IF" && t[0] != "CHUNK_PACK" && t[0] != "BREAK" && t[0] != "PLACE")) return "ERR command\n";
     if (t.size() != ((t[0] == "SET" || t[0] == "CHUNK_IF" || t[0] == "CHUNK_PACK" || t[0] == "BREAK" || t[0] == "PLACE") ? 5u : 4u)) return "ERR arguments\n";

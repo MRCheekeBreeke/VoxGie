@@ -497,6 +497,7 @@ Chunk World::view_chunk(Vec3 c) const {
 }
 std::optional<std::array<std::int64_t,256>> World::sky_occluders(std::int64_t x,std::int64_t z) const {
     if(!valid_chunk_position({x,0,z}))return std::nullopt;
+    const Vec3 key{x,0,z};auto cached=sky_cache_.find(key);if(cached!=sky_cache_.end())return cached->second;
     // Generated terrain is solid below -64 and empty above chunk Y=10.
     // For edits below -64, inspect each edited chunk and the chunk below it,
     // which also covers arbitrary gaps without iterating the enormous Y range.
@@ -525,7 +526,8 @@ std::optional<std::array<std::int64_t,256>> World::sky_occluders(std::int64_t x,
     }
     // With the edited-chunk budget, unmodified deep stone necessarily exists.
     // The sentinel is retained if that assumption ever changes.
-    return result;
+    if(sky_cache_.size()>=256)sky_cache_.erase(sky_cache_.begin());
+    sky_cache_.emplace(key,result);return result;
 }
 void World::set_body_overlay(const std::unordered_map<Vec3,Voxel,Vec3Hash>& cells,const std::unordered_set<Vec3,Vec3Hash>& occupancy) {
     std::unordered_set<Vec3,Vec3Hash> dirty;
@@ -570,6 +572,7 @@ bool World::load_chunk(Vec3 c, const Chunk& data) {
     return true;
 }
 void World::record_change(Vec3 c) {
+    sky_cache_.erase({c.x,0,c.z});
     changes_.push_back({++sequence_,c});
     if (changes_.size()>change_history_limit) changes_.pop_front();
 }

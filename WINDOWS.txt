@@ -1,4 +1,4 @@
-VoxGie development build (prototype, Windows x64)
+VoxGie 0.0.4 prerelease (prototype, Windows x64)
 
 1. Extract the ENTIRE archive to a folder you can write to (not Program Files).
 2. Run PLAY.bat and choose Singleplayer, Servers, Settings or Quit.
@@ -33,10 +33,16 @@ world changes. The X/Z boundary is 1048576 x 1048576 chunks; Y has a distant num
 guard. Player positions are not saved. The local server only exposes LAN after
 explicit confirmation. All renderers are prototypes, not a final performance target.
 
-This development build uses protocol v8. Clients and servers must match.
-Keys 1-3 select RGB lamps; key 4 selects a finite portion of water. Right click
-places the selected material. Tree bodies fall vertically, small fragments and
-disturbed sand/gravel move as chunk voxels. Water is finite and saved but shown
-as opaque full cubes. Rotation, load destruction, buoyancy and realistic fluid
-rendering are not implemented. Saves using objects/grains/water cannot be opened
-by older builds. Back up worlds before upgrading.
+This build negotiates protocol v11, with v10/v9/v8 fallback when compatible.
+Keys 1-3 select RGB lamps; key 4 selects a portion of water. Right click places
+the selected material. World physics is temporarily disabled: structures, sand,
+gravel and water do not move. Existing saved bodies and water remain in place.
+Player movement and collisions still work. The experimental physics engine is not
+complete and is not active in the world.
+
+Static sunlight and RGB lamps illuminate terrain. Sunlight dims in enclosed areas
+and narrow shafts; the sun is fixed overhead. There is no night or day cycle.
+Old servers without SKY use the former constant daylight. Light propagation and
+GPU lighting of saved independent bodies have limitations; see README.md.
+Saves with objects/grains/water/rotation cannot be opened by older builds.
+Back up worlds before upgrading; do not copy a running world.

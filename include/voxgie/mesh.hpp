@@ -16,5 +16,6 @@ struct MeshQuad {
 using NeighborQuery = std::function<Voxel(Vec3)>;
 // outside() receives coordinates outside [0,16), including diagonal neighbours; unloaded
 // neighbours should return air, and a newly loaded neighbour requires remeshing.
-std::vector<MeshQuad> mesh_chunk(const Chunk& chunk, const NeighborQuery& outside, bool merge=true);
+std::vector<MeshQuad> mesh_chunk(const Chunk& chunk, const NeighborQuery& outside, bool merge=true,
+                                 const std::function<std::uint8_t(Vec3)>& face_level={});
 }

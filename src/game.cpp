@@ -37,6 +37,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace voxgie;
@@ -53,12 +54,22 @@ struct CachedChunk {
         for(std::size_t i=0;i<blocks.size();++i) if(blocks[i]>=red_lamp && blocks[i]<=blue_lamp) lamps.push_back({i,blocks[i]});
     }
 };
+struct SkyColumn {
+    inline static std::atomic<std::uint64_t> serial{0};
+    const std::uint64_t identity=++serial;
+    std::array<std::int64_t,256> heights{};
+};
 using EntitySnapshot = std::vector<std::shared_ptr<const EntityReplica>>;
 struct NetworkStats { std::uint64_t revision_checks=0, full_chunks=0, unchanged_chunks=0; };
 class Cache {
     struct LightEntry {std::array<std::uint64_t,27> signature{};std::shared_ptr<const LightCells> value;};
     struct LightMemo {std::mutex mutex;std::unordered_map<Vec3,LightEntry,Vec3Hash> chunks;};
     std::shared_ptr<LightMemo> light_memo_=std::make_shared<LightMemo>();
+    using SkyColumns=std::unordered_map<Vec3,std::shared_ptr<const SkyColumn>,Vec3Hash>;
+    std::shared_ptr<SkyColumns> sky_columns_=std::make_shared<SkyColumns>();
+    struct SkyEntry {std::array<std::uint64_t,36> signature{};std::shared_ptr<const SkyField> value;};
+    struct SkyMemo {std::mutex mutex;std::unordered_map<Vec3,SkyEntry,Vec3Hash> chunks;};
+    std::shared_ptr<SkyMemo> sky_memo_=std::make_shared<SkyMemo>();
     static constexpr int page_edge=8;
     struct Page { std::array<std::shared_ptr<const CachedChunk>,page_edge*page_edge> chunks{}; std::size_t used=0; };
     struct Slice { std::unordered_map<Vec3,std::shared_ptr<Page>,Vec3Hash> pages; };
@@ -99,6 +110,65 @@ public:
     }
     std::size_t size() const {return count_;}
     bool empty() const {return count_==0;}
+    const SkyColumn* sky_column(Vec3 c) const {
+        auto it=sky_columns_->find({c.x,0,c.z});return it==sky_columns_->end()?nullptr:it->second.get();
+    }
+    // Direct daylight is stylized to darken narrow shafts with depth. This
+    // is not a physical solar shadow: an open-sided column stays fully lit.
+    std::uint8_t direct_sky_level(Vec3 p) const {
+        if(!valid_voxel_position(p))return 0;
+        auto height=[&](Vec3 q,std::int64_t fallback) {
+            if(!valid_voxel_position(q))return fallback;
+            auto a=address_of(q);auto col=sky_column(a.chunk);
+            return col?col->heights[std::size_t(a.x+16*a.z)]:fallback;
+        };
+        auto top=height(p,-vertical_coordinate_limit-1);
+        if(p.y<=top)return 0;
+        auto rim=std::min({height({p.x-1,p.y,p.z},p.y),height({p.x+1,p.y,p.z},p.y),
+                           height({p.x,p.y,p.z-1},p.y),height({p.x,p.y,p.z+1},p.y)});
+        auto depth=std::clamp<std::int64_t>(rim-p.y,0,26);
+        return std::uint8_t(15-depth/2);
+    }
+    bool direct_sky(Vec3 p) const {return direct_sky_level(p)>0;}
+    void set_sky(Vec3 c,std::shared_ptr<const SkyColumn> column) {
+        c.y=0;auto old=sky_columns_->find(c);
+        if(old!=sky_columns_->end() && column && old->second->heights==column->heights)return;
+        if(sky_columns_.use_count()!=1)sky_columns_=std::make_shared<SkyColumns>(*sky_columns_);
+        if(column) {
+            if(sky_columns_->size()>=4096 && !sky_columns_->contains(c))sky_columns_->erase(sky_columns_->begin());
+            (*sky_columns_)[c]=std::move(column);
+        } else sky_columns_->erase(c);
+    }
+    std::vector<Vec3> sky_keys() const {std::vector<Vec3> keys;keys.reserve(sky_columns_->size());for(const auto& [c,v]:*sky_columns_){(void)v;keys.push_back(c);}return keys;}
+    std::array<std::uint64_t,36> mesh_signature(Vec3 c) const {
+        std::array<std::uint64_t,36> s{};int i=0;
+        for(int y=-1;y<=1;++y)for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x,++i)
+            if(auto p=get({c.x+x,c.y+y,c.z+z}))s[i]=p->identity;
+        for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x,++i)
+            if(auto p=sky_column({c.x+x,0,c.z+z}))s[i]=p->identity;
+        return s;
+    }
+    // Missing column data retains the old bright rendering until it arrives;
+    // unloaded voxel chunks still block propagation, preventing light leaks.
+    std::shared_ptr<const SkyField> sky_chunk(Vec3 c) const {
+        if(!valid_chunk_position(c) || !sky_column(c))return {};
+        auto sig=mesh_signature(c);
+        // A field is shared across the CPU render workers. Computing it under
+        // this lock avoids four identical expensive rebuilds on the same frame.
+        std::unique_lock sky_lock(sky_memo_->mutex);auto cached=sky_memo_->chunks.find(c);
+        if(cached!=sky_memo_->chunks.end() && cached->second.signature==sig)return cached->second.value;
+        Vec3 base{c.x*16,c.y*16,c.z*16};
+        Vec3 lo{std::max(-coordinate_limit,base.x-15),std::max(-vertical_coordinate_limit,base.y-15),std::max(-coordinate_limit,base.z-15)};
+        Vec3 hi{std::min(coordinate_limit-1,base.x+30),std::min(vertical_coordinate_limit-1,base.y+30),std::min(coordinate_limit-1,base.z+30)};
+        auto field=propagate_sky_levels(lo,int(hi.x-lo.x+1),int(hi.y-lo.y+1),int(hi.z-lo.z+1),
+            [&](Vec3 p) {auto a=address_of(p);auto chunk=get(a.chunk);return !chunk || chunk->blocks[index(a.x,a.y,a.z)]!=air;},
+            [&](Vec3 p) {auto a=address_of(p);return sky_column(a.chunk)?direct_sky_level(p):std::uint8_t(0);});
+        if(!field)return {};
+        auto result=std::make_shared<const SkyField>(std::move(*field));
+        if(sky_memo_->chunks.size()>=128 && !sky_memo_->chunks.contains(c))sky_memo_->chunks.erase(sky_memo_->chunks.begin());
+        sky_memo_->chunks[c]={sig,result};
+        return result;
+    }
     // Cache per-surface-chunk colored light. All emitters and blockers which
     // can affect one of its faces fit within the 3x3x3 neighbouring chunks:
     // a level-15 source reaches at most 14 face-connected steps.
@@ -148,6 +218,12 @@ public:
 RgbLight light_sample(const LightCells& cells,Vec3 p) {auto it=cells.find(p);return it==cells.end()?RgbLight{}:it->second;}
 // Cell directly outside a unit face; a lit mesh disables merging so its light
 // may vary independently at each visible block face.
+std::uint8_t face_sky(const SkyField* field,const MeshQuad& face,Vec3 chunk) {
+    if(!field)return 15;
+    auto p=face.corners[0];Vec3 world{chunk.x*16+p.x,chunk.y*16+p.y,chunk.z*16+p.z};
+    if(face.direction<0) {if(face.axis==0)--world.x;else if(face.axis==1)--world.y;else --world.z;}
+    return field->at(world);
+}
 RgbLight face_light(const LightCells& cells,const MeshQuad& face,Vec3 chunk) {
     auto p=face.corners[0];Vec3 world{chunk.x*16+p.x,chunk.y*16+p.y,chunk.z*16+p.z};
     if(face.direction<0) {if(face.axis==0)--world.x;else if(face.axis==1)--world.y;else --world.z;}
@@ -238,6 +314,20 @@ class Network {
         EntityStream entity_stream(angular_mode);
         bool chunk_entity_supported=entity_mode;
         std::unordered_map<Vec3,std::shared_ptr<const CachedChunk>,Vec3Hash> pending_chunks;
+        bool sky_supported=true;
+        std::deque<Vec3> sky_refresh;
+        std::unordered_set<Vec3,Vec3Hash> sky_queued;
+        auto queue_sky=[&](Vec3 c) {c.y=0;if(sky_queued.insert(c).second)sky_refresh.push_back(c);};
+        auto refresh_sky=[&](Vec3 c) {
+            if(!sky_supported)return true;
+            if(!request("SKY "+std::to_string(c.x)+" "+std::to_string(c.z),response))return false;
+            if(response=="ERR command") {sky_supported=false;sky_refresh.clear();sky_queued.clear();return true;}
+            std::istringstream in(response);std::string tag,extra;auto column=std::make_shared<SkyColumn>();
+            if(!(in>>tag) || tag!="OK")return false;
+            for(auto& h:column->heights)if(!(in>>h) || h < -vertical_coordinate_limit-1 || h>=vertical_coordinate_limit)return false;
+            if(in>>extra)return false;
+            std::lock_guard lock(mutex_);live_cache_.set_sky(c,std::move(column));++cache_generation_;return true;
+        };
         auto publish_entities=[&] {
             const bool complete=entity_stream.complete();
             auto objects=complete ? std::make_shared<const EntitySnapshot>(entity_stream.snapshot()) : nullptr;
@@ -248,6 +338,7 @@ class Network {
             if(!geometry_changed)for(std::size_t i=0;i<objects->size();++i) {
                 if((*objects)[i]->id()!=(*entities_)[i]->id() || (*objects)[i]->revision()!=(*entities_)[i]->revision()) {geometry_changed=true;break;}
             }
+            if(geometry_changed && sky_supported)for(auto c:live_cache_.sky_keys())queue_sky(c);
             for(const auto& [coord,chunk]:pending_chunks) if(chunks_.contains(coord)) {live_cache_.set(coord,chunk);++cache_generation_;}
             if(!pending_chunks.empty()) {
                 pending_chunks.clear();
@@ -281,14 +372,14 @@ class Network {
                     if (!(changes>>tag>>next) || next<world_revision) { fail("REVISION ERROR"); break; }
                     if(tag=="RESET") {
                         if(changes>>extra) { fail("REVISION ERROR"); break; }
-                        std::lock_guard lock(mutex_); for(auto& [coord,entry]:chunks_) if(entry.updated!=Clock::time_point{}) { entry.updated=Clock::time_point{}; refresh.push_back(coord); }
+                        std::lock_guard lock(mutex_); if(sky_supported)for(auto c:live_cache_.sky_keys())queue_sky(c); for(auto& [coord,entry]:chunks_) if(entry.updated!=Clock::time_point{}) { entry.updated=Clock::time_point{}; refresh.push_back(coord); }
                     } else if(tag=="OK") {
                         unsigned count=0; if(!(changes>>count) || count>change_history_limit) { fail("REVISION ERROR"); break; }
                         std::vector<Vec3> changed; changed.reserve(count); bool valid=true;
                         for(unsigned i=0;i<count;++i) { Vec3 c; if(!(changes>>c.x>>c.y>>c.z) || !valid_chunk_position(c)) { valid=false; break; } changed.push_back(c); }
                         if(!valid || (changes>>extra)) { fail("REVISION ERROR"); break; }
                         std::lock_guard lock(mutex_);
-                        for(auto c:changed) { auto it=chunks_.find(c); if(it!=chunks_.end() && it->second.updated!=Clock::time_point{}) { it->second.updated=Clock::time_point{}; refresh.push_back(c); } }
+                        for(auto c:changed) { if(sky_supported && live_cache_.sky_column(c))queue_sky(c); auto it=chunks_.find(c); if(it!=chunks_.end() && it->second.updated!=Clock::time_point{}) { it->second.updated=Clock::time_point{}; refresh.push_back(c); } }
                     } else { fail("REVISION ERROR"); break; }
                     world_revision=next;
                 }
@@ -306,6 +397,10 @@ class Network {
                 if(!valid) { fail("STATE ERROR"); break; }
                 { std::lock_guard lock(mutex_); players_=std::move(others); }
                 last_state=Clock::now();
+            }
+            if(!sky_refresh.empty()) {
+                auto c=sky_refresh.front();sky_refresh.pop_front();sky_queued.erase(c);
+                if(!refresh_sky(c)) {fail("SKY ERROR");break;}
             }
             Vec3 current_centre; int current_radius;
             { std::lock_guard lock(mutex_); current_centre=centre_; current_radius=radius_; }
@@ -348,6 +443,10 @@ class Network {
                 { std::lock_guard lock(mutex_); message_="CONNECTED"; }
                 if(edit_entity)continue;
                 target=address_of(target).chunk;
+            }
+            if(sky_supported) {
+                bool missing;{std::lock_guard lock(mutex_);missing=!live_cache_.sky_column(target);}
+                if(missing && !refresh_sky(target)) {fail("SKY ERROR");break;}
             }
             std::int64_t known=-1;
             { std::lock_guard lock(mutex_); auto it=chunks_.find(target); if (it!=chunks_.end()) known=it->second.revision; }
@@ -585,6 +684,7 @@ void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& ca
     Vector up{-std::sin(yaw)*std::sin(pitch),std::cos(pitch),-std::cos(yaw)*std::sin(pitch)};
     auto stripe = [&](int first, int last) {
     std::unordered_map<Vec3,std::shared_ptr<const LightCells>,Vec3Hash> light_chunks;
+    std::unordered_map<Vec3,std::shared_ptr<const SkyField>,Vec3Hash> sky_chunks;
     for(int y=first;y<last;++y) for(int x=0;x<w;++x) {
         double px=(2.0*(x+0.5)/w-1)*(double(w)/h)*0.65,py=(1-2.0*(y+0.5)/h)*0.65;
         Vector d=normalize(f+right*px+up*py); auto hit=trace_scene(cache,entities,eye,d,maxdist);
@@ -594,6 +694,8 @@ void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& ca
         }
         double sky=std::clamp(d.y*0.5+0.5,0.0,1.0);
         double br=175-48*sky,bg=205-40*sky,bb=220-25*sky;
+        // Static zenith sun, hidden by any hit in front of it.
+        if(!hit.voxel && d.y>0 && std::abs(d.x)<d.y*.045 && std::abs(d.z)<d.y*.045) {br=255;bg=241;bb=178;}
         if(hit.voxel) {
             Vector face=hit.entity?Vector{double(hit.local_normal.x),double(hit.local_normal.y),double(hit.local_normal.z)}:hit.normal;
             int axis=face.x!=0 ? 0 : face.y!=0 ? 1 : 2;
@@ -603,8 +705,14 @@ void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& ca
             if(hit.voxel!=255) {
                 auto c=address_of(hit.cell).chunk;auto it=light_chunks.find(c);
                 if(it==light_chunks.end())it=light_chunks.emplace(c,cache.light_chunk(c)).first;
-                auto light=light_sample(*it->second,{hit.cell.x+std::int64_t(hit.normal.x),hit.cell.y+std::int64_t(hit.normal.y),hit.cell.z+std::int64_t(hit.normal.z)});
-                r*=1.0+.65*light.r/15.0;g*=1.0+.65*light.g/15.0;b*=1.0+.65*light.b/15.0;
+                Vec3 outside{hit.cell.x+std::int64_t(hit.normal.x),hit.cell.y+std::int64_t(hit.normal.y),hit.cell.z+std::int64_t(hit.normal.z)};
+                auto light=light_sample(*it->second,outside);
+                double sunlight=1.0;
+                if(cache.direct_sky_level(outside)!=15) {
+                    auto si=sky_chunks.find(c);if(si==sky_chunks.end())si=sky_chunks.emplace(c,cache.sky_chunk(c)).first;
+                    sunlight=si->second?si->second->at(outside)/15.0:1.0;
+                }
+                r*=.08+.92*sunlight+.85*light.r/15.0;g*=.08+.92*sunlight+.85*light.g/15.0;b*=.08+.92*sunlight+.85*light.b/15.0;
             }
             double shade=hit.normal.y>0.5?1.0:hit.normal.x!=0?0.72:0.84;
             if(hit.voxel!=255) {
@@ -1276,7 +1384,7 @@ int main(int argc,char** argv) {
             early_saved=true;
         }
         if(!screenshot.empty() && Clock::now()-started>std::chrono::seconds(smoke_seconds)) {
-            if(!network.connected() || cache.empty() || (exercise && (!player.flying || !paused || !sent_resume || !sent_second_pause)) || (graphics_smoke && (!debug || !graphics || settings.distance!=1024 || graphics_stage!=10 || !graphics_message.empty() || settings.resolution!=400 || !settings.fullscreen || settings.opengl_present)) || (debug_smoke && !debug) || (brush_smoke && (!player.flying || brush_radius!=2 || brush_stage!=3)) || (loading_smoke && loading) || (lan_smoke && (lan_stage!=4 || lan.status!=0)) || (discover_smoke && !external) || (jump_smoke && (jump_stage!=1 || jump_peak<jump_start+5 || std::abs(player.feet.y-jump_start)>0.1)) || (gl_smoke && (!gl_scene || gl_stage!=7 || !settings.fullscreen || paused || gl_scene->mesh_count()==0)) || (vk_smoke && (!vk_scene || gl_stage!=7 || !settings.fullscreen || paused || vk_scene->mesh_count()==0)) || !save_screenshot(renderer,screenshot.c_str())) { std::cerr<<"Smoke test failed: "<<status<<'\n';result=1; }
+            if(!network.connected() || cache.empty() || (exercise && (!player.flying || !paused || !sent_resume || !sent_second_pause)) || (graphics_smoke && (!debug || !graphics || settings.distance!=1024 || graphics_stage!=10 || !graphics_message.empty() || settings.resolution!=400 || !settings.fullscreen || settings.opengl_present)) || (debug_smoke && !debug) || (brush_smoke && (!player.flying || brush_radius!=2 || brush_stage!=3)) || (loading_smoke && loading) || (lan_smoke && (lan_stage!=4 || lan.status!=0)) || (discover_smoke && !external) || (jump_smoke && (jump_stage!=1 || jump_peak<jump_start+5 || std::abs(player.feet.y-jump_start)>0.1)) || (gl_smoke && (!gl_scene || gl_stage!=7 || !settings.fullscreen || paused || gl_scene->mesh_count()==0)) || (vk_smoke && (!vk_scene || gl_stage!=7 || !settings.fullscreen || paused || vk_scene->mesh_count()==0)) || !save_screenshot(renderer,screenshot.c_str())) { std::cerr<<"Smoke test failed: "<<status<<" stage="<<graphics_stage<<" debug="<<debug<<" graphics="<<graphics<<" distance="<<settings.distance<<" resolution="<<settings.resolution<<" fullscreen="<<settings.fullscreen<<" message="<<graphics_message<<'\n';result=1; }
             std::cout << "Frames: " << frames << " in " << std::chrono::duration<double>(Clock::now()-started).count() << " seconds; loaded chunks: " << cache.size() << "; full chunks: " << net_stats.full_chunks << "; same chunks: " << net_stats.unchanged_chunks << "; backend: " << (gl_scene?"OPENGL":vk_scene?"VULKAN":"RAYCAST") << "; max frame ms: " << max_frame_ms << "; frames over 100ms: " << slow_frames << "\n";
             running=false;
         }

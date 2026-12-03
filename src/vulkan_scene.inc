@@ -44,7 +44,7 @@ class VulkanScene {
     static constexpr int width=960, height=540;
     static constexpr std::size_t max_mesh_bytes=128u*1024u*1024u;
     struct Vertex { float x,y,z,r,g,b,nx,ny,nz,lr,lg,lb; };
-    struct Mesh { std::array<std::uint64_t,27> signature{}; std::vector<Vertex> vertices; };
+    struct Mesh { std::array<std::uint64_t,36> signature{}; std::vector<Vertex> vertices; };
     std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
     struct EntityMeshCache {std::uint64_t revision{};Vec3 anchor{};std::vector<Vertex> vertices;};
     std::unordered_map<std::uint64_t,EntityMeshCache> entity_meshes_;
@@ -60,15 +60,7 @@ class VulkanScene {
     bool budget_hit_=false,entity_budget_hit_=false;
     static constexpr std::array<Vec3,6> neighbors={Vec3{-1,0,0},Vec3{1,0,0},Vec3{0,-1,0},Vec3{0,1,0},Vec3{0,0,-1},Vec3{0,0,1}};
     static Vec3 add(Vec3 a,Vec3 b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
-    static std::array<std::uint64_t,27> signature(const Cache& cache,Vec3 c) {
-        std::array<std::uint64_t,27> s{};
-        int i=0;
-        for(int y=-1;y<=1;++y) for(int z=-1;z<=1;++z) for(int x=-1;x<=1;++x) {
-            if(auto p=cache.get(add(c,Vec3{x,y,z}))) s[i]=p->identity;
-            ++i;
-        }
-        return s;
-    }
+    static std::array<std::uint64_t,36> signature(const Cache& cache,Vec3 c) {return cache.mesh_signature(c);}
     void erase(typename std::unordered_map<Vec3,Mesh,Vec3Hash>::iterator it) { mesh_bytes_-=it->second.vertices.size()*sizeof(Vertex); meshes_.erase(it);++mesh_generation_; }
     bool update_one(const Cache& cache,Vec3 c) {
         auto current=cache.get(c); auto it=meshes_.find(c);
@@ -81,7 +73,8 @@ class VulkanScene {
             if(enclosed) { meshes_.emplace(c,Mesh{sig,{}}); ++mesh_generation_; return false; }
         }
         auto lights=cache.light_chunk(c);
-        auto faces=mesh_chunk(current->blocks,[&](Vec3 p){ return sample(cache,{c.x*16+p.x,c.y*16+p.y,c.z*16+p.z},false); },lights->empty());
+        auto sky=cache.sky_chunk(c);
+        auto faces=mesh_chunk(current->blocks,[&](Vec3 p){ return sample(cache,{c.x*16+p.x,c.y*16+p.y,c.z*16+p.z},false); },lights->empty(),[&](Vec3 p){return sky?sky->at({c.x*16+p.x,c.y*16+p.y,c.z*16+p.z}):std::uint8_t(15);});
         std::size_t bytes=faces.size()*6*sizeof(Vertex);
         if(bytes>max_mesh_bytes-mesh_bytes_) { budget_hit_=true; return true; }
         std::vector<Vertex> out; out.reserve(faces.size()*6);
@@ -89,7 +82,7 @@ class VulkanScene {
             auto light=face_light(*lights,q,c);
             constexpr std::array<int,6> standard={0,1,2,0,2,3}, flipped={1,2,3,1,3,0};
             const auto& triangles=q.ambient[0]+q.ambient[2]>q.ambient[1]+q.ambient[3] ? flipped : standard;
-            for(int i : triangles) { auto p=q.corners[i]; out.push_back({float(p.x),float(p.y),float(p.z),float(q.material),ambient_factor(q.ambient[i]),0,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0),light.r/15.0f,light.g/15.0f,light.b/15.0f}); }
+            for(int i : triangles) { auto p=q.corners[i]; out.push_back({float(p.x),float(p.y),float(p.z),float(q.material),ambient_factor(q.ambient[i]),face_sky(sky.get(),q,c)/15.0f,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0),light.r/15.0f,light.g/15.0f,light.b/15.0f}); }
         }
         mesh_bytes_+=bytes; meshes_.emplace(c,Mesh{sig,std::move(out)}); ++mesh_generation_; return true;
     }
@@ -328,7 +321,7 @@ public:
                         for(const auto& q:mesh.quads) {
                             constexpr std::array<int,6> standard={0,1,2,0,2,3},flipped={1,2,3,1,3,0};
                             const auto& triangles=q.ambient[0]+q.ambient[2]>q.ambient[1]+q.ambient[3]?flipped:standard;
-                            for(int i:triangles) {auto p=q.corners[i];out.vertices.push_back({float(p.x),float(p.y),float(p.z),float(q.material),ambient_factor(q.ambient[i]),0,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0),0,0,0});}
+                            for(int i:triangles) {auto p=q.corners[i];out.vertices.push_back({float(p.x),float(p.y),float(p.z),float(q.material),ambient_factor(q.ambient[i]),1,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0),0,0,0});}
                         }
                         mesh_bytes_+=bytes;
                     } else {budget_hit_=true;entity_budget_hit_=true;}
@@ -360,6 +353,10 @@ public:
                 }
                 cached_players_=players;
             }
+            // The sun is a distant, depth-tested billboard, behind the world.
+            {float y=float(eye.y-y_origin+maxdist-1),x=float(eye.x-x_origin),z=float(eye.z-z_origin),r=float((maxdist-1)*.045);
+             const float p[4][3]={{x-r,y,z-r},{x+r,y,z-r},{x+r,y,z+r},{x-r,y,z+r}};
+             for(int i:{0,1,2,0,2,3})entity_frame_.push_back({p[i][0],p[i][1],p[i][2],1,.945f,.698f,0,0,0});}
             cached_origin_=origin;
             require(vkWaitForFences_(device_,1,&fence_,VK_TRUE,UINT64_MAX),"wait for frame");
             const std::size_t geometry_size=geometry_cache_.size()*sizeof(Vertex), entity_size=entity_frame_.size()*sizeof(Vertex), avatar_size=avatar_cache_.size()*sizeof(Vertex);

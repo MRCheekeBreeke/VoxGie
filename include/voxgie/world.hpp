@@ -106,6 +106,7 @@ public:
 private:
     Chunk generate_chunk(Vec3 c) const;
     std::unordered_map<Vec3, Chunk, Vec3Hash> chunks_;
+    mutable std::unordered_map<Vec3,std::array<std::int64_t,256>,Vec3Hash> sky_cache_;
     std::unordered_set<Vec3,Vec3Hash> grains_,waters_;
     std::uint64_t water_units_=0;
     std::unordered_map<Vec3,Voxel,Vec3Hash> overlay_;

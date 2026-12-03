@@ -60,6 +60,34 @@ int main(int argc, char** argv) {
         if(trace_scene(cache,entities,eye,dir,20).voxel || entity_solid(entities,{8,8,12}))return 7;
         std::cout<<"Separate entity CPU render, depth, pose, collision and local picking verified\n";return 0;
     }
+    if(argc==2 && std::string(argv[1])=="--sunlight-cache") {
+        Cache scene;
+        auto empty=std::make_shared<CachedChunk>();empty->empty=true;empty->uniform=0;
+        for(int y=-1;y<=1;++y)for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x)scene.set({x,y,z},empty);
+        auto plane=std::make_shared<CachedChunk>();plane->empty=false;
+        for(int y=6;y<=10;++y)for(int x=6;x<=10;++x)plane->blocks[index(x,y,12)]=stone;
+        scene.set({0,0,0},plane);
+        auto covered=std::make_shared<SkyColumn>();covered->heights.fill(1000000);
+        for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x)scene.set_sky({x,0,z},covered);
+        auto dark_scene=scene;auto field=scene.sky_chunk({0,0,0});
+        if(!field || field->at({8,8,11})!=0 || scene.direct_sky({8,8,11}))return 1;
+        std::vector<std::uint32_t> dark(1),bright(1),lit(1);Vector eye{8.5,8.5,8};
+        render_scene(dark,1,1,scene,{},{},eye,0,0,64,{},0);
+        auto open=std::make_shared<SkyColumn>();open->heights.fill(-1000);scene.set_sky({0,0,0},open);
+        if(!scene.direct_sky({8,8,11}) || dark_scene.direct_sky({8,8,11}))return 2;
+        render_scene(bright,1,1,scene,{},{},eye,0,0,64,{},0);
+        if(((bright[0]>>16)&255)<=((dark[0]>>16)&255)*3)return 3;
+        // In darkness RGB lamps must still illuminate a surface.
+        auto lamp=std::make_shared<CachedChunk>();lamp->blocks=plane->blocks;lamp->blocks[index(10,8,10)]=red_lamp;lamp->empty=false;lamp->index_lamps();
+        dark_scene.set({0,0,0},lamp);render_scene(lit,1,1,dark_scene,{},{},eye,0,0,64,{},0);
+        if(((lit[0]>>16)&255)<=((dark[0]>>16)&255))return 4;
+        if(scene.mesh_signature({0,0,0})==dark_scene.mesh_signature({0,0,0}))return 5;
+        auto pit=std::make_shared<SkyColumn>();pit->heights.fill(16);pit->heights[8+16*8]=-100;
+        scene.set_sky({0,0,0},pit);
+        if(scene.direct_sky_level({8,14,8})!=14 || scene.direct_sky_level({8,0,8})!=7)return 6;
+        auto pit_field=scene.sky_chunk({0,0,0});if(!pit_field || pit_field->at({8,0,8})!=7)return 7;
+        std::cout<<"Sunlight, dark roof, RGB lamps, snapshot and cache invalidation verified\n";return 0;
+    }
     if(argc==2 && std::string(argv[1])=="--rgb-cache") {
         auto make=[](Voxel block=air) {auto c=std::make_shared<CachedChunk>();c->blocks.fill(block);c->empty=block==air;c->uniform=block;return c;};
         Cache scene;
@@ -104,8 +132,8 @@ int main(int argc, char** argv) {
         SDL_RenderSetLogicalSize(renderer,960,540);
         {
             GLScene gpu(win); if(!gpu.init()) {std::cerr<<"OpenGL init failed\n";return 1;}
-            std::array<int,3> lit_pixel{};
-            for(int run=0;run<7;++run) {
+            std::array<int,3> lit_pixel{},dark_pixel{};
+            for(int run=0;run<9;++run) {
                 std::int64_t base=run==1 ? 1000000016 : run==2 ? -1000000016 : 0;
                 std::int64_t bx=run==3 ? coordinate_limit-32 : run==4 ? -coordinate_limit : 0;
                 std::int64_t bz=run==3 ? -coordinate_limit : run==4 ? coordinate_limit-32 : 0;
@@ -115,6 +143,13 @@ int main(int argc, char** argv) {
                 for(int y=6;y<=10;++y) for(int x=7;x<=10;++x) chunk->blocks[index(x,y,12)]=material;
                 if(run==5) {chunk->blocks[index(11,8,10)]=red_lamp;chunk->index_lamps();}
                 auto scene=std::make_shared<Cache>();scene->set({bx/16,base/16,bz/16},chunk);
+                if(run>=7) {
+                    auto empty=std::make_shared<CachedChunk>();empty->empty=true;empty->uniform=0;
+                    for(int y=-1;y<=1;++y)for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x)
+                        if(x || y || z)scene->set({x,y,z},empty);
+                    auto column=std::make_shared<SkyColumn>();column->heights.fill(run==7?1000000:-1000);
+                    for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x)scene->set_sky({x,0,z},column);
+                }
                 auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{bx/16,base/16,bz/16}});
                 SDL_SetRenderDrawColor(renderer,0,0,0,255);SDL_RenderClear(renderer);SDL_RenderFlush(renderer);
                 gpu.render(scene,{},{},Vector{double(bx)+8.0,double(base)+8.2,double(bz)+8.0},0,0,64,Hit{},0,order);
@@ -122,8 +157,22 @@ int main(int argc, char** argv) {
                 if(SDL_RenderReadPixels(renderer,&rect,SDL_PIXELFORMAT_ARGB8888,&pixel,4)!=0) {std::cerr<<SDL_GetError()<<"\n";return 1;}
                 auto expected_color=material_pixel(material,{bx+8,base+7,bz+12},2,-1);
                 if(run==5) for(int i=0;i<3;++i)lit_pixel[i]=(pixel>>(16-8*i))&255;
+                else if(run==7)for(int i=0;i<3;++i)dark_pixel[i]=(pixel>>(16-8*i))&255;
+                else if(run==8) {if(int((pixel>>16)&255)<=dark_pixel[0]*3) {std::cerr<<"OpenGL sunlight darkness mismatch\n";return 1;}}
                 else for(int i=0;i<3;++i) if(std::abs(int((pixel>>(16-8*i))&255)-int(((expected_color>>(8*i))&255)*0.84))>4) {std::cerr<<"OpenGL large-Y world texture mismatch\n";return 1;}
                 if(run==6 && (lit_pixel[0]<=int((pixel>>16)&255)+5 || std::abs(lit_pixel[1]-int((pixel>>8)&255))>2 || std::abs(lit_pixel[2]-int(pixel&255))>2)) {std::cerr<<"OpenGL RGB rendering/removal mismatch\n";return 1;}
+            }
+            // Sun must be visible overhead and occluded by a solid roof.
+            {
+                auto world=std::make_shared<Cache>();world->set({0,0,0},std::make_shared<CachedChunk>());
+                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                auto read=[&](const std::shared_ptr<Cache>& c) {
+                    SDL_RenderFlush(renderer);gpu.render(c,{},{},Vector{8.5,8.5,8.5},0,1.5707963267948966,64,Hit{},0,order);
+                    SDL_Rect rect{480,270,1,1};std::uint32_t v=0;if(SDL_RenderReadPixels(renderer,&rect,SDL_PIXELFORMAT_ARGB8888,&v,4)!=0)std::abort();return v;
+                };
+                auto sun=read(world);auto roof=std::make_shared<CachedChunk>();roof->empty=false;roof->blocks[index(8,10,8)]=stone;
+                auto blocked=std::make_shared<Cache>(*world);blocked->set({0,0,0},roof);auto hidden=read(blocked);
+                if(((sun>>16)&255)<230 || ((sun>>8)&255)<210 || sun==hidden) {std::cerr<<"OpenGL sun visibility mismatch\n";return 1;}
             }
             auto scene=std::make_shared<Cache>();scene->set({0,0,0},std::make_shared<CachedChunk>());
             auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
@@ -148,8 +197,8 @@ int main(int argc, char** argv) {
         if(SDL_Init(SDL_INIT_VIDEO)!=0) return 1;
         {
             VulkanScene gpu; if(!gpu.init()) {std::cerr<<gpu.error()<<"\n";return 1;}
-            std::array<int,3> lit_pixel{};
-            for(int run=0;run<7;++run) {
+            std::array<int,3> lit_pixel{},dark_pixel{};
+            for(int run=0;run<9;++run) {
                 std::int64_t base=run==1 ? 1000000016 : run==2 ? -1000000016 : 0;
                 std::int64_t bx=run==3 ? coordinate_limit-32 : run==4 ? -coordinate_limit : 0;
                 std::int64_t bz=run==3 ? -coordinate_limit : run==4 ? coordinate_limit-32 : 0;
@@ -159,18 +208,39 @@ int main(int argc, char** argv) {
                 for(int y=6;y<=10;++y) for(int x=7;x<=10;++x) chunk->blocks[index(x,y,12)]=material;
                 if(run==5) {chunk->blocks[index(11,8,10)]=red_lamp;chunk->index_lamps();}
                 auto scene=std::make_shared<Cache>();scene->set({bx/16,base/16,bz/16},chunk);
+                if(run>=7) {
+                    auto empty=std::make_shared<CachedChunk>();empty->empty=true;empty->uniform=0;
+                    for(int y=-1;y<=1;++y)for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x)
+                        if(x || y || z)scene->set({x,y,z},empty);
+                    auto column=std::make_shared<SkyColumn>();column->heights.fill(run==7?1000000:-1000);
+                    for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x)scene->set_sky({x,0,z},column);
+                }
                 auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{bx/16,base/16,bz/16}});
                 auto frame=static_cast<const unsigned char*>(gpu.render(scene,{},{},Vector{double(bx)+8.0,double(base)+8.2,double(bz)+8.0},0,0,64,Hit{},0,order));
                 if(!frame) {std::cerr<<gpu.error()<<"\n";return 1;}
                 auto pixel=frame+(300*960+520)*4;
                 auto expected_color=material_pixel(material,{bx+8,base+7,bz+12},2,-1);
                 if(run==5) for(int i=0;i<3;++i)lit_pixel[i]=pixel[i];
+                else if(run==7)for(int i=0;i<3;++i)dark_pixel[i]=pixel[i];
+                else if(run==8) {if(int(pixel[0])<=dark_pixel[0]*3) {std::cerr<<"Vulkan sunlight darkness mismatch\n";return 1;}}
                 else for(int i=0;i<3;++i) if(std::abs(int(pixel[i])-int(((expected_color>>(8*i))&255)*0.84))>4) {std::cerr<<"Vulkan large-Y world texture mismatch\n";return 1;}
                 if(run==6 && (lit_pixel[0]<=int(pixel[0])+5 || std::abs(lit_pixel[1]-int(pixel[1]))>2 || std::abs(lit_pixel[2]-int(pixel[2]))>2)) {std::cerr<<"Vulkan RGB rendering/removal mismatch\n";return 1;}
                 if(run==0) {
                     auto uploads=gpu.geometry_uploads();
                     if(!uploads || !gpu.render(scene,{},{},Vector{double(bx)+8.0,double(base)+8.2,double(bz)+8.0},0,0,64,Hit{},0,order) || gpu.geometry_uploads()!=uploads) {std::cerr<<"Static Vulkan geometry uploaded twice\n";return 1;}
                 }
+            }
+            // Sun must be visible overhead and occluded by a solid roof.
+            {
+                auto world=std::make_shared<Cache>();world->set({0,0,0},std::make_shared<CachedChunk>());
+                auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                auto read=[&](const std::shared_ptr<Cache>& c) {
+                    auto frame=static_cast<const unsigned char*>(gpu.render(c,{},{},Vector{8.5,8.5,8.5},0,1.5707963267948966,64,Hit{},0,order));
+                    if(!frame)std::abort();auto p=frame+(270*960+480)*4;return std::array<unsigned char,3>{p[0],p[1],p[2]};
+                };
+                auto sun=read(world);auto roof=std::make_shared<CachedChunk>();roof->empty=false;roof->blocks[index(8,10,8)]=stone;
+                auto blocked=std::make_shared<Cache>(*world);blocked->set({0,0,0},roof);auto hidden=read(blocked);
+                if(sun[0]<230 || sun[1]<210 || sun==hidden) {std::cerr<<"Vulkan sun visibility mismatch\n";return 1;}
             }
             auto scene=std::make_shared<Cache>();scene->set({0,0,0},std::make_shared<CachedChunk>());
             auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
@@ -322,6 +392,21 @@ int main(int argc, char** argv) {
         // A snapshot held by a render thread remains valid across geometry replacement.
         if(picked_snapshot->size()!=1 || (*picked_snapshot)[0]->revision()!=old_rev)return 3;
         std::cout<<"Two clients synchronize, pick and edit separate entity geometry without chunk overlays\n";return 0;
+    }
+    if(argc==3 && std::string(argv[2])=="--sky-network") {
+        NetRuntime net;if(!net.ok)return 1;Network client(static_cast<unsigned>(std::stoul(argv[1])));
+        client.update({0,12,0},{8,200,8},2);std::string status;
+        auto wait=[&](bool exposed) {
+            auto deadline=Clock::now()+std::chrono::seconds(15);
+            while(Clock::now()<deadline) {
+                auto cache=client.snapshot(status);
+                if(cache->get({0,12,0}) && cache->sky_column({0,0,0}) && cache->direct_sky({8,200,8})==exposed)return true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }return false;
+        };
+        if(!wait(true))return 2;std::cout<<"READY"<<std::endl;std::string line;std::getline(std::cin,line);
+        if(!wait(false))return 3;std::cout<<"DARK"<<std::endl;std::getline(std::cin,line);
+        if(!wait(true))return 4;std::cout<<"Distant roof edit updates skylight on client\n";return 0;
     }
     if(argc==3 && std::string(argv[2])=="--rgb-network") {
         NetRuntime net;if(!net.ok)return 1;

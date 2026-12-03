@@ -28,4 +28,7 @@ struct SkyField {
 };
 std::optional<SkyField> propagate_sky(Vec3 origin,int width,int height,int depth,
     const std::function<bool(Vec3)>& opaque,const std::function<bool(Vec3)>& sky_exposed);
+// Variant with a 0..15 direct-light seed, for stylized shaft attenuation.
+std::optional<SkyField> propagate_sky_levels(Vec3 origin,int width,int height,int depth,
+    const std::function<bool(Vec3)>& opaque,const std::function<std::uint8_t(Vec3)>& direct_level);
 }

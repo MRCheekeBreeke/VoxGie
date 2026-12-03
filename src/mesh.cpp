@@ -2,12 +2,13 @@
 #include "voxgie/ambient.hpp"
 #include <array>
 namespace voxgie {
-std::vector<MeshQuad> mesh_chunk(const Chunk& chunk, const NeighborQuery& outside, bool merge) {
+std::vector<MeshQuad> mesh_chunk(const Chunk& chunk, const NeighborQuery& outside, bool merge,const std::function<std::uint8_t(Vec3)>& face_level) {
     std::vector<MeshQuad> result;
     for(int axis=0;axis<3;++axis) for(int dir : {-1,1}) {
         const int u=(axis+1)%3, v=(axis+2)%3;
         for(int slice=0;slice<chunk_edge;++slice) {
             std::array<Voxel,chunk_edge*chunk_edge> mask{};
+            std::array<std::uint8_t,chunk_edge*chunk_edge> light{};
             std::array<std::array<unsigned char,4>,chunk_edge*chunk_edge> shades{};
             auto query=[&](Vec3 p)->Voxel {
                 return p.x>=0 && p.x<16 && p.y>=0 && p.y<16 && p.z>=0 && p.z<16
@@ -21,6 +22,7 @@ std::vector<MeshQuad> mesh_chunk(const Chunk& chunk, const NeighborQuery& outsid
                 Voxel adjacent=n[axis]>=0 && n[axis]<chunk_edge ? chunk[index(n[0],n[1],n[2])] : outside({n[0],n[1],n[2]});
                 if(adjacent==air) {
                     mask[a+chunk_edge*b]=material;
+                    light[a+chunk_edge*b]=face_level?face_level({n[0],n[1],n[2]}):15;
                     shades[a+chunk_edge*b]=ambient_corners(Vec3{p[0],p[1],p[2]},axis,dir,query);
                 }
             }
@@ -28,7 +30,7 @@ std::vector<MeshQuad> mesh_chunk(const Chunk& chunk, const NeighborQuery& outsid
                 auto material=mask[a+chunk_edge*b]; if(material==air) continue;
                 auto shade=shades[a+chunk_edge*b];
                 bool flat=merge && shade[0]==shade[1] && shade[0]==shade[2] && shade[0]==shade[3];
-                auto matches_cell=[&](int i) {return flat && mask[i]==material && shades[i]==shade;};
+                auto matches_cell=[&](int i) {return flat && mask[i]==material && shades[i]==shade && light[i]==light[a+chunk_edge*b];};
                 int width=1,height=1;
                 while(a+width<chunk_edge && matches_cell(a+width+chunk_edge*b)) ++width;
                 for(;b+height<chunk_edge;++height) {

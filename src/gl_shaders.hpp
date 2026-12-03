@@ -10,12 +10,14 @@ varying float material;
 varying float distance_to_eye;
 varying float ambient;
 varying vec3 block_light;
+varying float sunlight;
 void main() {
     gl_Position=ftransform();
     position=gl_Vertex.xyz+vec3(x_phase,y_phase,z_phase);
     normal=gl_Normal;
     ambient=gl_Color.r;
     block_light=gl_MultiTexCoord0.xyz;
+    sunlight=gl_Color.g;
     material=gl_Color.a*32.0;
     distance_to_eye=length((gl_ModelViewMatrix*gl_Vertex).xyz);
 }
@@ -30,6 +32,7 @@ varying float material;
 varying float distance_to_eye;
 varying float ambient;
 varying vec3 block_light;
+varying float sunlight;
 void main() {
     int id=int(floor(material+0.5));
     float layer=7.0;
@@ -46,7 +49,7 @@ void main() {
     vec2 uv=vec2((mod(u,64.0)+0.5)/64.0,(mod(v,64.0)+layer*64.0+0.5)/1600.0);
     vec3 color=texture2D(atlas,uv).rgb;
     color*=(normal.y>0.5?1.0:abs(normal.x)>0.5?0.72:0.84)*ambient;
-    color*=vec3(1.0)+block_light*0.65;
+    color*=vec3(0.08+0.92*sunlight)+block_light*0.85;
     float fog=clamp((distance_to_eye-max_distance*0.5)/(max_distance*0.5),0.0,1.0)*0.8;
     gl_FragColor=vec4(mix(color,vec3(.59,.72,.80),fog),1.0);
 }

@@ -9,7 +9,8 @@ layout(location=1) flat out vec3 color;
 layout(location=2) flat out vec3 normal;
 layout(location=3) out float ambient;
 layout(location=4) out vec3 block_light;
+layout(location=5) out float sunlight;
 void main() {
     gl_Position=scene.matrix*vec4(in_position,1.0);
-    world_position=in_position; color=in_color; normal=in_normal; ambient=in_color.g; block_light=in_light;
+    world_position=in_position; color=in_color; normal=in_normal; ambient=in_color.g; block_light=in_light; sunlight=in_color.b;
 }

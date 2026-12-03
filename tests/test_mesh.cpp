@@ -11,6 +11,13 @@ int main() {
     auto air_outside=[](Vec3) {return Voxel(air);};
     Chunk c{}; CHECK(mesh_chunk(c,air_outside).empty());
     c.fill(stone); auto solid=mesh_chunk(c,air_outside); CHECK(solid.size()==6);
+    // Greedy merging must preserve per-face lighting boundaries.
+    auto split_light=mesh_chunk(c,air_outside,true,[](Vec3 p){return std::uint8_t(p.x<8?15:4);});
+    int top_quads=0;for(const auto& q:split_light)if(q.axis==1 && q.direction==1) {
+        ++top_quads;int left=16,right=0;for(auto v:q.corners){left=std::min(left,v.x);right=std::max(right,v.x);}
+        CHECK(right<=8 || left>=8);
+    }
+    CHECK(top_quads==2);
     auto neighbor=[](Vec3 p) { return p.x==16 ? Voxel(stone) : Voxel(air); };
     auto adjacent=mesh_chunk(c,neighbor); int area=0;
     for(auto q:adjacent) {
