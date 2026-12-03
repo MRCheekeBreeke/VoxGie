@@ -46,6 +46,19 @@ int main() {
         if(landed)break;
     }
     CHECK(landed && fractional && body->origin().y==1 && body->offset_y()==0 && body->velocity_y()==0);
+    double contact_speed=-1;
+    CHECK(body->fall(.05,floor,&contact_speed) && contact_speed==0); // no repeated impact at rest
+    auto impact=VoxelBody::create({0,2,0},{{{0,0,0},stone}});CHECK(impact);
+    contact_speed=-1;
+    for(int i=0;i<100 && !impact->fall(.05,floor,&contact_speed);++i)CHECK(contact_speed==0);
+    CHECK(impact->origin().y==1 && std::abs(contact_speed-14.0)<1e-6);
+    CHECK(impact->fall(.05,floor,&contact_speed) && contact_speed==0);
+    contact_speed=99;CHECK(!impact->fall(-1,floor,&contact_speed) && contact_speed==0);
+    auto midstep=VoxelBody::restore({0,1,0},{{{0,0,0},stone}},.1,-10);CHECK(midstep);
+    CHECK(midstep->fall(.05,floor,&contact_speed));
+    CHECK(std::abs(contact_speed-std::sqrt(100.0+2*VoxelBody::fall_gravity*.1))<1e-9);
+    auto terminal=VoxelBody::restore({0,1,0},{{{0,0,0},stone}},.1,-100);CHECK(terminal);
+    CHECK(terminal->fall(.05,floor,&contact_speed) && contact_speed==100);
     CHECK(body->fall(.05,floor)); // resting, not sinking
     CHECK(!body->fall(std::numeric_limits<double>::quiet_NaN(),floor));
     CHECK(!body->fall(-1,floor));

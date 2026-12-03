@@ -196,18 +196,28 @@ bool VoxelBody::topple(const Blocked& blocked,const std::function<std::uint64_t(
     }
     cells_=std::move(rotated);return true;
 }
-bool VoxelBody::fall(double dt,const Blocked& blocked) {
+bool VoxelBody::fall(double dt,const Blocked& blocked,double* impact_speed) {
+    if(impact_speed)*impact_speed=0;
     if(!std::isfinite(dt) || dt<=0)return false;
     // Fixed caller timestep; avoids unbounded work for a stalled frame.
-    dt=std::min(dt,0.05);constexpr double gravity=98.0, terminal=100.0;
-    const double initial=velocity_y_;velocity_y_=std::max(-terminal,velocity_y_-gravity*dt);
-    double remaining=-(initial+velocity_y_)*0.5*dt;
+    dt=std::min(dt,0.05);
+    const double initial=velocity_y_;velocity_y_=std::max(-fall_terminal_speed,velocity_y_-fall_gravity*dt);
+    double remaining=-(initial+velocity_y_)*0.5*dt;const double proposed=remaining;
+    auto contact=[&] {
+        // Evaluate at actual distance travelled, not at the end of the step.
+        // In particular a stationary supported body has zero impact speed.
+        if(impact_speed) {
+            const double travel=std::max(0.0,proposed-remaining);
+            *impact_speed=std::min(fall_terminal_speed,std::sqrt(initial*initial+2*fall_gravity*travel));
+        }
+        velocity_y_=0;return true;
+    };
     while(remaining>0) {
         if(offset_y_==0) {
-            if(origin_.y<=-vertical_coordinate_limit) {velocity_y_=0;return true;}
+            if(origin_.y<=-vertical_coordinate_limit)return contact();
             for(const auto& [p,v]:cells_) {
                 (void)v;auto world=add(origin_,p);--world.y;
-                if(!valid_voxel_position(world) || blocked(world)) {velocity_y_=0;return true;}
+                if(!valid_voxel_position(world) || blocked(world))return contact();
             }
             --origin_.y;offset_y_=1.0;
         }

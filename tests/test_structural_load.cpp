@@ -4,10 +4,15 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <cmath>
 #include <unordered_map>
 #define CHECK(x) do {if(!(x)){std::cerr<<"FAIL "<<__LINE__<<" "<<#x<<'\n';std::exit(1);}}while(0)
 using namespace voxgie;
 int main() {
+    CHECK(impact_load_multiplier(0)==1000 && impact_load_multiplier(14)==2000);
+    CHECK(impact_load_multiplier(100)==52020);
+    CHECK(impact_load_multiplier(-1)==0 && impact_load_multiplier(101)==0);
+    CHECK(impact_load_multiplier(std::numeric_limits<double>::quiet_NaN())==0);
     std::vector<BodyCell> cells={{{0,0,0},red_lamp}};
     for(int y=0;y<30;++y)cells.push_back({{1,y,0},stone});
     auto body=VoxelBody::create({0,200,0},cells);CHECK(body);

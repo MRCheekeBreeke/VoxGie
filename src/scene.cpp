@@ -66,6 +66,7 @@ const Scene::EntityGeometry* Scene::entity_geometry(std::uint64_t id) const {
 }
 void Scene::refresh_entities() {
     std::unordered_map<std::uint64_t,EntityGeometry> next;
+    std::unordered_set<std::uint64_t> unchanged;
     for(const auto& b:bodies_) {
         std::vector<BodyCell> cells;cells.reserve(b.body.cells().size());
         for(auto [p,v]:b.body.cells())cells.push_back({p,v});
@@ -77,12 +78,14 @@ void Scene::refresh_entities() {
         auto old=entity_geometry_.find(b.id);
         bool equal=old!=entity_geometry_.end() && old->second.cells.size()==cells.size() &&
             std::equal(cells.begin(),cells.end(),old->second.cells.begin(),[](const BodyCell& a,const BodyCell& b){return a.position==b.position && a.material==b.material;});
-        if(equal)next.emplace(b.id,std::move(old->second));
+        if(equal){unchanged.insert(b.id);next.emplace(b.id,std::move(old->second));}
         else {
             if(next_geometry_revision_==std::numeric_limits<std::uint64_t>::max())throw std::runtime_error("Entity geometry revision exhausted");
             next.emplace(b.id,EntityGeometry{next_geometry_revision_++,std::move(cells)});
         }
     }
+    for(auto it=pending_impacts_.begin();it!=pending_impacts_.end();)
+        if(!unchanged.contains(it->first))it=pending_impacts_.erase(it);else ++it;
     entity_geometry_=std::move(next);
     // Geometry edits can change loads and old IDs must not accumulate.
     next_load_check_.clear();
@@ -331,24 +334,33 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
     for(auto& b:bodies_) {
         auto old_origin=b.body.origin();auto old_offset=b.body.offset_y(),old_speed=b.body.velocity_y();
         auto blocked=[&](Vec3 p){auto it=occupied.find(p);return terrain(p) || external_blocked(p) || (it!=occupied.end() && std::any_of(it->second.begin(),it->second.end(),[&](auto id){return id!=b.id;}));};
-        supported.push_back(b.rotation?false:b.body.fall(dt,blocked));
+        double impact_speed=0;
+        supported.push_back(b.rotation?false:b.body.fall(dt,blocked,&impact_speed));
+        if(!supported.back() || !(old_origin==b.body.origin()) || old_offset!=b.body.offset_y())pending_impacts_.erase(b.id);
+        if(supported.back() && b.body.cells().size()>1 && impact_speed>0) {
+            const auto factor=impact_load_multiplier(impact_speed);
+            if(factor>1000) {auto& pending=pending_impacts_[b.id];pending=std::max(pending,factor);next_load_check_.erase(b.id);}
+        }
         if(!(old_origin==b.body.origin()) || old_offset!=b.body.offset_y() || old_speed!=b.body.velocity_y()) {
             moved=true;
             // Conservative broad phase retains old and new positions until next tick.
             add_body(b);
         }
     }
-    // One static load plan per tick, limited and round-robin. A split is
-    // persisted atomically as independent bodies before the new view is
-    // published. This first model applies only to aligned supported bodies.
+    // One bounded load plan per tick, round-robin across static and impact
+    // work. Queued impacts do not rotate before their structural response. A
+    // successful split is durable before publishing the new scene.
     for(std::size_t i=0;i<bodies_.size();++i) {
         const auto n=(load_cursor_+i)%bodies_.size();auto& b=bodies_[n];
+        auto impact=pending_impacts_.find(b.id);const bool has_impact=impact!=pending_impacts_.end();
         if(!supported[n] || b.rotation || b.body.cells().size()<2 ||
            (next_load_check_.contains(b.id) && grain_tick_<next_load_check_[b.id]))continue;
         load_cursor_=(n+1)%bodies_.size();next_load_check_[b.id]=grain_tick_+20;
         auto blocked=[&](Vec3 p){auto it=occupied.find(p);return terrain(p) || external_blocked(p) ||
             (it!=occupied.end() && std::any_of(it->second.begin(),it->second.end(),[&](auto id){return id!=b.id;}));};
-        auto plan=plan_static_load(b.body,blocked,default_voxel_mass_grams,default_bond_strength);
+        const auto factor=has_impact?impact->second:1000u;
+        auto effective_mass=[factor](Voxel v){return default_voxel_mass_grams(v)*factor/1000;};
+        auto plan=plan_static_load(b.body,blocked,effective_mass,default_bond_strength);
         if(plan.status==LoadStatus::split && plan.components.size()<=body_limit-(bodies_.size()-1) &&
            plan.components.size()-1<=std::numeric_limits<std::uint64_t>::max()-next_id_) {
             std::vector<StoredBody> next;next.reserve(bodies_.size()-1+plan.components.size());
@@ -363,11 +375,15 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
             bodies_=std::move(next);next_id_=new_id;dirty_=false;refresh_entities();refresh_view();
             next_topple_.clear();next_load_check_.clear();return true;
         }
+        // If capacity is exhausted, keep the impact and retry later. Invalid,
+        // over-budget or still-connected plans cannot currently be applied.
+        if(plan.status!=LoadStatus::split)pending_impacts_.erase(b.id);
         break;
     }
     // One bounded rotation step per tick, round-robin with backoff.
     for(std::size_t i=0;i<bodies_.size();++i) {
         const auto n=(rotation_cursor_+i)%bodies_.size();auto& b=bodies_[n];
+        if(pending_impacts_.contains(b.id))continue;
         if(angular_enabled && b.body.cells().size()>max_angular_voxels)continue;
         if(b.rotation && (!angular_enabled || b.rotation->stopped() || std::abs(b.rotation->angle())>=1.57079632679489661923))continue;
         if(!b.rotation && (!supported[n] || (next_topple_.contains(b.id) && grain_tick_<next_topple_[b.id])))continue;

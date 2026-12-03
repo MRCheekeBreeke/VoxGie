@@ -101,6 +101,51 @@ int main() {
     }
     {World w;Storage s(loaded);s.load(w);Scene scene(w,s);CHECK(scene.bodies().size()==2);
         std::size_t count=0;for(const auto& b:scene.bodies())count+=b.body.cells().size();CHECK(count==31);}
+    // Three simultaneous landings compete for one solver slot. Each impact
+    // must survive the queue and split the brittle joint; a resting copy of
+    // the same object remains intact under static load.
+    auto impacts=dir/"impacts";fs::create_directories(impacts);
+    {
+        World w;Storage s(impacts);s.load(w);std::string error;
+        std::vector<StoredBody> bodies;std::vector<BodyCell> cells={{{0,0,0},red_lamp},{{0,1,0},stone}};
+        for(int i=0;i<4;++i) {
+            CHECK(s.set(w,{900+3*i,199,0},stone,error));
+            auto body=VoxelBody::create({900+3*i,i==3?200:250,0},cells);CHECK(body);
+            bodies.push_back({std::uint64_t(i+1),*body});
+        }
+        CHECK(s.set_scene(w,{},bodies,error));Scene scene(w,s);
+        auto resting_revision=scene.entity_geometry(4)->revision;
+        for(int i=0;i<100;++i)scene.tick(.05,[](Vec3){return false;},true);
+        CHECK(scene.bodies().size()==7 && scene.entity_geometry(4)->revision==resting_revision);
+        std::size_t lamps=0,stones=0;
+        for(const auto& b:scene.bodies())for(auto [p,v]:b.body.cells()){(void)p;lamps+=v==red_lamp;stones+=v==stone;}
+        CHECK(lamps==4 && stones==4);CHECK(scene.checkpoint(error));
+    }
+    {World w;Storage s(impacts);s.load(w);Scene scene(w,s);CHECK(scene.bodies().size()==7);
+        std::size_t cells=0;for(const auto& b:scene.bodies())cells+=b.body.cells().size();CHECK(cells==8);}
+    // An aligned body may land on another body, not just terrain.
+    auto body_impact=dir/"body-impact";fs::create_directories(body_impact);
+    {
+        World w;Storage s(body_impact);s.load(w);std::string error;CHECK(s.set(w,{930,199,0},stone,error));
+        auto lower=VoxelBody::create({930,200,0},{{{0,0,0},stone}});
+        auto upper=VoxelBody::create({930,251,0},{{{0,0,0},red_lamp},{{0,1,0},stone}});
+        CHECK(lower && upper && s.set_scene(w,{},{{1,*lower},{2,*upper}},error));Scene scene(w,s);
+        for(int i=0;i<100;++i)scene.tick(.05,[](Vec3){return false;},true);
+        CHECK(scene.bodies().size()==3);std::size_t total=0;for(const auto& b:scene.bodies())total+=b.body.cells().size();CHECK(total==3);
+    }
+    // A landing fracture uses the same atomic journal as static fracture.
+    auto impact_recovery=dir/"impact-recovery";fs::create_directories(impact_recovery);
+    {
+        World w;Storage s(impact_recovery);s.load(w);std::string error;CHECK(s.set(w,{940,199,0},stone,error));
+        auto body=VoxelBody::create({940,250,0},{{{0,0,0},red_lamp},{{0,1,0},stone}});
+        CHECK(body && s.set_scene(w,{},{{1,*body}},error));Scene scene(w,s);
+        fs::remove(impact_recovery/"bodies.vgo");fs::create_directory(impact_recovery/"bodies.vgo");
+        bool failed=false;try{for(int i=0;i<100;++i)scene.tick(.05,[](Vec3){return false;},true);}catch(const std::exception&){failed=true;}
+        CHECK(failed && s.poisoned() && fs::exists(impact_recovery/".transaction.vgj"));
+    }
+    fs::remove(impact_recovery/"bodies.vgo");
+    {World w;Storage s(impact_recovery);s.load(w);Scene scene(w,s);CHECK(scene.bodies().size()==2);
+        std::size_t total=0;for(const auto& b:scene.bodies())total+=b.body.cells().size();CHECK(total==2);}
     // If too many pieces would exceed the scene budget, do not publish a
     // partial split or drop any material.
     auto load_capacity=dir/"load-capacity";fs::create_directories(load_capacity);

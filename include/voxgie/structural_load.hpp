@@ -11,6 +11,10 @@ namespace voxgie {
 struct BondStrength { std::uint64_t vertical_grams=0, horizontal_grams=0; };
 using MaterialStrength=std::function<BondStrength(Voxel)>;
 BondStrength default_bond_strength(Voxel material) noexcept;
+// Approximate inelastic impact load with a one-voxel stopping distance.
+// Returns load multiplier in thousandths, or zero for invalid speed. This is
+// a bounded heuristic, not a stress wave/contact solver.
+std::uint32_t impact_load_multiplier(double speed_voxels_per_second) noexcept;
 
 enum class LoadStatus { stable, split, connected_failure, unsupported, limit, invalid };
 struct LoadPlan {

@@ -30,6 +30,8 @@ private:
     bool dirty_=false;
     std::size_t grain_cursor_=0,rotation_cursor_=0,load_cursor_=0;
     std::unordered_map<std::uint64_t,std::uint64_t> next_topple_,next_load_check_;
+    // Transient impacts wait their turn for the bounded structural solver.
+    std::unordered_map<std::uint64_t,std::uint32_t> pending_impacts_;
     std::uint64_t grain_tick_=0;
     std::uint64_t next_geometry_revision_=1;
     std::unordered_map<std::uint64_t,EntityGeometry> entity_geometry_;

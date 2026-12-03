@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <deque>
+#include <cmath>
 #include <limits>
 #include <unordered_map>
 
@@ -24,6 +25,13 @@ BondStrength default_bond_strength(Voxel v) noexcept {
     case red_lamp: case green_lamp: case blue_lamp: return {100000,50000};
     default:return {};
     }
+}
+std::uint32_t impact_load_multiplier(double speed) noexcept {
+    if(!std::isfinite(speed) || speed<0 || speed>VoxelBody::fall_terminal_speed)return 0;
+    // One voxel of stopping distance: kinetic energy / (mass * g * distance),
+    // added to ordinary gravity. Materials and exact stopping distance remain
+    // approximate, and the multiplier is bounded by terminal speed.
+    return 1000+static_cast<std::uint32_t>(std::floor(speed*speed*1000/(2*VoxelBody::fall_gravity)));
 }
 LoadPlan plan_static_load(const VoxelBody& body,const VoxelBody::Blocked& blocked,
     const std::function<std::uint64_t(Voxel)>& mass,const MaterialStrength& strength,std::size_t max_voxels) {

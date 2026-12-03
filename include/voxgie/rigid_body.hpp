@@ -38,6 +38,7 @@ public:
     static constexpr std::size_t max_voxels=65536;
     // A separate bound keeps conservative angular collision work predictable.
     static constexpr std::size_t max_rotating_voxels=32768;
+    static constexpr double fall_gravity=98.0,fall_terminal_speed=100.0; // voxels / s² and voxels / s
     using Cells=std::unordered_map<Vec3,Voxel,Vec3Hash>;
     using Blocked=std::function<bool(Vec3)>;
     // Input must form one face-connected component, without duplicate or air cells.
@@ -54,8 +55,10 @@ public:
     std::optional<std::vector<VoxelBody>> edited(const std::vector<BodyCell>& edits) const;
     // Gravity and collision against a stable external grid snapshot. The body
     // must initially be disjoint from it. Unknown cells must be reported blocked.
-    // Returns true when the body is supported by a blocker. Axis-aligned only.
-    bool fall(double dt,const Blocked& blocked);
+    // Returns true when supported. If requested, impact_speed is the positive
+    // vertical speed at contact (zero for a body already at rest), in voxels/s.
+    // Axis-aligned only; invalid dt leaves motion unchanged and reports zero.
+    bool fall(double dt,const Blocked& blocked,double* impact_speed=nullptr);
     // Select the same support edge used by topple without changing geometry.
     // A stable, airborne, oversized or massless body has no pivot.
     std::optional<RotationPivot> tipping_pivot(const Blocked& blocked,
