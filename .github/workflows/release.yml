@@ -10,10 +10,16 @@ on:
         description: Exact 40-character tested commit
         required: true
         type: string
+      verify_only:
+        description: Verify an existing draft asset without rebuilding
+        required: false
+        default: false
+        type: boolean
 permissions:
   contents: write
 jobs:
   windows-package:
+    if: ${{ !inputs.verify_only }}
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
@@ -68,3 +74,48 @@ jobs:
           Write-Output "SHA256 $((Get-FileHash -Algorithm SHA256 $name).Hash)"
           gh release upload "$env:RELEASE_TAG" "$name"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  verify:
+    if: ${{ inputs.verify_only }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download and validate draft package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,40}$ ]]
+          [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          gh release view "$RELEASE_TAG" --json tagName,isDraft,isPrerelease,targetCommitish > release.json
+          gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" > assets.json
+          name="VoxGie-$RELEASE_TAG-windows-x64.zip"
+          gh release download "$RELEASE_TAG" --pattern "$name"
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, zipfile
+          tag, commit = os.environ['RELEASE_TAG'], os.environ['RELEASE_COMMIT']
+          release = json.load(open('release.json', encoding='utf-8'))
+          assert release == {'tagName': tag, 'isDraft': True, 'isPrerelease': True, 'targetCommitish': commit}, release
+          name = f'VoxGie-{tag}-windows-x64.zip'
+          assets = [a for a in json.load(open('assets.json', encoding='utf-8'))['assets'] if a['name'] == name]
+          assert len(assets) == 1 and assets[0]['state'] == 'uploaded', assets
+          data = pathlib.Path(name).read_bytes()
+          digest = 'sha256:' + hashlib.sha256(data).hexdigest()
+          assert digest == assets[0]['digest'] and len(data) == assets[0]['size'], (digest, assets[0]['digest'])
+          with zipfile.ZipFile(name) as archive:
+              assert archive.testzip() is None, 'Corrupt ZIP entry'
+              names = archive.namelist()
+              assert len(names) == len(set(n.lower() for n in names)), 'Duplicate names'
+              for entry in names:
+                  path = pathlib.PurePosixPath(entry.replace('\\', '/'))
+                  assert not path.is_absolute() and '..' not in path.parts and ':' not in entry, entry
+              required = {'voxgie_game.exe', 'voxgie_server.exe', 'voxgie_client.exe', 'voxgie_viewer.exe', 'PLAY.bat', 'SERVER.bat', 'WINDOWS.txt', 'README.md'}
+              assert required <= set(names), (required - set(names), names)
+              for binary in (n for n in required if n.endswith('.exe')):
+                  assert archive.read(binary)[:2] == b'MZ', binary
+              assert any(n.startswith('docs/') and not n.endswith('/') for n in names), names
+              print('Verified ZIP entries:', ', '.join(names))
+          print('Verified', name, digest, 'target', commit)
+          PY
