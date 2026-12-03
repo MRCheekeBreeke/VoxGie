@@ -51,6 +51,53 @@ int main(int argc, char** argv) {
         if(cache.sky_keys().size()>4096)return 7;
         std::cout<<"Sky snapshots survive randomized edits, deletion and bounded eviction\n";return 0;
     }
+    if(argc==2 && std::string(argv[1])=="--empty-group-snapshot-isolation") {
+        Cache cache;auto empty=std::make_shared<CachedChunk>();auto solid=std::make_shared<CachedChunk>();solid->empty=false;
+        std::unordered_map<Vec3,std::shared_ptr<const CachedChunk>,Vec3Hash> reference;std::mt19937 rng(125);
+        // Fill multiple complete 8x8x8 groups, including negative coordinates.
+        for(int g=-2;g<3;++g)for(int y=0;y<8;++y)for(int z=0;z<8;++z)for(int x=0;x<8;++x) {
+            Vec3 p{g*8+x,y,z};cache.set(p,empty);reference[p]=empty;
+        }
+        // Exercise all transitions across the full-group threshold while an
+        // older snapshot is retained, including a negative group coordinate.
+        Vec3 boundary{-16,0,0};Cache complete=cache;
+        cache.set(boundary,solid);
+        if(cache.empty_group(boundary) || !complete.empty_group(boundary))return 2;
+        Cache incomplete=cache;cache.set(boundary,empty);
+        if(!cache.empty_group(boundary) || incomplete.empty_group(boundary))return 3;
+        cache.set(boundary,{});
+        if(cache.empty_group(boundary) || !complete.empty_group(boundary))return 4;
+        cache.set(boundary,empty);
+        if(!cache.empty_group(boundary))return 5;
+        auto full=[&](Vec3 p) {
+            int g=int(std::floor(double(p.x)/8.));
+            for(int y=0;y<8;++y)for(int z=0;z<8;++z)for(int x=0;x<8;++x) {
+                auto it=reference.find({g*8+x,y,z});if(it==reference.end() || !it->second->empty)return false;
+            }
+            return true;
+        };
+        for(int step=0;step<3000;++step) {
+            Vec3 p{int(rng()%40)-16,int(rng()%8),int(rng()%8)};
+            bool previous=full(p);auto old=cache.get(p);Cache frozen=cache;
+            std::shared_ptr<const CachedChunk> next;
+            switch(rng()%3) {case 0:next=empty;break;case 1:next=solid;break;default:break;}
+            cache.set(p,next);if(next)reference[p]=next;else reference.erase(p);
+            if(frozen.get(p)!=old || frozen.empty_group(p)!=previous || cache.get(p)!=next.get() || cache.empty_group(p)!=full(p))return 1;
+        }
+        std::cout<<"Empty group counts and snapshot isolation verified\n";return 0;
+    }
+    if(argc==2 && std::string(argv[1])=="--empty-group-snapshot-benchmark") {
+        Cache cache;auto empty=std::make_shared<CachedChunk>();auto solid=std::make_shared<CachedChunk>();solid->empty=false;
+        for(int z=0;z<64;++z)for(int x=0;x<64;++x)cache.set({8*x,0,8*z},empty);
+        constexpr int count=2000;std::uint64_t checksum=0;auto begin=Clock::now();
+        for(int i=0;i<count;++i) {
+            Vec3 p{8*(i%64),0,8*((i/64)%64)};auto old=cache.get(p);Cache snapshot=cache;
+            auto next=old==empty.get()?solid:empty;cache.set(p,next);
+            if(snapshot.get(p)!=old || cache.get(p)!=next.get())return 1;
+            checksum+=(snapshot.get(p)->empty?1:2)+(cache.get(p)->empty?1:2);
+        }
+        std::cout<<"Cache snapshot and update "<<count<<" times over 4096 empty groups: "<<std::chrono::duration<double,std::milli>(Clock::now()-begin).count()<<" ms, checksum "<<checksum<<" (not FPS)\n";return 0;
+    }
     if(argc==2 && std::string(argv[1])=="--sky-snapshot-benchmark") {
         Cache cache;auto column=std::make_shared<SkyColumn>();column->heights.fill(10);
         for(int z=0;z<64;++z)for(int x=0;x<64;++x)cache.set_sky({x,0,z},column);

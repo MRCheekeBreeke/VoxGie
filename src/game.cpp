@@ -83,7 +83,15 @@ class Cache {
     struct Page { std::array<std::shared_ptr<const CachedChunk>,page_edge*page_edge> chunks{}; std::size_t used=0; };
     struct Slice { std::unordered_map<Vec3,std::shared_ptr<Page>,Vec3Hash> pages; };
     std::unordered_map<std::int64_t,std::shared_ptr<Slice>> slices_;
-    std::unordered_map<Vec3,unsigned short,Vec3Hash> empty_counts_;
+    using EmptyCounts=std::unordered_map<Vec3,unsigned short,Vec3Hash>;
+    static constexpr std::size_t empty_shards=64;
+    std::array<std::shared_ptr<EmptyCounts>,empty_shards> empty_counts_{};
+    EmptyCounts& writable_empty_counts(std::size_t shard) {
+        auto& p=empty_counts_[shard];
+        if(!p)p=std::make_shared<EmptyCounts>();
+        else if(p.use_count()!=1)p=std::make_shared<EmptyCounts>(*p);
+        return *p;
+    }
     std::size_t count_=0;
     static std::int64_t divide8(std::int64_t v) {auto q=v/8,r=v%8;return q-(r<0);}
     static Vec3 page_key(Vec3 c) {return {divide8(c.x),0,divide8(c.z)};}
@@ -99,7 +107,8 @@ public:
     }
     bool empty_group(Vec3 c) const {
         if(!valid_chunk_position(c)) return false;
-        auto it=empty_counts_.find(group(c));return it!=empty_counts_.end() && it->second==512;
+        auto g=group(c);const auto& shard=empty_counts_[Vec3Hash{}(g)%empty_shards];
+        if(!shard)return false;auto it=shard->find(g);return it!=shard->end() && it->second==512;
     }
     void set(Vec3 c,std::shared_ptr<const CachedChunk> p) {
         if(!valid_chunk_position(c)) return;
@@ -111,9 +120,12 @@ public:
         else if(page->second.use_count()!=1) page->second=std::make_shared<Page>(*page->second);
         auto& entry=page->second->chunks[slot(c)];
         if(!entry && p) {++count_;++page->second->used;} else if(entry && !p) {--count_;--page->second->used;}
-        auto g=group(c);
-        if(entry && entry->empty) {auto n=empty_counts_.find(g);if(--n->second==0)empty_counts_.erase(n);}
-        if(p && p->empty) ++empty_counts_[g];
+        const bool was_empty=entry && entry->empty, is_empty=p && p->empty;
+        if(was_empty!=is_empty) {
+            auto g=group(c);auto& counts=writable_empty_counts(Vec3Hash{}(g)%empty_shards);
+            if(was_empty) {auto n=counts.find(g);if(--n->second==0)counts.erase(n);}
+            else ++counts[g];
+        }
         entry=std::move(p);
         if(!page->second->used) {y->second->pages.erase(page);if(y->second->pages.empty())slices_.erase(y);}
     }
