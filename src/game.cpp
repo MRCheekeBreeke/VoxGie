@@ -675,6 +675,20 @@ public:
         pending_.insert(c);jobs_.push_back({c,sig,std::move(snapshot)});wake_.notify_one();return true;
     }
     bool full() {std::lock_guard lock(mutex_);return pending_.size()>=limit;}
+    // Drop obsolete queued/completed work promptly. An in-flight build cannot
+    // be cancelled; the render thread validates its signature on completion.
+    void discard_stale(const Cache& current) {
+        std::lock_guard lock(mutex_);
+        auto valid=[&](Vec3 c,const Signature& sig) {
+            auto chunk=current.get(c);return chunk && !chunk->empty && current.mesh_signature(c)==sig;
+        };
+        for(auto it=jobs_.begin();it!=jobs_.end();) {
+            if(!valid(it->coord,it->signature)) {pending_.erase(it->coord);it=jobs_.erase(it);}else ++it;
+        }
+        for(auto it=ready_.begin();it!=ready_.end();) {
+            if(!valid(it->coord,it->signature)) {pending_.erase(it->coord);it=ready_.erase(it);}else ++it;
+        }
+    }
     bool pop(Result& result) {
         std::lock_guard lock(mutex_);if(ready_.empty())return false;
         result=std::move(ready_.front());ready_.pop_front();pending_.erase(result.coord);return true;

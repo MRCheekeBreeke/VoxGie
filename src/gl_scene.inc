@@ -204,7 +204,7 @@ public:
         glEnableClientState_(GL_VERTEX_ARRAY); glEnableClientState_(GL_COLOR_ARRAY);glEnableClientState_(GL_NORMAL_ARRAY);glEnableClientState_(GL_TEXTURE_COORD_ARRAY);
         active_texture_(GL_TEXTURE0);glBindTexture_(GL_TEXTURE_2D,material_texture_);use_(program_);
         uniform1i_(atlas_location_,0);uniform1f_(max_distance_,float(maxdist));
-        if(previous_cache_!=cache_snapshot)++cache_epoch_;
+        if(previous_cache_!=cache_snapshot) {++cache_epoch_;if(worker_)worker_->discard_stale(cache);}
         if(order_!=order) { order_=order; cursor_=0; }
         static const std::vector<Vec3> empty_order;
         const auto& ordered=order_ ? *order_ : empty_order;

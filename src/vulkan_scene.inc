@@ -302,7 +302,7 @@ public:
     const void* render(const std::shared_ptr<const Cache>& snapshot,const EntitySnapshot& entities,const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist,Hit selected,int brush,const std::shared_ptr<const std::vector<Vec3>>& order) {
         try {
             const Cache& cache=*snapshot;
-            if(previous_cache_!=snapshot)++cache_epoch_;
+            if(previous_cache_!=snapshot) {++cache_epoch_;if(worker_)worker_->discard_stale(cache);}
             if(order_!=order) {order_=order;cursor_=0;}
             static const std::vector<Vec3> none; const auto& ordered=order_?*order_:none;
             auto start=Clock::now();int built=0;

@@ -48,6 +48,31 @@ int main(int argc, char** argv) {
         while(!worker.pop(r) && Clock::now()<deadline)std::this_thread::sleep_for(std::chrono::milliseconds(1));
         if(r.error || r.vertices.size()!=6 || r.signature!=after->mesh_signature({0,0,0}))return 7;
         for(auto q:r.vertices)if(q.material!=snow)return 8;
+        // Hold one job in-flight to deterministically exercise removal of an
+        // obsolete queued job while keeping unrelated work intact.
+        {
+            std::mutex mutex;std::condition_variable cv;bool running=false,release=false;
+            TerrainMeshWorker<MeshQuad> slow([&](const std::vector<MeshQuad>& faces) {
+                std::unique_lock lock(mutex);running=true;cv.notify_one();cv.wait(lock,[&]{return release;});return faces;
+            });
+            if(!slow.submit({0,0,0},before->mesh_signature({0,0,0}),before))return 9;
+            {std::unique_lock lock(mutex);if(!cv.wait_for(lock,std::chrono::seconds(5),[&]{return running;})) {release=true;cv.notify_one();return 10;}}
+            auto latest=std::make_shared<Cache>(*before);latest->set({3,0,0},snow_block);
+            bool ok=slow.submit({3,0,0},before->mesh_signature({3,0,0}),before) && slow.submit({6,0,0},before->mesh_signature({6,0,0}),before);
+            slow.discard_stale(*latest);
+            ok=ok && slow.submit({3,0,0},latest->mesh_signature({3,0,0}),latest);
+            {std::lock_guard lock(mutex);release=true;}cv.notify_one();
+            if(!ok)return 11;
+            int count=0;bool saw_snow=false;auto end=Clock::now()+std::chrono::seconds(10);
+            while(count<3 && Clock::now()<end) {
+                TerrainMeshWorker<MeshQuad>::Result item;
+                if(!slow.pop(item)) {std::this_thread::sleep_for(std::chrono::milliseconds(1));continue;}
+                if(item.error || item.signature!=latest->mesh_signature(item.coord))return 12;
+                if(item.coord==Vec3{3,0,0}) {if(item.vertices.empty() || item.vertices[0].material!=snow)return 13;saw_snow=true;}
+                ++count;
+            }
+            if(count!=3 || !saw_snow)return 14;
+        }
         std::cout<<"Bounded asynchronous terrain jobs preserve snapshots, deduplicate and retry changed chunks\n";return 0;
     }
     if(argc==2 && std::string(argv[1])=="--entity-render") {
