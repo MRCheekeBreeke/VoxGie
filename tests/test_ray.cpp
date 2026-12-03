@@ -595,6 +595,26 @@ int main(int argc, char** argv) {
                 for(int i=0;i<10;++i)if(entity_pixel(async,{})!=empty)return 1;
 
             }
+            // Unchanged entity geometry stays in the mapped Vulkan buffer;
+            // pose changes, camera rebasing and buffer movement force upload.
+            {
+                VulkanScene cached;if(!cached.init())return 1;
+                auto entity=EntityReplica::create(124,1,{0,0,0},0,{{{8,8,12},stone}});if(!entity)return 1;
+                EntitySnapshot body{std::make_shared<const EntityReplica>(*entity)};
+                auto world=std::make_shared<Cache>();auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0},{2,0,0}});
+                auto draw=[&](const std::shared_ptr<Cache>& c,const EntitySnapshot& e,Vector eye){return cached.render(c,e,{},eye,0,0,64,Hit{},0,order);};
+                if(!draw(world,body,{8,8,2}))return 1;auto total=cached.upload_bytes();
+                if(!draw(world,body,{8,8,2}) || cached.upload_bytes()-total!=6*40) {std::cerr<<"Vulkan reuploaded unchanged entity\n";return 1;}
+                total=cached.upload_bytes();auto moved=*entity;if(!moved.set_pose({0,0,0},.25))return 1;
+                EntitySnapshot moved_body{std::make_shared<const EntityReplica>(moved)};
+                if(!draw(world,moved_body,{8,8,2}) || cached.upload_bytes()-total!=42*40) {std::cerr<<"Vulkan missed entity pose update\n";return 1;}
+                total=cached.upload_bytes();if(!draw(world,moved_body,{24,8,2}) || cached.upload_bytes()-total!=42*40) {std::cerr<<"Vulkan missed entity origin rebase\n";return 1;}
+                auto blocks=std::make_shared<Cache>();auto block=std::make_shared<CachedChunk>();block->empty=false;block->blocks[index(8,8,8)]=stone;
+                blocks->set({0,0,0},block);blocks->set({2,0,0},block);total=cached.upload_bytes();
+                for(int i=0;i<10 && cached.mesh_count()<2;++i)if(!draw(blocks,moved_body,{24,8,2}))return 1;
+                if(cached.mesh_count()!=2 || cached.upload_bytes()-total<114*40) {std::cerr<<"Vulkan dynamic range not reuploaded after terrain growth\n";return 1;}
+                total=cached.upload_bytes();if(!draw(blocks,moved_body,{24,8,2}) || cached.upload_bytes()-total!=6*40)return 1;
+            }
             // Two readback buffers overlap the next GPU frame with SDL's
             // consumption of the previous one, without racing mapped memory.
             {

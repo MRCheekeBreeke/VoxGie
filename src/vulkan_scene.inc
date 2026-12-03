@@ -60,7 +60,14 @@ class VulkanScene {
     std::vector<Vec3> dirty_meshes_;
     struct EntityMeshCache {std::uint64_t revision{};Vec3 anchor{};std::vector<Vertex> vertices;bool rejected=false;std::uint64_t memory_generation=0;};
     std::unordered_map<std::uint64_t,EntityMeshCache> entity_meshes_;
-    std::vector<Vertex> entity_frame_;
+    std::vector<Vertex> entity_frame_,sun_frame_;
+    struct EntityPoseKey {
+        std::uint64_t id,revision;Vec3 origin,pivot;double offset,angle;int axis,sign;std::size_t vertices;bool rotating;
+        bool operator==(const EntityPoseKey&) const = default;
+    };
+    std::vector<EntityPoseKey> cached_entity_poses_;
+    bool entity_frame_valid_=false;
+    VkDeviceSize uploaded_dynamic_offset_=VK_WHOLE_SIZE;
     std::shared_ptr<const std::vector<Vec3>> order_;
     std::shared_ptr<const Cache> previous_cache_;
     std::size_t cursor_=0, mesh_bytes_=0;
@@ -383,7 +390,7 @@ public:
                     if(found!=entity_revisions.end() && found->second==result.revision)install_entity(result.id,result.revision,result.anchor,std::move(result.vertices));
                 }
             }
-            entity_frame_.clear();bool built_entity=false;
+            bool built_entity=false;std::vector<EntityPoseKey> poses;poses.reserve(entities.size());
             for(const auto& e:entities) {
                 auto it=entity_meshes_.find(e->id());
                 if(it!=entity_meshes_.end() && it->second.rejected && it->second.memory_generation!=memory_generation_ && !built_entity) {
@@ -393,19 +400,28 @@ public:
                     if(entity_worker_) {if(entity_worker_->submit(e))built_entity=true;}
                     else {built_entity=true;auto mesh=mesh_entity(*e);install_entity(e->id(),e->revision(),mesh.anchor,encode_entity(mesh));it=entity_meshes_.find(e->id());}
                 }
-                if(it==entity_meshes_.end())continue;
-                const auto& m=it->second;auto o=e->origin();auto first=entity_frame_.size();
-                entity_frame_.insert(entity_frame_.end(),m.vertices.begin(),m.vertices.end());
-                float dx=float(double(o.x+m.anchor.x)-x_origin),dy=float(double(o.y+m.anchor.y)-y_origin+e->offset_y()),dz=float(double(o.z+m.anchor.z)-z_origin);
-                for(std::size_t i=first;i<entity_frame_.size();++i) {
-                    auto& v=entity_frame_[i];
-                    if(e->rotation_pivot()) {
-                        auto point=e->world_point({double(m.anchor.x)+v.x,double(m.anchor.y)+v.y,double(m.anchor.z)+v.z});
-                        auto normal=e->world_direction({v.nx,v.ny,v.nz});
-                        v.x=float(point.x-x_origin);v.y=float(point.y-y_origin);v.z=float(point.z-z_origin);
-                        v.nx=float(normal.x);v.ny=float(normal.y);v.nz=float(normal.z);
-                    } else {v.x+=dx;v.y+=dy;v.z+=dz;}
+                auto pivot=e->rotation_pivot();
+                poses.push_back({e->id(),e->revision(),e->origin(),pivot?pivot->pivot:Vec3{},e->offset_y(),e->rotation_angle(),pivot?pivot->axis:0,pivot?pivot->sign:0,it==entity_meshes_.end()?0:it->second.vertices.size(),bool(pivot)});
+            }
+            bool entity_geometry_changed=!entity_frame_valid_ || origin_changed || poses!=cached_entity_poses_;
+            if(entity_geometry_changed) {
+                entity_frame_.clear();
+                for(const auto& e:entities) {
+                    auto it=entity_meshes_.find(e->id());if(it==entity_meshes_.end())continue;
+                    const auto& m=it->second;auto o=e->origin();auto first=entity_frame_.size();
+                    entity_frame_.insert(entity_frame_.end(),m.vertices.begin(),m.vertices.end());
+                    float dx=float(double(o.x+m.anchor.x)-x_origin),dy=float(double(o.y+m.anchor.y)-y_origin+e->offset_y()),dz=float(double(o.z+m.anchor.z)-z_origin);
+                    for(std::size_t i=first;i<entity_frame_.size();++i) {
+                        auto& v=entity_frame_[i];
+                        if(e->rotation_pivot()) {
+                            auto point=e->world_point({double(m.anchor.x)+v.x,double(m.anchor.y)+v.y,double(m.anchor.z)+v.z});
+                            auto normal=e->world_direction({v.nx,v.ny,v.nz});
+                            v.x=float(point.x-x_origin);v.y=float(point.y-y_origin);v.z=float(point.z-z_origin);
+                            v.nx=float(normal.x);v.ny=float(normal.y);v.nz=float(normal.z);
+                        } else {v.x+=dx;v.y+=dy;v.z+=dz;}
+                    }
                 }
+                cached_entity_poses_=std::move(poses);entity_frame_valid_=true;
             }
             bool players_changed=origin_changed || players.size()!=cached_players_.size();
             if(!players_changed) for(std::size_t i=0;i<players.size();++i)
@@ -420,12 +436,13 @@ public:
                 cached_players_=players;
             }
             // The sun is a distant, depth-tested billboard, behind the world.
+            sun_frame_.clear();
             {float y=float(eye.y-y_origin+maxdist-1),x=float(eye.x-x_origin),z=float(eye.z-z_origin),r=float((maxdist-1)*.045);
              const float p[4][3]={{x-r,y,z-r},{x+r,y,z-r},{x+r,y,z+r},{x-r,y,z+r}};
-             for(int i:{0,1,2,0,2,3})entity_frame_.push_back({p[i][0],p[i][1],p[i][2],1,.945f,.698f,0,0,0});}
+             for(int i:{0,1,2,0,2,3})sun_frame_.push_back({p[i][0],p[i][1],p[i][2],1,.945f,.698f,0,0,0});}
             cached_origin_=origin;
             require(vkWaitForFences_(device_,1,&fence_,VK_TRUE,UINT64_MAX),"wait for frame");
-            const std::size_t geometry_size=arena_.extent()*sizeof(Vertex), entity_size=entity_frame_.size()*sizeof(Vertex), avatar_size=avatar_cache_.size()*sizeof(Vertex);
+            const std::size_t geometry_size=arena_.extent()*sizeof(Vertex), entity_mesh_size=entity_frame_.size()*sizeof(Vertex), sun_size=sun_frame_.size()*sizeof(Vertex), entity_size=entity_mesh_size+sun_size, avatar_size=avatar_cache_.size()*sizeof(Vertex);
             VkDeviceSize size=geometry_size+entity_size+avatar_size; bool reallocated=false;
             if(size>vertex_capacity_) {
                 if(vertex_data_) {vkUnmapMemory_(device_,vertex_memory_);vertex_data_=nullptr;}
@@ -450,7 +467,11 @@ public:
             }
             dirty_meshes_.clear();
             if(copied) {++geometry_uploads_;geometry_upload_bytes_+=copied;upload_bytes_+=copied;}
-            if(entity_size) {std::memcpy(static_cast<char*>(vertex_data_)+geometry_size,entity_frame_.data(),entity_size);upload_bytes_+=entity_size;}
+            if(entity_mesh_size && (reallocated || entity_geometry_changed || uploaded_dynamic_offset_!=geometry_size)) {
+                std::memcpy(static_cast<char*>(vertex_data_)+geometry_size,entity_frame_.data(),entity_mesh_size);upload_bytes_+=entity_mesh_size;
+            }
+            if(sun_size) {std::memcpy(static_cast<char*>(vertex_data_)+geometry_size+entity_mesh_size,sun_frame_.data(),sun_size);upload_bytes_+=sun_size;}
+            uploaded_dynamic_offset_=geometry_size;
             // Entity size can change each frame, shifting the avatar range.
             if(avatar_size) {
                 std::memcpy(static_cast<char*>(vertex_data_)+geometry_size+entity_size,avatar_cache_.data(),avatar_size);upload_bytes_+=avatar_size;
@@ -487,7 +508,7 @@ public:
                 }
                 push.chunk_offset[0]=push.chunk_offset[1]=push.chunk_offset[2]=0;
                 vkCmdPushConstants_(command_,layout_,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(push),&push);
-                const auto dynamic_count=entity_frame_.size()+avatar_cache_.size();
+                const auto dynamic_count=entity_frame_.size()+sun_frame_.size()+avatar_cache_.size();
                 if(dynamic_count)vkCmdDraw_(command_,static_cast<uint32_t>(dynamic_count),1,static_cast<uint32_t>(arena_.extent()),0);
             }
             vkCmdEndRenderPass_(command_);
