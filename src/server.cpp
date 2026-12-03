@@ -442,7 +442,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                         auto identity=c.tls->identity();bool duplicate=false;
                         if(!identity.empty())for(const auto& other:clients)if(&other!=&c && other.alive && other.tls_ready && other.auth_identity==identity) {duplicate=true;break;}
                         if(duplicate) {log.write("secure_rejected",{{"peer",c.peer},{"reason","identity_in_use"}});c.alive=false;}
-                        else {c.tls_ready=true;c.tls_read_wait=secure_want_read;c.auth_identity=std::move(identity);c.can_edit=c.tls->can_edit();log.write("secure_connected",{{"peer",c.peer},{"identity",c.auth_identity},{"protocol","TLS1.2 ECDHE-PSK CHACHA20-POLY1305"}});}
+                        else {c.tls_ready=true;c.tls_read_wait=secure_want_read;c.auth_identity=std::move(identity);c.can_edit=c.tls->can_edit();log.write("secure_connected",{{"peer",c.peer},{"identity",c.auth_identity},{"protocol",c.tls->protocol()}});}
                     }
                     else if(result==secure_want_read || result==secure_want_write)c.tls_wait=result;
                     else {log.write("secure_rejected",{{"peer",c.peer}});c.alive=false;}
