@@ -49,7 +49,7 @@ class VulkanScene {
     struct Mesh { std::array<std::uint64_t,36> signature{}; std::vector<Vertex> vertices; std::uint64_t checked_epoch=0; std::uint32_t first_vertex=0; bool rejected=false; std::uint64_t memory_generation=0; bool dirty=false; };
     std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
     MeshArena arena_;
-    std::unique_ptr<TerrainMeshWorker> worker_;
+    std::unique_ptr<TerrainMeshWorker<Vertex>> worker_;
     std::vector<Vec3> dirty_meshes_;
     struct EntityMeshCache {std::uint64_t revision{};Vec3 anchor{};std::vector<Vertex> vertices;bool rejected=false;std::uint64_t memory_generation=0;};
     std::unordered_map<std::uint64_t,EntityMeshCache> entity_meshes_;
@@ -82,18 +82,21 @@ class VulkanScene {
             mesh.first_vertex=static_cast<std::uint32_t>(*pos);mesh.dirty=true;dirty_meshes_.push_back(coord);
         }
     }
-    void install_mesh(Vec3 c,const std::array<std::uint64_t,36>& sig,const std::vector<MeshQuad>& faces) {
-        auto it=meshes_.find(c);if(it!=meshes_.end())erase(it);
-        std::size_t bytes=faces.size()*6*sizeof(Vertex);
-        if(bytes>max_mesh_bytes_-mesh_bytes_) {meshes_.emplace(c,Mesh{sig,{},cache_epoch_,0,true,memory_generation_});++rejected_meshes_;return;}
-        std::vector<Vertex> out; out.reserve(faces.size()*6);
-        for(auto& q:faces) {
+    static std::vector<Vertex> encode_mesh(const std::vector<MeshQuad>& faces) {
+        std::vector<Vertex> out;out.reserve(faces.size()*6);
+        for(const auto& q:faces) {
             auto key=q.light_key;
             RgbLight light{std::uint8_t((key>>4)&15),std::uint8_t((key>>8)&15),std::uint8_t((key>>12)&15)};
             constexpr std::array<int,6> standard={0,1,2,0,2,3}, flipped={1,2,3,1,3,0};
             const auto& triangles=q.ambient[0]+q.ambient[2]>q.ambient[1]+q.ambient[3] ? flipped : standard;
             for(int i : triangles) { auto p=q.corners[i]; out.push_back({float(p.x),float(p.y),float(p.z),float(q.material),ambient_factor(q.ambient[i]),float(key&15)/15.0f,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0),light.r/15.0f,light.g/15.0f,light.b/15.0f}); }
         }
+        return out;
+    }
+    void install_mesh(Vec3 c,const std::array<std::uint64_t,36>& sig,std::vector<Vertex> out) {
+        auto it=meshes_.find(c);if(it!=meshes_.end())erase(it);
+        std::size_t bytes=out.size()*sizeof(Vertex);
+        if(bytes>max_mesh_bytes_-mesh_bytes_) {meshes_.emplace(c,Mesh{sig,{},cache_epoch_,0,true,memory_generation_});++rejected_meshes_;return;}
         auto pos=arena_.allocate(out.size());
         if(!pos) {compact_arena();pos=arena_.allocate(out.size());}
         if(!pos) throw std::runtime_error("mesh arena exhausted");
@@ -107,7 +110,7 @@ class VulkanScene {
         if(!current || current->empty) {if(it!=meshes_.end())erase(it);return false;}
         auto sig=signature(cache,c);
         if(it!=meshes_.end() && it->second.signature==sig && (!it->second.rejected || it->second.memory_generation==memory_generation_)) {it->second.checked_epoch=cache_epoch_;return false;}
-        ++mesh_builds_;auto faces=build_terrain_mesh(cache,c);install_mesh(c,sig,faces);return true;
+        ++mesh_builds_;auto faces=build_terrain_mesh(cache,c);install_mesh(c,sig,encode_mesh(faces));return true;
     }
     void require(VkResult r,const char* what) { if(r!=VK_SUCCESS) throw std::runtime_error(std::string(what)+" ("+std::to_string(r)+")"); }
     uint32_t memory_type(uint32_t bits,VkMemoryPropertyFlags flags) {
@@ -194,7 +197,7 @@ class VulkanScene {
     }
 public:
     explicit VulkanScene(std::size_t budget=128u*1024u*1024u,int frame_width=960,bool asynchronous=false,bool async_mesh=false)
-        :asynchronous_(asynchronous),width(static_cast<std::uint32_t>(frame_width)),height(static_cast<std::uint32_t>(frame_width*9/16)),max_mesh_bytes_(budget),arena_(budget/sizeof(Vertex)),worker_(async_mesh?std::make_unique<TerrainMeshWorker>():nullptr) {}
+        :asynchronous_(asynchronous),width(static_cast<std::uint32_t>(frame_width)),height(static_cast<std::uint32_t>(frame_width*9/16)),max_mesh_bytes_(budget),arena_(budget/sizeof(Vertex)),worker_(async_mesh?std::make_unique<TerrainMeshWorker<Vertex>>(encode_mesh):nullptr) {}
     bool init() {
         try {
 #ifdef _WIN32
@@ -298,11 +301,11 @@ public:
             static const std::vector<Vec3> none; const auto& ordered=order_?*order_:none;
             auto start=Clock::now();int built=0;
             if(worker_) {
-                TerrainMeshWorker::Result result;
+                TerrainMeshWorker<Vertex>::Result result;
                 while(Clock::now()-start<std::chrono::milliseconds(4) && worker_->pop(result)) {
                     if(result.error)std::rethrow_exception(result.error);
                     auto chunk=cache.get(result.coord);
-                    if(chunk && !chunk->empty && signature(cache,result.coord)==result.signature)install_mesh(result.coord,result.signature,result.faces);
+                    if(chunk && !chunk->empty && signature(cache,result.coord)==result.signature)install_mesh(result.coord,result.signature,std::move(result.vertices));
                 }
             }
             auto request=[&](Vec3 c) {

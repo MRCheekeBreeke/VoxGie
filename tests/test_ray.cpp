@@ -31,23 +31,23 @@ int main(int argc, char** argv) {
         auto before=std::make_shared<Cache>();auto stone_block=std::make_shared<CachedChunk>();stone_block->empty=false;stone_block->blocks[index(8,8,8)]=stone;
         for(int x=0;x<8;++x)before->set({x*3,0,0},stone_block);
         auto after=std::make_shared<Cache>(*before);auto snow_block=std::make_shared<CachedChunk>();snow_block->empty=false;snow_block->blocks[index(8,8,8)]=snow;after->set({0,0,0},snow_block);
-        TerrainMeshWorker worker;
+        TerrainMeshWorker<MeshQuad> worker([](const std::vector<MeshQuad>& faces){return faces;});
         for(int x=0;x<8;++x) {Vec3 c{x*3,0,0};if(!worker.submit(c,before->mesh_signature(c),before))return 1;}
         if(!worker.full() || worker.submit({0,0,0},after->mesh_signature({0,0,0}),after) || worker.submit({30,0,0},before->mesh_signature({30,0,0}),before))return 2;
         auto deadline=Clock::now()+std::chrono::seconds(10);int received=0;
         while(received<8 && Clock::now()<deadline) {
-            TerrainMeshWorker::Result r;
+            TerrainMeshWorker<MeshQuad>::Result r;
             if(!worker.pop(r)) {std::this_thread::sleep_for(std::chrono::milliseconds(1));continue;}
-            if(r.error || r.signature!=before->mesh_signature(r.coord) || r.faces.size()!=6)return 3;
-            for(auto q:r.faces)if(q.material!=stone || q.light_key!=15)return 4;
+            if(r.error || r.signature!=before->mesh_signature(r.coord) || r.vertices.size()!=6)return 3;
+            for(auto q:r.vertices)if(q.material!=stone || q.light_key!=15)return 4;
             if(r.coord==Vec3{0,0,0} && r.signature==after->mesh_signature(r.coord))return 5;
             ++received;
         }
         if(received!=8 || worker.full() || !worker.submit({0,0,0},after->mesh_signature({0,0,0}),after))return 6;
-        TerrainMeshWorker::Result r;
+        TerrainMeshWorker<MeshQuad>::Result r;
         while(!worker.pop(r) && Clock::now()<deadline)std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        if(r.error || r.faces.size()!=6 || r.signature!=after->mesh_signature({0,0,0}))return 7;
-        for(auto q:r.faces)if(q.material!=snow)return 8;
+        if(r.error || r.vertices.size()!=6 || r.signature!=after->mesh_signature({0,0,0}))return 7;
+        for(auto q:r.vertices)if(q.material!=snow)return 8;
         std::cout<<"Bounded asynchronous terrain jobs preserve snapshots, deduplicate and retry changed chunks\n";return 0;
     }
     if(argc==2 && std::string(argv[1])=="--entity-render") {

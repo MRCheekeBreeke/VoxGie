@@ -44,10 +44,10 @@ class GLScene {
     PFNGLUNIFORM1FPROC uniform1f_=nullptr;
     PFNGLACTIVETEXTUREPROC active_texture_=nullptr;
     PFNGLCLIENTACTIVETEXTUREARBPROC client_active_texture_=nullptr;
-    GLuint program_=0, material_texture_=0;
-    GLint x_phase_=-1, y_phase_=-1, z_phase_=-1, max_distance_=-1;
+    GLuint program_=0, material_texture_=0, stream_buffer_=0;
+    GLint x_phase_=-1, y_phase_=-1, z_phase_=-1, max_distance_=-1, atlas_location_=-1;
     SDL_Window* window_;
-    std::unique_ptr<TerrainMeshWorker> worker_;
+    std::unique_ptr<TerrainMeshWorker<Vertex>> worker_;
     std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
     struct EntityGpu {std::uint64_t revision=0;Vec3 anchor{};GLuint buffer=0;int count=0;bool rejected=false;std::uint64_t memory_generation=0;};
     std::unordered_map<std::uint64_t,EntityGpu> entity_meshes_;
@@ -78,14 +78,17 @@ class GLScene {
             auto p=q.corners[i]; vertices.push_back({float(p.x),float(p.y),float(p.z),ambient_factor(q.ambient[i]),sunlight,1,float(q.material)/32.0f,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0),light.r/15.0f,light.g/15.0f,light.b/15.0f});
         }
     }
-    void install_mesh(Vec3 c,const std::array<std::uint64_t,36>& sig,const std::vector<MeshQuad>& faces) {
-        auto it=meshes_.find(c);if(it!=meshes_.end())erase(it);
-        if(faces.empty()) { meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_}); return; }
-        std::vector<Vertex> vertices; vertices.reserve(faces.size()*6);
-        for(auto& face:faces) {
+    static std::vector<Vertex> encode_mesh(const std::vector<MeshQuad>& faces) {
+        std::vector<Vertex> vertices;vertices.reserve(faces.size()*6);
+        for(const auto& face:faces) {
             auto key=face.light_key;
             quad(vertices,face,RgbLight{std::uint8_t((key>>4)&15),std::uint8_t((key>>8)&15),std::uint8_t((key>>12)&15)},float(key&15)/15.0f);
         }
+        return vertices;
+    }
+    void install_mesh(Vec3 c,const std::array<std::uint64_t,36>& sig,const std::vector<Vertex>& vertices) {
+        auto it=meshes_.find(c);if(it!=meshes_.end())erase(it);
+        if(vertices.empty()) { meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_}); return; }
         std::size_t bytes=vertices.size()*sizeof(Vertex);
         if(bytes>budget_-gpu_bytes_) {meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_,true,memory_generation_});++rejected_meshes_;return;}
         for(int i=0;i<16 && glGetError_()!=GL_NO_ERROR;++i) {} // Discard pre-existing SDL errors.
@@ -99,7 +102,7 @@ class GLScene {
         if(!current || current->empty) {if(it!=meshes_.end())erase(it);return false;}
         auto sig=signature(cache,c);
         if(it!=meshes_.end() && it->second.signature==sig && (!it->second.rejected || it->second.memory_generation==memory_generation_)) {it->second.checked_epoch=cache_epoch_;return false;}
-        ++mesh_builds_;auto faces=build_terrain_mesh(cache,c);install_mesh(c,sig,faces);return true;
+        ++mesh_builds_;auto faces=build_terrain_mesh(cache,c);install_mesh(c,sig,encode_mesh(faces));return true;
     }
     void draw_vertices(GLuint buffer,int count) {
         bind_(GL_ARRAY_BUFFER,buffer);
@@ -111,12 +114,14 @@ class GLScene {
     }
     void temp_draw(const std::vector<Vertex>& vertices) {
         if(vertices.empty()) return;
-        GLuint buffer=0; gen_(1,&buffer); bind_(GL_ARRAY_BUFFER,buffer);
+        if(!stream_buffer_)gen_(1,&stream_buffer_);
+        if(!stream_buffer_)return;
+        bind_(GL_ARRAY_BUFFER,stream_buffer_);
         data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(vertices.size()*sizeof(Vertex)),vertices.data(),GL_STREAM_DRAW);
-        draw_vertices(buffer,static_cast<int>(vertices.size())); del_(1,&buffer);
+        draw_vertices(stream_buffer_,static_cast<int>(vertices.size()));
     }
 public:
-    explicit GLScene(SDL_Window* window,std::size_t budget=256u*1024u*1024u,bool async_mesh=false): window_(window),worker_(async_mesh?std::make_unique<TerrainMeshWorker>():nullptr),budget_(budget) {}
+    explicit GLScene(SDL_Window* window,std::size_t budget=256u*1024u*1024u,bool async_mesh=false): window_(window),worker_(async_mesh?std::make_unique<TerrainMeshWorker<Vertex>>(encode_mesh):nullptr),budget_(budget) {}
     bool init() {
 #define LOAD_GL(name) name##_ = reinterpret_cast<decltype(name##_)>(SDL_GL_GetProcAddress(#name)); if(!name##_) return false;
         GL_BASE_LIST(LOAD_GL)
@@ -149,7 +154,7 @@ public:
         delete_shader_(vs);delete_shader_(fs);
         GLint linked=0;if(program_) get_program_(program_,GL_LINK_STATUS,&linked);
         if(!linked) {char log[2048]{};if(program_)program_log_(program_,sizeof(log),nullptr,log);std::cerr<<"OpenGL shader link: "<<log<<'\n';return false;}
-        x_phase_=uniform_location_(program_,"x_phase"); y_phase_=uniform_location_(program_,"y_phase");z_phase_=uniform_location_(program_,"z_phase");max_distance_=uniform_location_(program_,"max_distance");
+        x_phase_=uniform_location_(program_,"x_phase"); y_phase_=uniform_location_(program_,"y_phase");z_phase_=uniform_location_(program_,"z_phase");max_distance_=uniform_location_(program_,"max_distance");atlas_location_=uniform_location_(program_,"atlas");
         glGenTextures_(1,&material_texture_);if(!material_texture_) return false;
         active_texture_(GL_TEXTURE0);glBindTexture_(GL_TEXTURE_2D,material_texture_);
         glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
@@ -161,6 +166,7 @@ public:
         worker_.reset();
         if(del_) for(auto& [_,mesh]:meshes_) if(mesh.buffer) del_(1,&mesh.buffer);
         if(del_) for(auto& [_,mesh]:entity_meshes_) if(mesh.buffer) del_(1,&mesh.buffer);
+        if(stream_buffer_ && del_)del_(1,&stream_buffer_);
         if(material_texture_ && glDeleteTextures_) glDeleteTextures_(1,&material_texture_);
         if(program_ && delete_program_) delete_program_(program_);
     }
@@ -197,7 +203,7 @@ public:
         client_active_texture_(GL_TEXTURE0);
         glEnableClientState_(GL_VERTEX_ARRAY); glEnableClientState_(GL_COLOR_ARRAY);glEnableClientState_(GL_NORMAL_ARRAY);glEnableClientState_(GL_TEXTURE_COORD_ARRAY);
         active_texture_(GL_TEXTURE0);glBindTexture_(GL_TEXTURE_2D,material_texture_);use_(program_);
-        uniform1i_(uniform_location_(program_,"atlas"),0);uniform1f_(max_distance_,float(maxdist));
+        uniform1i_(atlas_location_,0);uniform1f_(max_distance_,float(maxdist));
         if(previous_cache_!=cache_snapshot)++cache_epoch_;
         if(order_!=order) { order_=order; cursor_=0; }
         static const std::vector<Vec3> empty_order;
@@ -205,11 +211,11 @@ public:
         // Bounded work per frame; near chunks are reconsidered every frame for edits.
         auto start=Clock::now(); int built=0;
         if(worker_) {
-            TerrainMeshWorker::Result result;
+            TerrainMeshWorker<Vertex>::Result result;
             while(Clock::now()-start<std::chrono::milliseconds(4) && worker_->pop(result)) {
                 if(result.error)std::rethrow_exception(result.error);
                 auto chunk=cache.get(result.coord);
-                if(chunk && !chunk->empty && signature(cache,result.coord)==result.signature)install_mesh(result.coord,result.signature,result.faces);
+                if(chunk && !chunk->empty && signature(cache,result.coord)==result.signature)install_mesh(result.coord,result.signature,result.vertices);
             }
         }
         auto request=[&](Vec3 c) {

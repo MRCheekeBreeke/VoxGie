@@ -647,27 +647,28 @@ std::vector<MeshQuad> build_terrain_mesh(const Cache& cache,Vec3 c) {
     return mesh_chunk(current->blocks,[&](Vec3 p){return sample(cache,{c.x*16+p.x,c.y*16+p.y,c.z*16+p.z},false);},true,
                       [&](Vec3 p){return lighting.key(p);});
 }
-class TerrainMeshWorker {
+template<class Vertex> class TerrainMeshWorker {
 public:
     using Signature=std::array<std::uint64_t,36>;
-    struct Result {Vec3 coord;Signature signature;std::vector<MeshQuad> faces;std::exception_ptr error;};
+    struct Result {Vec3 coord;Signature signature;std::vector<Vertex> vertices;std::exception_ptr error;};
 private:
     struct Job {Vec3 coord;Signature signature;std::shared_ptr<const Cache> snapshot;};
     static constexpr std::size_t limit=8;
     std::mutex mutex_;std::condition_variable wake_;std::deque<Job> jobs_;std::deque<Result> ready_;
-    std::unordered_set<Vec3,Vec3Hash> pending_;bool stopping_=false;std::thread thread_;
+    std::unordered_set<Vec3,Vec3Hash> pending_;bool stopping_=false;
+    std::function<std::vector<Vertex>(const std::vector<MeshQuad>&)> encode_;std::thread thread_;
     void run() {
         for(;;) {
             Job job;
             {std::unique_lock lock(mutex_);wake_.wait(lock,[&]{return stopping_ || !jobs_.empty();});
              if(stopping_)return;job=std::move(jobs_.front());jobs_.pop_front();}
             Result result{job.coord,job.signature,{},{}};
-            try {result.faces=build_terrain_mesh(*job.snapshot,job.coord);}catch(...) {result.error=std::current_exception();}
+            try {auto faces=build_terrain_mesh(*job.snapshot,job.coord);result.vertices=encode_(faces);}catch(...) {result.error=std::current_exception();}
             {std::lock_guard lock(mutex_);if(stopping_)return;ready_.push_back(std::move(result));}
         }
     }
 public:
-    TerrainMeshWorker():thread_(&TerrainMeshWorker::run,this) {}
+    explicit TerrainMeshWorker(std::function<std::vector<Vertex>(const std::vector<MeshQuad>&)> encode):encode_(std::move(encode)),thread_(&TerrainMeshWorker::run,this) {}
     ~TerrainMeshWorker() {{std::lock_guard lock(mutex_);stopping_=true;jobs_.clear();}wake_.notify_one();thread_.join();}
     bool submit(Vec3 c,Signature sig,std::shared_ptr<const Cache> snapshot) {
         std::lock_guard lock(mutex_);if(pending_.size()>=limit || pending_.contains(c))return false;
