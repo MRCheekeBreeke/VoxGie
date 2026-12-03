@@ -458,6 +458,16 @@ Chunk World::generate_chunk(Vec3 c) const {
     }
     return out;
 }
+bool World::is_ground_anchor(Vec3 p,Voxel current) const noexcept {
+    if(!valid_voxel_position(p) || current==air || is_grain(current) || is_water(current) || p.y>160)return false;
+    const auto h=terrain_==TerrainVersion::legacy?height(p.x,p.z):natural_height(p.x,p.z);
+    if(p.y>std::int64_t(h)-4)return false;
+    // Only the original ground material is a boundary condition: a block of a
+    // different material placed in an excavated cave is not made immovable.
+    Voxel generated=terrain_==TerrainVersion::legacy?generated_voxel(p):ground(p.y,h);
+    if(terrain_==TerrainVersion::biomes && biome_at(p.x,p.z)==Biome::desert && h-p.y<5)generated=sand;
+    return current==generated;
+}
 Voxel World::get(Vec3 p) const {
     auto a = address_of(p);
     auto it = chunks_.find(a.chunk);

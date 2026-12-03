@@ -2,6 +2,7 @@
 #include "voxgie/rotation_motion.hpp"
 #include "voxgie/protocol.hpp"
 #include <chrono>
+#include <cmath>
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
@@ -38,6 +39,44 @@ int main() {
         World w;Storage s(dir);s.load(w);Scene scene(w,s);CHECK(scene.bodies().size()==2);
         std::size_t count=0;for(const auto& b:scene.bodies())count+=b.body.cells().size();CHECK(count==16);
         CHECK(w.get({15,191,0})==air && w.view_get({15,191,0})==oak_wood);
+    }
+    // Mixed, non-tree structural materials detach together after support is
+    // removed. Their original material IDs stay in the entity across restart.
+    auto structures=dir/"structures";fs::create_directories(structures);
+    {
+        World w;Storage s(structures);s.load(w);std::string error;
+        CHECK(s.set(w,{160,199,0},stone,error));
+        for(int y=200;y<=212;++y)CHECK(s.set(w,{160,y,0},y%3==0?Voxel(red_lamp):y%3==1?Voxel(stone):Voxel(dirt),error));
+        Scene scene(w,s);CHECK(scene.break_blocks({160,200,0},0)=="OK 1\n");
+        CHECK(scene.bodies().size()==1 && scene.bodies()[0].body.cells().size()==12);
+        for(int y=201;y<=212;++y)CHECK(w.get({160,y,0})==air && w.view_get({160,y,0})==(y%3==0?Voxel(red_lamp):y%3==1?Voxel(stone):Voxel(dirt)));
+        for(int i=0;i<30;++i)scene.tick(.05,[](Vec3){return false;},true);
+        CHECK(scene.bodies()[0].body.origin().y==200 && !scene.has_rotation());
+        CHECK(scene.checkpoint(error));
+    }
+    {World w;Storage s(structures);s.load(w);Scene scene(w,s);CHECK(scene.bodies().size()==1 && scene.bodies()[0].body.cells().size()==12);}
+    // Supported bodies do not receive a material-specific, random torque.
+    // An overhanging beam must rotate so its unsupported end goes down,
+    // independent of horizontal direction and material.
+    for(int axis:{0,2})for(int sign:{-1,1})for(Voxel material:{Voxel(oak_wood),Voxel(stone)}) {
+        auto path=dir/("edge-"+std::to_string(axis)+"-"+std::to_string(sign)+"-"+std::to_string(material));fs::create_directories(path);
+        World w;Storage s(path);s.load(w);std::string error;Vec3 origin{600,200,600};
+        CHECK(s.set(w,{600,199,600},stone,error));std::vector<BodyCell> cells;
+        for(int h=0;h<=10;++h)cells.push_back({axis==0?Vec3{sign*h,0,0}:Vec3{0,0,sign*h},material});
+        auto body=VoxelBody::create(origin,cells);CHECK(body && s.set_scene(w,{},{{1,*body}},error));Scene scene(w,s);
+        CHECK(scene.tick(.05,[](Vec3){return false;},true));CHECK(scene.has_rotation());
+        auto& motion=*scene.bodies()[0].rotation;auto pivot=motion.pivot();CHECK(pivot.axis==axis && pivot.sign==sign);
+        auto edge=axis==0?pivot.pivot.x:pivot.pivot.z;double h=sign*10+.5;
+        double rotated_y=pivot.pivot.y+(h-edge)*std::sin(motion.angle())+(.5-pivot.pivot.y)*std::cos(motion.angle());
+        CHECK(rotated_y<.5);
+    }
+    for(Voxel material:{Voxel(oak_wood),Voxel(stone)}) {
+        auto path=dir/("balanced-"+std::to_string(material));fs::create_directories(path);
+        World w;Storage s(path);s.load(w);std::string error;CHECK(s.set(w,{610,199,610},stone,error));
+        std::vector<BodyCell> cells;for(int y=0;y<15;++y)cells.push_back({{0,y,0},material});
+        auto body=VoxelBody::create({610,200,610},cells);CHECK(body && s.set_scene(w,{},{{1,*body}},error));Scene scene(w,s);
+        for(int i=0;i<60;++i)scene.tick(.05,[](Vec3){return false;},true);
+        CHECK(!scene.has_rotation() && scene.bodies()[0].body.origin().y==200);
     }
     // Overlapping fall paths remain disjoint, and an external player-sized
     // obstacle stops bodies before their cells enter it.
@@ -349,8 +388,8 @@ int main() {
     }
     // Real generator fixtures: broadleaf crowns exceed the previous 4096
     // voxel limit. Cut through the centre of the trunk, not one edge/root.
-    // Every species must create a separate body and reach an intermediate
-    // authoritative pose; ground contact may stop it before 90 degrees.
+    // Every species must create a separate body. A balanced body need not
+    // rotate without an external impulse; an unstable one can rotate.
     const std::array<std::pair<int,int>,5> species_fixtures={{{-6,-15},{0,-11},{9,-15},{0,-15},{-13,-15}}};
     for(std::size_t species=0;species<species_fixtures.size();++species) {
         auto [gx,gz]=species_fixtures[species];auto tree=generate_biome_tree(gx,gz);
@@ -373,11 +412,10 @@ int main() {
                 CHECK(!scene.has_rotation());
             }
             for(int i=0;i<140 && !scene.has_rotation();++i)scene.tick(.05,[](Vec3){return false;},true);
-            CHECK(scene.has_rotation());bool angled=false;
-            for(auto& b:scene.bodies())if(b.rotation && std::abs(b.rotation->angle())>.001)angled=true;
-            CHECK(angled);std::string error;CHECK(scene.checkpoint(error));
+            if(scene.has_rotation())for(auto& b:scene.bodies())if(b.rotation)CHECK(std::abs(b.rotation->angle())>.001);
+            std::string error;CHECK(scene.checkpoint(error));
         }
-        {World w;Storage s(path);s.load(w);Scene scene(w,s);CHECK(scene.has_rotation());}
+        {World w;Storage s(path);s.load(w);Scene scene(w,s);CHECK(scene.has_bodies());}
     }
     fs::remove_all(dir);std::cout<<"Authoritative tree extraction, falling, splitting, view and restart verified\n";
 }

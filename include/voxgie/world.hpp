@@ -67,6 +67,9 @@ public:
     explicit World(std::size_t max_modified_chunks = 4096) : max_modified_chunks_(max_modified_chunks) {}
     // get/chunk require valid_voxel_position/valid_chunk_position respectively.
     Voxel get(Vec3 p) const;
+    // Conservative fixed support for intact deep generated terrain. This is
+    // a temporary boundary condition, not a stress/strength model.
+    bool is_ground_anchor(Vec3 p,Voxel current) const noexcept;
     // Client view overlays separate simulated bodies without writing them into
     // terrain. Storage and simulation always use get()/chunk(), not this view.
     Voxel view_get(Vec3 p) const;

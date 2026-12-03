@@ -78,7 +78,7 @@ with tempfile.TemporaryDirectory() as directory:
             assert all(int(p[8])==0 and float(p[13])<0 for p in pieces),pieces
     finally:stop(proc)
 # A connected v9 client holds the scene in the old representation; once it
-# disconnects, a tall balanced body may start its deterministic v10 lean.
+# disconnects, an off-centre body can start a collision-checked v10 lean.
 with tempfile.TemporaryDirectory() as directory:
     with socket.socket() as p: p.bind(('127.0.0.1',0));port=p.getsockname()[1]
     proc,client=start(directory,port)
@@ -87,8 +87,9 @@ with tempfile.TemporaryDirectory() as directory:
             assert req(client,stream,'HELLO 10')=='OK VOXGIE 10'
             with socket.create_connection(('127.0.0.1',port),timeout=2) as legacy, legacy.makefile('rb') as old:
                 legacy.settimeout(4);assert req(legacy,old,'HELLO 9')=='OK VOXGIE 9'
-                assert req(client,stream,'SET 350 199 0 3')=='OK'
-                for y in range(200,214):assert req(client,stream,f'SET 350 {y} 0 7')=='OK'
+                assert req(client,stream,'SET 351 198 0 3')=='OK'
+                assert req(client,stream,'SET 354 196 0 3')=='OK'
+                for x in range(350,363):assert req(client,stream,f'SET {x} 200 0 7')=='OK'
                 assert req(client,stream,'BREAK 350 200 0 0')=='OK 1'
                 deadline=time.monotonic()+1.0
                 while time.monotonic()<deadline:
@@ -126,5 +127,29 @@ with tempfile.TemporaryDirectory() as directory:
             for hello in ('HELLO 10','HELLO 9','HELLO'):
                 with socket.create_connection(('127.0.0.1',port),timeout=2) as old,old.makefile('rb') as stream_old:
                     old.settimeout(4);assert req(old,stream_old,hello)=='ERR protocol'
+    finally:stop(proc)
+# Mixed stone/dirt/lamp structures also detach into streamed bodies; material
+# identities and terrain removal must survive a real server restart.
+with tempfile.TemporaryDirectory() as directory:
+    with socket.socket() as p:p.bind(('127.0.0.1',0));port=p.getsockname()[1]
+    proc,client=start(directory,port)
+    try:
+        with client, client.makefile('rb') as stream:
+            assert req(client,stream,'HELLO 11')=='OK VOXGIE 11'
+            assert req(client,stream,'SET 500 199 0 3')=='OK'
+            for y in range(200,213):assert req(client,stream,f'SET 500 {y} 0 {22 if y%3==0 else 3 if y%3==1 else 2}')=='OK'
+            assert req(client,stream,'BREAK 500 200 0 0')=='OK 1'
+            items=entities(client,stream);assert len(items)==1 and int(items[0][7])==12,items
+            ent,rev=int(items[0][0]),int(items[0][1])
+            page=req(client,stream,f'ENTITY_PAGE {ent} {rev} 0 128').split()
+            assert page[:6]==['OK',str(ent),str(rev),'0','12','12'],page[:6]
+            assert {int(page[9+i*4]) for i in range(12)}=={2,3,22}
+            assert req(client,stream,'GET 500 205 0')=='OK 0'
+    finally:stop(proc)
+    proc,client=start(directory,port)
+    try:
+        with client,client.makefile('rb') as stream:
+            assert req(client,stream,'HELLO 11')=='OK VOXGIE 11'
+            items=entities(client,stream);assert len(items)==1 and int(items[0][7])==12,items
     finally:stop(proc)
 print('Server rotation, v10 streaming, legacy gating, oriented edits and restart verified')

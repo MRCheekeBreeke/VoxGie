@@ -11,7 +11,9 @@ namespace voxgie {
 namespace {
 constexpr std::array<Vec3,6> dirs={Vec3{1,0,0},Vec3{-1,0,0},Vec3{0,1,0},Vec3{0,-1,0},Vec3{0,0,1},Vec3{0,0,-1}};
 constexpr std::size_t body_limit=64;
-bool tree_material(Voxel v) {return v>=oak_bark && v<=maple_leaves;}
+// Sand/gravel and already active grains use the separate granular solver;
+// water is a fluid, not a bonded rigid voxel.
+bool structural_material(Voxel v) {return v>=grass && v<=blue_lamp && v!=sand && v!=gravel;}
 Vec3 world_pos(const VoxelBody& b,Vec3 p,bool display) {
     auto o=b.origin();return {o.x+p.x,o.y+p.y+(display && b.offset_y()>=0.5?1:0),o.z+p.z};
 }
@@ -202,14 +204,25 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
         write(p,v);
     }
     if(next.size()>body_limit)return "ERR capacity\n";
-    std::unordered_set<Vec3,Vec3Hash> extracted;
+    std::unordered_set<Vec3,Vec3Hash> extracted,examined_supported;
     for(auto hole:removed_positions)for(auto d:dirs) {
+        // A removed block cannot have been a compressive support for a
+        // component strictly below it. Hanging/tensile structures need a
+        // future bond-strength solver; do not wake the supporting floor.
+        if(d.y<0)continue;
         Vec3 seed{hole.x+d.x,hole.y+d.y,hole.z+d.z};
-        if(!valid_voxel_position(seed) || extracted.contains(seed) || !tree_material(read(seed)))continue;
+        if(!valid_voxel_position(seed) || extracted.contains(seed) || examined_supported.contains(seed) || !structural_material(read(seed)))continue;
+        std::unordered_set<Vec3,Vec3Hash> examined;
         auto component=find_structure(seed,[&](Vec3 p) {
-            auto v=read(p);return v==air?StructureCell::empty:tree_material(v)?StructureCell::rigid:StructureCell::anchor;
+            auto v=read(p);
+            if(v==sand || v==gravel || is_grain(v))return StructureCell::anchor;
+            if(!structural_material(v))return StructureCell::empty;
+            if(world_.is_ground_anchor(p,v))return StructureCell::anchor;
+            examined.insert(p);return StructureCell::rigid;
         },VoxelBody::max_voxels);
-        if(component.status!=StructureStatus::detached || component.cells.empty())continue;
+        if(component.status!=StructureStatus::detached || component.cells.empty()) {
+            examined_supported.insert(examined.begin(),examined.end());continue;
+        }
         Vec3 origin=component.cells.front();std::vector<BodyCell> voxels;voxels.reserve(component.cells.size());
         for(auto p:component.cells)voxels.push_back({{p.x-origin.x,p.y-origin.y,p.z-origin.z},read(p)});
         auto body=VoxelBody::create(origin,voxels);if(!body)return "ERR body\n";
@@ -333,23 +346,6 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
         if(angular_enabled) {
             if(!b.rotation) {
                 auto pivot=b.body.tipping_pivot(blocked,default_voxel_mass_grams);
-                if(!pivot && b.body.cells().size()>=9) {
-                    // Approximate the felling impact for tall detached wood:
-                    // select a reproducible lean when the mass is balanced.
-                    Vec3 low=b.body.cells().begin()->first,high=low;bool wood=false;
-                    for(auto [p,v]:b.body.cells()) {
-                        low.x=std::min(low.x,p.x);low.y=std::min(low.y,p.y);low.z=std::min(low.z,p.z);
-                        high.x=std::max(high.x,p.x);high.y=std::max(high.y,p.y);high.z=std::max(high.z,p.z);
-                        wood |= v==oak_bark || v==oak_wood || v==spruce_bark || v==spruce_wood || v==pine_bark || v==pine_wood || v==birch_bark || v==birch_wood || v==maple_bark || v==maple_wood;
-                    }
-                    if(wood && high.y-low.y>std::max(high.x-low.x,high.z-low.z)) {
-                        constexpr int directions[]={1,-1,2,-2};
-                        for(int i=0;i<4 && !pivot;++i) {
-                            auto candidate=b.body.tipping_pivot(blocked,default_voxel_mass_grams,directions[(b.id+i)%4]);
-                            if(candidate && b.body.sweep_rotation(*candidate,0,-candidate->sign*.05,blocked,250000)==RotationCheck::clear)pivot=candidate;
-                        }
-                    }
-                }
                 if(pivot)b.rotation=RotationMotion::begin(b.body,*pivot,blocked,250000);
             }
             if(b.rotation) {
