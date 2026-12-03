@@ -1,4 +1,5 @@
 #include "voxgie/local_transport.hpp"
+#include "voxgie/social.hpp"
 #include "voxgie/server.hpp"
 #include "voxgie/net.hpp"
 #include <atomic>
@@ -48,6 +49,11 @@ int main() {
         check(remote("JOIN").starts_with("OK 1 "),"remote join");
         check(remote("STATE 1 40 1").starts_with("OK 1 0 "),"remote sees local player");
         check(req("STATE 2 40 2").starts_with("OK 1 1 "),"local sees remote player");
+        check(req("SOCIAL_NICK "+voxgie::social_hex("Local"))=="OK","local nickname");
+        check(req("SOCIAL_CHAT "+voxgie::social_hex("hello"))=="OK 1","local chat");
+        voxgie::SocialSnapshot social;
+        check(voxgie::parse_social_poll(remote("SOCIAL_POLL 0 25"),0,social) && social.players.size()==2 && social.messages.size()==1 && social.messages[0].nickname=="Local" && social.messages[0].text=="hello","remote sees local chat and players");
+        check(voxgie::parse_social_poll(req("SOCIAL_POLL 0 0"),0,social) && social.players.size()==2 && social.players[0].ping==0,"local ping and social snapshot");
         check(req("CHUNK_PACK 0 6 0 -1")==remote("CHUNK_PACK 0 6 0 -1"),"chunk results match");
         local->close();running=false;server.join();
         std::filesystem::remove_all(root);

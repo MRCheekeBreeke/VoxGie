@@ -3,6 +3,7 @@
 #include "voxgie/server.hpp"
 #include "voxgie/local_transport.hpp"
 #include "voxgie/session_log.hpp"
+#include "voxgie/social.hpp"
 #include "voxgie/settings.hpp"
 #include "voxgie/chunk_order.hpp"
 #include "voxgie/cache_prune.hpp"
@@ -331,6 +332,12 @@ class Network {
     bool spawn_ready_=false;
     int terrain_version_=0; // zero means the server did not provide world metadata
     std::vector<Point> players_;
+    std::vector<SocialPlayer> social_players_;
+    std::deque<SocialMessage> social_messages_;
+    std::deque<std::string> outgoing_chat_;
+    int social_status_=-1; // -1 detecting, 0 unsupported, 1 available
+    std::string social_notice_;std::uint64_t player_id_=0;
+    std::string nickname_;
     std::shared_ptr<const EntitySnapshot> entities_=std::make_shared<EntitySnapshot>();
     bool entities_ready_=false;
     NetworkStats stats_;
@@ -399,7 +406,16 @@ class Network {
         if (!request("JOIN",response)) { close_fd(); fail("JOIN FAILED"); return; }
         std::istringstream join(response); std::string ok; std::uint64_t id; Point spawn;
         if (!(join>>ok>>id>>spawn.x>>spawn.y>>spawn.z) || ok!="OK") { close_fd(); fail("JOIN FAILED"); return; }
-        { std::lock_guard lock(mutex_); spawn_=position_=spawn; spawn_ready_=true; connected_=true; message_="CONNECTED"; }
+        { std::lock_guard lock(mutex_); spawn_=position_=spawn; player_id_=id; spawn_ready_=true; connected_=true; message_="CONNECTED"; }
+        bool social_available=true;
+        if(!nickname_.empty()) {
+            if(!request("SOCIAL_NICK "+social_hex(nickname_),response)) {close_fd();fail("CONNECTION LOST");return;}
+            if(response=="ERR command")social_available=false;
+            else if(response!="OK") {std::lock_guard lock(mutex_);social_notice_="NICKNAME REJECTED - USING DEFAULT";message_=social_notice_;}
+        }
+        if(!social_available) {std::lock_guard lock(mutex_);social_status_=0;}
+        std::uint64_t social_cursor=0;int social_ping=-1;std::vector<SocialPlayer> logged_social_players;
+        auto last_social=Clock::time_point{},last_chat_send=Clock::time_point{};
         auto last_state=Clock::time_point{}, last_revision_check=Clock::time_point{},last_entities=Clock::time_point{};
         EntityStream entity_stream(angular_mode);
         bool chunk_entity_supported=entity_mode;
@@ -452,6 +468,37 @@ class Network {
         std::array<std::shared_ptr<const CachedChunk>,max_material+1> uniform;
         for (int i=0;i<=max_material;++i) { auto c=std::make_shared<CachedChunk>(); c->blocks.fill(static_cast<Voxel>(i)); c->empty=(i==0); c->uniform=i; if(i>=red_lamp) c->index_lamps(); uniform[i]=c; }
         while (running_) {
+            if(social_available && Clock::now()-last_social>=std::chrono::milliseconds(500)) {
+                auto begin=Clock::now();
+                if(!request("SOCIAL_POLL "+std::to_string(social_cursor)+" "+std::to_string(social_ping),response)) {fail("CONNECTION LOST");break;}
+                if(response=="ERR command") {social_available=false;std::lock_guard lock(mutex_);social_status_=0;outgoing_chat_.clear();}
+                else {
+                    SocialSnapshot social;
+                    if(!parse_social_poll(response,social_cursor,social)) {fail("SOCIAL PROTOCOL ERROR");break;}
+                    bool list_changed=logged_social_players.size()!=social.players.size();
+                    if(!list_changed)for(std::size_t i=0;i<social.players.size();++i)if(logged_social_players[i].id!=social.players[i].id || logged_social_players[i].nickname!=social.players[i].nickname) {list_changed=true;break;}
+                    if(list_changed && log_) {
+                        log_->write("player_list_changed",{{"count",std::to_string(social.players.size())}});
+                        for(const auto& p:social.players)log_->write("player_present",{{"id",std::to_string(p.id)},{"nickname",p.nickname},{"ping_ms",std::to_string(p.ping)}});
+                    }
+                    logged_social_players=social.players;
+                    if(log_)for(const auto& msg:social.messages)log_->write("chat_received",{{"player_id",std::to_string(msg.id)},{"nickname",msg.nickname},{"text",msg.text},{"sequence",std::to_string(msg.sequence)}});
+                    social_cursor=social.cursor;
+                    social_ping=local_?0:static_cast<int>(std::clamp<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-begin).count(),0,60000));
+                    std::lock_guard lock(mutex_);social_status_=1;social_players_=std::move(social.players);
+                    if(social.reset) {social_messages_.clear();message_="CHAT HISTORY MISSED MESSAGES";}
+                    for(auto& msg:social.messages) {social_messages_.push_back(std::move(msg));if(social_messages_.size()>social_history)social_messages_.pop_front();}
+                }
+                last_social=Clock::now();
+            }
+            if(social_available && Clock::now()-last_chat_send>=std::chrono::milliseconds(550)) {
+                std::string text;{std::lock_guard lock(mutex_);if(!outgoing_chat_.empty()) {text=std::move(outgoing_chat_.front());outgoing_chat_.pop_front();}}
+                if(!text.empty()) {
+                    if(!request("SOCIAL_CHAT "+social_hex(text),response)) {fail("CONNECTION LOST");break;}
+                    if(!response.starts_with("OK ")) {std::lock_guard lock(mutex_);message_="CHAT SEND FAILED";}
+                    last_chat_send=Clock::now();last_social=Clock::time_point{};
+                }
+            }
             if(entity_mode && (entity_stream.refresh_needed() || Clock::now()-last_entities>=std::chrono::milliseconds(100))) {
                 if(!request("ENTITY_LIST",response) || !entity_stream.apply_list(response)) {fail("ENTITY LIST ERROR");break;}
                 publish_entities();last_entities=Clock::now();
@@ -611,7 +658,7 @@ class Network {
         close_fd(); connected_=false;
     }
 public:
-    explicit Network(unsigned port,std::string host="127.0.0.1",std::shared_ptr<LocalTransport> local={},SessionLog* log=nullptr) : port_(port),host_(std::move(host)),local_(std::move(local)),log_(log) { thread_=std::thread(&Network::run,this); }
+    explicit Network(unsigned port,std::string host="127.0.0.1",std::shared_ptr<LocalTransport> local={},SessionLog* log=nullptr,std::string nickname={}) : nickname_(std::move(nickname)),port_(port),host_(std::move(host)),local_(std::move(local)),log_(log) { thread_=std::thread(&Network::run,this); }
     ~Network() { running_=false; if(local_) local_->close(); if (thread_.joinable()) thread_.join(); }
     void update(Vec3 c, Point p, int radius) { std::lock_guard lock(mutex_); centre_=c; position_=p; radius_=radius; }
     bool take_spawn(Point& p) { std::lock_guard lock(mutex_); if(!spawn_ready_) return false; p=spawn_; spawn_ready_=false; return true; }
@@ -628,6 +675,8 @@ public:
     void remove(Vec3 p, int radius) { std::lock_guard lock(mutex_); if (edits_.size()<16) edits_.push_back({p,radius,air}); else message_="EDIT QUEUE FULL"; }
     void place(Vec3 p,Voxel material) { std::lock_guard lock(mutex_); if(edits_.size()<16) edits_.push_back({p,0,material}); else message_="EDIT QUEUE FULL"; }
     int terrain_version() {std::lock_guard lock(mutex_);return terrain_version_;}
+    void social_snapshot(std::vector<SocialPlayer>& players,std::vector<SocialMessage>& messages,int& status,std::uint64_t* self=nullptr,std::string* notice=nullptr) {std::lock_guard lock(mutex_);players=social_players_;messages.assign(social_messages_.begin(),social_messages_.end());status=social_status_;if(self)*self=player_id_;if(notice)*notice=social_notice_;}
+    bool send_chat(std::string text) {std::lock_guard lock(mutex_);if(social_status_!=1 || !valid_chat(text) || outgoing_chat_.size()>=8)return false;outgoing_chat_.push_back(std::move(text));return true;}
     bool connected() const { return connected_; }
 };
 std::string biome_label(int version,Vec3 pos) {
@@ -859,9 +908,75 @@ G('Y',"10001100010101000100001000010000100") G('Z',"1111100001000100010001000100
 G('0',"01110100011001110101110011000101110") G('1',"00100011000010000100001000010001110") G('2',"01110100010000100010001000100011111")
 G('3',"11110000010000101110000010000111110") G('4',"00010001100101010010111110001000010") G('5',"11111100001000011110000010000111110")
 G('6',"01110100001000011110100011000101110") G('7',"11111000010001000100010000100001000") G('8',"01110100011000101110100011000101110") G('9',"01110100011000101111000010000101110")
+G(' ',"00000000000000000000000000000000000") G('_',"00000000000000000000000000000011111") G('?',"01110100010000100010001000000000100")
+G('!',"00100001000010000100001000000000100") G(',',"00000000000000000000001100010001000") G('+',"00000001000010011111001000010000000")
+G('=',"00000000001111100000111110000000000") G('(',"00010001000100001000010000010000010") G(')',"01000001000001000010000100010001000")
 G('-',"00000000000000011111000000000000000") G('.',"00000000000000000000000000011000110") G(':',"00000001100011000000001100011000000") G('/',"00001000100001000100010001000010000")
 #undef G
-    default: return "00000000000000000000000000000000000";
+    case 0x22: return "01010010100000000000000000000000000";
+    case 0x27: return "00100001000000000000000000000000000";
+    case 0x23: return "01010111110101001010111110101000000";
+    case 0x24: return "00100011111010001110001011111000100";
+    case 0x25: return "11001110100010001000101100011000000";
+    case 0x26: return "01100100101010001000101011001001101";
+    case 0x2a: return "00000101010111011111011101010100000";
+    case 0x3b: return "00000001100011000000001100010001000";
+    case 0x3c: return "00010001000100010000010000010000010";
+    case 0x3e: return "01000001000001000001000100010001000";
+    case 0x40: return "01110100011011110101101111000001111";
+    case 0x5b: return "01110010000100001000010000100001110";
+    case 0x5d: return "01110000100001000010000100001001110";
+    case 0x5c: return "10000010000100000100000100001000001";
+    case 0x5e: return "00100010101000100000000000000000000";
+    case 0x60: return "01000001000000000000000000000000000";
+    case 0x7b: return "00010001000010001000001000010000010";
+    case 0x7c: return "00100001000010000100001000010000100";
+    case 0x7d: return "01000001000010000010001000010001000";
+    case 0x7e: return "00000000000100110110000000000000000";
+    default: return "01110100010000100010001000000000100";
+    }
+}
+
+const char* social_glyph(std::uint32_t cp) {
+    if(cp>='a' && cp<='z')cp-=32;
+    if(cp>=0x430 && cp<=0x44f)cp-=0x20;
+    if(cp==0x451)cp=0x401;
+    if(cp<128)return glyph(static_cast<char>(cp));
+    switch(cp) {
+        case 0x410: return "01110100011000111111100011000110001";
+        case 0x411: return "11111100001000011110100011000111110";
+        case 0x412: return "11110100011000111110100011000111110";
+        case 0x413: return "11111100001000010000100001000010000";
+        case 0x414: return "00111010010100101001111111000110001";
+        case 0x415: return "11111100001000011110100001000011111";
+        case 0x401: return "01010000001111110000111101000011111";
+        case 0x416: return "10101101010111000100011101010110101";
+        case 0x417: return "11110000010000101110000010000111110";
+        case 0x418: return "10001100011001110101110011000110001";
+        case 0x419: return "01010001001000110011101011100110001";
+        case 0x41a: return "10001100101010011000101001001010001";
+        case 0x41b: return "00111010010100101001010011000110001";
+        case 0x41c: return "10001110111010110101100011000110001";
+        case 0x41d: return "10001100011000111111100011000110001";
+        case 0x41e: return "01110100011000110001100011000101110";
+        case 0x41f: return "11111100011000110001100011000110001";
+        case 0x420: return "11110100011000111110100001000010000";
+        case 0x421: return "01111100001000010000100001000001111";
+        case 0x422: return "11111001000010000100001000010000100";
+        case 0x423: return "10001100010101000100001000100010000";
+        case 0x424: return "00100011101010110101011100010000100";
+        case 0x425: return "10001100010101000100010101000110001";
+        case 0x426: return "10001100011000110001100011111100001";
+        case 0x427: return "10001100011000101111000010000100001";
+        case 0x428: return "10101101011010110101101011010111111";
+        case 0x429: return "10101101011010110101111110000100001";
+        case 0x42a: return "11000010000100001110010010100101110";
+        case 0x42b: return "10001100011000111101100111001111101";
+        case 0x42c: return "10000100001000011110100011000111110";
+        case 0x42d: return "11110000010000101111000010000111110";
+        case 0x42e: return "10010101011010111101101011010110010";
+        case 0x42f: return "01111100011000101111001010100110001";
+    default:return glyph('?');
     }
 }
 void text(SDL_Renderer* r,int x,int y,const std::string& s,int scale,SDL_Color color) {
@@ -869,9 +984,13 @@ void text(SDL_Renderer* r,int x,int y,const std::string& s,int scale,SDL_Color c
     // Submit horizontal runs as one batch rather than one renderer command
     // per lit font pixel. Runs are disjoint, preserving alpha blending.
     std::vector<SDL_Rect> runs;runs.reserve(s.size()*8);
-    for(char ch:s) {
+    for(std::size_t i=0;i<s.size();) {
+        unsigned char ch=static_cast<unsigned char>(s[i++]);
         if(ch=='\n') {x=start;y+=9*scale;continue;}
-        const char* p=glyph(ch);
+        std::uint32_t cp=ch;
+        if((ch==0xd0 || ch==0xd1) && i<s.size() && (static_cast<unsigned char>(s[i])&0xc0)==0x80)cp=((ch&31u)<<6)|(static_cast<unsigned char>(s[i++])&63u);
+        else if(ch>=128)cp='?';
+        const char* p=social_glyph(cp);
         for(int row=0;row<7;++row)for(int col=0;col<5;) {
             if(p[row*5+col]!='1') {++col;continue;}
             int first=col;while(col<5 && p[row*5+col]=='1')++col;
@@ -880,6 +999,12 @@ void text(SDL_Renderer* r,int x,int y,const std::string& s,int scale,SDL_Color c
         x+=6*scale;
     }
     if(!runs.empty())SDL_RenderFillRects(r,runs.data(),static_cast<int>(runs.size()));
+}
+void erase_last_utf8(std::string& value) {
+    if(value.empty())return;
+    std::size_t i=value.size()-1;
+    while(i>0 && (static_cast<unsigned char>(value[i])&0xc0)==0x80)--i;
+    value.erase(i);
 }
 void rect(SDL_Renderer* r,int x,int y,int w,int h,SDL_Color c) { SDL_SetRenderDrawColor(r,c.r,c.g,c.b,c.a);SDL_Rect a{x,y,w,h};SDL_RenderFillRect(r,&a); }
 bool save_screenshot(SDL_Renderer* renderer, const char* path) {
@@ -898,12 +1023,13 @@ bool save_screenshot(SDL_Renderer* renderer, const char* path) {
 }
 }
 int main(int argc,char** argv) {
-    unsigned port=0, smoke_seconds=3; std::string screenshot, early_screenshot, host="127.0.0.1"; bool exercise=false, fly_smoke=false, graphics_smoke=false, debug_smoke=false, brush_smoke=false, jump_smoke=false, gl_smoke=false, vk_smoke=false, external=false, menu_smoke=false, loading_smoke=false, lan_smoke=false, discover_smoke=false;
-    std::filesystem::path world_path, settings_path; bool session_logging=true;
+    unsigned port=0, smoke_seconds=3; std::string screenshot, early_screenshot, host="127.0.0.1"; bool exercise=false, fly_smoke=false, graphics_smoke=false, debug_smoke=false, brush_smoke=false, jump_smoke=false, gl_smoke=false, vk_smoke=false, external=false, menu_smoke=false, loading_smoke=false, lan_smoke=false, discover_smoke=false, social_smoke=false, social_menu_smoke=false;
+    std::filesystem::path world_path, settings_path; std::string nickname_override; bool session_logging=true;
     for(int i=1;i<argc;++i) {
         std::string arg=argv[i];
         if(arg=="--port" && i+1<argc) { try { auto s=std::string(argv[++i]); std::size_t n; auto p=std::stoul(s,&n); if(n!=s.size()||p==0||p>65535) throw std::out_of_range("port"); port=static_cast<unsigned>(p); external=true; } catch(...) { std::cerr<<"Invalid port\n";return 1; } }
         else if(arg=="--host" && i+1<argc) host=argv[++i];
+        else if(arg=="--nickname" && i+1<argc) {nickname_override=argv[++i];if(!valid_nickname(nickname_override)) {std::cerr<<"Invalid nickname\n";return 1;}}
         else if(arg=="--no-session-log") session_logging=false;
         else if(arg=="--world" && i+1<argc) world_path=argv[++i];
         else if(arg=="--settings" && i+1<argc) settings_path=argv[++i];
@@ -925,9 +1051,11 @@ int main(int argc,char** argv) {
         else if(arg=="--loading-smoke") loading_smoke=true;
         else if(arg=="--lan-smoke") lan_smoke=true;
         else if(arg=="--discover-smoke") discover_smoke=true;
+        else if(arg=="--social-smoke") social_smoke=true;
+        else if(arg=="--social-menu-smoke") {social_menu_smoke=true;social_smoke=true;}
         else { std::cerr<<"Usage: voxgie_game [--port PORT] [--smoke screenshot.ppm]\n";return 1; }
     }
-    if ((exercise || fly_smoke || graphics_smoke || debug_smoke || brush_smoke || jump_smoke || gl_smoke || vk_smoke || menu_smoke || loading_smoke || lan_smoke || discover_smoke || !early_screenshot.empty()) && screenshot.empty()) { std::cerr << "--exercise requires --smoke\n"; return 1; }
+    if ((exercise || fly_smoke || graphics_smoke || debug_smoke || brush_smoke || jump_smoke || gl_smoke || vk_smoke || menu_smoke || loading_smoke || lan_smoke || discover_smoke || social_smoke || !early_screenshot.empty()) && screenshot.empty()) { std::cerr << "--exercise requires --smoke\n"; return 1; }
     if(host!="127.0.0.1" && !external) { std::cerr<<"--host requires --port\n";return 1; }
     if (external && !world_path.empty()) { std::cerr << "--world cannot be used with --port\n"; return 1; }
     if (settings_path.empty()) {
@@ -939,6 +1067,7 @@ int main(int argc,char** argv) {
     if(session_log.active()) std::cerr<<"SESSION LOG "<<session_log.path()<<std::endl;
     session_log.write("session_start",{{"role","client"},{"privacy","contains IPs and player activity"}});
     GraphicsSettings settings=load_settings(settings_path);
+    if(!nickname_override.empty())settings.nickname=nickname_override;
     NetRuntime net; if (!net.ok) { std::cerr << "Socket initialization failed\n"; return 1; }
     session_log.write("hardware",{{"platform",SDL_GetPlatform()},{"cpu_cores",std::to_string(SDL_GetCPUCount())},{"system_ram_mb",std::to_string(SDL_GetSystemRAM())},{"cpu_cache_line",std::to_string(SDL_GetCPUCacheLineSize())}});
     if(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_TIMER)!=0) { session_log.write("error",{{"message","SDL init failed"},{"detail",SDL_GetError()}}); std::cerr<<"SDL: "<<SDL_GetError()<<'\n';return 1; }
@@ -1099,9 +1228,9 @@ int main(int argc,char** argv) {
         save_config();
     };
     // Interactive front end. CLI --port and automated smoke runs retain direct launch.
-    if((screenshot.empty() && !external) || menu_smoke || discover_smoke) {
+    if((screenshot.empty() && !external) || menu_smoke || discover_smoke || social_menu_smoke) {
         enum class Menu { main, servers, settings }; Menu page=Menu::main;
-        bool chosen=false; int menu_stage=0; auto menu_start=Clock::now();
+        bool chosen=false, editing_nickname=false;std::string nickname_backup; int menu_stage=0; auto menu_start=Clock::now();
         std::string address="127.0.0.1:27022", menu_message;
         struct FoundServer { std::string ip; unsigned port; Clock::time_point seen; };
         std::vector<FoundServer> found;
@@ -1111,6 +1240,7 @@ int main(int argc,char** argv) {
             if(!net_nonblocking(scan)) {net_close(scan);scan=invalid_socket;}
         }
         auto last_scan=Clock::time_point{};
+        auto finish_nickname=[&] {if(editing_nickname) {editing_nickname=false;SDL_StopTextInput();save_config();}};
         SDL_SetRelativeMouseMode(SDL_FALSE);
         auto select_address=[&](std::string value) {
             auto colon=value.rfind(':'); std::string ip=value.substr(0,colon);
@@ -1123,10 +1253,18 @@ int main(int argc,char** argv) {
         };
         while(running && !chosen) {
             auto now=Clock::now();
-            if(menu_smoke || discover_smoke) {
+            if(menu_smoke || discover_smoke || social_menu_smoke) {
                 auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(now-menu_start).count();
                 auto click=[&](int x,int y){SDL_Event ev{};ev.type=SDL_MOUSEBUTTONDOWN;ev.button.button=SDL_BUTTON_LEFT;ev.button.windowID=SDL_GetWindowID(win);SDL_RenderLogicalToWindow(renderer,float(x),float(y),&ev.button.x,&ev.button.y);SDL_PushEvent(&ev);};
-                if(menu_smoke) {
+                if(social_menu_smoke) {
+                    if(menu_stage==0 && elapsed>150) {click(480,185);++menu_stage;}
+                    else if(menu_stage==1 && elapsed>300) {
+                        SDL_Event ev{};ev.type=SDL_TEXTINPUT;std::snprintf(ev.text.text,sizeof(ev.text.text),"%s","\xd0\x98\xd0\xb3\xd1\x80\xd0\xbe\xd0\xba");SDL_PushEvent(&ev);
+                        SDL_Event key{};key.type=SDL_KEYDOWN;key.key.keysym.sym=SDLK_BACKSPACE;SDL_PushEvent(&key);
+                        std::snprintf(ev.text.text,sizeof(ev.text.text),"%s","\xd0\xba");SDL_PushEvent(&ev);++menu_stage;
+                    } else if(menu_stage==2 && elapsed>450) {SDL_Event key{};key.type=SDL_KEYDOWN;key.key.keysym.sym=SDLK_RETURN;SDL_PushEvent(&key);++menu_stage;}
+                    else if(menu_stage==3 && elapsed>600) {click(480,240);++menu_stage;}
+                } else if(menu_smoke) {
                     if(menu_stage==0 && elapsed>200) {click(480,360);++menu_stage;}
                     else if(menu_stage==1 && elapsed>400) {click(480,450);++menu_stage;}
                     else if(menu_stage==2 && elapsed>600) {click(480,240);++menu_stage;}
@@ -1157,9 +1295,18 @@ int main(int argc,char** argv) {
             }
             SDL_Event e;while(SDL_PollEvent(&e)) {
                 if(e.type==SDL_QUIT) running=false;
+                if(e.type==SDL_TEXTINPUT && page==Menu::main && editing_nickname) {
+                    auto candidate=settings.nickname+std::string(e.text.text);if(valid_nickname(candidate))settings.nickname=std::move(candidate);
+                }
                 if(e.type==SDL_TEXTINPUT && page==Menu::servers) for(char c:std::string(e.text.text)) if((std::isdigit(static_cast<unsigned char>(c)) || c=='.' || c==':') && address.size()<21) address+=c;
                 if(e.type==SDL_KEYDOWN && !e.key.repeat) {
                     auto key=e.key.keysym.sym;
+                    if(page==Menu::main && editing_nickname) {
+                        if(key==SDLK_ESCAPE) {settings.nickname=nickname_backup;editing_nickname=false;SDL_StopTextInput();}
+                        else if(key==SDLK_RETURN || key==SDLK_KP_ENTER) finish_nickname();
+                        else if(key==SDLK_BACKSPACE) erase_last_utf8(settings.nickname);
+                        continue;
+                    }
                     if(key==SDLK_ESCAPE) { if(page==Menu::main) running=false; else {page=Menu::main;SDL_StopTextInput();} }
                     else if(page==Menu::servers && key==SDLK_BACKSPACE && !address.empty()) address.pop_back();
                     else if(page==Menu::servers && key==SDLK_RETURN) select_address(address);
@@ -1172,9 +1319,10 @@ int main(int argc,char** argv) {
                 if(e.type==SDL_MOUSEBUTTONDOWN && e.button.button==SDL_BUTTON_LEFT) {
                     int x=e.button.x,y=e.button.y;
                     if(page==Menu::main && x>=300 && x<=660) {
-                        if(y>=220 && y<260) chosen=true;
-                        else if(y>=280 && y<320) {page=Menu::servers;SDL_StartTextInput();last_scan=Clock::time_point{};}
-                        else if(y>=340 && y<380) page=Menu::settings;
+                        if(y>=170 && y<210) {if(!editing_nickname){nickname_backup=settings.nickname;editing_nickname=true;SDL_StartTextInput();}}
+                        else if(y>=220 && y<260) {finish_nickname();chosen=true;}
+                        else if(y>=280 && y<320) {finish_nickname();page=Menu::servers;SDL_StartTextInput();last_scan=Clock::time_point{};}
+                        else if(y>=340 && y<380) {finish_nickname();page=Menu::settings;}
                         else if(y>=400 && y<440) running=false;
                     } else if(page==Menu::servers && x>=220 && x<=740) {
                         if(y>=143 && y<183) address.clear();
@@ -1193,6 +1341,8 @@ int main(int argc,char** argv) {
             text(renderer,330,52,"VOXGIE",6,{160,235,194,255});
             if(page==Menu::main) {
                 text(renderer,337,140,"CREATE AND EXPLORE",2,{210,230,214,255});
+                rect(renderer,300,170,360,40,{40,68,61,255});
+                text(renderer,310,183,"NICK: " + (settings.nickname.empty()?"AUTO":settings.nickname) + (editing_nickname?"_":""),2,{235,245,237,255});
                 for(int y:{220,280,340,400}) rect(renderer,300,y,360,40,{53,95,77,255});
                 text(renderer,390,233,"SINGLEPLAYER",2,{235,245,237,255});text(renderer,426,293,"SERVERS",2,{235,245,237,255});
                 text(renderer,420,353,"SETTINGS",2,{235,245,237,255});text(renderer,456,413,"QUIT",2,{235,245,237,255});
@@ -1273,14 +1423,15 @@ int main(int argc,char** argv) {
     }
     int result=0;
     {
-    Network network(port,host,local_transport,&session_log); EntityInterpolation interpolation;EntitySnapshot visual_entities;
+    Network network(port,host,local_transport,&session_log,settings.nickname); EntityInterpolation interpolation;EntitySnapshot visual_entities;
     auto last=Clock::now(), started=last; int frames=0;
     double fps=0, frame_ms=0, render_ms=0, max_frame_ms=0;
     int slow_frames=0;
     bool sent_click=false, sent_pause=false, sent_resume=false, sent_second_pause=false;
-    int graphics_stage=0, brush_stage=0, jump_stage=0, gl_stage=0, lan_stage=0;
+    int graphics_stage=0, brush_stage=0, jump_stage=0, gl_stage=0, lan_stage=0, social_stage=0;
     double jump_start=0, jump_peak=-10000;
-    bool early_saved=false, lan_confirm=false;
+    bool early_saved=false, lan_confirm=false, chat_active=false, show_players=false;
+    std::string chat_input, chat_notice;
     bool loading=screenshot.empty() || loading_smoke;
     bool have_spawn=false; int loading_count=0,loading_total=0;
     if (exercise || fly_smoke || brush_smoke || gl_smoke || vk_smoke) { SDL_Event key{}; key.type=SDL_KEYDOWN; key.key.keysym.sym=SDLK_f; SDL_PushEvent(&key); }
@@ -1347,6 +1498,16 @@ int main(int argc,char** argv) {
             else if(lan_stage==2 && elapsed>900) {click(480,440);++lan_stage;}
             else if(lan_stage==3 && elapsed>5000) {click(480,440);++lan_stage;}
         }
+        if(social_smoke) {
+            std::vector<SocialPlayer> p;std::vector<SocialMessage> m;int state=-1;network.social_snapshot(p,m,state);
+            if(social_stage==0 && state==1 && now-started>std::chrono::milliseconds(700)) {
+                SDL_Event key{};key.type=SDL_KEYDOWN;key.key.keysym.sym=SDLK_t;SDL_PushEvent(&key);
+                SDL_Event input{};input.type=SDL_TEXTINPUT;std::snprintf(input.text.text,sizeof(input.text.text),"%s","\xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82");SDL_PushEvent(&input);
+                key.key.keysym.sym=SDLK_RETURN;SDL_PushEvent(&key);social_stage=1;
+            } else if(social_stage==1 && !m.empty()) {
+                SDL_Event key{};key.type=SDL_KEYDOWN;key.key.keysym.sym=SDLK_TAB;SDL_PushEvent(&key);social_stage=2;
+            }
+        }
         if (brush_smoke) {
             auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(now-started).count();
             if(brush_stage==0 && elapsed>900) {
@@ -1358,12 +1519,31 @@ int main(int argc,char** argv) {
         SDL_Event e;
         while(SDL_PollEvent(&e)) {
             if(e.type==SDL_QUIT) running=false;
+            if(e.type==SDL_WINDOWEVENT && e.window.event==SDL_WINDOWEVENT_FOCUS_LOST)show_players=false;
+            if(e.type==SDL_KEYUP && e.key.keysym.sym==SDLK_TAB)show_players=false;
             if(loading) {
                 if(e.type==SDL_KEYDOWN && e.key.keysym.sym==SDLK_ESCAPE) running=false;
                 continue;
             }
+            if(chat_active) {
+                if(e.type==SDL_TEXTINPUT) {
+                    auto candidate=chat_input+std::string(e.text.text);
+                    if(candidate.size()<=social_chat_bytes && (valid_chat(candidate) || candidate.find_first_not_of(' ')==std::string::npos))chat_input=std::move(candidate);
+                }
+                if(e.type==SDL_KEYDOWN) {
+                    auto key=e.key.keysym.sym;
+                    if(key==SDLK_BACKSPACE)erase_last_utf8(chat_input);
+                    else if(!e.key.repeat && (key==SDLK_RETURN || key==SDLK_KP_ENTER || key==SDLK_ESCAPE)) {
+                        if(key!=SDLK_ESCAPE && valid_chat(chat_input) && !network.send_chat(chat_input))chat_notice="CHAT UNAVAILABLE OR QUEUE FULL";
+                        chat_input.clear();chat_active=false;SDL_StopTextInput();SDL_SetRelativeMouseMode(SDL_TRUE);
+                    }
+                }
+                continue;
+            }
             if(e.type==SDL_KEYDOWN && !e.key.repeat) {
                 auto key=e.key.keysym.sym;
+                if(!paused && key==SDLK_TAB) {show_players=true;continue;}
+                if(!paused && key==SDLK_t) {chat_active=true;chat_notice.clear();chat_input.clear();SDL_SetRelativeMouseMode(SDL_FALSE);SDL_StartTextInput();continue;}
                 if(key==SDLK_F3) { debug=!debug; continue; }
                 if(key==SDLK_ESCAPE) {
                     if(dragging_slider) { dragging_slider=false; save_config(); }
@@ -1452,6 +1632,7 @@ int main(int argc,char** argv) {
         if (network.take_spawn(spawn)) { player.feet=spawn; player.velocity_y=0; have_spawn=true; }
         Vec3 pos{static_cast<std::int64_t>(std::floor(player.feet.x)),static_cast<std::int64_t>(std::floor(player.feet.y)),static_cast<std::int64_t>(std::floor(player.feet.z))};
         network.update(address_of(pos).chunk, player.feet, effective_distance(settings.distance));
+        std::vector<SocialPlayer> social_players;std::vector<SocialMessage> social_messages;int social_status=-1;std::uint64_t self_id=0;std::string social_notice;network.social_snapshot(social_players,social_messages,social_status,&self_id,&social_notice);
         std::string status; std::vector<Point> others; NetworkStats net_stats;bool entities_ready=false;std::shared_ptr<const EntitySnapshot> entities;
         auto cache_snapshot=network.snapshot(status,&others,&net_stats,&entities,&entities_ready);const Cache& cache=*cache_snapshot;
         if(!entities_ready && network.connected())status="SYNCING ENTITIES";
@@ -1469,7 +1650,7 @@ int main(int argc,char** argv) {
                 }
             }
         }
-        if(!paused && !loading && network.connected() && entities_ready) {
+        if(!paused && !loading && !chat_active && network.connected() && entities_ready) {
             if(jump_requested) player_jump(player,[&](Vec3 p){auto v=sample(cache,p,true);return (v!=air && v!=water) || entity_solid(*entities,p) || entity_solid(visual_entities,p);});
             const Uint8* keys=SDL_GetKeyboardState(nullptr);
             double forward=double(keys[SDL_SCANCODE_W])-double(keys[SDL_SCANCODE_S]);
@@ -1485,7 +1666,7 @@ int main(int argc,char** argv) {
         if(jump_stage) jump_peak=std::max(jump_peak,player.feet.y);
         Vector eye{player.feet.x,player.feet.y+16.2,player.feet.z};
         Hit selected;
-        if(!paused && !loading && network.connected() && entities_ready) selected=trace_scene(cache,visual_entities,eye,look(yaw,pitch),50);
+        if(!paused && !loading && !chat_active && network.connected() && entities_ready) selected=trace_scene(cache,visual_entities,eye,look(yaw,pitch),50);
         auto render_start=Clock::now();
         SDL_SetRenderDrawColor(renderer,0,0,0,255); SDL_RenderClear(renderer);
         if(gl_scene) {
@@ -1525,9 +1706,27 @@ int main(int argc,char** argv) {
         text(renderer,15,12,"VOXGIE / TEST WORLD",2,{220,240,226,255});
         text(renderer,650,12,player.flying?"MODE FLIGHT":"MODE WALK",2,{160,235,194,255});
         rect(renderer,8,490,825,42,{13,27,31,190});
-        text(renderer,18,502,"WASD MOVE / CTRL SPRINT / SPACE JUMP / F FLY / SHIFT WHEEL BRUSH / LMB BREAK / ESC PAUSE / F3",1,{225,239,230,255});
+        text(renderer,18,502,"WASD MOVE / T CHAT / TAB PLAYERS / F FLY / SPACE JUMP / LMB BREAK / ESC PAUSE / F3",1,{225,239,230,255});
         text(renderer,18,516,status + "  /  BRUSH RADIUS " + std::to_string(brush_radius) + " BLOCKS" + " / PLACE " + (selected_lamp==red_lamp?"RED LAMP":selected_lamp==green_lamp?"GREEN LAMP":selected_lamp==blue_lamp?"BLUE LAMP":"WATER") + " [1-4]" + (gl_scene && gl_scene->budget_hit() ? " / OPENGL MESH LIMIT" : vk_scene && vk_scene->budget_hit()? " / VULKAN MESH LIMIT":""),1,{175,220,190,255});
         rect(renderer,477,261,6,18,{255,255,255,220}); rect(renderer,471,267,18,6,{255,255,255,220});
+        if(!loading && !paused) {
+            if(!social_messages.empty()) {
+                auto start=social_messages.size()>6?social_messages.size()-6:0;
+                rect(renderer,10,355,750,96,{8,19,24,190});
+                for(std::size_t i=start;i<social_messages.size();++i)text(renderer,20,365+int(i-start)*13,social_messages[i].nickname+": "+social_messages[i].text,1,{230,245,232,255});
+            }
+            if(!chat_notice.empty())text(renderer,18,474,chat_notice,1,{255,190,170,255});
+            if(chat_active) {rect(renderer,10,455,750,28,{8,19,24,235});text(renderer,20,464,"> "+chat_input+"_",1,{235,245,237,255});}
+            if(show_players) {
+                rect(renderer,180,56,600,382,{8,19,24,235});text(renderer,200,70,"PLAYERS / PING MS",2,{160,235,194,255});
+                if(social_status!=1)text(renderer,200,104,social_status==0?"SERVER DOES NOT SUPPORT PLAYER LIST":"CONNECTING",1,{255,190,170,255});
+                if(!social_notice.empty())text(renderer,200,420,social_notice,1,{255,190,170,255});
+                for(std::size_t i=0;i<social_players.size() && i<32;++i) {
+                    const auto& p=social_players[i];int x=200+int(i/16)*285,y=104+int(i%16)*19;
+                    text(renderer,x,y,p.nickname+(p.id==self_id?" (YOU)":"")+"  "+(p.ping<0?"--":std::to_string(p.ping)+" MS"),1,{230,245,232,255});
+                }
+            }
+        }
         if(debug) {
             SDL_RendererInfo info{}; SDL_GetRendererInfo(renderer,&info);
             std::string driver=info.name?info.name:"UNKNOWN";
@@ -1612,7 +1811,8 @@ int main(int argc,char** argv) {
             early_saved=true;
         }
         if(!screenshot.empty() && Clock::now()-started>std::chrono::seconds(smoke_seconds)) {
-            if(!network.connected() || cache.empty() || (exercise && (!player.flying || !paused || !sent_resume || !sent_second_pause)) || (graphics_smoke && (!debug || !graphics || settings.distance!=1024 || graphics_stage!=10 || !graphics_message.empty() || settings.resolution!=400 || !settings.fullscreen || settings.opengl_present)) || (debug_smoke && !debug) || (brush_smoke && (!player.flying || brush_radius!=2 || brush_stage!=3)) || (loading_smoke && loading) || (lan_smoke && (lan_stage!=4 || lan.status!=0)) || (discover_smoke && !external) || (jump_smoke && (jump_stage!=1 || jump_peak<jump_start+5 || std::abs(player.feet.y-jump_start)>0.1)) || (gl_smoke && (!gl_scene || gl_stage!=7 || !settings.fullscreen || paused || gl_scene->mesh_count()==0)) || (vk_smoke && (!vk_scene || gl_stage!=7 || !settings.fullscreen || paused || vk_scene->mesh_count()==0)) || !save_screenshot(renderer,screenshot.c_str())) { std::cerr<<"Smoke test failed: "<<status<<" stage="<<graphics_stage<<" debug="<<debug<<" graphics="<<graphics<<" distance="<<settings.distance<<" resolution="<<settings.resolution<<" fullscreen="<<settings.fullscreen<<" message="<<graphics_message<<'\n';result=1; }
+            if(!network.connected() || cache.empty() || (exercise && (!player.flying || !paused || !sent_resume || !sent_second_pause)) || (graphics_smoke && (!debug || !graphics || settings.distance!=1024 || graphics_stage!=10 || !graphics_message.empty() || settings.resolution!=400 || !settings.fullscreen || settings.opengl_present)) || (debug_smoke && !debug) || (brush_smoke && (!player.flying || brush_radius!=2 || brush_stage!=3)) || (loading_smoke && loading) || (lan_smoke && (lan_stage!=4 || lan.status!=0)) || (discover_smoke && !external) || (social_smoke && (social_stage!=2 || !show_players || social_status!=1 || social_players.empty() || social_messages.empty() || social_messages.back().text!="\xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82")) || (jump_smoke && (jump_stage!=1 || jump_peak<jump_start+5 || std::abs(player.feet.y-jump_start)>0.1)) || (gl_smoke && (!gl_scene || gl_stage!=7 || !settings.fullscreen || paused || gl_scene->mesh_count()==0)) || (vk_smoke && (!vk_scene || gl_stage!=7 || !settings.fullscreen || paused || vk_scene->mesh_count()==0)) || !save_screenshot(renderer,screenshot.c_str())) { std::cerr<<"Smoke test failed: "<<status<<" stage="<<graphics_stage<<" debug="<<debug<<" graphics="<<graphics<<" distance="<<settings.distance<<" resolution="<<settings.resolution<<" fullscreen="<<settings.fullscreen<<" message="<<graphics_message<<'\n';result=1; }
+            if(social_smoke && result==0)std::cout<<"SOCIAL SMOKE OK "<<social_players.size()<<" "<<social_messages.size()<<std::endl;
             std::cout << "Frames: " << frames << " in " << std::chrono::duration<double>(Clock::now()-started).count() << " seconds; loaded chunks: " << cache.size() << "; full chunks: " << net_stats.full_chunks << "; same chunks: " << net_stats.unchanged_chunks << "; backend: " << (gl_scene?"OPENGL":vk_scene?"VULKAN":"TEST") << "; max frame ms: " << max_frame_ms << "; frames over 100ms: " << slow_frames << "\n";
             running=false;
         }

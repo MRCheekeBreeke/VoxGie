@@ -10,6 +10,7 @@ inline constexpr int max_effective_distance = 63;
 inline bool valid_distance(int n) { return std::find(distance_steps.begin(),distance_steps.end(),n)!=distance_steps.end(); }
 inline int effective_distance(int n) { return std::min(n,max_effective_distance); }
 struct GraphicsSettings {
+    std::string nickname; // empty: server assigns a unique name
     int distance = 4; // requested radius; actual streaming has a temporary cap
     int resolution = 320; // raycast width, 240/320/400
     int vulkan_width = 960; // 480, 640 or 960; lower resolution reduces readback cost

@@ -3,8 +3,10 @@
 #include "voxgie/server.hpp"
 #include "voxgie/local_transport.hpp"
 #include "voxgie/session_log.hpp"
+#include "voxgie/social.hpp"
 #include "voxgie/scene.hpp"
 #include <chrono>
+#include <deque>
 #include <memory>
 #include <algorithm>
 #include <cmath>
@@ -28,7 +30,7 @@ constexpr bool physics_enabled=false;
 #endif
 struct Client {
     Socket fd; std::string input, output; bool alive = true; bool read_closed = false;
-    std::uint64_t id=0; bool joined=false; double x=0,y=0,z=0; bool lan_peer=false; bool entity_mode=false; bool angular_mode=false; bool large_angular=false; std::string peer;
+    std::uint64_t id=0; bool joined=false; double x=0,y=0,z=0; bool lan_peer=false; bool entity_mode=false; bool angular_mode=false; bool large_angular=false; std::string peer; std::string nickname; int ping=-1; std::chrono::steady_clock::time_point last_chat{};
 };
 std::string player_request(Client& client, const std::vector<Client>& clients, const std::string& line, std::uint64_t& next_id, const voxgie::World& world) {
     std::istringstream in(line); std::string cmd,extra; in >> cmd;
@@ -36,6 +38,12 @@ std::string player_request(Client& client, const std::vector<Client>& clients, c
         if (in >> extra) return "ERR arguments\n";
         if (client.joined) return "ERR joined\n";
         client.joined=true; client.id=next_id++;
+        client.nickname="P"+std::to_string(client.id);
+        for(unsigned suffix=1;;++suffix) {
+            bool used=false;for(const auto& c:clients)if(&c!=&client && c.joined && c.alive && !c.read_closed && voxgie::social_nickname_key(c.nickname)==voxgie::social_nickname_key(client.nickname))used=true;
+            if(!used)break;
+            client.nickname="P"+std::to_string(client.id)+"_"+std::to_string(suffix);
+        }
         client.x=8.0+double((client.id % 8)*10); client.z=8.0+double(((client.id / 8)%8)*10);
         client.y=40.0;
         if(world.terrain_version()!=voxgie::TerrainVersion::legacy) {
@@ -59,6 +67,39 @@ std::string player_request(Client& client, const std::vector<Client>& clients, c
         body += " " + std::to_string(other.id) + " " + std::to_string(other.x) + " " + std::to_string(other.y) + " " + std::to_string(other.z);
     }
     return "OK " + std::to_string(count) + body + "\n";
+}
+struct SocialRoom {std::uint64_t sequence=0;std::deque<voxgie::SocialMessage> messages;};
+std::string social_request(Client& client,const std::vector<Client>& clients,SocialRoom& room,const std::string& line) {
+    std::istringstream in(line);std::string cmd,arg,extra;in>>cmd;
+    if(cmd!="SOCIAL_NICK" && cmd!="SOCIAL_CHAT" && cmd!="SOCIAL_POLL")return {};
+    if(!client.joined)return "ERR join\n";
+    if(cmd=="SOCIAL_NICK") {
+        std::string name;
+        if(!(in>>arg) || (in>>extra) || !voxgie::social_unhex(arg,name,voxgie::social_nick_bytes) || !voxgie::valid_nickname(name))return "ERR nickname\n";
+        for(const auto& c:clients)if(&c!=&client && c.joined && c.alive && !c.read_closed && voxgie::social_nickname_key(c.nickname)==voxgie::social_nickname_key(name))return "ERR nickname_taken\n";
+        client.nickname=std::move(name);return "OK\n";
+    }
+    if(cmd=="SOCIAL_CHAT") {
+        std::string text;
+        if(!(in>>arg) || (in>>extra) || !voxgie::social_unhex(arg,text,voxgie::social_chat_bytes) || !voxgie::valid_chat(text))return "ERR chat\n";
+        const auto now=std::chrono::steady_clock::now();
+        if(client.last_chat!=std::chrono::steady_clock::time_point{} && now-client.last_chat<std::chrono::milliseconds(500))return "ERR rate\n";
+        client.last_chat=now;
+        room.messages.push_back({++room.sequence,client.id,client.nickname,std::move(text)});
+        if(room.messages.size()>voxgie::social_history)room.messages.pop_front();
+        return "OK " + std::to_string(room.sequence)+"\n";
+    }
+    std::string latency;std::uint64_t cursor=0;unsigned ping=0;
+    if(!(in>>arg>>latency) || (in>>extra))return "ERR arguments\n";
+    auto [p,e]=std::from_chars(arg.data(),arg.data()+arg.size(),cursor);
+    if(e!=std::errc{} || p!=arg.data()+arg.size() || cursor>room.sequence)return "ERR range\n";
+    if(latency=="-1")client.ping=-1;
+    else {auto [q,ec]=std::from_chars(latency.data(),latency.data()+latency.size(),ping);if(ec!=std::errc{} || q!=latency.data()+latency.size() || ping>60000)return "ERR arguments\n";client.ping=client.fd==invalid_socket?0:static_cast<int>(ping);}
+    bool reset=!room.messages.empty() && cursor<room.messages.front().sequence-1;
+    std::string players,messages;unsigned pc=0,mc=0;
+    for(const auto& c:clients)if(c.joined && c.alive && !c.read_closed) {++pc;players+=" "+std::to_string(c.id)+" "+voxgie::social_hex(c.nickname)+" "+std::to_string(c.ping);}
+    for(const auto& m:room.messages)if(m.sequence>cursor) {++mc;messages+=" "+std::to_string(m.sequence)+" "+std::to_string(m.id)+" "+voxgie::social_hex(m.nickname)+" "+voxgie::social_hex(m.text);}
+    return "OK "+std::to_string(room.sequence)+" "+(reset?"1":"0")+" "+std::to_string(pc)+players+" "+std::to_string(mc)+messages+"\n";
 }
 std::string entity_request(voxgie::Scene& scene,const std::string& line,bool enabled,bool angular=false) {
     std::istringstream in(line);std::vector<std::string> t;for(std::string s;in>>s;)t.push_back(s);
@@ -136,6 +177,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
     std::vector<Client> clients;
     if(local) {clients.push_back({invalid_socket, {}, {}, true, false});clients.back().peer="local";log.write("connect",{{"peer","local"}});}
     std::uint64_t next_id=0;
+    SocialRoom social;
     int result=0;
     using SimClock=std::chrono::steady_clock;
     auto next_tick=SimClock::now()+std::chrono::milliseconds(50),last_checkpoint=SimClock::now();
@@ -154,6 +196,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                 else {c.entity_mode=true;c.angular_mode=version!="9";c.large_angular=version=="11";response="OK VOXGIE "+version+"\n";}
             } else if(c.angular_mode && c.input=="HELLO")response=c.large_angular?"OK VOXGIE 11\n":"OK VOXGIE 10\n";
         }
+        if(response.empty())response=social_request(c,clients,social,c.input);
         if(response.empty())response=entity_request(*scene,c.input,c.entity_mode,c.angular_mode);
         if(response.empty()) {
             std::istringstream query(c.input);std::string cmd;query>>cmd;

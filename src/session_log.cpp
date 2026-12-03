@@ -1,4 +1,5 @@
 #include "voxgie/session_log.hpp"
+#include "voxgie/social.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -109,10 +110,16 @@ void SessionLog::write(std::string_view event,std::initializer_list<std::pair<st
 void SessionLog::request(std::string_view direction,std::string_view peer,std::string_view command,std::string_view response) {
     const auto separator=command.find(' ');auto verb=command.substr(0,separator);
     // Allowlist only. In particular, never record future auth tokens or passwords.
-    constexpr std::string_view allowed[]={"HELLO","WORLD_INFO","JOIN","STATE","GET","SET","PLACE","BREAK","CHUNK","CHUNK_IF","CHUNK_PACK","CHUNK_ENTITY","REVISION","CHANGES","SKY","SKY2","WATER","STATS","ENTITY_LIST","ENTITY_PAGE","ENTITY_BREAK","NICK","CHAT","CHAT_SINCE","PLAYERS","PING"};
+    constexpr std::string_view allowed[]={"HELLO","WORLD_INFO","JOIN","STATE","GET","SET","PLACE","BREAK","CHUNK","CHUNK_IF","CHUNK_PACK","CHUNK_ENTITY","REVISION","CHANGES","SKY","SKY2","WATER","STATS","ENTITY_LIST","ENTITY_PAGE","ENTITY_BREAK","NICK","CHAT","CHAT_SINCE","PLAYERS","PING","SOCIAL_NICK","SOCIAL_CHAT","SOCIAL_POLL"};
     bool known=false;for(auto name:allowed)if(verb==name) {known=true;break;}
     // HELLO may gain authentication fields in a future version.
-    std::string_view logged=known && verb!="HELLO" ? command : verb=="HELLO" ? std::string_view("HELLO [redacted]") : std::string_view("[unknown command redacted]");
+    std::string logged=known && verb!="HELLO" ? std::string(command) : verb=="HELLO" ? "HELLO [redacted]" : "[unknown command redacted]";
+    if(verb=="SOCIAL_CHAT" || verb=="SOCIAL_NICK") {
+        std::string decoded;
+        auto value=separator==std::string_view::npos?std::string_view{}:command.substr(separator+1);
+        bool ok=social_unhex(value,decoded,verb=="SOCIAL_CHAT"?social_chat_bytes:social_nick_bytes) && (verb=="SOCIAL_CHAT"?valid_chat(decoded):valid_nickname(decoded));
+        logged=std::string(verb)+" "+(ok?decoded:"[invalid redacted]");
+    }
     auto outcome=response.starts_with("ERR ") ? response.substr(0,128) : response.empty()?std::string_view("transport error"):std::string_view("ok");
     write("request",{{"direction",direction},{"peer",peer},{"command",logged},{"result",outcome},{"response_bytes",std::to_string(response.size())}});
 }
