@@ -615,6 +615,17 @@ int main(int argc, char** argv) {
                 if(cached.mesh_count()!=2 || cached.upload_bytes()-total<114*40) {std::cerr<<"Vulkan dynamic range not reuploaded after terrain growth\n";return 1;}
                 total=cached.upload_bytes();if(!draw(blocks,moved_body,{24,8,2}) || cached.upload_bytes()-total!=6*40)return 1;
             }
+            {
+                VulkanScene cached;if(!cached.init())return 1;
+                auto world=std::make_shared<Cache>();auto order=std::make_shared<const std::vector<Vec3>>(std::vector<Vec3>{{0,0,0}});
+                std::vector<Point> players{{20,8,20}};
+                auto draw=[&] {return cached.render(world,{},players,Vector{8,8,2},0,0,64,Hit{},0,order);};
+                if(!draw())return 1;auto total=cached.upload_bytes();
+                if(!draw() || cached.upload_bytes()-total!=6*40) {std::cerr<<"Vulkan reuploaded unchanged avatar\n";return 1;}
+                total=cached.upload_bytes();players[0].x+=1;
+                if(!draw() || cached.upload_bytes()-total!=42*40) {std::cerr<<"Vulkan missed avatar movement\n";return 1;}
+                total=cached.upload_bytes();players.clear();if(!draw() || cached.upload_bytes()-total!=6*40)return 1;
+            }
             // Two readback buffers overlap the next GPU frame with SDL's
             // consumption of the previous one, without racing mapped memory.
             {

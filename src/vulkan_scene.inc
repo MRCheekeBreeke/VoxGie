@@ -67,7 +67,7 @@ class VulkanScene {
     };
     std::vector<EntityPoseKey> cached_entity_poses_;
     bool entity_frame_valid_=false;
-    VkDeviceSize uploaded_dynamic_offset_=VK_WHOLE_SIZE;
+    VkDeviceSize uploaded_dynamic_offset_=VK_WHOLE_SIZE,uploaded_avatar_offset_=VK_WHOLE_SIZE;
     std::shared_ptr<const std::vector<Vec3>> order_;
     std::shared_ptr<const Cache> previous_cache_;
     std::size_t cursor_=0, mesh_bytes_=0;
@@ -472,10 +472,13 @@ public:
             }
             if(sun_size) {std::memcpy(static_cast<char*>(vertex_data_)+geometry_size+entity_mesh_size,sun_frame_.data(),sun_size);upload_bytes_+=sun_size;}
             uploaded_dynamic_offset_=geometry_size;
-            // Entity size can change each frame, shifting the avatar range.
-            if(avatar_size) {
-                std::memcpy(static_cast<char*>(vertex_data_)+geometry_size+entity_size,avatar_cache_.data(),avatar_size);upload_bytes_+=avatar_size;
+            // Only a new pose, rebasing or a shifted range requires uploading
+            // avatars again; the sun still changes every frame.
+            const auto avatar_offset=geometry_size+entity_size;
+            if(avatar_size && (reallocated || players_changed || uploaded_avatar_offset_!=avatar_offset)) {
+                std::memcpy(static_cast<char*>(vertex_data_)+avatar_offset,avatar_cache_.data(),avatar_size);upload_bytes_+=avatar_size;
             }
+            uploaded_avatar_offset_=avatar_offset;
             struct Push { float matrix[16],eye_distance[4];int32_t selection[4],origin[4];float chunk_offset[4]; } push{};
             static_assert(sizeof(Push)==128);
             push.origin[0]=static_cast<int32_t>(static_cast<std::uint64_t>(origin.x)&63u);
