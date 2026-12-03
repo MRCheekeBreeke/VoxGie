@@ -188,7 +188,14 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
     NetRuntime net; if (!net.ok) return fail("Socket initialization failed");
     Socket listener = socket(AF_INET, SOCK_STREAM, 0);
     if (listener == invalid_socket) return fail("Socket creation failed");
-    int yes = 1; setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
+#ifdef _WIN32
+    // Unlike SO_REUSEADDR on Windows, exclusive binding prevents another
+    // local process from attaching to the authenticated listener's port.
+    int exclusive=1;
+    if(setsockopt(listener,SOL_SOCKET,SO_EXCLUSIVEADDRUSE,reinterpret_cast<const char*>(&exclusive),sizeof(exclusive))!=0) {net_close(listener);return fail("Cannot secure listener binding");}
+#else
+    int yes=1;setsockopt(listener,SOL_SOCKET,SO_REUSEADDR,reinterpret_cast<const char*>(&yes),sizeof(yes));
+#endif
     sockaddr_in addr{}; addr.sin_family = AF_INET; addr.sin_port = htons(static_cast<uint16_t>(port));
     addr.sin_addr.s_addr = htonl(secure?INADDR_ANY:INADDR_LOOPBACK); // Internet exposure only in explicit authenticated mode.
     if (bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 || listen(listener, 32) < 0 || !net_nonblocking(listener)) {
