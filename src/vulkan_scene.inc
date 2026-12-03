@@ -483,7 +483,7 @@ public:
             }
             uploaded_avatar_offset_=avatar_offset;
             struct Push { float matrix[16],eye_distance[4];int32_t selection[4],origin[4];float chunk_offset[4]; } push{};
-            static_assert(sizeof(Push)==128);
+            static_assert(sizeof(Push)==128 && offsetof(Push,chunk_offset)==112);
             push.origin[0]=static_cast<int32_t>(static_cast<std::uint64_t>(origin.x)&63u);
             push.origin[1]=static_cast<int32_t>(static_cast<std::uint64_t>(origin.y)&63u);
             push.origin[2]=static_cast<int32_t>(static_cast<std::uint64_t>(origin.z)&63u);
@@ -509,13 +509,15 @@ public:
                     push.chunk_offset[0]=float(double(c.x*16)-x_origin);
                     push.chunk_offset[1]=float(double(c.y*16)-y_origin);
                     push.chunk_offset[2]=float(double(c.z*16)-z_origin);
-                    vkCmdPushConstants_(command_,layout_,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(push),&push);
+                    // Camera, fog and selection were set once above. A chunk
+                    // changes only its local-to-world offset, not all 128 bytes.
+                    vkCmdPushConstants_(command_,layout_,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,offsetof(Push,chunk_offset),sizeof(push.chunk_offset),push.chunk_offset);
                     vkCmdDraw_(command_,static_cast<uint32_t>(mesh.vertices.size()),1,mesh.first_vertex,0);
                 }
                 // Dynamic objects and avatars retain the two-sided pipeline.
                 vkCmdBindPipeline_(command_,VK_PIPELINE_BIND_POINT_GRAPHICS,pipeline_);
                 push.chunk_offset[0]=push.chunk_offset[1]=push.chunk_offset[2]=0;
-                vkCmdPushConstants_(command_,layout_,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(push),&push);
+                vkCmdPushConstants_(command_,layout_,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,offsetof(Push,chunk_offset),sizeof(push.chunk_offset),push.chunk_offset);
                 const auto dynamic_count=entity_frame_.size()+sun_frame_.size()+avatar_cache_.size();
                 if(dynamic_count)vkCmdDraw_(command_,static_cast<uint32_t>(dynamic_count),1,static_cast<uint32_t>(arena_.extent()),0);
             }
