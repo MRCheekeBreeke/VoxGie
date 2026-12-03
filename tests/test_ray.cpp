@@ -912,6 +912,23 @@ int main(int argc, char** argv) {
         if(!object.intersects_cell({std::int64_t(std::floor(inside.x)),std::int64_t(std::floor(inside.y)),std::int64_t(std::floor(inside.z))}))return 5;
         std::cout<<"v10 rotated pose, immutable geometry, occupancy and picking verified\n";return 0;
     }
+    if(argc==3 && (std::string(argv[2])=="--state-entity-probe" || std::string(argv[2])=="--state-entity-error" || std::string(argv[2])=="--state-entity-steady")) {
+        const bool expect_error=std::string(argv[2])=="--state-entity-error",steady=std::string(argv[2])=="--state-entity-steady";
+        NetRuntime net;if(!net.ok)return 1;Network client(static_cast<unsigned>(std::stoul(argv[1])));
+        client.update({0,6,0},{8,100,8},steady?0:3);
+        auto start=Clock::now(),deadline=start+std::chrono::seconds(12);
+        while(Clock::now()<deadline) {
+            std::string status;std::vector<RemotePlayer> players;bool ready=false;
+            client.snapshot(status,&players,nullptr,nullptr,&ready);
+            if(expect_error && status=="STATE ENTITY ERROR") {
+                if(!players.empty() || ready) {std::cerr<<"Malformed combined response was published\n";return 2;}
+                std::cout<<status<<std::endl;return 0;
+            }
+            if(!expect_error && (!steady || Clock::now()-start>=std::chrono::milliseconds(1400)) && ready && players.size()==1 && players[0].id==2 && players[0].position.x==10) {std::cout<<"READY"<<std::endl;return 0;}
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        std::cerr<<"State entity probe timed out\n";return 1;
+    }
     if(argc==3 && (std::string(argv[2])=="--bundle-probe" || std::string(argv[2])=="--bundle-error")) {
         const bool expect_error=std::string(argv[2])=="--bundle-error";
         NetRuntime net;if(!net.ok)return 1;Network client(static_cast<unsigned>(std::stoul(argv[1])));

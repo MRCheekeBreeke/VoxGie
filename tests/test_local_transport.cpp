@@ -49,6 +49,8 @@ int main() {
         check(remote("JOIN").starts_with("OK 1 "),"remote join");
         check(remote("STATE 1 40 1").starts_with("OK 1 0 "),"remote sees local player");
         check(req("STATE 2 40 2").starts_with("OK 1 1 "),"local sees remote player");
+        check(req("STATE_ENTITY 2 40 2").starts_with("P OK 1 1 "),"local combined player and entity state");
+        check(remote("STATE_ENTITY 1 40 1").starts_with("P OK 1 0 "),"remote combined player and entity state");
         check(req("SOCIAL_NICK "+voxgie::social_hex("Local"))=="OK","local nickname");
         check(req("SOCIAL_CHAT "+voxgie::social_hex("hello"))=="OK 1","local chat");
         voxgie::SocialSnapshot social;

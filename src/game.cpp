@@ -420,7 +420,7 @@ class Network {
         auto last_social=Clock::time_point{},last_chat_send=Clock::time_point{};
         auto last_state=Clock::time_point{}, last_revision_check=Clock::time_point{},last_entities=Clock::time_point{};
         EntityStream entity_stream(angular_mode);
-        bool chunk_entity_supported=entity_mode,chunk_sky_supported=entity_mode;
+        bool chunk_entity_supported=entity_mode,chunk_sky_supported=entity_mode,state_entity_supported=entity_mode;
         std::unordered_map<Vec3,std::shared_ptr<const CachedChunk>,Vec3Hash> pending_chunks;
         struct PendingSky {Vec3 chunk;std::shared_ptr<const SkyColumn> column;bool dirty=false;};
         std::unordered_map<Vec3,PendingSky,Vec3Hash> pending_sky;
@@ -509,6 +509,26 @@ class Network {
                     if(!request("SOCIAL_CHAT "+social_hex(text),response)) {fail("CONNECTION LOST");break;}
                     if(!response.starts_with("OK ")) {std::lock_guard lock(mutex_);message_="CHAT SEND FAILED";}
                     last_chat_send=Clock::now();last_social=Clock::time_point{};
+                }
+            }
+            // Align staggered periodic polls without waiting: one may run up to
+            // 50 ms early, but neither an entity refresh nor a page is delayed.
+            const auto now=Clock::now();
+            const bool entity_due=entity_stream.refresh_needed() || now-last_entities>=std::chrono::milliseconds(100);
+            const bool state_due=now-last_state>=std::chrono::milliseconds(100);
+            if(state_entity_supported && ((entity_due && now-last_state>=std::chrono::milliseconds(50)) ||
+                                          (state_due && now-last_entities>=std::chrono::milliseconds(50)))) {
+                Point pos; {std::lock_guard lock(mutex_);pos=position_;}
+                auto args=" "+std::to_string(pos.x)+" "+std::to_string(pos.y)+" "+std::to_string(pos.z);
+                if(!request("STATE_ENTITY"+args,response)) {fail("CONNECTION LOST");break;}
+                if(response=="ERR command" || response=="ERR capacity")state_entity_supported=false;
+                else {
+                    auto separator=response.find(" | ");std::vector<RemotePlayer> others;
+                    if(!response.starts_with("P ") || separator==std::string::npos || response.find(" | ",separator+3)!=std::string::npos ||
+                       !parse_player_state(response.substr(2,separator-2),id,others) ||
+                       !entity_stream.apply_list(response.substr(separator+3))) {fail("STATE ENTITY ERROR");break;}
+                    {std::lock_guard lock(mutex_);players_=std::move(others);}
+                    publish_entities();last_state=last_entities=Clock::now();
                 }
             }
             if(entity_mode && (entity_stream.refresh_needed() || Clock::now()-last_entities>=std::chrono::milliseconds(100))) {

@@ -200,6 +200,25 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         if(response.empty())response=entity_request(*scene,c.input,c.entity_mode,c.angular_mode);
         if(response.empty()) {
             std::istringstream query(c.input);std::string cmd;query>>cmd;
+            if(cmd=="STATE_ENTITY") {
+                if(!c.entity_mode)response="ERR protocol\n";
+                else {
+                    std::string rest;std::getline(query,rest);
+                    auto entities=entity_request(*scene,"ENTITY_LIST",true,c.angular_mode);
+                    if(entities.starts_with("ERR "))response=entities;
+                    else if(entities.empty() || entities.back()!='\n')response="ERR internal\n";
+                    else {
+                        auto state=player_request(c,clients,"STATE"+rest,next_id,world);
+                        if(state.starts_with("ERR "))response=state;
+                        else if(state.empty() || state.back()!='\n')response="ERR internal\n";
+                        else {
+                            state.pop_back();entities.pop_back();
+                            response="P "+state+" | "+entities+"\n";
+                            if(response.size()>max_output)response="ERR capacity\n";
+                        }
+                    }
+                }
+            }
             if(cmd=="CHUNK_SKY_ENTITY") {
                 if(!c.entity_mode)response="ERR protocol\n";
                 else {

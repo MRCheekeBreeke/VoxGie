@@ -69,6 +69,7 @@ with tempfile.TemporaryDirectory() as directory:
             assert len(result.encode())+1<=65536
             revision=packed.split()[1]
             assert request('CHUNK_SKY_ENTITY 0 6 0 '+revision)=='B SAME | '+sky+' | '+entities
+            assert request('STATE_ENTITY 1 2 3')=='ERR join'
         with socket.create_connection(('127.0.0.1', pn), timeout=2) as lamp:
             lamp.settimeout(3); f=lamp.makefile('rb')
             lamp.sendall(b'PLACE 15 1000000 16 22\nPLACE 15 1000000 16 23\nPLACE 16 1000000 16 24\nPLACE 17 1000000 16 3\nGET 15 1000000 16\nGET 16 1000000 16\n')
@@ -90,6 +91,11 @@ with tempfile.TemporaryDirectory() as directory:
             one.sendall(b'STATE 0 40 0\nJOIN\n'); assert first.readline()==b'ERR join\n'; assert first.readline().startswith(b'OK 0 ')
             two.sendall(b'JOIN\nSTATE 18 40 20\n'); assert second.readline().startswith(b'OK 1 '); assert second.readline().startswith(b'OK 1 0 ')
             one.sendall(b'STATE 8 40 8\nSTATE nan 0 0\nSTATE 8388608 0 0\n'); assert first.readline().startswith(b'OK 1 1 18.'); assert first.readline()==b'ERR arguments\n'; assert first.readline()==b'ERR range\n'
+            one.sendall(b'STATE_ENTITY 1 100 3\nHELLO 11\nSTATE_ENTITY nan 2 3\nSTATE_ENTITY 8388608 2 3\nSTATE_ENTITY 1 2 3 extra\nSTATE_ENTITY 1 100 3\n')
+            assert first.readline()==b'ERR protocol\n'; assert first.readline()==b'OK VOXGIE 11\n'
+            assert first.readline()==b'ERR arguments\n'; assert first.readline()==b'ERR range\n'; assert first.readline()==b'ERR arguments\n'
+            result=first.readline(); assert result.startswith(b'P OK 1 1 18.'); assert result.endswith(b' | OK 0\n'); assert len(result)<=65536
+            two.sendall(b'STATE 18 40 20\n'); assert b' 1.000000 100.000000 3.000000' in second.readline()
             two.close()
             # Closing a file object closes its underlying socket reference too.
             second.close()

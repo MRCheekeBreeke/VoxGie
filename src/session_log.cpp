@@ -110,7 +110,7 @@ void SessionLog::write(std::string_view event,std::initializer_list<std::pair<st
 void SessionLog::request(std::string_view direction,std::string_view peer,std::string_view command,std::string_view response) {
     const auto separator=command.find(' ');auto verb=command.substr(0,separator);
     // Allowlist only. In particular, never record future auth tokens or passwords.
-    constexpr std::string_view allowed[]={"HELLO","WORLD_INFO","JOIN","STATE","GET","SET","PLACE","BREAK","CHUNK","CHUNK_IF","CHUNK_PACK","CHUNK_ENTITY","CHUNK_SKY_ENTITY","REVISION","CHANGES","SKY","SKY2","WATER","STATS","ENTITY_LIST","ENTITY_PAGE","ENTITY_BREAK","NICK","CHAT","CHAT_SINCE","PLAYERS","PING","SOCIAL_NICK","SOCIAL_CHAT","SOCIAL_POLL"};
+    constexpr std::string_view allowed[]={"HELLO","WORLD_INFO","JOIN","STATE","STATE_ENTITY","GET","SET","PLACE","BREAK","CHUNK","CHUNK_IF","CHUNK_PACK","CHUNK_ENTITY","CHUNK_SKY_ENTITY","REVISION","CHANGES","SKY","SKY2","WATER","STATS","ENTITY_LIST","ENTITY_PAGE","ENTITY_BREAK","NICK","CHAT","CHAT_SINCE","PLAYERS","PING","SOCIAL_NICK","SOCIAL_CHAT","SOCIAL_POLL"};
     bool known=false;for(auto name:allowed)if(verb==name) {known=true;break;}
     // HELLO may gain authentication fields in a future version.
     std::string logged=known && verb!="HELLO" ? std::string(command) : verb=="HELLO" ? "HELLO [redacted]" : "[unknown command redacted]";
