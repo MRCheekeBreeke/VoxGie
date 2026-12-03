@@ -363,28 +363,25 @@ int main() {
         std::string error;CHECK(scene.checkpoint(error));
     }
     {World w;Storage s(natural);s.load(w);Scene scene(w,s);CHECK(scene.has_bodies());}
-    auto natural_turn=dir/"natural-turn";fs::create_directories(natural_turn);
-    double active_angle=0;std::uint64_t active_id=0;
+    // Restart an actively rotating non-tree body using a controlled support,
+    // not a natural tree whose contact geometry differs across platforms.
+    auto active_turn=dir/"active-turn";fs::create_directories(active_turn);
+    double active_angle=0;
     {
-        World w;Storage s(natural_turn);s.load(w);Scene scene(w,s);
-        auto tree=generate_biome_tree(-6,-6);Vec3 base{};bool have=false;
-        for(const auto& [p,v]:tree.blocks)if(v!=oak_leaves && v!=spruce_leaves && v!=pine_leaves && v!=birch_leaves && v!=maple_leaves)
-            if(!have || p.y<base.y){base=p;have=true;}
-        CHECK(have);base.y+=3;CHECK(scene.break_blocks(base,5).starts_with("OK ") && scene.has_bodies());
-        bool angled=false;for(int i=0;i<120 && !angled;++i) {
-            scene.tick(.05,[](Vec3){return false;},true);
-            for(const auto& b:scene.bodies())if(b.rotation && std::abs(b.rotation->angle())>.001)angled=true;
-        }
-        CHECK(angled);
-        for(const auto& b:scene.bodies())if(b.rotation && !b.rotation->stopped()) {active_id=b.id;active_angle=b.rotation->angle();break;}
-        CHECK(active_id!=0);std::string error;CHECK(scene.checkpoint(error));
+        World w;Storage s(active_turn);s.load(w);std::string error;
+        CHECK(s.set(w,{350,199,0},stone,error));CHECK(s.set(w,{353,197,0},stone,error));
+        std::vector<BodyCell> cells;for(int x=0;x<12;++x)cells.push_back({{x,0,0},stone});
+        auto body=VoxelBody::create({350,200,0},cells);CHECK(body && s.set_scene(w,{},{{1,*body}},error));
+        Scene scene(w,s);CHECK(scene.tick(.05,[](Vec3){return false;},true));
+        CHECK(scene.has_rotation() && !scene.bodies()[0].rotation->stopped());
+        active_angle=scene.bodies()[0].rotation->angle();CHECK(active_angle<0);
+        CHECK(scene.checkpoint(error));
     }
     {
-        World w;Storage s(natural_turn);s.load(w);Scene scene(w,s);CHECK(scene.has_rotation());
-        auto find_active=[&]()->const StoredBody* {for(const auto& b:scene.bodies())if(b.id==active_id)return &b;return nullptr;};
-        auto b=find_active();CHECK(b && b->rotation && !b->rotation->stopped() && b->rotation->angle()==active_angle);
-        scene.tick(.05,[](Vec3){return false;},true);b=find_active();
-        CHECK(b && b->rotation && (b->rotation->angle()!=active_angle || b->rotation->stopped()));
+        World w;Storage s(active_turn);s.load(w);Scene scene(w,s);
+        auto& b=scene.bodies()[0];CHECK(b.rotation && !b.rotation->stopped() && b.rotation->angle()==active_angle);
+        scene.tick(.05,[](Vec3){return false;},true);
+        CHECK(b.rotation && (b.rotation->angle()!=active_angle || b.rotation->stopped()));
     }
     // Real generator fixtures: broadleaf crowns exceed the previous 4096
     // voxel limit. Cut through the centre of the trunk, not one edge/root.
