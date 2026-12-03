@@ -123,6 +123,28 @@ int main() {
     }
     for(int material=0;material<=oak_leaves;++material) CHECK(generated_counts[material]>0);
     CHECK(natural.chunk({-20,2,10})==natural.chunk({-20,2,10}));
+    // Full vertical column visibility includes arbitrarily high edits,
+    // removal, old body overlays and deep excavations without scanning Y.
+    {
+        World sky;auto original=sky.sky_occluders(-1,0);CHECK(original);
+        auto k=std::size_t(15+16*2);auto base=(*original)[k];
+        CHECK(sky.set({-1,1000000000,2},stone));
+        auto high=sky.sky_occluders(-1,0);CHECK(high && (*high)[k]==1000000000);
+        CHECK(sky.set({-1,1000000000,2},air));
+        auto restored=sky.sky_occluders(-1,0);CHECK(restored && (*restored)[k]==base);
+        sky.set_body_overlay({{{-1,500000000,2},oak_wood}},{{-1,500000000,2}});
+        auto body=sky.sky_occluders(-1,0);CHECK(body && (*body)[k]==500000000);
+        sky.set_body_overlay({},{});
+        CHECK(!sky.sky_occluders(world_chunks/2,0));
+        // Empty the first five solid chunks for one column. The next intact
+        // generated layer, not the original baseline, supplies the occluder.
+        World shaft;
+        for(int cy=-5;cy<=1;++cy) {
+            auto chunk=shaft.chunk({0,cy,0});for(int y=0;y<16;++y)chunk[index(2,y,2)]=air;
+            CHECK(shaft.load_chunk({0,cy,0},chunk));
+        }
+        auto deep=shaft.sky_occluders(0,0);CHECK(deep && (*deep)[2+16*2]==-81);
+    }
     World leafy;leafy.set_terrain_version(TerrainVersion::leafy);
     std::size_t old_leaves=0,new_leaves=0,adjacent_leaves=0;
     for(int cx=-30;cx<30;cx+=2) for(int cz=-30;cz<30;cz+=2) for(int cy=0;cy<8;++cy) {

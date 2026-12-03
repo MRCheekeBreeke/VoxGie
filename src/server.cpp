@@ -18,6 +18,12 @@
 #include <vector>
 
 namespace {
+// Simulation remains available to dedicated test binaries, never in the game or release server.
+#ifdef VOXGIE_TEST_PHYSICS
+constexpr bool physics_enabled=true;
+#else
+constexpr bool physics_enabled=false;
+#endif
 struct Client {
     Socket fd; std::string input, output; bool alive = true; bool read_closed = false;
     std::uint64_t id=0; bool joined=false; double x=0,y=0,z=0; bool lan_peer=false; bool entity_mode=false; bool angular_mode=false; bool large_angular=false;
@@ -62,7 +68,7 @@ std::string entity_request(voxgie::Scene& scene,const std::string& line,bool ena
         std::ostringstream out;out<<std::setprecision(17)<<"OK "<<scene.bodies().size();
         for(const auto& b:scene.bodies()) {
             auto g=scene.entity_geometry(b.id);if(!g)return "ERR entity\n";
-            auto p=b.body.origin();out<<' '<<b.id<<' '<<g->revision<<' '<<p.x<<' '<<p.y<<' '<<p.z<<' '<<b.body.offset_y()<<' '<<b.body.velocity_y()<<' '<<g->cells.size();
+            auto p=b.body.origin();out<<' '<<b.id<<' '<<g->revision<<' '<<p.x<<' '<<p.y<<' '<<p.z<<' '<<b.body.offset_y()<<' '<<(physics_enabled?b.body.velocity_y():0.0)<<' '<<g->cells.size();
             if(angular) {
                 if(b.rotation) {auto r=b.rotation->pivot();out<<' '<<r.axis<<' '<<r.sign<<' '<<r.pivot.x<<' '<<r.pivot.y<<' '<<r.pivot.z<<' '<<b.rotation->angle();}
                 else out<<" -1 0 0 0 0 0";
@@ -104,7 +110,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
     try {
         storage = std::make_unique<voxgie::Storage>(world_path);
         storage->load(world);
-        scene=std::make_unique<voxgie::Scene>(world,*storage);
+        scene=std::make_unique<voxgie::Scene>(world,*storage,physics_enabled);
     } catch (const std::exception& e) { return fail(std::string("World load failed: ")+e.what()); }
     NetRuntime net; if (!net.ok) return fail("Socket initialization failed");
     Socket listener = socket(AF_INET, SOCK_STREAM, 0);
@@ -152,7 +158,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         if(lan_listener!=invalid_socket) {fds.push_back({lan_listener,POLLIN,0});fds.push_back({discovery,POLLIN,0});}
         const std::size_t client_offset=fds.size();
         for (const auto& c : clients) fds.push_back({c.fd, static_cast<short>((c.read_closed ? 0 : POLLIN) | (!c.output.empty() ? POLLOUT : 0)), 0});
-        int ready = net_poll(fds.data(), fds.size(), scene->has_activity()?50:250);
+        int ready = net_poll(fds.data(), fds.size(), (physics_enabled && scene->has_activity())?50:250);
         if (ready < 0) { if (net_retry(net_error())) continue; std::perror("poll"); result=1; break; }
         const auto existing = clients.size();
         for (std::size_t i = 0; i < existing; ++i) {
@@ -234,7 +240,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         }
         if(storage->poisoned()) {std::cerr<<"Stopping server; transaction recovery required"<<std::endl;break;}
         auto now=SimClock::now();
-        if(scene->has_activity() && now>=next_tick) {
+        if(physics_enabled && scene->has_activity() && now>=next_tick) {
           try {
             bool any_modern=false,any_legacy=false,small_angular_only=false;
             for(const auto& c:clients)if(c.alive && !c.read_closed) {if(c.angular_mode){any_modern=true;if(!c.large_angular)small_angular_only=true;}else any_legacy=true;}

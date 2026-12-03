@@ -41,6 +41,23 @@ int main() {
         std::size_t count=0;for(const auto& b:scene.bodies())count+=b.body.cells().size();CHECK(count==16);
         CHECK(w.get({15,191,0})==air && w.view_get({15,191,0})==oak_wood);
     }
+    // Release scene: edits do not activate simulation, and old moving bodies,
+    // active grains and partial water from earlier worlds stay in place.
+    auto frozen=dir/"frozen";fs::create_directories(frozen);
+    {
+        World w;Storage s(frozen);s.load(w);std::string error;
+        auto old=VoxelBody::restore({1000,250,0},{{{0,0,0},oak_wood},{{0,1,0},oak_wood},{{0,2,0},oak_wood}},.5,-20);CHECK(old);
+        auto a=address_of({1010,250,0});auto chunk=w.chunk(a.chunk);chunk[index(a.x,a.y,a.z)]=make_grain(sand);chunk[index(a.x+1,a.y,a.z)]=make_water(3);
+        CHECK(s.set_scene(w,{{a.chunk,chunk}},{{1,*old}},error));
+        CHECK(s.set(w,{1020,250,0},oak_wood,error) && s.set(w,{1020,251,0},oak_wood,error));
+        Scene scene(w,s,false);CHECK(scene.break_blocks({1020,250,0},0)=="OK 1\n");
+        for(int i=0;i<50;++i)CHECK(!scene.tick(.05,[](Vec3){return false;},true));
+        CHECK(scene.bodies().size()==1 && scene.bodies()[0].body.offset_y()==.5 && scene.bodies()[0].body.velocity_y()==-20);
+        CHECK(w.get({1010,250,0})==make_grain(sand) && w.get({1011,250,0})==make_water(3));
+        CHECK(w.get({1020,251,0})==oak_wood && scene.break_entity(1,scene.entity_geometry(1)->revision,{0,1,0},0)=="OK 1\n");
+        CHECK(scene.bodies().size()==2 && w.grains().size()==1 && w.waters().size()==1);
+    }
+    {World w;Storage s(frozen);s.load(w);Scene scene(w,s,false);CHECK(scene.bodies().size()==2 && w.grains().size()==1 && w.waters().size()==1);}
     // Mixed, non-tree structural materials detach together after support is
     // removed. Their original material IDs stay in the entity across restart.
     auto structures=dir/"structures";fs::create_directories(structures);

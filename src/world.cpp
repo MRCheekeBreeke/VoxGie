@@ -495,6 +495,38 @@ Chunk World::view_chunk(Vec3 c) const {
     if(it!=overlay_chunks_.end())for(auto [n,v]:it->second)out[n]=v;
     return out;
 }
+std::optional<std::array<std::int64_t,256>> World::sky_occluders(std::int64_t x,std::int64_t z) const {
+    if(!valid_chunk_position({x,0,z}))return std::nullopt;
+    // Generated terrain is solid below -64 and empty above chunk Y=10.
+    // For edits below -64, inspect each edited chunk and the chunk below it,
+    // which also covers arbitrary gaps without iterating the enormous Y range.
+    std::vector<std::int64_t> heights;
+    for(std::int64_t y=-5;y<=10;++y)heights.push_back(y);
+    auto add=[&](Vec3 c) {
+        if(c.x!=x || c.z!=z)return;
+        heights.push_back(c.y);
+        if(c.y <= -5 && c.y > -vertical_chunk_limit)heights.push_back(c.y-1);
+    };
+    for(const auto& [c,chunk]:chunks_) {(void)chunk;add(c);}
+    for(const auto& [c,cells]:overlay_chunks_) {(void)cells;add(c);}
+    std::sort(heights.begin(),heights.end(),std::greater<>());
+    heights.erase(std::unique(heights.begin(),heights.end()),heights.end());
+    std::array<std::int64_t,256> result;result.fill(-vertical_coordinate_limit-1);
+    std::size_t remaining=256;
+    for(auto cy:heights) {
+        auto cells=view_chunk({x,cy,z});
+        for(int lz=0;lz<16;++lz)for(int lx=0;lx<16;++lx) {
+            auto n=std::size_t(lx+16*lz);if(result[n]!=-vertical_coordinate_limit-1)continue;
+            for(int ly=15;ly>=0;--ly)if(cells[index(lx,ly,lz)]!=air) {
+                result[n]=cy*16+ly;--remaining;break;
+            }
+        }
+        if(!remaining)break;
+    }
+    // With the edited-chunk budget, unmodified deep stone necessarily exists.
+    // The sentinel is retained if that assumption ever changes.
+    return result;
+}
 void World::set_body_overlay(const std::unordered_map<Vec3,Voxel,Vec3Hash>& cells,const std::unordered_set<Vec3,Vec3Hash>& occupancy) {
     std::unordered_set<Vec3,Vec3Hash> dirty;
     for(auto [p,v]:overlay_) {auto it=cells.find(p);if(it==cells.end() || it->second!=v)dirty.insert(address_of(p).chunk);}

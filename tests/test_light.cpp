@@ -23,5 +23,17 @@ int main() {
     auto limited=[](Vec3 p){return p.x<0;};
     auto edge=propagate_rgb({{{0,0,0},{99,2,0}}},limited);
     CHECK((edge.at({0,0,0})==RgbLight{15,2,0}));CHECK(!edge.contains({-1,0,0}));
+    // A roof blocks direct sun, an open shaft admits it at all depths, and
+    // sideways cave lighting attenuates. Rebuilding after edits removes light.
+    auto roof=[](Vec3 p){return p.y==8 && p.x!=0;};
+    auto exposed=[&](Vec3 p){return p.y>8 || p.x==0;};
+    auto sky=propagate_sky({-15,0,-15},31,12,31,roof,exposed);CHECK(sky);
+    CHECK(sky->at({0,1,0})==15 && sky->at({1,1,0})==14 && sky->at({8,1,0})==7);
+    CHECK(sky->at({15,1,0})==0 && sky->at({1,8,0})==0 && sky->at({1,9,0})==15);
+    auto closed=propagate_sky({-15,0,-15},31,12,31,[](Vec3 p){return p.y==8;},[](Vec3 p){return p.y>8;});
+    CHECK(closed && closed->at({0,1,0})==0 && closed->at({0,9,0})==15);
+    CHECK(!propagate_sky({0,0,0},65,1,1,open,open));
+    CHECK(!propagate_sky({coordinate_limit-1,0,0},2,1,1,open,open));
+    CHECK(!propagate_sky({0,0,0},1,1,1,{},open));
     std::cout<<"RGB attenuation, occlusion, mixing and recomputation verified\n";
 }

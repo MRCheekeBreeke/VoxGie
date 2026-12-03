@@ -9,7 +9,7 @@ namespace voxgie {
 // separate entity and terrain streams.
 class Scene {
 public:
-    Scene(World& world,Storage& storage);
+    Scene(World& world,Storage& storage,bool physics_enabled=true);
     std::string break_blocks(Vec3 centre,int radius,bool include_bodies=true);
     // Entity-local edit: id/revision guard against editing a stale or replaced
     // geometry while it moves. Does not damage terrain or other entities.
@@ -24,7 +24,7 @@ public:
     bool has_activity() const noexcept {return !bodies_.empty() || !world_.grains().empty() || !world_.waters().empty();}
     const std::vector<StoredBody>& bodies() const noexcept {return bodies_;}
 private:
-    World& world_;Storage& storage_;
+    World& world_;Storage& storage_;bool physics_enabled_;
     std::vector<StoredBody> bodies_;
     std::uint64_t next_id_=1;
     bool dirty_=false;

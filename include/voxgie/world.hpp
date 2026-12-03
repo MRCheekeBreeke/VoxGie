@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <optional>
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
@@ -74,6 +75,10 @@ public:
     // terrain. Storage and simulation always use get()/chunk(), not this view.
     Voxel view_get(Vec3 p) const;
     Chunk view_chunk(Vec3 c) const;
+    // Highest opaque cell in each X/Z column (x + 16*z), including existing
+    // body overlays. Invalid horizontal chunk coordinates return no result.
+    // Unedited generator bounds and all edited heights are considered.
+    std::optional<std::array<std::int64_t,256>> sky_occluders(std::int64_t chunk_x,std::int64_t chunk_z) const;
     void set_body_overlay(const std::unordered_map<Vec3,Voxel,Vec3Hash>& cells,const std::unordered_set<Vec3,Vec3Hash>& occupancy);
     bool has_body_voxel(Vec3 p) const { return body_occupancy_.contains(p); }
     const std::unordered_set<Vec3,Vec3Hash>& grains() const noexcept {return grains_;}

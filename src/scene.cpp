@@ -35,7 +35,7 @@ bool in_brush(Vec3 p,Vec3 c,int r) {
     return x>=-r && x<=r && y>=-r && y<=r && z>=-r && z<=r && x*x+y*y+z*z<=r*r;
 }
 }
-Scene::Scene(World& world,Storage& storage):world_(world),storage_(storage),bodies_(storage.load_bodies()) {
+Scene::Scene(World& world,Storage& storage,bool physics_enabled):world_(world),storage_(storage),physics_enabled_(physics_enabled),bodies_(storage.load_bodies()) {
     if(bodies_.size()>body_limit)throw std::runtime_error("Too many active bodies for this prototype");
     for(const auto& record:bodies_) {
         if(record.id==std::numeric_limits<std::uint64_t>::max())throw std::runtime_error("Body ID exhausted");
@@ -190,7 +190,7 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
         for(auto& part:*parts) {
             auto kind=classify_fragment(part,FragmentPolicy{},default_voxel_mass_grams);
             if(kind==FragmentDisposition::invalid)return "ERR body\n";
-            if(kind==FragmentDisposition::granular) {
+            if(physics_enabled_ && kind==FragmentDisposition::granular) {
                 // This grid-based approximation snaps to the visible cell and
                 // starts a fresh granular gravity step; it does not preserve
                 // the old body's sub-voxel momentum.
@@ -211,7 +211,7 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
     }
     if(next.size()>body_limit)return "ERR capacity\n";
     std::unordered_set<Vec3,Vec3Hash> extracted,examined_supported;
-    for(auto hole:removed_positions)for(auto d:dirs) {
+    if(physics_enabled_)for(auto hole:removed_positions)for(auto d:dirs) {
         // A removed block cannot have been a compressive support for a
         // component strictly below it. Hanging/tensile structures need a
         // future bond-strength solver; do not wake the supporting floor.
@@ -234,7 +234,7 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
         auto body=VoxelBody::create(origin,voxels);if(!body)return "ERR body\n";
         auto disposition=classify_fragment(*body,FragmentPolicy{},default_voxel_mass_grams);
         if(disposition==FragmentDisposition::invalid)return "ERR body\n";
-        if(disposition==FragmentDisposition::granular) {
+        if(physics_enabled_ && disposition==FragmentDisposition::granular) {
             for(auto p:component.cells){write(p,make_grain(read(p)));extracted.insert(p);}
             continue;
         }
@@ -245,7 +245,7 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
     // Disturbed sand and gravel become active chunk grains. Further cells are
     // activated when moving grains uncover them, without flooding the whole
     // naturally generated desert with per-voxel simulation state.
-    for(auto hole:removed_positions)for(auto d:dirs) {
+    if(physics_enabled_)for(auto hole:removed_positions)for(auto d:dirs) {
         Vec3 p{hole.x+d.x,hole.y+d.y,hole.z+d.z};
         if(!valid_voxel_position(p))continue;
         auto v=read(p);if(v==sand || v==gravel)write(p,make_grain(v));
@@ -296,7 +296,7 @@ std::string Scene::break_entity(std::uint64_t id,std::uint64_t revision,Vec3 loc
     for(auto& part:*parts) {
         auto disposition=classify_fragment(part,FragmentPolicy{},default_voxel_mass_grams);
         if(disposition==FragmentDisposition::invalid)return "ERR body\n";
-        if(disposition==FragmentDisposition::granular) {
+        if(physics_enabled_ && disposition==FragmentDisposition::granular) {
             for(auto [p,v]:part.cells())grains.emplace_back(world_pos(part,p,true),make_grain(v));
         } else {
             if(next.size()>=body_limit || (kept_parent_id && next_id==std::numeric_limits<std::uint64_t>::max()))return "ERR capacity\n";
@@ -318,6 +318,7 @@ std::string Scene::break_entity(std::uint64_t id,std::uint64_t revision,Vec3 loc
     return "OK "+std::to_string(edits.size())+"\n";
 }
 bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,bool angular_enabled,std::size_t max_angular_voxels) {
+    if(!physics_enabled_)return false;
     if(bodies_.empty() && world_.grains().empty() && world_.waters().empty())return false;
     std::unordered_map<Vec3,std::vector<std::uint64_t>,Vec3Hash> occupied;
     auto record=[&](Vec3 q,std::uint64_t id) {auto& ids=occupied[q];if(std::find(ids.begin(),ids.end(),id)==ids.end())ids.push_back(id);};

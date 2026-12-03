@@ -9,6 +9,8 @@ build:
 	mkdir -p build
 build/voxgie_server: src/server_main.cpp src/server.cpp src/scene.cpp src/fragments.cpp src/water.cpp $(CORE) $(CORE_HEADERS) include/voxgie/scene.hpp include/voxgie/fragments.hpp include/voxgie/water.hpp include/voxgie/server.hpp include/voxgie/net.hpp include/voxgie/world.hpp include/voxgie/protocol.hpp include/voxgie/storage.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) src/server_main.cpp src/server.cpp src/scene.cpp src/fragments.cpp src/water.cpp $(CORE) -o $@
+build/voxgie_physics_test_server: src/server_main.cpp src/server.cpp src/scene.cpp src/fragments.cpp src/water.cpp $(CORE) $(CORE_HEADERS) include/voxgie/scene.hpp | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -DVOXGIE_TEST_PHYSICS src/server_main.cpp src/server.cpp src/scene.cpp src/fragments.cpp src/water.cpp $(CORE) -o $@
 build/voxgie_client: src/client.cpp include/voxgie/net.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 build/voxgie_viewer: src/viewer.cpp src/world.cpp include/voxgie/world.hpp | build
@@ -47,7 +49,7 @@ build/voxgie_mesh_tests: tests/test_mesh.cpp src/mesh.cpp src/world.cpp include/
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_mesh.cpp src/mesh.cpp src/world.cpp -o $@
 build/voxgie_player_tests: tests/test_player.cpp src/player.cpp include/voxgie/player.hpp include/voxgie/world.hpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/test_player.cpp src/player.cpp -o $@
-test: all build/voxgie_structural_load_tests build/voxgie_rotation_motion_tests build/voxgie_entity_interpolation_tests build/voxgie_entity_mesh_tests build/voxgie_entity_stream_tests build/voxgie_entity_replica_tests build/voxgie_scene_tests build/voxgie_fragment_tests build/voxgie_body_storage_tests build/voxgie_rigid_body_tests build/voxgie_transaction_tests build/voxgie_tests build/voxgie_player_tests build/voxgie_mesh_tests build/voxgie_biome_tests build/voxgie_water_tests build/voxgie_light_tests
+test: all build/voxgie_physics_test_server build/voxgie_structural_load_tests build/voxgie_rotation_motion_tests build/voxgie_entity_interpolation_tests build/voxgie_entity_mesh_tests build/voxgie_entity_stream_tests build/voxgie_entity_replica_tests build/voxgie_scene_tests build/voxgie_fragment_tests build/voxgie_body_storage_tests build/voxgie_rigid_body_tests build/voxgie_transaction_tests build/voxgie_tests build/voxgie_player_tests build/voxgie_mesh_tests build/voxgie_biome_tests build/voxgie_water_tests build/voxgie_light_tests
 	./build/voxgie_tests
 	./build/voxgie_entity_replica_tests
 	./build/voxgie_entity_stream_tests
@@ -65,9 +67,10 @@ test: all build/voxgie_structural_load_tests build/voxgie_rotation_motion_tests 
 	./build/voxgie_light_tests
 	./build/voxgie_player_tests
 	./build/voxgie_mesh_tests
-	python3 tests/test_scene_server.py ./build/voxgie_server
-	python3 tests/test_rotation_server.py ./build/voxgie_server
-	python3 tests/test_entities_server.py ./build/voxgie_server
+	python3 tests/test_physics_disabled.py ./build/voxgie_server
+	python3 tests/test_scene_server.py ./build/voxgie_physics_test_server
+	python3 tests/test_rotation_server.py ./build/voxgie_physics_test_server
+	python3 tests/test_entities_server.py ./build/voxgie_physics_test_server
 	python3 tests/test_transaction_server.py ./build/voxgie_server
 	python3 tests/test_network.py ./build/voxgie_server ./build/voxgie_client
 clean:
