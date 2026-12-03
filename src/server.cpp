@@ -394,6 +394,9 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                 }
                 continue;
             }
+            // A TLS peer that hangs up while its output is pending cannot drain it.
+            // POLLHUP may arrive without the POLLOUT we were waiting for.
+            if(c.tls && (events & POLLHUP) && (c.tls_pending_write || !c.output.empty())) {c.alive=false;continue;}
             const bool read_event=c.tls ? c.output.empty() && !c.tls_pending_write && ((events & (c.tls_read_wait==secure_want_write?POLLOUT:POLLIN)) || (c.tls_check_pending && c.tls->pending()) || (events & POLLHUP)) : (events & (POLLIN | POLLHUP));
             if (!c.read_closed && read_event) {
                 char buf[4096];int n=c.tls?c.tls->read(buf,sizeof(buf)):static_cast<int>(recv(c.fd,buf,sizeof(buf),0));
