@@ -779,7 +779,8 @@ int main(int argc,char** argv) {
             for(int i=0;i<SDL_GetNumRenderDrivers();++i) { SDL_RendererInfo info{}; if(SDL_GetRenderDriverInfo(i,&info)==0 && info.name && std::string(info.name)=="opengl") { index=i; break; } }
             if(index<0) return nullptr;
         }
-        SDL_Renderer* r=SDL_CreateRenderer(win,index,opengl ? SDL_RENDERER_PRESENTVSYNC : SDL_RENDERER_ACCELERATED|SDL_RENDERER_PRESENTVSYNC);
+        const Uint32 flags=(opengl?0u:Uint32(SDL_RENDERER_ACCELERATED)) | (settings.vsync?Uint32(SDL_RENDERER_PRESENTVSYNC):0u);
+        SDL_Renderer* r=SDL_CreateRenderer(win,index,flags);
         if (!r && !opengl) r=SDL_CreateRenderer(win,-1,SDL_RENDERER_SOFTWARE);
         if (r) { SDL_RenderSetLogicalSize(r,960,540); SDL_SetRenderDrawBlendMode(r,SDL_BLENDMODE_BLEND); }
         return r;
@@ -862,6 +863,11 @@ int main(int argc,char** argv) {
         bool next=!settings.fullscreen;
         if(SDL_SetWindowFullscreen(win,next?SDL_WINDOW_FULLSCREEN_DESKTOP:0)!=0) { graphics_message="FULLSCREEN UNAVAILABLE"; return; }
         settings.fullscreen=next; graphics_message.clear(); save_config();
+    };
+    auto set_vsync = [&] {
+        bool next=!settings.vsync;
+        if(SDL_RenderSetVSync(renderer,next?1:0)!=0) {graphics_message="VSYNC CHANGE UNAVAILABLE";return;}
+        settings.vsync=next;graphics_message.clear();save_config();
     };
     auto set_backend = [&](int mode) {
         if(mode==settings.renderer) { graphics_message.clear(); return; }
@@ -974,6 +980,7 @@ int main(int argc,char** argv) {
                     else if(page==Menu::settings && key==SDLK_d) step_distance();
                     else if(page==Menu::settings && key==SDLK_r) set_quality();
                     else if(page==Menu::settings && key==SDLK_f) set_fullscreen();
+                    else if(page==Menu::settings && key==SDLK_t) set_vsync();
                     else if(page==Menu::settings && key==SDLK_v) set_backend(settings.renderer==1?2:1);
                 }
                 if(e.type==SDL_MOUSEBUTTONDOWN && e.button.button==SDL_BUTTON_LEFT) {
@@ -991,6 +998,7 @@ int main(int argc,char** argv) {
                     } else if(page==Menu::settings && x>=260 && x<=700) {
                         if(y>=145 && y<185) step_distance(); else if(y>=200 && y<240) set_quality();
                         else if(y>=255 && y<295) set_fullscreen(); else if(y>=310 && y<350) set_backend(settings.renderer==1?2:1);
+                        else if(y>=365 && y<405) set_vsync();
                         else if(y>=430 && y<470) page=Menu::main;
                     }
                 }
@@ -1004,7 +1012,7 @@ int main(int argc,char** argv) {
                 text(renderer,420,353,"SETTINGS",2,{235,245,237,255});text(renderer,456,413,"QUIT",2,{235,245,237,255});
             } else if(page==Menu::settings) {
                 text(renderer,390,112,"SETTINGS",2,{225,240,226,255});
-                for(int y:{145,200,255,310,430}) rect(renderer,260,y,440,40,{53,95,77,255});
+                for(int y:{145,200,255,310,365,430}) rect(renderer,260,y,440,40,{53,95,77,255});
                 text(renderer,275,157,"D  DISTANCE " + std::to_string(settings.distance),2,{235,245,237,255});
 #ifdef VOXGIE_HEADLESS_TEST
                 text(renderer,275,212,"R  RESOLUTION " + std::to_string(settings.resolution),2,{235,245,237,255});
@@ -1013,6 +1021,7 @@ int main(int argc,char** argv) {
 #endif
                 text(renderer,275,267,settings.fullscreen?"F  FULLSCREEN ON":"F  FULLSCREEN OFF",2,{235,245,237,255});
                 text(renderer,275,322,std::string("V  RENDERER ")+(settings.renderer==2?"VULKAN":settings.renderer==1?"OPENGL":"TEST"),2,{235,245,237,255});
+                text(renderer,275,377,settings.vsync?"T  VSYNC ON":"T  VSYNC OFF",2,{235,245,237,255});
                 text(renderer,445,442,"BACK",2,{235,245,237,255});
                 if(!graphics_message.empty()) text(renderer,260,490,graphics_message,1,{255,190,170,255});
             } else {
@@ -1178,6 +1187,7 @@ int main(int argc,char** argv) {
                     if(key==SDLK_d) step_distance();
                     else if(key==SDLK_r) set_quality();
                     else if(key==SDLK_f) set_fullscreen();
+                    else if(key==SDLK_t) set_vsync();
                     continue;
                 }
                 if(!paused && key>=SDLK_1 && key<=SDLK_4) { selected_lamp=static_cast<Voxel>(red_lamp+(key-SDLK_1)); continue; }
@@ -1194,7 +1204,13 @@ int main(int argc,char** argv) {
                 // SDL_RenderSetLogicalSize already transforms SDL mouse events into logical coordinates.
                 const float mx=float(e.button.x), my=float(e.button.y);
                 if(graphics && mx>=255 && mx<=705) {
-                    if(renderer_menu && my>=345 && my<435) {
+                    if(renderer_menu && my>=345 && my<
+#ifdef VOXGIE_HEADLESS_TEST
+                       435
+#else
+                       405
+#endif
+                       ) {
                         if(my<375) set_backend(2);
                         else if(my<405) set_backend(1);
 #ifdef VOXGIE_HEADLESS_TEST
@@ -1205,6 +1221,7 @@ int main(int argc,char** argv) {
                     else if(my>=215 && my<255) set_quality();
                     else if(my>=260 && my<300) set_fullscreen();
                     else if(my>=305 && my<345) renderer_menu=!renderer_menu;
+                    else if(my>=405 && my<445) set_vsync();
                     else if(my>=455 && my<495) { graphics=false;renderer_menu=false; }
                 } else if(!graphics && mx>=350 && mx<=610) {
                     if(my>=260 && my<=300) { paused=false;SDL_SetRelativeMouseMode(SDL_TRUE); }
@@ -1373,6 +1390,8 @@ int main(int argc,char** argv) {
                 rect(renderer,255,305,450,40,{47,72,67,255});
                 text(renderer,270,319,(gl_scene?"RENDERER  OPENGL  V":vk_scene?"RENDERER  VULKAN  V":"RENDERER  TEST"),2,{230,244,233,255});
                 text(renderer,270,353,"ACTUAL LOAD RADIUS MAX 63 CHUNKS",1,{180,195,185,255});
+                rect(renderer,255,405,450,40,{47,72,67,255});
+                text(renderer,270,419,settings.vsync?"T  VSYNC ON":"T  VSYNC OFF",2,{230,244,233,255});
                 rect(renderer,255,455,450,40,{93,166,127,255});
                 text(renderer,420,469,"BACK",2,{12,35,25,255});
                 if(!graphics_message.empty()) text(renderer,260,506,graphics_message,1,{255,190,170,255});

@@ -41,7 +41,7 @@ class VulkanScene {
     VkDeviceSize vertex_capacity_=0;
     VkPhysicalDeviceMemoryProperties memory_properties_{};
     std::string error_;
-    int width=960, height=540;
+    std::uint32_t width=960, height=540;
     std::size_t max_mesh_bytes_=128u*1024u*1024u;
     struct Vertex { float x,y,z,r,g,b,nx,ny,nz,lr,lg,lb; };
     struct Mesh { std::array<std::uint64_t,36> signature{}; std::vector<Vertex> vertices; std::uint64_t checked_epoch=0; std::uint32_t first_vertex=0; bool rejected=false; std::uint64_t memory_generation=0; };
@@ -177,7 +177,7 @@ class VulkanScene {
     }
 public:
     explicit VulkanScene(std::size_t budget=128u*1024u*1024u,int frame_width=960)
-        :width(frame_width),height(frame_width*9/16),max_mesh_bytes_(budget) {}
+        :width(static_cast<std::uint32_t>(frame_width)),height(static_cast<std::uint32_t>(frame_width*9/16)),max_mesh_bytes_(budget) {}
     bool init() {
         try {
 #ifdef _WIN32
@@ -447,8 +447,8 @@ public:
             return readback_data_;
         } catch(const std::exception& e) {error_=e.what();return nullptr;}
     }
-    int frame_width() const {return width;}
-    int frame_height() const {return height;}
+    int frame_width() const {return static_cast<int>(width);}
+    int frame_height() const {return static_cast<int>(height);}
 #undef VK_GLOBAL
 #undef VK_INSTANCE
 #undef VK_DEVICE

@@ -22,6 +22,7 @@ chunks. X/Z are bounded; height streams around the player with a temporary
 and experimental Vulkan scene rendering are selectable. Vulkan renders offscreen
 at 960x540 by default and reads back through CPU for SDL presentation; it is not a swapchain.
 Press R in Graphics to switch Vulkan to 640x360 or 480x270 for less work.
+VSync is off by default; press T in Graphics to toggle it when supported.
 It is tested with software Vulkan, not yet validated on real Windows GPUs.
 
 New worlds contain procedural biomes and oak, birch, maple, spruce and pine

@@ -14,6 +14,11 @@ struct GraphicsSettings {
     int resolution = 320; // raycast width, 240/320/400
     int vulkan_width = 960; // 480, 640 or 960; lower resolution reduces readback cost
     bool fullscreen = false;
+#ifdef VOXGIE_HEADLESS_TEST
+    bool vsync = true;
+#else
+    bool vsync = false; // uncapped unless the user enables synchronization
+#endif
     bool opengl_present = false; // legacy SDL presentation preference
 #ifdef VOXGIE_HEADLESS_TEST
     int renderer = 0; // test fixture only
