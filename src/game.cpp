@@ -850,11 +850,21 @@ G('-',"00000000000000011111000000000000000") G('.',"0000000000000000000000000001
     }
 }
 void text(SDL_Renderer* r,int x,int y,const std::string& s,int scale,SDL_Color color) {
-    SDL_SetRenderDrawColor(r,color.r,color.g,color.b,color.a); int start=x;
-    for(char ch:s) { if(ch=='\n'){x=start;y+=9*scale;continue;} const char* p=glyph(ch);
-        for(int row=0;row<7;++row) for(int col=0;col<5;++col) if(p[row*5+col]=='1') { SDL_Rect b{x+col*scale,y+row*scale,scale,scale};SDL_RenderFillRect(r,&b); }
+    SDL_SetRenderDrawColor(r,color.r,color.g,color.b,color.a);int start=x;
+    // Submit horizontal runs as one batch rather than one renderer command
+    // per lit font pixel. Runs are disjoint, preserving alpha blending.
+    std::vector<SDL_Rect> runs;runs.reserve(s.size()*8);
+    for(char ch:s) {
+        if(ch=='\n') {x=start;y+=9*scale;continue;}
+        const char* p=glyph(ch);
+        for(int row=0;row<7;++row)for(int col=0;col<5;) {
+            if(p[row*5+col]!='1') {++col;continue;}
+            int first=col;while(col<5 && p[row*5+col]=='1')++col;
+            runs.push_back({x+first*scale,y+row*scale,(col-first)*scale,scale});
+        }
         x+=6*scale;
     }
+    if(!runs.empty())SDL_RenderFillRects(r,runs.data(),static_cast<int>(runs.size()));
 }
 void rect(SDL_Renderer* r,int x,int y,int w,int h,SDL_Color c) { SDL_SetRenderDrawColor(r,c.r,c.g,c.b,c.a);SDL_Rect a{x,y,w,h};SDL_RenderFillRect(r,&a); }
 bool save_screenshot(SDL_Renderer* renderer, const char* path) {

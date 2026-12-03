@@ -27,6 +27,27 @@ static Hit reference(const Cache& cache, Vector p, Vector d, double limit) {
     return {air,{},{},std::min(distance,limit)};
 }
 int main(int argc, char** argv) {
+    if(argc==2 && std::string(argv[1])=="--font-batching") {
+        if(SDL_Init(0)!=0)return 1;
+        auto surface=SDL_CreateRGBSurfaceWithFormat(0,256,96,32,SDL_PIXELFORMAT_ARGB8888);if(!surface)return 2;
+        auto renderer=SDL_CreateSoftwareRenderer(surface);if(!renderer)return 3;
+        SDL_SetRenderDrawBlendMode(renderer,SDL_BLENDMODE_BLEND);
+        auto reference=[&](int x,int y,const std::string& s,int scale,SDL_Color color) {
+            SDL_SetRenderDrawColor(renderer,color.r,color.g,color.b,color.a);int start=x;
+            for(char ch:s) {if(ch=='\n'){x=start;y+=9*scale;continue;}const char* p=glyph(ch);
+                for(int row=0;row<7;++row)for(int col=0;col<5;++col)if(p[row*5+col]=='1') {SDL_Rect b{x+col*scale,y+row*scale,scale,scale};SDL_RenderFillRect(renderer,&b);}x+=6*scale;}
+        };
+        auto render=[&](bool batch) {
+            SDL_SetRenderDrawBlendMode(renderer,SDL_BLENDMODE_NONE);SDL_SetRenderDrawColor(renderer,11,33,77,255);SDL_RenderClear(renderer);
+            SDL_SetRenderDrawBlendMode(renderer,SDL_BLENDMODE_BLEND);
+            if(batch) {text(renderer,3,4,"VOXGIE 0123456789\nMENU: OPENGL / VULKAN",2,{240,120,60,128});text(renderer,10,60,"A B.C-9",1,{30,220,100,255});}
+            else {reference(3,4,"VOXGIE 0123456789\nMENU: OPENGL / VULKAN",2,{240,120,60,128});reference(10,60,"A B.C-9",1,{30,220,100,255});}
+            std::vector<std::uint32_t> pixels(256*96);if(SDL_RenderReadPixels(renderer,nullptr,SDL_PIXELFORMAT_ARGB8888,pixels.data(),256*4)!=0)std::abort();return pixels;
+        };
+        auto original=render(false),batched=render(true);SDL_DestroyRenderer(renderer);SDL_FreeSurface(surface);SDL_Quit();
+        if(original!=batched) {std::cerr<<"Batched font pixels differ\n";return 4;}
+        std::cout<<"Batched font runs preserve opaque and translucent pixels\n";return 0;
+    }
     if(argc==2 && std::string(argv[1])=="--terrain-mesh-worker") {
         auto before=std::make_shared<Cache>();auto stone_block=std::make_shared<CachedChunk>();stone_block->empty=false;stone_block->blocks[index(8,8,8)]=stone;
         for(int x=0;x<8;++x)before->set({x*3,0,0},stone_block);
