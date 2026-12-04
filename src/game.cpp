@@ -12,6 +12,7 @@
 #include "voxgie/mesh.hpp"
 #include "voxgie/mesh_arena.hpp"
 #include "voxgie/mesh_eviction.hpp"
+#include "voxgie/mesh_lookup.hpp"
 #include "voxgie/frustum.hpp"
 #include "voxgie/entity_stream.hpp"
 #include "voxgie/entity_interpolation.hpp"

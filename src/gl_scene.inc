@@ -265,6 +265,10 @@ public:
         active_texture_(GL_TEXTURE0);glBindTexture_(GL_TEXTURE_2D,material_texture_);use_(program_);
         uniform1i_(atlas_location_,0);uniform1f_(max_distance_,float(maxdist));
         auto phase_start=timing?Clock::now():Clock::time_point{};
+        // At the end of the previous render, every mesh entry corresponds to
+        // a non-empty chunk in previous_cache_. Worker results installed below
+        // are validated against this snapshot before they can enter meshes_.
+        const bool retained=previous_cache_ && cache.retains_mesh_chunks(*previous_cache_);
         if(previous_cache_!=cache_snapshot) {++cache_epoch_;if(worker_)worker_->discard_stale(cache);}
         if(order_!=order) { order_=order; cursor_=0; }
         static const ChunkOrderView empty_order;
@@ -284,8 +288,9 @@ public:
             auto sig=signature(cache,c);if(worker_->submit(c,sig,cache_snapshot)) {++mesh_builds_;return true;}return false;
         };
         auto consider=[&](Vec3 pos) {
-            auto current=cache.get(pos);auto it=meshes_.find(pos);
-            if(!current || current->empty) {if(it!=meshes_.end())erase(it);return;}
+            auto current=cache.get(pos);const bool nonempty=current && !current->empty;
+            auto it=find_candidate_mesh(meshes_,pos,nonempty,retained);
+            if(!nonempty) {if(it!=meshes_.end())erase(it);return;}
             if(it==meshes_.end()) {built+=request(pos);return;}
             if(it->second.rejected && (it->second.memory_generation!=memory_generation_ || it->second.priority_generation!=priority_generation_)) {
                 if(it->second.signature!=signature(cache,pos) || may_fit(pos,it->second.required_bytes))built+=request(pos);
@@ -312,7 +317,7 @@ public:
         // Unrelated, forked, older or removal-bearing snapshots still require
         // a full sweep before drawing so stale geometry never survives.
         if(previous_cache_!=cache_snapshot) {
-            if(!previous_cache_ || !cache.retains_mesh_chunks(*previous_cache_)) {
+            if(!retained) {
                 for(auto it=meshes_.begin();it!=meshes_.end();) {
                     auto c=it->first;auto chunk=cache.get(c);if(!chunk || chunk->empty) {auto doomed=it++;erase(doomed);} else ++it;
                 }

@@ -35,6 +35,107 @@ static std::array<std::uint64_t,36> reference_mesh_signature(const Cache& cache,
     return out;
 }
 int main(int argc, char** argv) {
+    if(argc==2 && std::string(argv[1])=="--mesh-scan-equivalence") {
+        using Meshes=std::unordered_map<Vec3,std::uint64_t,Vec3Hash>;
+        auto solid=std::make_shared<CachedChunk>();solid->empty=false;
+        auto empty=std::make_shared<CachedChunk>();
+        std::vector<Vec3> positions;
+        for(int y=-3;y<=3;++y)for(int z=-8;z<=8;++z)for(int x=-4;x<=4;++x)positions.push_back({x,y,z});
+        positions.insert(positions.end(),{{-world_chunks/2,0,world_chunks/2-1},{world_chunks/2-1,vertical_chunk_limit-1,-world_chunks/2},{-world_chunks/2-1,0,0},{0,-vertical_chunk_limit-1,0}});
+        std::mt19937 rng(827356);Cache writer;
+        for(int i=0;i<350;++i)writer.set(positions[rng()%positions.size()],rng()%3?solid:empty);
+        std::shared_ptr<const Cache> previous;
+        std::vector<std::shared_ptr<const Cache>> history;
+        Meshes reference,optimized;Vec3 stale{0,0,0};reference[stale]=99;optimized[stale]=99;
+        std::uint64_t sum_ref=0,sum_opt=0;int retained_frames=0,changed_frames=0,loss_frames=0,same_frames=0;
+        for(int frame=0;frame<2200;++frame) {
+            for(int i=0;i<3;++i) {
+                auto pos=positions[rng()%positions.size()];auto choice=rng()%4;
+                writer.set(pos,choice==0?std::shared_ptr<const CachedChunk>{}:choice==1?empty:solid);
+            }
+            std::shared_ptr<const Cache> snapshot;
+            if(previous && frame%7==0) {snapshot=previous;++same_frames;}
+            else if(!history.empty() && frame%11==0) snapshot=history[rng()%history.size()];
+            else if(!history.empty() && frame%17==0) {
+                auto fork=std::make_shared<Cache>(*history[rng()%history.size()]);
+                fork->set(positions[rng()%positions.size()],frame%2?solid:empty);snapshot=fork;
+            } else if(frame%43==0) snapshot=std::make_shared<Cache>();
+            else snapshot=std::make_shared<Cache>(writer);
+            if(frame%29==0) {history.push_back(snapshot);if(history.size()>50)history.erase(history.begin());}
+            bool retained=previous && snapshot->retains_mesh_chunks(*previous);
+            if(retained) {
+                ++retained_frames;
+                // This checks the production precondition independently of the lookup.
+                for(const auto& [p,_]:reference) {auto c=snapshot->get(p);if(!c || c->empty) {std::cerr<<"Retained mesh invariant broken\n";return 1;}}
+            }
+            if(previous!=snapshot) {++changed_frames;if(!retained)++loss_frames;}
+            // Simulate completed worker results: stale results are discarded;
+            // valid results and rejected entries can only target non-empty chunks.
+            for(int j=0;j<8;++j) {
+                auto p=positions[rng()%positions.size()];auto c=snapshot->get(p);auto v=std::uint64_t(rng())+1;
+                if(c && !c->empty && j%3) {reference[p]=v;optimized[p]=v;}
+            }
+            for(int j=0;j<140;++j) {
+                auto p=positions[rng()%positions.size()];auto c=snapshot->get(p);auto operation=rng();
+                auto visit=[&](Meshes& meshes,bool fast,std::uint64_t& sum) {
+                    auto it=fast?find_candidate_mesh(meshes,p,c && !c->empty,retained):meshes.find(p);
+                    if(!c || c->empty) {
+                        bool removed=it!=meshes.end();if(removed)meshes.erase(it);
+                        sum=sum*131+(removed?3:1);return;
+                    }
+                    if(it==meshes.end()) {
+                        sum=sum*131+5;if(operation%3==0)meshes.emplace(p,operation+1u);
+                    } else {sum=sum*131+it->second;if(operation%7==0)it->second=operation+1u;}
+                };
+                visit(reference,false,sum_ref);visit(optimized,true,sum_opt);
+                if(sum_ref!=sum_opt || reference!=optimized) {std::cerr<<"Mesh scan differed during visit\n";return 2;}
+            }
+            auto sweep=[&](Meshes& meshes) {
+                for(auto it=meshes.begin();it!=meshes.end();) {auto c=snapshot->get(it->first);if(!c || c->empty)it=meshes.erase(it);else ++it;}
+            };
+            if(previous!=snapshot) {sweep(reference);if(!retained)sweep(optimized);}
+            if(reference!=optimized) {std::cerr<<"Mesh scan differed after sweep\n";return 3;}
+            previous=std::move(snapshot);
+        }
+        if(!retained_frames || !changed_frames || !loss_frames || !same_frames)return 4;
+        // Directly exercise the no-proof deletion and retained absent cases.
+        Meshes ghost;ghost[stale]=1;
+        if(find_candidate_mesh(ghost,stale,false,false)==ghost.end() || find_candidate_mesh(ghost,stale,false,true)!=ghost.end())return 5;
+        std::cout<<"Mesh scan equivalent: "<<retained_frames<<" retained, "<<loss_frames<<" non-retained changes, "<<same_frames<<" same snapshots; checksum "<<sum_ref<<"\n";
+        return 0;
+    }
+    if(argc==2 && (std::string(argv[1])=="--mesh-scan-benchmark" || std::string(argv[1])=="--mesh-scan-benchmark-clock")) {
+        const bool clock_checks=std::string(argv[1])=="--mesh-scan-benchmark-clock";
+        for(int density:{0,1,2}) {
+            Cache cache;auto empty=std::make_shared<CachedChunk>();auto solid=std::make_shared<CachedChunk>();solid->empty=false;
+            std::unordered_map<Vec3,std::uint64_t,Vec3Hash> meshes;
+            ChunkOrderView order({-17,-2,13},24);
+            for(std::size_t i=0;i<order.size();++i) {
+                auto p=order[i];auto h=Vec3Hash{}(p);
+                if((density>0 || h%8==0)) {
+                    bool full=density==2 || h%5==0;cache.set(p,full?solid:empty);if(full)meshes.emplace(p,h);
+                }
+            }
+            constexpr int frames=2000;constexpr std::size_t scan=4096;
+            auto measure=[&](int mode) {
+                std::uint64_t checksum=0;std::size_t cursor=0;auto start=Clock::now();
+                for(int frame=0;frame<frames;++frame) {
+                    for(std::size_t j=0;j<343+scan;++j) {
+                        if(clock_checks && j>=343 && Clock::now()<start)std::abort();
+                        std::size_t i=j<343?j:cursor++%order.size();auto p=order[i];auto c=cache.get(p);const bool nonempty=c && !c->empty;
+                        auto it=mode?find_candidate_mesh(meshes,p,nonempty,mode==1):meshes.find(p);
+                        if(!nonempty) {if(it!=meshes.end())std::abort();checksum=checksum*131+1;}
+                        else checksum=checksum*131+(it==meshes.end()?2:it->second);
+                    }
+                }
+                return std::pair{std::chrono::duration<double,std::milli>(Clock::now()-start).count(),checksum};
+            };
+            auto a=measure(0),b=measure(1),b2=measure(1),a2=measure(0),c=measure(2);
+            std::cout<<(density==2?"solid":density==1?"dense":"sparse")<<(clock_checks?" timed":"")<<" scan "<<frames<<" frames: reference "<<a.first<<"/"<<a2.first<<" ms, skip absent "<<b.first<<"/"<<b2.first<<" ms, no proof "<<c.first<<" ms; checksum "<<a.second<<" "<<b.second<<" (not FPS)\n";
+            if(a.second!=b.second || a.second!=a2.second || a.second!=b2.second || a.second!=c.second)return 1;
+        }
+        return 0;
+    }
     if(argc==2 && std::string(argv[1])=="--mesh-retention-equivalence") {
         auto solid=std::make_shared<CachedChunk>();solid->empty=false;
         auto empty=std::make_shared<CachedChunk>();
@@ -766,6 +867,18 @@ int main(int argc, char** argv) {
                 draw(removed,none);if(tracking.has_chunk_geometry(pos)) {std::cerr<<"OpenGL stale mesh after descendant removal\n";return 1;}
                 draw(first,order);Cache fork=*first;fork.set(pos,{});auto diverged=std::make_shared<Cache>(fork);
                 draw(diverged,none);if(tracking.has_chunk_geometry(pos)) {std::cerr<<"OpenGL stale mesh after snapshot fork\n";return 1;}
+                // Scan both missing and explicitly empty chunks on a retained
+                // snapshot, then revisit a chunk changed to empty without a
+                // retention proof; its mesh must be erased before drawing.
+                Cache writer;writer.set(pos,block);auto initial=std::make_shared<Cache>(writer);draw(initial,order);
+                auto air=std::make_shared<CachedChunk>();writer.set({-2,0,-1},air);
+                auto with_empty=std::make_shared<Cache>(writer);
+                auto mixed=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{-3,0,-1},{-2,0,-1},pos});
+                if(!with_empty->retains_mesh_chunks(*initial))return 1;
+                draw(with_empty,mixed);if(!tracking.has_chunk_geometry(pos) || tracking.mesh_count()!=1)return 1;
+                writer.set(pos,air);auto emptied=std::make_shared<Cache>(writer);
+                draw(emptied,mixed);
+                if(tracking.mesh_count()!=0 || tracking.has_chunk_geometry(pos) || tracking.budget_hit()) {std::cerr<<"OpenGL empty chunk kept stale mesh\n";return 1;}
             }
             // All six outward voxel faces must survive back-face culling.
             {
