@@ -51,6 +51,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 using namespace voxgie;
@@ -914,9 +915,19 @@ private:
 public:
     explicit TerrainMeshWorker(std::function<std::vector<Vertex>(const std::vector<MeshQuad>&)> encode):encode_(std::move(encode)),thread_(&TerrainMeshWorker::run,this) {}
     ~TerrainMeshWorker() {{std::lock_guard lock(mutex_);stopping_=true;jobs_.clear();}wake_.notify_one();thread_.join();}
-    bool submit(Vec3 c,Signature sig,std::shared_ptr<const Cache> snapshot) {
-        std::lock_guard lock(mutex_);if(pending_.size()>=limit || pending_.contains(c))return false;
-        pending_.insert(c);jobs_.push_back({c,sig,std::move(snapshot)});wake_.notify_one();return true;
+    bool submit(Vec3 c,Signature sig,std::shared_ptr<const Cache> snapshot,bool* full_out=nullptr) {
+        {
+            std::lock_guard lock(mutex_);
+            if(pending_.size()>=limit || pending_.contains(c)) {
+                if(full_out)*full_out=pending_.size()>=limit;
+                return false;
+            }
+            auto [it,inserted]=pending_.insert(c);(void)inserted;
+            try {jobs_.push_back({c,sig,std::move(snapshot)});}
+            catch(...) {pending_.erase(it);if(full_out)*full_out=pending_.size()>=limit;throw;}
+            if(full_out)*full_out=pending_.size()>=limit;
+        }
+        wake_.notify_one();return true;
     }
     bool full() {std::lock_guard lock(mutex_);return pending_.size()>=limit;}
     // Drop obsolete queued/completed work promptly. An in-flight build cannot
@@ -936,6 +947,21 @@ public:
     bool pop(Result& result) {
         std::lock_guard lock(mutex_);if(ready_.empty())return false;
         result=std::move(ready_.front());ready_.pop_front();pending_.erase(result.coord);return true;
+    }
+};
+// Frame-local view of the terrain queue. During a scan the owning render
+// thread performs no pop/discard: only submit can change pending_. Completion
+// on the worker thread leaves pending_ intact until a later pop/discard.
+// Refresh full_ inside submit under the queue lock; construct a new view after
+// any pop or discard, and never share this view across threads.
+template<class Worker> class TerrainScanCapacity {
+    Worker* worker_;
+    bool full_;
+public:
+    explicit TerrainScanCapacity(Worker* worker):worker_(worker),full_(worker && worker->full()) {}
+    bool full() const {return full_;}
+    template<class... Args> bool submit(Args&&... args) {
+        return worker_ && worker_->submit(std::forward<Args>(args)...,&full_);
     }
 };
 // Separate bounded queue so a large saved body cannot block terrain jobs.

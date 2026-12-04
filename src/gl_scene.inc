@@ -283,9 +283,10 @@ public:
                 if(chunk && !chunk->empty && signature(cache,result.coord)==result.signature)install_mesh(result.coord,result.signature,result.vertices);
             }
         }
+        TerrainScanCapacity capacity(worker_.get());
         auto request=[&](Vec3 c) {
             if(!worker_)return update_one(cache,c);
-            auto sig=signature(cache,c);if(worker_->submit(c,sig,cache_snapshot)) {++mesh_builds_;return true;}return false;
+            auto sig=signature(cache,c);if(capacity.submit(c,sig,cache_snapshot)) {++mesh_builds_;return true;}return false;
         };
         auto consider=[&](Vec3 pos) {
             auto current=cache.get(pos);const bool nonempty=current && !current->empty;
@@ -301,14 +302,14 @@ public:
             if(it->second.signature!=signature(cache,pos))built+=request(pos);
             else it->second.checked_epoch=cache_epoch_;
         };
-        for(std::size_t i=0;i<std::min<std::size_t>(343,ordered.size()) && built<8 && (!worker_ || !worker_->full());++i) {
+        for(std::size_t i=0;i<std::min<std::size_t>(343,ordered.size()) && built<8 && !capacity.full();++i) {
             // A single mesh can exceed the budget, but do not start another
             // expensive build in the same frame after that happens.
             if(built && Clock::now()-start>=std::chrono::milliseconds(4))break;
             consider(ordered[i]);
         }
         std::size_t scanned=0;
-        while(!ordered.empty() && scanned<4096 && built<8 && (!worker_ || !worker_->full()) && Clock::now()-start<std::chrono::milliseconds(4)) {
+        while(!ordered.empty() && scanned<4096 && built<8 && !capacity.full() && Clock::now()-start<std::chrono::milliseconds(4)) {
             if(cursor_>=ordered.size())cursor_=0;
             consider(ordered[cursor_++]);++scanned;
         }

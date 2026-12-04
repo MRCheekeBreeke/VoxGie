@@ -35,6 +35,265 @@ static std::array<std::uint64_t,36> reference_mesh_signature(const Cache& cache,
     return out;
 }
 int main(int argc, char** argv) {
+    if(argc==2 && std::string(argv[1])=="--terrain-scan-capacity") {
+        using Signature=TerrainMeshWorker<MeshQuad>::Signature;
+        auto block=std::make_shared<CachedChunk>();block->empty=false;block->blocks[index(8,8,8)]=stone;
+        auto empty=std::make_shared<CachedChunk>();
+        auto single=std::make_shared<Cache>();single->set({0,0,0},block);
+        TerrainScanCapacity<TerrainMeshWorker<MeshQuad>> none(nullptr);
+        if(none.full() || none.submit(Vec3{0,0,0},single->mesh_signature({0,0,0}),single) || none.full())return 1;
+        const std::array<Vec3,9> coords{{
+            {0,0,0},{-world_chunks/2,0,world_chunks/2-1},{world_chunks/2-1,vertical_chunk_limit-1,-world_chunks/2},
+            {-5,-3,7},{12,0,-9},{-1,4,2},{8,-2,-6},{3,9,11},{-14,1,5}
+        }};
+        Cache seed;for(auto c:coords)seed.set(c,block);
+        auto world=std::make_shared<Cache>(seed);
+        {
+            std::mutex gate;std::condition_variable cv;bool in_flight=false,release=false;std::size_t encoded=0;
+            TerrainMeshWorker<MeshQuad> worker([&](const std::vector<MeshQuad>& faces) {
+                std::unique_lock lock(gate);
+                if(!in_flight) {in_flight=true;cv.notify_all();cv.wait(lock,[&]{return release;});}
+                ++encoded;cv.notify_all();
+                return faces;
+            });
+            TerrainScanCapacity capacity(&worker);
+            if(capacity.full() || worker.full())return 2;
+            for(std::size_t i=0;i<8;++i) {
+                if(!capacity.submit(coords[i],world->mesh_signature(coords[i]),world))return 3;
+                if(i==0) {
+                    std::unique_lock lock(gate);
+                    if(!cv.wait_for(lock,std::chrono::seconds(5),[&]{return in_flight;})) {release=true;cv.notify_all();return 4;}
+                }
+                if(i<7) {
+                    if(capacity.full() || worker.full())return 5;
+                    if(capacity.submit(coords[0],world->mesh_signature(coords[0]),world))return 6;
+                    if(capacity.full() || worker.full())return 7;
+                }
+            }
+            if(!capacity.full() || !worker.full())return 8;
+            if(capacity.submit(coords[8],world->mesh_signature(coords[8]),world) || !capacity.full() || !worker.full())return 9;
+            {
+                std::unique_lock lock(gate);release=true;cv.notify_all();
+                if(!cv.wait_for(lock,std::chrono::seconds(5),[&]{return encoded==8;}))return 10;
+            }
+            // Worker completion moves jobs into ready_ without erasing pending_.
+            if(!capacity.full() || !worker.full())return 11;
+            Cache edited=*world;edited.set(coords[1],{});edited.set(coords[2],empty);
+            auto next_world=std::make_shared<Cache>(edited);
+            worker.discard_stale(*next_world);
+            TerrainScanCapacity after_discard(&worker);
+            if(after_discard.full() || worker.full())return 12;
+            if(!after_discard.submit(coords[8],next_world->mesh_signature(coords[8]),next_world) || after_discard.full() || worker.full())return 13;
+            edited.set(coords[1],block);next_world=std::make_shared<Cache>(edited);
+            if(!after_discard.submit(coords[1],next_world->mesh_signature(coords[1]),next_world) || !after_discard.full() || !worker.full())return 14;
+            TerrainMeshWorker<MeshQuad>::Result out;auto deadline=Clock::now()+std::chrono::seconds(5);
+            while(!worker.pop(out) && Clock::now()<deadline)std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if(Clock::now()>=deadline)return 15;
+            TerrainScanCapacity after_pop(&worker);
+            if(after_pop.full() || worker.full())return 16;
+        }
+        // Deterministic reference-vs-TerrainScanCapacity equivalence across
+        // randomized snapshots, duplicate pending coordinates, worker finishes
+        // mid-scan, stale discards, near+cursor loops and frame budgets.
+        struct ModelWorker {
+            struct Item {Vec3 coord;Signature sig;bool operator==(const Item&) const = default;};
+            enum : std::size_t {limit=8};
+            std::deque<Item> jobs,ready;
+            std::unordered_set<Vec3,Vec3Hash> pending;
+            std::size_t full_locks=0,submit_locks=0;
+            bool full() {++full_locks;return pending.size()>=limit;}
+            bool submit(Vec3 c,const Signature& sig,const std::shared_ptr<const Cache>&,bool* full_out=nullptr) {
+                ++submit_locks;
+                if(pending.size()>=limit || pending.contains(c)) {if(full_out)*full_out=pending.size()>=limit;return false;}
+                pending.insert(c);jobs.push_back({c,sig});if(full_out)*full_out=pending.size()>=limit;return true;
+            }
+            void step_worker(std::size_t n) {
+                while(n-- && !jobs.empty()) {ready.push_back(jobs.front());jobs.pop_front();}
+            }
+            void discard_stale(const Cache& current) {
+                auto valid=[&](const Item& item) {auto c=current.get(item.coord);return c && !c->empty && current.mesh_signature(item.coord)==item.sig;};
+                for(auto it=jobs.begin();it!=jobs.end();)if(!valid(*it)) {pending.erase(it->coord);it=jobs.erase(it);}else ++it;
+                for(auto it=ready.begin();it!=ready.end();)if(!valid(*it)) {pending.erase(it->coord);it=ready.erase(it);}else ++it;
+            }
+            bool pop(Item& out) {
+                if(ready.empty())return false;
+                out=ready.front();ready.pop_front();pending.erase(out.coord);return true;
+            }
+        };
+        struct Entry {
+            Signature sig{};std::uint64_t checked_epoch=0;bool operator==(const Entry&) const = default;
+        };
+        using Map=std::unordered_map<Vec3,Entry,Vec3Hash>;
+        auto alt=std::make_shared<CachedChunk>();alt->empty=false;alt->blocks[index(8,8,8)]=snow;
+        std::vector<Vec3> order;
+        for(int y=-3;y<=3;++y)for(int z=-5;z<=5;++z)for(int x=-5;x<=5;++x)order.push_back({x*3,y*3,z*3});
+        order.insert(order.end(),{{-world_chunks/2,0,world_chunks/2-1},{world_chunks/2-1,vertical_chunk_limit-1,-world_chunks/2}});
+        std::mt19937 rng(918273);Cache live;
+        for(int i=0;i<180;++i)live.set(order[rng()%order.size()],rng()%3?block:empty);
+        ModelWorker q_ref,q_opt;Map m_ref,m_opt;
+        std::shared_ptr<const Cache> prev;std::uint64_t epoch_ref=0,epoch_opt=0,sum_ref=0,sum_opt=0;
+        std::size_t cur_ref=0,cur_opt=0,builds_ref=0,builds_opt=0;
+        int saw_initial_full=0,saw_mid_full=0,saw_duplicate=0;
+        for(int frame=0;frame<1200;++frame) {
+            for(int i=0;i<6;++i) {
+                auto p=order[rng()%order.size()];auto k=rng()%4;
+                live.set(p,k==0?std::shared_ptr<const CachedChunk>{}:k==1?empty:k==2?block:alt);
+            }
+            auto snap=(prev && frame%9==0)?prev:(frame%61==0)?std::make_shared<Cache>():std::make_shared<Cache>(live);
+            const std::size_t pop_budget=rng()%10,pre_finish=rng()%5,mid_finish=rng()%3,deadline_step=100+rng()%520;
+            auto run_frame=[&](ModelWorker& q,Map& meshes,std::uint64_t& epoch,std::size_t& cursor,std::size_t& builds,std::uint64_t& sum,bool cached) {
+                q.step_worker(pre_finish);
+                const bool retained=prev && snap->retains_mesh_chunks(*prev);
+                if(prev!=snap) {++epoch;q.discard_stale(*snap);}
+                ModelWorker::Item done;
+                for(std::size_t i=0;i<pop_budget && q.pop(done);++i) {
+                    auto c=snap->get(done.coord);
+                    if(c && !c->empty && snap->mesh_signature(done.coord)==done.sig)meshes[done.coord]=Entry{done.sig,epoch};
+                }
+                int built=0;std::size_t step=0;
+                std::optional<TerrainScanCapacity<ModelWorker>> cap;
+                if(cached) {cap.emplace(&q);if(cap->full())++saw_initial_full;}
+                auto request=[&](Vec3 p) {
+                    auto sig=snap->mesh_signature(p);const bool was_pending=q.pending.contains(p) && q.pending.size()<ModelWorker::limit;
+                    bool ok=cached?cap->submit(p,sig,snap):q.submit(p,sig,snap);
+                    if(!ok && was_pending && cached)++saw_duplicate;
+                    if(ok)++builds;
+                    sum=sum*131+(ok?11:7);return ok;
+                };
+                auto consider=[&](Vec3 p) {
+                    if(++step%17==0)q.step_worker(mid_finish);
+                    auto c=snap->get(p);const bool nonempty=c && !c->empty;
+                    auto it=find_candidate_mesh(meshes,p,nonempty,retained);
+                    if(!nonempty) {if(it!=meshes.end())meshes.erase(it);sum=sum*131+1;return;}
+                    if(it==meshes.end()) {built+=request(p);return;}
+                    if(it->second.checked_epoch==epoch) {sum=sum*131+3;return;}
+                    if(it->second.sig!=snap->mesh_signature(p))built+=request(p);
+                    else {it->second.checked_epoch=epoch;sum=sum*131+5;}
+                };
+                auto not_full=[&]{return cached?!cap->full():!q.full();};
+                for(std::size_t i=0;i<std::min<std::size_t>(343,order.size()) && built<8 && not_full();++i) {
+                    if(built && step>=deadline_step)break;
+                    consider(order[i]);
+                }
+                std::size_t scanned=0;
+                while(!order.empty() && scanned<512 && built<8 && not_full() && step<deadline_step) {
+                    if(cursor>=order.size())cursor=0;
+                    consider(order[cursor++]);++scanned;
+                }
+                if(cached && built>0 && built<8 && cap->full())++saw_mid_full;
+                if(prev!=snap && !retained) {
+                    for(auto it=meshes.begin();it!=meshes.end();) {auto c=snap->get(it->first);if(!c || c->empty)it=meshes.erase(it);else ++it;}
+                }
+                sum=sum*131+std::uint64_t(scanned*17+built);
+            };
+            run_frame(q_ref,m_ref,epoch_ref,cur_ref,builds_ref,sum_ref,false);
+            run_frame(q_opt,m_opt,epoch_opt,cur_opt,builds_opt,sum_opt,true);
+            if(sum_ref!=sum_opt || cur_ref!=cur_opt || builds_ref!=builds_opt || m_ref!=m_opt || q_ref.pending!=q_opt.pending || q_ref.jobs!=q_opt.jobs || q_ref.ready!=q_opt.ready) {
+                std::cerr<<"TerrainScanCapacity diverged at frame "<<frame<<"\n";return 17;
+            }
+            prev=std::move(snap);
+        }
+        if(q_opt.full_locks!=1200 || q_ref.full_locks<=200000 || q_ref.submit_locks!=q_opt.submit_locks || !saw_initial_full || !saw_mid_full || !saw_duplicate)return 18;
+        // Concurrent live worker stress: worker completions on the background
+        // thread must never desynchronize TerrainScanCapacity::full().
+        {
+            TerrainMeshWorker<MeshQuad> live_worker([](const std::vector<MeshQuad>& faces){return faces;});
+            Cache dynamic;
+            for(int i=0;i<32;++i)dynamic.set({i*3-24,0,(i%5)*3-6},block);
+            for(int frame=0;frame<200;++frame) {
+                dynamic.set({(frame%32)*3-24,0,((frame%32)%5)*3-6},(frame%3==0)?empty:(frame%2==0)?alt:block);
+                auto snap=std::make_shared<Cache>(dynamic);
+                live_worker.discard_stale(*snap);
+                TerrainMeshWorker<MeshQuad>::Result r;
+                for(int k=0;k<frame%5 && live_worker.pop(r);++k)if(r.error)return 19;
+                TerrainScanCapacity cap(&live_worker);
+                for(int step=0;step<128;++step) {
+                    if(cap.full()!=live_worker.full())return 20;
+                    if(cap.full())break;
+                    Vec3 p{((frame*7+step)%32)*3-24,0,(((frame*7+step)%32)%5)*3-6};
+                    auto c=snap->get(p);
+                    if(c && !c->empty && step%9==0)cap.submit(p,snap->mesh_signature(p),snap);
+                    if(cap.full()!=live_worker.full())return 21;
+                }
+            }
+        }
+        std::cout<<"Terrain scan capacity verified: "<<q_ref.full_locks<<" -> "<<q_opt.full_locks<<" full locks, checksum "<<sum_ref<<"\n";
+        return 0;
+    }
+    if(argc==2 && (std::string(argv[1])=="--worker-scan-benchmark" || std::string(argv[1])=="--worker-scan-benchmark-clock")) {
+        const bool clock_checks=std::string(argv[1])=="--worker-scan-benchmark-clock";
+        using Signature=TerrainMeshWorker<MeshQuad>::Signature;
+        struct Entry {Signature sig{};std::uint64_t checked_epoch=1;};
+        auto empty=std::make_shared<CachedChunk>();
+        auto solid=std::make_shared<CachedChunk>();solid->empty=false;solid->blocks[index(8,8,8)]=stone;
+        ChunkOrderView order({-17,-2,13},24);
+        const Vec3 held{-2000,0,2000};
+        for(int mode:{0,1,2}) {
+            Cache base,active;base.set(held,solid);active.set(held,solid);
+            std::unordered_map<Vec3,Entry,Vec3Hash> meshes;
+            for(std::size_t i=0;i<order.size();++i) {
+                auto p=order[i];auto h=Vec3Hash{}(p);
+                const bool target=(mode==1 && i%900==120) || (mode==2 && i%260==40);
+                if(target)active.set(p,solid);
+                else if(h%4==0) {
+                    bool full=h%3==0;base.set(p,full?solid:empty);active.set(p,full?solid:empty);
+                    if(full)meshes.emplace(p,Entry{{},1});
+                }
+            }
+            auto base_snap=std::make_shared<Cache>(base),active_snap=std::make_shared<Cache>(active);
+            std::mutex gate;std::condition_variable cv;bool running=false,release=false;
+            TerrainMeshWorker<MeshQuad> worker([&](const std::vector<MeshQuad>& faces) {
+                std::unique_lock lock(gate);running=true;cv.notify_one();cv.wait(lock,[&]{return release;});return faces;
+            });
+            auto release_worker=[&]{{std::lock_guard lock(gate);release=true;}cv.notify_one();};
+            if(!worker.submit(held,base_snap->mesh_signature(held),base_snap)) {release_worker();return 1;}
+            {std::unique_lock lock(gate);if(!cv.wait_for(lock,std::chrono::seconds(5),[&]{return running;})) {release_worker();return 2;}}
+            constexpr int frames=1500;constexpr std::size_t scan=4096;
+            auto measure=[&]<bool Cached>(std::bool_constant<Cached>) {
+                worker.discard_stale(*base_snap);
+                std::uint64_t checksum=0;std::size_t cursor=0;auto begin=Clock::now();
+                for(int frame=0;frame<frames;++frame) {
+                    if(mode>0)worker.discard_stale(*base_snap);
+                    int built=0;
+                    TerrainScanCapacity cap(Cached?&worker:nullptr);
+                    auto not_full=[&]{if constexpr(Cached)return !cap.full();else return !worker.full();};
+                    auto submit=[&](Vec3 p,const Signature& sig){if constexpr(Cached)return cap.submit(p,sig,active_snap);else return worker.submit(p,sig,active_snap);};
+                    auto visit=[&](Vec3 p) {
+                        auto c=active_snap->get(p);const bool nonempty=c && !c->empty;
+                        auto it=find_candidate_mesh(meshes,p,nonempty,true);
+                        if(!nonempty) {checksum=checksum*131+1;return;}
+                        if(it!=meshes.end() && it->second.checked_epoch==1) {checksum=checksum*131+3;return;}
+                        auto sig=active_snap->mesh_signature(p);
+                        bool ok=submit(p,sig);
+                        built+=ok;checksum=checksum*131+(ok?11:7);
+                    };
+                    for(std::size_t i=0;i<std::min<std::size_t>(343,order.size()) && built<8 && not_full();++i)visit(order[i]);
+                    std::size_t scanned=0;
+                    while(!order.empty() && scanned<scan && built<8 && not_full()) {
+                        if(clock_checks && Clock::now()<begin)std::abort();
+                        if(cursor>=order.size())cursor=0;
+                        visit(order[cursor++]);++scanned;
+                    }
+                    // Also exercise duplicate submission against the in-flight chunk.
+                    if(mode>0 && not_full()) {
+                        auto sig=active_snap->mesh_signature(held);
+                        if(submit(held,sig))std::abort();
+                        checksum=checksum*131+13;
+                    }
+                    checksum=checksum*131+std::uint64_t(scanned*17+built);
+                }
+                auto elapsed=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
+                worker.discard_stale(*base_snap);
+                return std::pair{elapsed,checksum};
+            };
+            auto a=measure(std::false_type{}),b=measure(std::true_type{}),b2=measure(std::true_type{}),a2=measure(std::false_type{});
+            release_worker();
+            const char* label=mode==0?"steady":mode==1?"partial-submit":"saturating-submit";
+            std::cout<<label<<(clock_checks?" timed":"")<<" worker scan "<<frames<<" frames: reference "<<a.first<<"/"<<a2.first<<" ms, cached "<<b.first<<"/"<<b2.first<<" ms; checksum "<<a.second<<"/"<<b.second<<" (not FPS)\n";
+            if(a.second!=b.second || a.second!=b2.second || a.second!=a2.second)return 3;
+        }
+        return 0;
+    }
     if(argc==2 && std::string(argv[1])=="--mesh-scan-equivalence") {
         using Meshes=std::unordered_map<Vec3,std::uint64_t,Vec3Hash>;
         auto solid=std::make_shared<CachedChunk>();solid->empty=false;
@@ -935,7 +1194,28 @@ int main(int argc, char** argv) {
                 do {actual=entity_pixel(async,eb);if(actual==body_expected)break;std::this_thread::sleep_for(std::chrono::milliseconds(2));}while(Clock::now()<deadline);
                 if(actual!=body_expected) {std::cerr<<"OpenGL asynchronous entity did not converge\n";return 1;}
                 for(int i=0;i<10;++i)if(entity_pixel(async,{})!=empty)return 1;
-
+                // Saturating the 8-job async terrain queue across negative and
+                // positive coordinates must bound per-frame submissions and
+                // drain all remaining chunks on later frames.
+                Cache burst_writer;std::vector<Vec3> burst_order;
+                auto air=std::make_shared<CachedChunk>();
+                for(int i=0;i<18;++i) {
+                    Vec3 empty_pos{-40-i,0,5},solid_pos{(i%2?-1:1)*(i+2),(i%3)-1,(i%4)-2};
+                    burst_writer.set(empty_pos,air);burst_writer.set(solid_pos,wall(stone));
+                    burst_order.push_back(empty_pos);burst_order.push_back(solid_pos);
+                }
+                auto burst_scene=std::make_shared<Cache>(burst_writer);
+                auto burst_view=std::make_shared<const ChunkOrderView>(burst_order);
+                auto before_burst=async.mesh_builds();
+                SDL_RenderFlush(renderer);async.render(burst_scene,{},{},Vector{8,8.2,8},0,0,64,Hit{},0,burst_view);
+                auto first_submitted=async.mesh_builds()-before_burst;
+                if(!first_submitted || first_submitted>8) {std::cerr<<"OpenGL async burst ignored queue bound\n";return 1;}
+                deadline=Clock::now()+std::chrono::seconds(10);
+                while(async.mesh_count()<18 && Clock::now()<deadline) {
+                    SDL_RenderFlush(renderer);async.render(burst_scene,{},{},Vector{8,8.2,8},0,0,64,Hit{},0,burst_view);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                if(async.mesh_count()!=18) {std::cerr<<"OpenGL async burst did not finish all chunks\n";return 1;}
             }
             // A full VBO budget must not remesh the same rejected chunk every
             // frame. Releasing another chunk must make it eligible again.
