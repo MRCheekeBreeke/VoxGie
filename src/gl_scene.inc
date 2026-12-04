@@ -51,7 +51,7 @@ class GLScene {
     PFNGLACTIVETEXTUREPROC active_texture_=nullptr;
     PFNGLCLIENTACTIVETEXTUREARBPROC client_active_texture_=nullptr;
     GLuint program_=0, material_texture_=0, stream_buffer_=0;
-    GLint x_phase_=-1, y_phase_=-1, z_phase_=-1, max_distance_=-1, atlas_location_=-1,chunk_offset_=-1;
+    GLint phase_=-1, max_distance_=-1, atlas_location_=-1,chunk_offset_=-1;
     SDL_Window* window_;
     std::unique_ptr<TerrainMeshWorker<Vertex>> worker_;
     std::unique_ptr<EntityMeshWorker<Vertex>> entity_worker_;
@@ -215,7 +215,7 @@ public:
         delete_shader_(vs);delete_shader_(fs);
         GLint linked=0;if(program_) get_program_(program_,GL_LINK_STATUS,&linked);
         if(!linked) {char log[2048]{};if(program_)program_log_(program_,sizeof(log),nullptr,log);std::cerr<<"OpenGL shader link: "<<log<<'\n';return false;}
-        x_phase_=uniform_location_(program_,"x_phase"); y_phase_=uniform_location_(program_,"y_phase");z_phase_=uniform_location_(program_,"z_phase");max_distance_=uniform_location_(program_,"max_distance");atlas_location_=uniform_location_(program_,"atlas");chunk_offset_=uniform_location_(program_,"chunk_offset");
+        phase_=uniform_location_(program_,"phase");max_distance_=uniform_location_(program_,"max_distance");atlas_location_=uniform_location_(program_,"atlas");chunk_offset_=uniform_location_(program_,"chunk_offset");
         glGenTextures_(1,&material_texture_);if(!material_texture_) return false;
         active_texture_(GL_TEXTURE0);glBindTexture_(GL_TEXTURE_2D,material_texture_);
         glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
@@ -346,9 +346,10 @@ public:
             Vector offset{c.x*16.0+8-eye.x,c.y*16.0+8-eye.y,c.z*16.0+8-eye.z};
             double z=dot(offset,forward),x=dot(offset,right),y=dot(offset,up);
             if(!frustum.visible(x,y,z))continue;
-            uniform1f_(x_phase_,float(static_cast<std::uint64_t>(c.x*16)&63u));
-            uniform1f_(y_phase_,float(static_cast<std::uint64_t>(c.y*16)&63u));
-            uniform1f_(z_phase_,float(static_cast<std::uint64_t>(c.z*16)&63u));
+            uniform3f_(phase_,
+                float(static_cast<std::uint64_t>(c.x*16)&63u),
+                float(static_cast<std::uint64_t>(c.y*16)&63u),
+                float(static_cast<std::uint64_t>(c.z*16)&63u));
             uniform3f_(chunk_offset_,float(double(c.x*16)-x_origin),float(double(c.y*16)-y_origin),float(double(c.z*16)-z_origin));
             draw_vertices(m.buffer,m.count);if(timing)++timing->terrain_draws;
         }
@@ -384,9 +385,10 @@ public:
             if(it==entity_meshes_.end() || !it->second.buffer)continue;
             const auto& m=it->second;auto o=e->origin();
             auto x=o.x+m.anchor.x,y=o.y+m.anchor.y,z=o.z+m.anchor.z;
-            uniform1f_(x_phase_,float(static_cast<std::uint64_t>(x)&63u));
-            uniform1f_(y_phase_,float(static_cast<std::uint64_t>(y)&63u)+float(e->offset_y()));
-            uniform1f_(z_phase_,float(static_cast<std::uint64_t>(z)&63u));
+            uniform3f_(phase_,
+                float(static_cast<std::uint64_t>(x)&63u),
+                float(static_cast<std::uint64_t>(y)&63u)+float(e->offset_y()),
+                float(static_cast<std::uint64_t>(z)&63u));
             glPushMatrix_();
             if(auto pivot=e->rotation_pivot()) {
                 glTranslated_(double(o.x+pivot->pivot.x)-x_origin,double(o.y+pivot->pivot.y)-y_origin+e->offset_y(),double(o.z+pivot->pivot.z)-z_origin);

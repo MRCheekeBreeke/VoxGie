@@ -1,9 +1,7 @@
 #pragma once
 static constexpr const char* gl_scene_vert=R"GLSL(
 #version 120
-uniform float x_phase;
-uniform float y_phase;
-uniform float z_phase;
+uniform vec3 phase;
 uniform vec3 chunk_offset;
 varying vec3 position;
 varying vec3 normal;
@@ -15,7 +13,7 @@ varying float sunlight;
 void main() {
     vec4 local_position=vec4(gl_Vertex.xyz+chunk_offset,1.0);
     gl_Position=gl_ModelViewProjectionMatrix*local_position;
-    position=gl_Vertex.xyz+vec3(x_phase,y_phase,z_phase);
+    position=gl_Vertex.xyz+phase;
     normal=gl_Normal;
     ambient=gl_Color.r;
     block_light=gl_MultiTexCoord0.xyz;
