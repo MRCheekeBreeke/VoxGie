@@ -64,6 +64,13 @@ int main(int argc,char** argv) {
         check(req("STATE 2 40 2").starts_with("OK 1 1 "),"local sees remote player");
         check(req("STATE_ENTITY 2 40 2").starts_with("P OK 1 1 "),"local combined player and entity state");
         check(remote("STATE_ENTITY 1 40 1").starts_with("P OK 1 0 "),"remote combined player and entity state");
+        // Both paths must continue to make progress while the other is busy.
+        auto remote_work=std::async(std::launch::async,[&] {
+            for(int i=0;i<20;++i)check(remote("GET 1 100 1")=="OK 3","concurrent remote read");
+        });
+        for(int i=0;i<20;++i)check(req("GET 2 100 1")=="OK 4","concurrent local read");
+        check(remote_work.wait_for(3s)==std::future_status::ready,"remote progress with local traffic");
+        remote_work.get();
         check(req("SOCIAL_NICK "+voxgie::social_hex("Local"))=="OK","local nickname");
         check(req("SOCIAL_CHAT "+voxgie::social_hex("hello"))=="OK 1","local chat");
         voxgie::SocialSnapshot social;
@@ -101,6 +108,18 @@ int main(int argc,char** argv) {
         auto uniform=snapshot({0,62500,0},-1,false);
         check(uniform.error.empty() && !uniform.same && uniform.uniform==voxgie::air && !uniform.chunk && !uniform.sky,"typed uniform chunk");
 
+        if(argc==2 && std::string(argv[1])=="--benchmark-remote") {
+            constexpr int count=500;std::uint64_t checksum=0;
+            auto begin=std::chrono::steady_clock::now();
+            for(int i=0;i<count;++i) {
+                auto reply=remote("GET 1 100 1");
+                check(reply=="OK 22","remote benchmark result");
+                for(unsigned char ch:reply)checksum=checksum*131+ch;
+            }
+            auto end=std::chrono::steady_clock::now();
+            std::cout<<"Remote loopback with idle local mailbox "<<count<<" requests: "
+                     <<std::chrono::duration<double,std::milli>(end-begin).count()<<" ms, checksum "<<checksum<<" (not FPS)\n";
+        }
         if(argc==2 && std::string(argv[1])=="--benchmark-uniform") {
             constexpr int count=40000; std::uint64_t checksum=0;
             auto begin=std::chrono::steady_clock::now();

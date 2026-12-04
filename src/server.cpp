@@ -556,7 +556,10 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                 sendto(discovery,response.data(),static_cast<int>(response.size()),0,reinterpret_cast<sockaddr*>(&peer),size);
             }
         }
-        if(local_active && !buffered_work && !buffered_tls) local->wait_for_request(std::chrono::milliseconds(5));
+        // Network readiness may have produced output or an incoming connection.
+        // Poll it again immediately instead of imposing a mailbox wait on every
+        // read/write step. The local request is still checked on every loop.
+        if(local_active && ready==0 && !buffered_work && !buffered_tls) local->wait_for_request(std::chrono::milliseconds(5));
         for(std::size_t k=0;k<(lan_listener==invalid_socket?1u:2u);++k) if (fds[k].revents & POLLIN) {
             sockaddr_in peer{};NetSockLen peer_size=sizeof(peer);
             Socket fd = accept(k==0?listener:lan_listener, reinterpret_cast<sockaddr*>(&peer), &peer_size);
