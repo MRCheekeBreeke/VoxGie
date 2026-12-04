@@ -23,14 +23,13 @@ GraphicsSettings load_settings(const std::filesystem::path& path) {
         int value=0;std::istringstream number(raw);if(!(number>>value) || !number.eof())continue;
         if (key=="distance" && valid_distance(value)) s.distance=value;
         else if (key=="resolution" && (value==240 || value==320 || value==400)) s.resolution=value;
-        else if (key=="vulkan_width" && (value==480 || value==640 || value==960)) s.vulkan_width=value;
         else if (key=="vsync" && (value==0 || value==1)) s.vsync=value!=0;
         else if (key=="fullscreen" && (value==0 || value==1)) s.fullscreen=value!=0;
         else if (key=="renderer" && (value==0 || value==1 || value==2)) {
 #ifdef VOXGIE_HEADLESS_TEST
-            s.renderer=value;
+            s.renderer=value==2?0:value; // Vulkan is disabled; software is test-only
 #else
-            s.renderer=value==0?1:value; // migrate old RayCast settings
+            s.renderer=1; // migrate all legacy backends to OpenGL
 #endif
         }
         else if (key=="opengl_present" && (value==0 || value==1)) s.opengl_present=value!=0;
@@ -48,7 +47,13 @@ bool save_settings(const std::filesystem::path& path, const GraphicsSettings& s,
     {
         std::ofstream out(tmp,std::ios::trunc);
         if (!out) { error="Cannot write settings"; return false; }
-        out << "distance " << s.distance << "\nresolution " << s.resolution << "\nvulkan_width " << s.vulkan_width << "\nfullscreen " << s.fullscreen << "\nvsync " << s.vsync << "\nopengl_present " << s.opengl_present << "\nrenderer " << s.renderer << '\n';
+        out << "distance " << s.distance << "\nresolution " << s.resolution << "\nfullscreen " << s.fullscreen << "\nvsync " << s.vsync << "\nopengl_present " << s.opengl_present << "\nrenderer "
+#ifdef VOXGIE_HEADLESS_TEST
+            << s.renderer
+#else
+            << 1
+#endif
+            << '\n';
         if(!s.nickname.empty() && valid_nickname(s.nickname))out << "nickname_hex " << social_hex(s.nickname) << '\n';
         out.close();
         if (!out) { std::error_code ignored; std::filesystem::remove(tmp,ignored); error="Cannot write settings"; return false; }

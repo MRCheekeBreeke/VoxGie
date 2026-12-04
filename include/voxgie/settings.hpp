@@ -13,7 +13,6 @@ struct GraphicsSettings {
     std::string nickname; // empty: server assigns a unique name
     int distance = 4; // requested radius; actual streaming has a temporary cap
     int resolution = 320; // raycast width, 240/320/400
-    int vulkan_width = 960; // 480, 640 or 960; lower resolution reduces readback cost
     bool fullscreen = false;
 #ifdef VOXGIE_HEADLESS_TEST
     bool vsync = true;
@@ -24,7 +23,7 @@ struct GraphicsSettings {
 #ifdef VOXGIE_HEADLESS_TEST
     int renderer = 0; // test fixture only
 #else
-    int renderer = 1; // OpenGL by default; 2=experimental Vulkan
+    int renderer = 1; // only OpenGL is available in the game
 #endif
 };
 GraphicsSettings load_settings(const std::filesystem::path& path);

@@ -916,6 +916,7 @@ int main(int argc, char** argv) {
         }
         SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();std::cout<<"OpenGL large positive/negative height, material and separate entity rendering verified\n";return 0;
     }
+#ifdef VOXGIE_VULKAN_FIXTURE
     if(argc==2 && std::string(argv[1])=="--vulkan-benchmark") {
         if(SDL_Init(SDL_INIT_VIDEO)!=0)return 1;
         auto world=std::make_shared<Cache>();auto block=std::make_shared<CachedChunk>();block->empty=false;
@@ -1214,6 +1215,7 @@ int main(int argc, char** argv) {
         }
         SDL_Quit(); std::cout<<"Vulkan large positive/negative height, material and separate entity rendering verified\n";return 0;
     }
+#endif
     if(argc==3 && std::string(argv[2])=="--water-network") {
         NetRuntime net;if(!net.ok)return 1;
         Network client(static_cast<unsigned>(std::stoul(argv[1])));
