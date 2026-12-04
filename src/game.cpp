@@ -182,8 +182,31 @@ public:
     }
     std::array<std::uint64_t,36> mesh_signature(Vec3 c) const {
         std::array<std::uint64_t,36> s{};int i=0;
-        for(int y=-1;y<=1;++y)for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x,++i)
-            if(auto p=get({c.x+x,c.y+y,c.z+z}))s[i]=p->identity;
+        // Three adjacent positions cross at most two 8-wide pages per axis.
+        // Resolve each page once per Y slice instead of repeating all three
+        // hash lookups for each of the 27 neighbours. Invalid coordinates have
+        // no entries because set() rejects them, just as get() returns null.
+        const auto px=divide8(c.x-1),pz=divide8(c.z-1);
+        int xpage[3],zpage[3],xslot[3],zslot[3];
+        for(int n=0;n<3;++n) {
+            const auto x=c.x+n-1,z=c.z+n-1;
+            const auto xkey=divide8(x),zkey=divide8(z);
+            xpage[n]=int(xkey-px);zpage[n]=int(zkey-pz);
+            xslot[n]=int(x-xkey*page_edge);zslot[n]=int(z-zkey*page_edge);
+        }
+        const int nx=xpage[2]+1,nz=zpage[2]+1;
+        for(int y=-1;y<=1;++y) {
+            auto slice=slices_.find(c.y+y);
+            const Page* pages[2][2]{};
+            if(slice!=slices_.end())for(int z=0;z<nz;++z)for(int x=0;x<nx;++x) {
+                Vec3 key{px+x,0,pz+z};const auto& shard=slice->second->shards[Vec3Hash{}(key)%page_shards];
+                if(shard) {auto found=shard->find(key);if(found!=shard->end())pages[z][x]=found->second.get();}
+            }
+            for(int z=0;z<3;++z)for(int x=0;x<3;++x,++i) {
+                auto page=pages[zpage[z]][xpage[x]];
+                if(page)if(auto p=page->chunks[std::size_t(xslot[x]+page_edge*zslot[z])].get())s[i]=p->identity;
+            }
+        }
         for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x,++i)
             if(auto p=sky_column({c.x+x,0,c.z+z}))s[i]=p->identity;
         return s;

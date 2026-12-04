@@ -26,7 +26,64 @@ static Hit reference(const Cache& cache, Vector p, Vector d, double limit) {
     }
     return {air,{},{},std::min(distance,limit)};
 }
+static std::array<std::uint64_t,36> reference_mesh_signature(const Cache& cache,Vec3 c) {
+    std::array<std::uint64_t,36> out{};int i=0;
+    for(int y=-1;y<=1;++y)for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x,++i)
+        if(auto p=cache.get({c.x+x,c.y+y,c.z+z}))out[i]=p->identity;
+    for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x,++i)
+        if(auto p=cache.sky_column({c.x+x,0,c.z+z}))out[i]=p->identity;
+    return out;
+}
 int main(int argc, char** argv) {
+    if(argc==2 && (std::string(argv[1])=="--mesh-signature-equivalence" || std::string(argv[1])=="--mesh-signature-benchmark" || std::string(argv[1])=="--mesh-signature-benchmark-dense")) {
+        const bool bench=std::string(argv[1])!="--mesh-signature-equivalence";
+        const bool dense=std::string(argv[1])=="--mesh-signature-benchmark-dense";
+        Cache live;std::mt19937 rng(825419);
+        std::vector<std::shared_ptr<CachedChunk>> chunks;
+        std::vector<std::shared_ptr<SkyColumn>> skies;
+        for(int i=0;i<16;++i) {chunks.push_back(std::make_shared<CachedChunk>());chunks.back()->empty=i%2==0;skies.push_back(std::make_shared<SkyColumn>());}
+        std::vector<Vec3> points;
+        if(dense) {
+            for(int y=-4;y<4;++y)for(int z=-24;z<24;++z)for(int x=-24;x<24;++x) {
+                Vec3 p{x,y,z};points.push_back(p);live.set(p,chunks[rng()%chunks.size()]);
+                if(y==0)live.set_sky(p,skies[rng()%skies.size()]);
+            }
+        } else for(int i=0;i<12000;++i) {
+            Vec3 p{int(rng()%128)-64,int(rng()%16)-8,int(rng()%128)-64};
+            points.push_back(p);live.set(p,chunks[rng()%chunks.size()]);
+            if(i%4==0)live.set_sky(p,skies[rng()%skies.size()]);
+        }
+        // Include both sides of each numerical world boundary and page edges.
+        for(auto x:{-world_chunks/2,-world_chunks/2+1,-9,-8,-1,0,7,8,world_chunks/2-2,world_chunks/2-1})
+            for(auto y:{-vertical_chunk_limit,-vertical_chunk_limit+1,std::int64_t(0),vertical_chunk_limit-2,vertical_chunk_limit-1})
+                for(auto z:{-world_chunks/2,-8,-1,0,7,8,world_chunks/2-1}) {
+                    Vec3 p{x,y,z};points.push_back(p);live.set(p,chunks[rng()%chunks.size()]);live.set_sky(p,skies[rng()%skies.size()]);
+                }
+        if(!bench) {
+            for(int i=0;i<3000;++i) {
+                Vec3 p=points[rng()%points.size()];Cache frozen=live;
+                live.set(p,i%3==0?std::shared_ptr<const CachedChunk>{}:chunks[rng()%chunks.size()]);
+                if(i%5==0)live.set_sky(p,i%10==0?std::shared_ptr<const SkyColumn>{}:skies[rng()%skies.size()]);
+                for(auto* c:{&frozen,&live})for(int dy=-1;dy<=1;++dy)for(int dz=-1;dz<=1;++dz)for(int dx=-1;dx<=1;++dx) {
+                    Vec3 q{p.x+dx,p.y+dy,p.z+dz};
+                    if(c->mesh_signature(q)!=reference_mesh_signature(*c,q)) {std::cerr<<"Mesh signature mismatch\n";return 1;}
+                }
+            }
+            std::cout<<"Mesh signatures match independent lookups across edits and immutable snapshots\n";return 0;
+        }
+        constexpr int count=200000;
+        auto measure=[&](bool reference) {
+            std::uint64_t sum=0;auto begin=Clock::now();
+            for(int i=0;i<count;++i) {
+                auto sig=reference?reference_mesh_signature(live,points[i%points.size()]):live.mesh_signature(points[i%points.size()]);
+                for(auto v:sig)sum=sum*131+v;
+            }
+            return std::pair{std::chrono::duration<double,std::milli>(Clock::now()-begin).count(),sum};
+        };
+        auto a=measure(true),b=measure(false);
+        std::cout<<"Mesh signature "<<count<<" lookups: reference "<<a.first<<" ms, implementation "<<b.first<<" ms, checksums "<<a.second<<" "<<b.second<<" (not FPS)\n";
+        return a.second==b.second?0:1;
+    }
     if(argc==2 && std::string(argv[1])=="--sky-snapshot-isolation") {
         Cache cache;std::unordered_map<Vec3,std::int64_t,Vec3Hash> reference;std::mt19937 rng(741);
         for(int step=0;step<12000;++step) {
