@@ -35,6 +35,144 @@ static std::array<std::uint64_t,36> reference_mesh_signature(const Cache& cache,
     return out;
 }
 int main(int argc, char** argv) {
+    if(argc==2 && std::string(argv[1])=="--scan-budget") {
+        // Immediate expiry before step 0 executes zero iterations and sticky-stops.
+        {
+            std::size_t calls=0;ScanClockBudget b;
+            if(b.allow_step([&]{++calls;return true;}) || b.allow_step([&]{++calls;return false;}) || calls!=1)return 1;
+        }
+        // Zero stride clamps safely to 1.
+        {
+            std::size_t calls=0;ScanClockBudget b(0);
+            for(int i=0;i<5;++i)if(!b.allow_step([&]{++calls;return false;}))return 2;
+            if(calls!=5)return 3;
+        }
+        // 4096 pure fast skips read the clock exactly 64 times.
+        {
+            std::size_t calls=0;ScanClockBudget b;
+            for(int i=0;i<4096;++i)if(!b.allow_step([&]{++calls;return false;}))return 4;
+            if(calls!=64)return 5;
+        }
+        // Any heavy step forces an immediate clock check before the next step.
+        {
+            std::size_t calls=0;std::uint64_t elapsed_ns=0;ScanClockBudget b;
+            int executed=0;
+            for(int i=0;i<4096 && b.allow_step([&]{++calls;return elapsed_ns>=4000000;});++i) {
+                ++executed;
+                if(i==5) {b.note_heavy_step();elapsed_ns=4000100;}
+                else elapsed_ns+=50;
+            }
+            if(executed!=6 || calls!=2)return 6;
+        }
+        // Randomized mixed-cost frame simulation: exact equivalence when under
+        // budget, zero extra steps after an over-budget heavy step, and bounded
+        // microsecond overshoot across fast skips.
+        std::mt19937 rng(771234);
+        std::size_t ref_calls=0,opt_calls=0,under_budget_frames=0,heavy_stops=0,fast_stops=0;
+        for(int frame=0;frame<1500;++frame) {
+            const std::uint64_t initial_ns=(frame%19==0)?4000000ull:std::uint64_t(rng()%900000);
+            std::array<std::uint8_t,4096> kinds{};
+            const bool steady=(frame%3!=0);
+            if(!steady)for(int k=0;k<24;++k)kinds[rng()%4096]=std::uint8_t(1+rng()%3);
+            auto run=[&](bool amortized,std::size_t& clock_reads) {
+                std::uint64_t ns=initial_ns,hash=0;std::size_t steps=0;
+                ScanClockBudget budget;std::optional<std::size_t> heavy_expired_at;
+                for(std::size_t i=0;i<4096;++i) {
+                    bool ok=amortized?budget.allow_step([&]{++clock_reads;return ns>=4000000ull;}):([&]{++clock_reads;return ns<4000000ull;}());
+                    if(!ok)break;
+                    auto kind=kinds[i];
+                    if(kind!=0) {
+                        budget.note_heavy_step();ns+=(kind==1?2500ull:kind==2?45000ull:650000ull);
+                        if(ns>=4000000ull && !heavy_expired_at)heavy_expired_at=i;
+                    } else ns+=60ull;
+                    hash=hash*131+std::uint64_t(i*7+kind+1);++steps;
+                }
+                return std::tuple{steps,ns,hash,heavy_expired_at};
+            };
+            auto [rs,rns,rh,rhe]=run(false,ref_calls);
+            auto [os,ons,oh,ohe]=run(true,opt_calls);(void)rhe;
+            if(rns<4000000ull && rs==4096) {
+                ++under_budget_frames;
+                if(os!=rs || ons!=rns || oh!=rh)return 7;
+            } else {
+                if(initial_ns>=4000000ull && os!=0)return 8;
+                if(os<rs || os>rs+63)return 9;
+                if(ohe) {++heavy_stops;if(os!=*ohe+1)return 10;}
+                else {++fast_stops;if(ons>rns+63*60ull)return 11;}
+            }
+        }
+        if(!under_budget_frames || !heavy_stops || opt_calls*20>ref_calls)return 12;
+        std::cout<<"Scan clock budget verified: "<<ref_calls<<" -> "<<opt_calls<<" clock reads\n";
+        return 0;
+    }
+    if(argc==2 && std::string(argv[1])=="--scan-budget-benchmark") {
+        using Signature=TerrainMeshWorker<MeshQuad>::Signature;
+        struct Entry {Signature sig{};std::uint64_t checked_epoch=1;};
+        auto empty=std::make_shared<CachedChunk>();
+        auto solid=std::make_shared<CachedChunk>();solid->empty=false;solid->blocks[index(8,8,8)]=stone;
+        ChunkOrderView order({-17,-2,13},24);
+        const Vec3 held{-2000,0,2000};
+        for(int mode:{0,1}) {
+            Cache base,active;base.set(held,solid);active.set(held,solid);
+            std::unordered_map<Vec3,Entry,Vec3Hash> meshes;
+            for(std::size_t i=0;i<order.size();++i) {
+                auto p=order[i];auto h=Vec3Hash{}(p);
+                if(mode==1 && i%900==120)active.set(p,solid);
+                else if(h%4==0) {
+                    bool full=h%3==0;base.set(p,full?solid:empty);active.set(p,full?solid:empty);
+                    if(full)meshes.emplace(p,Entry{{},1});
+                }
+            }
+            auto base_snap=std::make_shared<Cache>(base),active_snap=std::make_shared<Cache>(active);
+            std::mutex gate;std::condition_variable cv;bool running=false,release=false;
+            TerrainMeshWorker<MeshQuad> worker([&](const std::vector<MeshQuad>& faces) {
+                std::unique_lock lock(gate);running=true;cv.notify_one();cv.wait(lock,[&]{return release;});return faces;
+            });
+            auto release_worker=[&]{{std::lock_guard lock(gate);release=true;}cv.notify_one();};
+            if(!worker.submit(held,base_snap->mesh_signature(held),base_snap)) {release_worker();return 1;}
+            {std::unique_lock lock(gate);if(!cv.wait_for(lock,std::chrono::seconds(5),[&]{return running;})) {release_worker();return 2;}}
+            constexpr int frames=1500;constexpr std::size_t scan=4096;
+            auto measure=[&]<bool Amortized>(std::bool_constant<Amortized>) {
+                worker.discard_stale(*base_snap);
+                std::uint64_t checksum=0;std::size_t cursor=0;auto begin=Clock::now();
+                for(int frame=0;frame<frames;++frame) {
+                    if(mode>0)worker.discard_stale(*base_snap);
+                    int built=0;
+                    TerrainScanCapacity cap(&worker);
+                    ScanClockBudget scan_budget;
+                    auto visit=[&](Vec3 p) {
+                        auto c=active_snap->get(p);const bool nonempty=c && !c->empty;
+                        auto it=find_candidate_mesh(meshes,p,nonempty,true);
+                        if(!nonempty) {checksum=checksum*131+1;return;}
+                        if(it!=meshes.end() && it->second.checked_epoch==1) {checksum=checksum*131+3;return;}
+                        if constexpr(Amortized)scan_budget.note_heavy_step();
+                        auto sig=active_snap->mesh_signature(p);
+                        bool ok=cap.submit(p,sig,active_snap);
+                        built+=ok;checksum=checksum*131+(ok?11:7);
+                    };
+                    for(std::size_t i=0;i<std::min<std::size_t>(343,order.size()) && built<8 && !cap.full();++i)visit(order[i]);
+                    std::size_t scanned=0;
+                    auto keep_going=[&] {
+                        if constexpr(Amortized)return scan_budget.allow_step([&]{return Clock::now()<begin;});
+                        else return !(Clock::now()<begin);
+                    };
+                    while(!order.empty() && scanned<scan && built<8 && !cap.full() && keep_going()) {
+                        if(cursor>=order.size())cursor=0;
+                        visit(order[cursor++]);++scanned;
+                    }
+                    checksum=checksum*131+std::uint64_t(scanned*17+built);
+                }
+                auto elapsed=std::chrono::duration<double,std::milli>(Clock::now()-begin).count();
+                worker.discard_stale(*base_snap);
+                return std::pair{elapsed,checksum};
+            };
+            auto a=measure(std::false_type{}),b=measure(std::true_type{}),b2=measure(std::true_type{}),a2=measure(std::false_type{});
+            release_worker();
+            std::cout<<(mode==0?"steady":"partial-submit")<<" timed scan "<<frames<<" frames: every-step clock "<<a.first<<"/"<<a2.first<<" ms, amortized clock "<<b.first<<"/"<<b2.first<<" ms; checksum "<<a.second<<"/"<<b.second<<" (not FPS)\n";
+            if(a.second!=b.second || a.second!=b2.second || a.second!=a2.second)return 3;
+        }
+        return 0;
+    }
     if(argc==2 && std::string(argv[1])=="--drawable-mesh-equivalence") {
         using Signature=std::array<std::uint64_t,36>;
         struct SimMesh {

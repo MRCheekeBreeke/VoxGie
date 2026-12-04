@@ -293,21 +293,25 @@ public:
             }
         }
         TerrainScanCapacity capacity(worker_.get());
+        ScanClockBudget scan_budget;
         auto request=[&](Vec3 c) {
+            scan_budget.note_heavy_step();
             if(!worker_)return update_one(cache,c);
             auto sig=signature(cache,c);if(capacity.submit(c,sig,cache_snapshot)) {++mesh_builds_;return true;}return false;
         };
         auto consider=[&](Vec3 pos) {
             auto current=cache.get(pos);const bool nonempty=current && !current->empty;
             auto it=find_candidate_mesh(meshes_,pos,nonempty,retained);
-            if(!nonempty) {if(it!=meshes_.end())erase(it);return;}
+            if(!nonempty) {if(it!=meshes_.end()) {scan_budget.note_heavy_step();erase(it);}return;}
             if(it==meshes_.end()) {built+=request(pos);return;}
             if(it->second.rejected && (it->second.memory_generation!=memory_generation_ || it->second.priority_generation!=priority_generation_)) {
+                scan_budget.note_heavy_step();
                 if(it->second.signature!=signature(cache,pos) || may_fit(pos,it->second.required_bytes))built+=request(pos);
                 else {it->second.memory_generation=memory_generation_;it->second.priority_generation=priority_generation_;it->second.checked_epoch=cache_epoch_;}
                 return;
             }
             if(it->second.checked_epoch==cache_epoch_)return;
+            scan_budget.note_heavy_step();
             if(it->second.signature!=signature(cache,pos))built+=request(pos);
             else it->second.checked_epoch=cache_epoch_;
         };
@@ -318,7 +322,8 @@ public:
             consider(ordered[i]);
         }
         std::size_t scanned=0;
-        while(!ordered.empty() && scanned<4096 && built<8 && !capacity.full() && Clock::now()-start<std::chrono::milliseconds(4)) {
+        while(!ordered.empty() && scanned<4096 && built<8 && !capacity.full() &&
+              scan_budget.allow_step([&]{return Clock::now()-start>=std::chrono::milliseconds(4);})) {
             if(cursor_>=ordered.size())cursor_=0;
             consider(ordered[cursor_++]);++scanned;
         }
