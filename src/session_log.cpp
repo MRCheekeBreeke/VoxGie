@@ -171,7 +171,27 @@ void SessionLog::request(std::string_view direction,std::string_view peer,std::s
         bool ok=social_unhex(value,decoded,verb=="SOCIAL_CHAT"?social_chat_bytes:social_nick_bytes) && (verb=="SOCIAL_CHAT"?valid_chat(decoded):valid_nickname(decoded));
         logged=std::string(verb)+" "+(ok?decoded:"[invalid redacted]");
     }
-    auto outcome=response.starts_with("ERR ") ? response.substr(0,128) : response.empty()?std::string_view("transport error"):std::string_view("ok");
+    std::string outcome=response.empty()?"transport error":"ok";
+    if(response.starts_with("ERR ")) {
+        // Responses from remote servers are untrusted too. Only retain known
+        // protocol error codes, not arbitrary text supplied after ERR.
+        auto code=response.substr(4);
+        while(!code.empty() && (code.back()=='\r' || code.back()=='\n'))code.remove_suffix(1);
+        constexpr std::string_view errors[]={"arguments","body","capacity","chat","command","entity","forbidden","identity","internal","join","joined","material","moving","nickname","nickname_locked","nickname_taken","occupied","protocol","radius","range","rate","stale","storage"};
+        bool known_error=false;for(auto error:errors)if(code==error) {known_error=true;break;}
+        outcome=known_error?"ERR "+std::string(code):"ERR [redacted]";
+    }
+    // A recognized verb does not make its arguments safe: malformed requests
+    // may contain credentials, and some commands can fail before parsing them.
+    // Preserve intentionally logged chat/nick data, but redact all other failed
+    // arguments. Even a successful response from a peer does not validate input,
+    // so only retain numeric-looking arguments for non-social commands.
+    const bool text_command=verb=="CHAT" || verb=="NICK" || verb=="SOCIAL_CHAT" || verb=="SOCIAL_NICK";
+    if(known && verb!="HELLO" && !text_command && separator!=std::string_view::npos) {
+        auto args=command.substr(separator+1);
+        const bool numeric_only=args.find_first_not_of(" 0123456789+-.eE") == std::string_view::npos;
+        if(outcome!="ok" || !numeric_only)logged=std::string(verb)+" [arguments redacted]";
+    }
     // Keep every successful high-volume chunk request but batch the records:
     // [UTC epoch milliseconds, command, result, response bytes]. Errors and
     // other operations remain individual records and flush preceding batches.

@@ -14,7 +14,7 @@ with tempfile.TemporaryDirectory() as d:
         else: raise AssertionError('server did not start')
         with sock:
             sock.settimeout(3); f=sock.makefile('rb')
-            for cmd in [b'HELLO SECRET_NEVER_LOG_THIS',b'AUTH SECRET_NEVER_LOG_THIS',b'SET 1 100 1 3',b'GET 1 100 1']:
+            for cmd in [b'HELLO SECRET_NEVER_LOG_THIS',b'AUTH SECRET_NEVER_LOG_THIS',b'SET 1 100 1 SECRET_NEVER_LOG_THIS',b'SET 1 100 1 3',b'GET 1 100 1']:
                 sock.sendall(cmd+b'\n'); assert f.readline()
             f.close()
     finally:
@@ -66,9 +66,14 @@ with tempfile.TemporaryDirectory() as d:
     assert any(e.get('command')=='CHAT Привет' for e in records)
     assert next(e['text'] for e in records if e['event']=='malformed')=='\ufffd\n"'
     requests=[row for e in records if e['event']=='request_batch' for row in e['entries']]
-    assert len(requests)==520 and all(len(row)==4 and row[2]=='ok' and isinstance(row[0],int) for row in requests)
-    assert [row[1] for row in requests]==[f'CHUNK_ENTITY {i} 2 3 -1' for i in range(520)]
-    assert any(e.get('command')=='CHUNK_ENTITY 1 2 3 -1' and e.get('result')=='ERR range' for e in records)
+    assert len(requests)==521 and all(len(row)==4 and row[2]=='ok' and isinstance(row[0],int) for row in requests)
+    assert [row[1] for row in requests[:520]]==[f'CHUNK_ENTITY {i} 2 3 -1' for i in range(520)]
+    assert requests[-1][1]=='CHUNK_ENTITY [arguments redacted]'
+    assert any(e.get('command')=='CHUNK_ENTITY [arguments redacted]' and e.get('result')=='ERR range' for e in records)
+    assert any(e.get('command')=='STATE [arguments redacted]' and e.get('result')=='ERR arguments' for e in records)
+    assert any(e.get('command')=='GET [arguments redacted]' and e.get('result')=='ERR [redacted]' for e in records)
+    assert any(e.get('command')=='GET [arguments redacted]' and e.get('result')=='transport error' for e in records)
+    assert b'SECRET_NEVER_LOG_THIS' not in raw+raw2
     snapshots=[row for e in records if e['event']=='local_chunk_snapshot_batch' for row in e['entries']]
     assert len(snapshots)==520 and [row[1] for row in snapshots]==list(range(520)) and all(row[6:] == ['ok',True] for row in snapshots)
     if os.name!='nt': assert second.stat().st_mode & 0o077 == 0
