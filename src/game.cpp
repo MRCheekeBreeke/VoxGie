@@ -617,9 +617,14 @@ class Network {
             auto column=parse_sky(response,sky2_supported);if(!column)return false;
             std::lock_guard lock(mutex_);live_cache_.set_sky(c,std::move(column));++cache_generation_;return true;
         };
+        static const auto empty_entities=std::make_shared<const EntitySnapshot>();
         auto publish_entities=[&] {
             const bool complete=entity_stream.complete();
-            auto objects=complete ? std::make_shared<const EntitySnapshot>(entity_stream.snapshot()) : nullptr;
+            std::shared_ptr<const EntitySnapshot> objects;
+            if(complete) {
+                auto snap=entity_stream.snapshot();
+                objects=snap.empty()?empty_entities:std::make_shared<const EntitySnapshot>(std::move(snap));
+            }
             std::lock_guard lock(mutex_);
             entities_ready_=complete;
             if(!complete)return; // Retain the previous visible objects until replacement is complete.

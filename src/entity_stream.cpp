@@ -1,45 +1,67 @@
 #include "voxgie/entity_stream.hpp"
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <charconv>
 #include <cmath>
-#include <sstream>
-#include <unordered_set>
 
 namespace voxgie {
 namespace {
-template<class T> bool integer(const std::string& s,T& v) {
+constexpr bool ascii_space(char c) noexcept {
+    return c==' ' || static_cast<unsigned>(static_cast<unsigned char>(c)-'\t')<5u;
+}
+bool next_token(std::string_view& rest,std::string_view& token) noexcept {
+    std::size_t i=0;
+    while(i<rest.size() && ascii_space(rest[i]))++i;
+    if(i==rest.size()) {rest={};return false;}
+    std::size_t end=i+1;
+    while(end<rest.size() && !ascii_space(rest[end]))++end;
+    token=rest.substr(i,end-i);
+    rest.remove_prefix(end);
+    return true;
+}
+template<class T> bool integer(std::string_view s,T& v) noexcept {
     auto [p,e]=std::from_chars(s.data(),s.data()+s.size(),v);
     return e==std::errc{} && p==s.data()+s.size();
 }
-bool number(const std::string& s,double& v) {
+bool number(std::string_view s,double& v) noexcept {
     auto [p,e]=std::from_chars(s.data(),s.data()+s.size(),v);
     return e==std::errc{} && p==s.data()+s.size() && std::isfinite(v);
-}
-std::vector<std::string> tokens(std::string_view s) {
-    std::istringstream in{std::string(s)};std::vector<std::string> result;
-    for(std::string token;in>>token;)result.push_back(std::move(token));
-    return result;
 }
 }
 bool EntityStream::apply_list(std::string_view response) {
     if(response.size()>65536)return false;
-    auto t=tokens(response);std::size_t n=0;
+    std::string_view rest=response,tag,count_tok,extra;
+    std::size_t n=0;
+    if(!next_token(rest,tag) || tag!="OK" || !next_token(rest,count_tok) || !integer(count_tok,n) || n>64)return false;
+    if(n==0) {
+        if(next_token(rest,extra))return false;
+        if(download_) {
+            if(download_->outstanding)download_->cancelled=true;
+            else download_.reset();
+        }
+        records_.clear();refresh_needed_=false;return true;
+    }
     const std::size_t width=angular_protocol_?14:8;
-    if(t.size()<2 || t[0]!="OK" || !integer(t[1],n) || n>64 || t.size()!=2+width*n)return false;
-    std::vector<Record> next;next.reserve(n);std::unordered_set<std::uint64_t> ids;
+    std::vector<Record> next;next.reserve(n);
+    std::array<std::uint64_t,64> seen_ids{};
     for(std::size_t i=0;i<n;++i) {
-        const auto j=2+width*i;Record r;
-        if(!integer(t[j],r.id) || !r.id || !ids.insert(r.id).second ||
-           !integer(t[j+1],r.revision) || !r.revision ||
-           !integer(t[j+2],r.origin.x) || !integer(t[j+3],r.origin.y) || !integer(t[j+4],r.origin.z) ||
-           !valid_voxel_position(r.origin) || !number(t[j+5],r.offset) || r.offset<0 || r.offset>=1 ||
-           !number(t[j+6],r.velocity) || r.velocity < -100 || r.velocity>0 ||
-           !integer(t[j+7],r.count) || !r.count || r.count>VoxelBody::max_voxels)return false;
+        std::array<std::string_view,14> t{};
+        for(std::size_t k=0;k<width;++k)if(!next_token(rest,t[k]))return false;
+        Record r;
+        if(!integer(t[0],r.id) || !r.id ||
+           !integer(t[1],r.revision) || !r.revision ||
+           !integer(t[2],r.origin.x) || !integer(t[3],r.origin.y) || !integer(t[4],r.origin.z) ||
+           !valid_voxel_position(r.origin) || !number(t[5],r.offset) || r.offset<0 || r.offset>=1 ||
+           !number(t[6],r.velocity) || r.velocity < -100 || r.velocity>0 ||
+           !integer(t[7],r.count) || !r.count || r.count>VoxelBody::max_voxels)return false;
+        for(std::size_t k=0;k<i;++k)if(seen_ids[k]==r.id)return false;
+        seen_ids[i]=r.id;
         if(angular_protocol_) {
             int axis=0,sign=0;Vec3 pivot{};
-            if(!integer(t[j+8],axis) || !integer(t[j+9],sign) ||
-               !integer(t[j+10],pivot.x) || !integer(t[j+11],pivot.y) || !integer(t[j+12],pivot.z) ||
-               !number(t[j+13],r.angle))return false;
+            if(!integer(t[8],axis) || !integer(t[9],sign) ||
+               !integer(t[10],pivot.x) || !integer(t[11],pivot.y) || !integer(t[12],pivot.z) ||
+               !number(t[13],r.angle))return false;
             if(axis==-1) {
                 if(sign!=0 || !(pivot==Vec3{}) || r.angle!=0)return false;
             } else {
@@ -57,14 +79,22 @@ bool EntityStream::apply_list(std::string_view response) {
             r.first_origin=old->first_origin;r.first_offset=old->first_offset;r.new_entity=old->new_entity;
             if(old->count!=r.count)return false;
             if(old->ready) {
-                auto updated=std::make_shared<EntityReplica>(*old->ready);
-                if(!updated->set_rotation(std::nullopt) || !updated->set_pose(r.origin,r.offset) ||
-                   (r.pivot && !updated->set_rotation(r.pivot,r.angle)))return false;
-                r.ready=std::move(updated);
+                if(old->origin==r.origin &&
+                   std::bit_cast<std::uint64_t>(old->offset)==std::bit_cast<std::uint64_t>(r.offset) &&
+                   old->pivot==r.pivot &&
+                   std::bit_cast<std::uint64_t>(old->angle)==std::bit_cast<std::uint64_t>(r.angle)) {
+                    r.ready=old->ready;
+                } else {
+                    auto updated=std::make_shared<EntityReplica>(*old->ready);
+                    if((old->pivot && !updated->set_rotation(std::nullopt)) || !updated->set_pose(r.origin,r.offset) ||
+                       (r.pivot && !updated->set_rotation(r.pivot,r.angle)))return false;
+                    r.ready=std::move(updated);
+                }
             }
         }
         next.push_back(std::move(r));
     }
+    if(next_token(rest,extra))return false;
     if(download_) {
         auto it=std::find_if(next.begin(),next.end(),[&](const auto& r){return r.id==download_->id && r.revision==download_->revision && r.count==download_->total;});
         if(it==next.end()) {
@@ -91,20 +121,25 @@ bool EntityStream::apply_page(std::string_view response) {
     // No new request can be issued until this response has been consumed.
     if(download_->cancelled) {download_.reset();return true;}
     if(response=="ERR stale" || response=="ERR entity") {download_.reset();refresh_needed_=true;return true;}
-    auto t=tokens(response);std::uint64_t id=0,rev=0;std::size_t start=0,n=0,total=0;
-    if(t.size()<6 || t[0]!="OK" || !integer(t[1],id) || !integer(t[2],rev) || !integer(t[3],start) ||
-       !integer(t[4],n) || !integer(t[5],total) || id!=download_->id || rev!=download_->revision ||
-       start!=download_->cells.size() || total!=download_->total || !n || n>128 || n>total-start || t.size()!=6+4*n)return false;
+    std::string_view rest=response,h[6],extra;
+    for(auto& tok:h)if(!next_token(rest,tok))return false;
+    std::uint64_t id=0,rev=0;std::size_t start=0,n=0,total=0;
+    if(h[0]!="OK" || !integer(h[1],id) || !integer(h[2],rev) || !integer(h[3],start) ||
+       !integer(h[4],n) || !integer(h[5],total) || id!=download_->id || rev!=download_->revision ||
+       start!=download_->cells.size() || total!=download_->total || !n || n>128 || n>total-start)return false;
     std::vector<BodyCell> page;page.reserve(n);
     for(std::size_t i=0;i<n;++i) {
-        BodyCell cell{};int material=0;auto j=6+4*i;
-        if(!integer(t[j],cell.position.x) || !integer(t[j+1],cell.position.y) || !integer(t[j+2],cell.position.z) ||
-           !integer(t[j+3],material) || material<=air || material>blue_lamp ||
+        std::string_view ct[4];
+        for(auto& tok:ct)if(!next_token(rest,tok))return false;
+        BodyCell cell{};int material=0;
+        if(!integer(ct[0],cell.position.x) || !integer(ct[1],cell.position.y) || !integer(ct[2],cell.position.z) ||
+           !integer(ct[3],material) || material<=air || material>blue_lamp ||
            cell.position.x < -2*coordinate_limit || cell.position.x >= 2*coordinate_limit ||
            cell.position.z < -2*coordinate_limit || cell.position.z >= 2*coordinate_limit ||
            cell.position.y < -2*vertical_coordinate_limit || cell.position.y >= 2*vertical_coordinate_limit)return false;
         cell.material=static_cast<Voxel>(material);page.push_back(cell);
     }
+    if(next_token(rest,extra))return false;
     if(download_->cells.size()+page.size()==total) {
         auto all=download_->cells;all.insert(all.end(),page.begin(),page.end());
         auto it=std::find_if(records_.begin(),records_.end(),[&](const auto& r){return r.id==id && r.revision==rev;});

@@ -31,7 +31,11 @@ struct BodyCell { Vec3 position; Voxel material; };
 struct RotationSweep {int axis=0,sign=0;Vec3 pivot{};std::vector<Vec3> cells;};
 // Pivot for a turn in the horizontal/Y plane. The angle is signed: a positive
 // X or Z fall direction rotates by -pi/2, and a negative one by +pi/2.
-struct RotationPivot {int axis=0,sign=0;Vec3 pivot{};};
+struct RotationPivot {
+    int axis=0,sign=0;
+    Vec3 pivot{};
+    bool operator==(const RotationPivot&) const = default;
+};
 enum class RotationCheck {clear, blocked, limit, invalid};
 class VoxelBody {
 public:
