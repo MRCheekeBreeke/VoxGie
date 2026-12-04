@@ -35,6 +35,266 @@ static std::array<std::uint64_t,36> reference_mesh_signature(const Cache& cache,
     return out;
 }
 int main(int argc, char** argv) {
+    if(argc==2 && std::string(argv[1])=="--drawable-mesh-equivalence") {
+        using Signature=std::array<std::uint64_t,36>;
+        struct SimMesh {
+            std::uint32_t buffer=0;int count=0;Signature signature{};std::uint64_t checked_epoch=0;
+            bool rejected=false;std::uint64_t memory_generation=0,priority_generation=0;
+            std::size_t required_bytes=0,draw_index=no_drawable_mesh;
+        };
+        struct SimScene {
+            bool dense=false;
+            std::size_t budget=9216,gpu_bytes=0,rejected_meshes=0;
+            std::uint64_t cache_epoch=1,memory_generation=0,priority_generation=0;
+            std::uint32_t next_buffer=1;
+            Vector priority_eye{};bool farthest_valid=false;double farthest_distance=0;
+            std::unordered_map<Vec3,SimMesh,Vec3Hash> meshes;
+            DrawableMeshList<std::uint32_t> draw_meshes;
+            double priority_distance(Vec3 c) const {
+                double x=c.x*16.0+8-priority_eye.x,y=c.y*16.0+8-priority_eye.y,z=c.z*16.0+8-priority_eye.z;
+                return x*x+y*y+z*z;
+            }
+            void erase(typename std::unordered_map<Vec3,SimMesh,Vec3Hash>::iterator it) {
+                if(it->second.buffer) {
+                    gpu_bytes-=std::size_t(it->second.count)*32u;++memory_generation;
+                    if(dense)draw_meshes.erase(it->second.draw_index,meshes);
+                }
+                if(it->second.rejected)--rejected_meshes;
+                farthest_valid=false;meshes.erase(it);
+            }
+            bool may_fit(Vec3 target,std::size_t bytes) {
+                if(bytes>budget)return false;
+                if(bytes<=budget-gpu_bytes)return true;
+                if(!farthest_valid) {
+                    farthest_distance=0;
+                    if(dense) {for(const auto& m:draw_meshes.items())farthest_distance=std::max(farthest_distance,priority_distance(m.coord));}
+                    else {for(const auto& [c,m]:meshes)if(m.buffer)farthest_distance=std::max(farthest_distance,priority_distance(c));}
+                    farthest_valid=true;
+                }
+                return priority_distance(target)<farthest_distance;
+            }
+            void evict_farther(Vec3 target,std::size_t bytes) {
+                if(bytes<=budget-gpu_bytes)return;
+                std::vector<MeshEvictionCandidate> candidates;
+                if(dense) {
+                    candidates.reserve(draw_meshes.size());
+                    for(const auto& m:draw_meshes.items())candidates.push_back({m.coord,priority_distance(m.coord),std::size_t(m.count)*32u});
+                } else {
+                    candidates.reserve(meshes.size());
+                    for(const auto& [c,m]:meshes)if(m.buffer)candidates.push_back({c,priority_distance(c),std::size_t(m.count)*32u});
+                }
+                auto plan=mesh_eviction_plan(std::move(candidates),priority_distance(target),bytes-(budget-gpu_bytes));
+                for(auto coord:plan) {
+                    auto it=meshes.find(coord);if(it==meshes.end())continue;
+                    auto sig=it->second.signature;auto req=std::size_t(it->second.count)*32u;erase(it);
+                    meshes.emplace(coord,SimMesh{0,0,sig,0,true,memory_generation,priority_generation,req});++rejected_meshes;
+                }
+            }
+            void install(Vec3 c,const Signature& sig,int vertex_count,bool gl_fail) {
+                auto it=meshes.find(c);if(it!=meshes.end())erase(it);
+                if(!vertex_count) {meshes.emplace(c,SimMesh{0,0,sig,cache_epoch});return;}
+                std::size_t bytes=std::size_t(vertex_count)*32u;
+                evict_farther(c,bytes);
+                if(bytes>budget-gpu_bytes || gl_fail) {
+                    meshes.emplace(c,SimMesh{0,0,sig,cache_epoch,true,memory_generation,priority_generation,bytes});
+                    ++rejected_meshes;return;
+                }
+                std::uint32_t buffer=next_buffer++;
+                std::size_t draw_index=dense?draw_meshes.insert(c,buffer,vertex_count):no_drawable_mesh;
+                meshes.emplace(c,SimMesh{buffer,vertex_count,sig,cache_epoch,false,0,0,0,draw_index});
+                gpu_bytes+=bytes;farthest_valid=false;
+            }
+            bool verify_bijection() const {
+                std::size_t non_zero=0;
+                for(const auto& [c,m]:meshes) {
+                    if(m.buffer) {
+                        ++non_zero;
+                        if(m.draw_index>=draw_meshes.size())return false;
+                        const auto& item=draw_meshes.items()[m.draw_index];
+                        if(!(item.coord==c) || item.buffer!=m.buffer || item.count!=m.count)return false;
+                    } else if(m.draw_index!=no_drawable_mesh)return false;
+                }
+                return non_zero==draw_meshes.size();
+            }
+        };
+        auto mix=[](std::uint64_t x) {
+            x+=0x9e3779b97f4a7c15ull;x=(x^(x>>30))*0xbf58476d1ce4e5b9ull;x=(x^(x>>27))*0x94d049bb133111ebull;return x^(x>>31);
+        };
+        std::vector<Vec3> coords;
+        for(int y=-2;y<=2;++y)for(int z=-4;z<=4;++z)for(int x=-4;x<=4;++x)coords.push_back({x,y,z});
+        coords.insert(coords.end(),{{-world_chunks/2,0,world_chunks/2-1},{world_chunks/2-1,vertical_chunk_limit-1,-world_chunks/2}});
+        SimScene ref{false},opt{true};
+        std::mt19937 rng(445566);std::uint64_t total_hash=0;
+        std::size_t evictions_seen=0,zero_meshes_seen=0;
+        for(int frame=0;frame<2000;++frame) {
+            Vector eye{double(int(rng()%9)-4)*8.0,double(int(rng()%5)-2)*8.0,double(int(rng()%9)-4)*8.0};
+            ref.priority_eye=opt.priority_eye=eye;
+            ref.farthest_valid=opt.farthest_valid=false;
+            ++ref.cache_epoch;++opt.cache_epoch;
+            if(frame%5==0) {++ref.priority_generation;++opt.priority_generation;}
+            for(int op=0;op<14;++op) {
+                auto c=coords[rng()%coords.size()];auto action=rng()%6;
+                if(action==0) {
+                    auto ir=ref.meshes.find(c),io=opt.meshes.find(c);
+                    if((ir==ref.meshes.end())!=(io==opt.meshes.end()))return 1;
+                    if(ir!=ref.meshes.end()) {ref.erase(ir);opt.erase(io);}
+                } else {
+                    int vcount=(action==1 || action==2)?0:int(6*(1+rng()%12));
+                    if(!vcount)++zero_meshes_seen;
+                    Signature sig{};sig[0]=std::uint64_t(frame*31+op+1);
+                    bool fail=(rng()%29)==0;
+                    auto prev_gen=opt.memory_generation;
+                    ref.install(c,sig,vcount,fail);opt.install(c,sig,vcount,fail);
+                    if(opt.memory_generation>prev_gen+1 || (opt.memory_generation>prev_gen && vcount>0))++evictions_seen;
+                }
+            }
+            for(int q=0;q<6;++q) {
+                auto c=coords[rng()%coords.size()];std::size_t req=std::size_t(6*(1+rng()%14))*32u;
+                if(ref.may_fit(c,req)!=opt.may_fit(c,req))return 2;
+            }
+            if(!opt.verify_bijection() || ref.gpu_bytes!=opt.gpu_bytes || ref.rejected_meshes!=opt.rejected_meshes || ref.memory_generation!=opt.memory_generation || ref.meshes.size()!=opt.meshes.size())return 3;
+            const double yaw=double(rng()%628)/100.0,pitch=(double(rng()%200)-100.0)/150.0,maxdist=96.0,aspect=960.0/540.0;
+            Vector forward=look(yaw,pitch),right{std::cos(yaw),0,-std::sin(yaw)};
+            Vector up{-std::sin(yaw)*std::sin(pitch),std::cos(pitch),-std::cos(yaw)*std::sin(pitch)};
+            auto dot=[](Vector a,Vector b){return a.x*b.x+a.y*b.y+a.z*b.z;};
+            const ChunkFrustum frustum(maxdist,aspect);
+            auto visible_hash=[&](bool use_dense) {
+                std::uint64_t acc=0;std::size_t drawn=0;
+                auto visit=[&](Vec3 c,std::uint32_t buffer,int count) {
+                    Vector offset{c.x*16.0+8-eye.x,c.y*16.0+8-eye.y,c.z*16.0+8-eye.z};
+                    if(!frustum.visible(dot(offset,right),dot(offset,up),dot(offset,forward)))return;
+                    ++drawn;
+                    std::uint64_t h=mix(Vec3Hash{}(c))^mix((std::uint64_t(buffer)<<32)|std::uint32_t(count));
+                    acc+=h;
+                };
+                if(use_dense) {for(const auto& m:opt.draw_meshes.items())visit(m.coord,m.buffer,m.count);}
+                else {for(const auto& [c,m]:ref.meshes)if(m.buffer)visit(c,m.buffer,m.count);}
+                return std::pair{acc,drawn};
+            };
+            auto vr=visible_hash(false),vo=visible_hash(true);
+            if(vr!=vo) {std::cerr<<"DrawableMeshList visibility mismatch at frame "<<frame<<"\n";return 4;}
+            total_hash=total_hash*131+vr.first+vr.second;
+        }
+        if(!evictions_seen || !zero_meshes_seen)return 5;
+        std::cout<<"Drawable mesh list equivalent across 2000 frames: "<<opt.meshes.size()<<" cached ("<<opt.draw_meshes.size()<<" active), checksum "<<total_hash<<"\n";
+        return 0;
+    }
+    if(argc==2 && std::string(argv[1])=="--drawable-mesh-benchmark") {
+        using Signature=std::array<std::uint64_t,36>;
+        struct BenchMesh {
+            std::uint32_t buffer=0;int count=0;Signature signature{};std::uint64_t checked_epoch=1;
+            bool rejected=false;std::uint64_t memory_generation=0,priority_generation=0;
+            std::size_t required_bytes=0,draw_index=no_drawable_mesh;
+        };
+        auto mix=[](std::uint64_t x) {
+            x+=0x9e3779b97f4a7c15ull;x=(x^(x>>30))*0xbf58476d1ce4e5b9ull;x=(x^(x>>27))*0x94d049bb133111ebull;return x^(x>>31);
+        };
+        auto dot=[](Vector a,Vector b){return a.x*b.x+a.y*b.y+a.z*b.z;};
+        for(int mode:{0,1,2}) {
+            const std::size_t total_entries=mode==0?64000:mode==1?24000:48000;
+            const std::size_t active_mod=mode==0?8:mode==1?2:8;
+            const int frames=mode==2?200:400;
+            auto measure=[&]<bool Dense>(std::bool_constant<Dense>) {
+                std::unordered_map<Vec3,BenchMesh,Vec3Hash> meshes;meshes.reserve(total_entries+1024);
+                DrawableMeshList<std::uint32_t> draw_meshes;
+                std::size_t gpu_bytes=0;std::uint32_t next_buf=1;
+                for(std::size_t i=0;i<total_entries;++i) {
+                    int x=int(i%40)-20,z=int((i/40)%40)-20,y=int(i/1600)-20;
+                    Vec3 c{x,y,z};Signature sig{};sig[0]=i+1;
+                    if(i%active_mod==0) {
+                        int count=180+int((i%7)*24);std::uint32_t buf=next_buf++;
+                        std::size_t idx=Dense?draw_meshes.insert(c,buf,count):no_drawable_mesh;
+                        meshes.emplace(c,BenchMesh{buf,count,sig,1,false,0,0,0,idx});
+                        gpu_bytes+=std::size_t(count)*32u;
+                    } else {
+                        meshes.emplace(c,BenchMesh{0,0,sig,1,i%3==0,0,0,5760});
+                    }
+                }
+                const std::size_t budget=gpu_bytes;
+                std::uint64_t checksum=0;
+                auto begin=Clock::now();
+                for(int frame=0;frame<frames;++frame) {
+                    const double yaw=double(frame%314)*0.02,pitch=std::sin(double(frame)*0.05)*0.4;
+                    Vector eye{double((frame%9)-4)*6.0,8.0,double(((frame/9)%9)-4)*6.0};
+                    if(mode==2) {
+                        auto pdist=[&](Vec3 c) {
+                            double dx=c.x*16.0+8-eye.x,dy=c.y*16.0+8-eye.y,dz=c.z*16.0+8-eye.z;
+                            return dx*dx+dy*dy+dz*dz;
+                        };
+                        bool farthest_valid=false;double farthest=0;
+                        auto may_fit=[&](Vec3 target,std::size_t bytes) {
+                            if(bytes<=budget-gpu_bytes)return true;
+                            if(!farthest_valid) {
+                                farthest=0;
+                                if constexpr(Dense) {for(const auto& m:draw_meshes.items())farthest=std::max(farthest,pdist(m.coord));}
+                                else {for(const auto& [c,m]:meshes)if(m.buffer)farthest=std::max(farthest,pdist(c));}
+                                farthest_valid=true;
+                            }
+                            return pdist(target)<farthest;
+                        };
+                        for(int k=0;k<4;++k) {
+                            Vec3 near_c{std::int64_t((frame*4+k)%7)-3,0,std::int64_t(((frame*4+k)/7)%7)-3};
+                            const int count=204;const std::size_t bytes=std::size_t(count)*32u;
+                            if(!may_fit(near_c,bytes))continue;
+                            auto existing=meshes.find(near_c);
+                            if(existing!=meshes.end()) {
+                                if(existing->second.buffer) {
+                                    gpu_bytes-=std::size_t(existing->second.count)*32u;
+                                    if constexpr(Dense)draw_meshes.erase(existing->second.draw_index,meshes);
+                                }
+                                meshes.erase(existing);farthest_valid=false;
+                            }
+                            if(bytes>budget-gpu_bytes) {
+                                std::vector<MeshEvictionCandidate> candidates;
+                                if constexpr(Dense) {
+                                    candidates.reserve(draw_meshes.size());
+                                    for(const auto& m:draw_meshes.items())candidates.push_back({m.coord,pdist(m.coord),std::size_t(m.count)*32u});
+                                } else {
+                                    candidates.reserve(meshes.size());
+                                    for(const auto& [c,m]:meshes)if(m.buffer)candidates.push_back({c,pdist(c),std::size_t(m.count)*32u});
+                                }
+                                auto plan=mesh_eviction_plan(std::move(candidates),pdist(near_c),bytes-(budget-gpu_bytes));
+                                for(auto ec:plan) {
+                                    auto it=meshes.find(ec);if(it==meshes.end())continue;
+                                    auto sig=it->second.signature;auto req=std::size_t(it->second.count)*32u;
+                                    gpu_bytes-=req;if constexpr(Dense)draw_meshes.erase(it->second.draw_index,meshes);
+                                    meshes.erase(it);meshes.emplace(ec,BenchMesh{0,0,sig,0,true,1,1,req});farthest_valid=false;
+                                }
+                            }
+                            if(bytes<=budget-gpu_bytes) {
+                                std::uint32_t buf=next_buf++;
+                                std::size_t idx=Dense?draw_meshes.insert(near_c,buf,count):no_drawable_mesh;
+                                meshes.emplace(near_c,BenchMesh{buf,count,{},1,false,0,0,0,idx});
+                                gpu_bytes+=bytes;farthest_valid=false;
+                            }
+                        }
+                    }
+                    Vector forward=look(yaw,pitch),right{std::cos(yaw),0,-std::sin(yaw)};
+                    Vector up{-std::sin(yaw)*std::sin(pitch),std::cos(pitch),-std::cos(yaw)*std::sin(pitch)};
+                    const double x_origin=std::floor(eye.x/16.0)*16.0,y_origin=std::floor(eye.y/16.0)*16.0,z_origin=std::floor(eye.z/16.0)*16.0;
+                    const ChunkFrustum frustum(512.0,960.0/540.0);
+                    std::uint64_t frame_acc=0;std::size_t draws=0;
+                    auto visit=[&](Vec3 c,std::uint32_t buffer,int count) {
+                        Vector offset{c.x*16.0+8-eye.x,c.y*16.0+8-eye.y,c.z*16.0+8-eye.z};
+                        if(!frustum.visible(dot(offset,right),dot(offset,up),dot(offset,forward)))return;
+                        float ox=float(double(c.x*16)-x_origin),oy=float(double(c.y*16)-y_origin),oz=float(double(c.z*16)-z_origin);
+                        std::uint32_t px=std::uint32_t(static_cast<std::uint64_t>(c.x*16)&63u);
+                        frame_acc+=mix(Vec3Hash{}(c))^mix((std::uint64_t(buffer)<<32)|std::uint32_t(count+int(px)+int(ox+oy+oz)));
+                        ++draws;
+                    };
+                    if constexpr(Dense) {for(const auto& m:draw_meshes.items())visit(m.coord,m.buffer,m.count);}
+                    else {for(const auto& [c,m]:meshes)if(m.buffer)visit(c,m.buffer,m.count);}
+                    checksum=checksum*131+frame_acc+draws+gpu_bytes;
+                }
+                return std::pair{std::chrono::duration<double,std::milli>(Clock::now()-begin).count(),checksum};
+            };
+            auto a=measure(std::false_type{}),b=measure(std::true_type{}),b2=measure(std::true_type{}),a2=measure(std::false_type{});
+            const char* label=mode==0?"underground-heavy":mode==1?"mixed-density":"budget-eviction";
+            std::cout<<label<<" drawable pass "<<frames<<" frames: reference "<<a.first<<"/"<<a2.first<<" ms, dense "<<b.first<<"/"<<b2.first<<" ms; checksum "<<a.second<<"/"<<b.second<<" (not FPS)\n";
+            if(a.second!=b.second || a.second!=b2.second || a.second!=a2.second)return 1;
+        }
+        return 0;
+    }
     if(argc==2 && std::string(argv[1])=="--terrain-scan-capacity") {
         using Signature=TerrainMeshWorker<MeshQuad>::Signature;
         auto block=std::make_shared<CachedChunk>();block->empty=false;block->blocks[index(8,8,8)]=stone;
@@ -1227,11 +1487,20 @@ int main(int argc, char** argv) {
                 auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,0},{1,0,0}});
                 auto draw=[&](const std::shared_ptr<Cache>& scene) {SDL_RenderFlush(renderer);limited.render(scene,{},{},Vector{8,8,2},0,0,64,Hit{},0,order);};
                 for(int i=0;i<10 && !limited.budget_hit();++i)draw(world);
-                if(!limited.budget_hit() || !limited.gpu_bytes())return 1;
+                if(!limited.budget_hit() || !limited.gpu_bytes() || limited.mesh_count()!=2 || limited.drawable_mesh_count()!=1)return 1;
                 auto builds=limited.mesh_builds();for(int i=0;i<3;++i)draw(world);
                 if(limited.mesh_builds()!=builds) {std::cerr<<"OpenGL remeshed rejected chunks\n";return 1;}
                 auto moved=std::make_shared<Cache>(*world);moved->set({0,0,0},{});draw(moved);
-                if(limited.budget_hit() || !limited.gpu_bytes() || limited.mesh_builds()!=builds+1) {std::cerr<<"OpenGL budget recovery failed\n";return 1;}
+                if(limited.budget_hit() || !limited.gpu_bytes() || limited.mesh_builds()!=builds+1 || limited.mesh_count()!=1 || limited.drawable_mesh_count()!=1) {std::cerr<<"OpenGL budget recovery failed\n";return 1;}
+                // Enclosed uniform terrain stays cached with zero vertices and
+                // must never enter the drawable VBO list.
+                GLScene underground(win);if(!underground.init())return 1;
+                auto full=std::make_shared<CachedChunk>();full->blocks.fill(stone);full->empty=false;full->uniform=stone;
+                auto buried=std::make_shared<Cache>();
+                for(auto d:std::array<Vec3,7>{Vec3{0,0,0},Vec3{-1,0,0},Vec3{1,0,0},Vec3{0,-1,0},Vec3{0,1,0},Vec3{0,0,-1},Vec3{0,0,1}})buried->set(d,full);
+                auto center_only=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,0}});
+                SDL_RenderFlush(renderer);underground.render(buried,{},{},Vector{8,8,2},0,0,64,Hit{},0,center_only);
+                if(underground.mesh_count()!=1 || underground.drawable_mesh_count()!=0 || underground.has_chunk_geometry({0,0,0}))return 1;
             }
             // Rejected entity geometry recovers once another mesh releases the budget.
             {

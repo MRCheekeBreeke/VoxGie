@@ -17,7 +17,7 @@ class GLScene {
             :x(x_),y(y_),z(z_),r(color(r_)),g(color(g_)),b(color(b_)),a(color(a_)),nx(normal(nx_)),ny(normal(ny_)),nz(normal(nz_)),lr(lr_),lg(lg_),lb(lb_) {}
     };
     static_assert(sizeof(Vertex)==32);
-    struct Mesh { GLuint buffer=0; int count=0; std::array<std::uint64_t,36> signature{}; std::uint64_t checked_epoch=0; bool rejected=false; std::uint64_t memory_generation=0,priority_generation=0; std::size_t required_bytes=0; };
+    struct Mesh { GLuint buffer=0; int count=0; std::array<std::uint64_t,36> signature{}; std::uint64_t checked_epoch=0; bool rejected=false; std::uint64_t memory_generation=0,priority_generation=0; std::size_t required_bytes=0,draw_index=no_drawable_mesh; };
 #define GL_BASE_LIST(X) \
     X(glGetIntegerv) X(glGetError) X(glPushAttrib) X(glPopAttrib) X(glPushClientAttrib) X(glPopClientAttrib) \
     X(glMatrixMode) X(glPushMatrix) X(glPopMatrix) X(glLoadIdentity) X(glLoadMatrixd) X(glTranslated) X(glRotated) X(glFrustum) X(glViewport) \
@@ -56,6 +56,7 @@ class GLScene {
     std::unique_ptr<TerrainMeshWorker<Vertex>> worker_;
     std::unique_ptr<EntityMeshWorker<Vertex>> entity_worker_;
     std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
+    DrawableMeshList<GLuint> draw_meshes_;
     struct EntityGpu {std::uint64_t revision=0;Vec3 anchor{};GLuint buffer=0;int count=0;bool rejected=false;std::uint64_t memory_generation=0;};
     std::unordered_map<std::uint64_t,EntityGpu> entity_meshes_;
     void erase_entity(decltype(entity_meshes_)::iterator it) {
@@ -75,7 +76,10 @@ class GLScene {
     static Vec3 add(Vec3 a, Vec3 b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
     std::array<std::uint64_t,36> signature(const Cache& cache,Vec3 c) {++signature_checks_;return cache.mesh_signature(c);}
     void erase(typename std::unordered_map<Vec3,Mesh,Vec3Hash>::iterator it) {
-        if(it->second.buffer) { del_(1,&it->second.buffer); gpu_bytes_-=std::size_t(it->second.count)*sizeof(Vertex);++memory_generation_; }
+        if(it->second.buffer) {
+            del_(1,&it->second.buffer);gpu_bytes_-=std::size_t(it->second.count)*sizeof(Vertex);++memory_generation_;
+            draw_meshes_.erase(it->second.draw_index,meshes_);
+        }
         if(it->second.rejected)--rejected_meshes_;
         farthest_valid_=false;meshes_.erase(it);
     }
@@ -87,20 +91,20 @@ class GLScene {
         if(bytes>budget_)return false;
         if(bytes<=budget_-gpu_bytes_)return true;
         if(!farthest_valid_) {
-            farthest_distance_=0;for(const auto& [c,m]:meshes_)if(m.buffer)farthest_distance_=std::max(farthest_distance_,priority_distance(c));
+            farthest_distance_=0;for(const auto& m:draw_meshes_.items())farthest_distance_=std::max(farthest_distance_,priority_distance(m.coord));
             farthest_valid_=true;
         }
         return priority_distance(target)<farthest_distance_;
     }
     void evict_farther(Vec3 target,std::size_t bytes) {
         if(bytes<=budget_-gpu_bytes_)return;
-        std::vector<MeshEvictionCandidate> candidates;candidates.reserve(meshes_.size());
-        for(const auto& [coord,mesh]:meshes_)if(mesh.buffer)candidates.push_back({coord,priority_distance(coord),std::size_t(mesh.count)*sizeof(Vertex)});
+        std::vector<MeshEvictionCandidate> candidates;candidates.reserve(draw_meshes_.size());
+        for(const auto& mesh:draw_meshes_.items())candidates.push_back({mesh.coord,priority_distance(mesh.coord),std::size_t(mesh.count)*sizeof(Vertex)});
         auto plan=mesh_eviction_plan(std::move(candidates),priority_distance(target),bytes-(budget_-gpu_bytes_));
         for(auto coord:plan) {
             auto it=meshes_.find(coord);if(it==meshes_.end())continue;
-            auto sig=it->second.signature;auto bytes=std::size_t(it->second.count)*sizeof(Vertex);erase(it);
-            meshes_.emplace(coord,Mesh{0,0,sig,0,true,memory_generation_,priority_generation_,bytes});++rejected_meshes_;
+            auto sig=it->second.signature;auto req=std::size_t(it->second.count)*sizeof(Vertex);erase(it);
+            meshes_.emplace(coord,Mesh{0,0,sig,0,true,memory_generation_,priority_generation_,req});++rejected_meshes_;
         }
     }
     static void quad(std::vector<Vertex>& vertices,const MeshQuad& q,RgbLight light,float sunlight=1) {
@@ -148,7 +152,11 @@ class GLScene {
         GLuint buffer=0; gen_(1,&buffer); bind_(GL_ARRAY_BUFFER,buffer);
         data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(bytes),vertices.data(),GL_STATIC_DRAW);
         if(!buffer || glGetError_()!=GL_NO_ERROR) {if(buffer)del_(1,&buffer);meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_,true,memory_generation_,priority_generation_,bytes});++rejected_meshes_;return;}
-        gpu_bytes_+=bytes;farthest_valid_=false; meshes_.emplace(c,Mesh{buffer,static_cast<int>(vertices.size()),sig,cache_epoch_});
+        const int count=static_cast<int>(vertices.size());
+        const auto draw_index=draw_meshes_.insert(c,buffer,count);
+        try {meshes_.emplace(c,Mesh{buffer,count,sig,cache_epoch_,false,0,0,0,draw_index});}
+        catch(...) {draw_meshes_.pop_back();del_(1,&buffer);throw;}
+        gpu_bytes_+=bytes;farthest_valid_=false;
     }
     bool update_one(const Cache& cache,Vec3 c) {
         auto current=cache.get(c);auto it=meshes_.find(c);
@@ -217,13 +225,14 @@ public:
     }
     ~GLScene() {
         worker_.reset();entity_worker_.reset();
-        if(del_) for(auto& [_,mesh]:meshes_) if(mesh.buffer) del_(1,&mesh.buffer);
+        if(del_) for(const auto& mesh:draw_meshes_.items()) del_(1,&mesh.buffer);
         if(del_) for(auto& [_,mesh]:entity_meshes_) if(mesh.buffer) del_(1,&mesh.buffer);
         if(stream_buffer_ && del_)del_(1,&stream_buffer_);
         if(material_texture_ && glDeleteTextures_) glDeleteTextures_(1,&material_texture_);
         if(program_ && delete_program_) delete_program_(program_);
     }
     std::size_t mesh_count() const { return meshes_.size(); }
+    std::size_t drawable_mesh_count() const { return draw_meshes_.size(); }
     bool has_chunk_geometry(Vec3 c) const {auto it=meshes_.find(c);return it!=meshes_.end() && it->second.buffer!=0;}
     std::uint64_t signature_checks() const {return signature_checks_;}
     bool budget_hit() const { return rejected_meshes_>0 || rejected_entities_>0; }
@@ -327,8 +336,8 @@ public:
         }
         if(timing) {auto now=Clock::now();timing->prune_ms=std::chrono::duration<double,std::milli>(now-phase_start).count();timing->mesh_entries=meshes_.size();phase_start=now;}
         const ChunkFrustum frustum(maxdist,aspect);
-        for(auto& [c,m]:meshes_) {
-            if(!m.buffer) continue;
+        for(const auto& m:draw_meshes_.items()) {
+            const Vec3 c=m.coord;
             Vector offset{c.x*16.0+8-eye.x,c.y*16.0+8-eye.y,c.z*16.0+8-eye.z};
             double z=dot(offset,forward),x=dot(offset,right),y=dot(offset,up);
             if(!frustum.visible(x,y,z))continue;

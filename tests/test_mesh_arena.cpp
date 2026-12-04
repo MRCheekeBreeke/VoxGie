@@ -13,6 +13,13 @@ int main() {
     CHECK(plan.size()==2 && plan[0]==(Vec3{3,0,0}) && plan[1]==(Vec3{2,0,0}));
     CHECK(mesh_eviction_plan(candidates,100,71).empty()); // do not displace equal or nearer chunks
     CHECK(mesh_eviction_plan(candidates,100,0).empty());
+    {
+        std::vector<MeshEvictionCandidate> ties{{{-2,0,1},256,40},{{2,0,-1},256,40},{{-2,0,-1},256,64},{{2,0,1},256,40}};
+        auto first=mesh_eviction_plan(ties,100,80);
+        std::reverse(ties.begin(),ties.end());
+        CHECK(first==mesh_eviction_plan(ties,100,80));
+        CHECK(first.size()==2 && first[0]==(Vec3{-2,0,-1}) && first[1]==(Vec3{-2,0,1}));
+    }
     std::mt19937 policy_rng(65432);
     for(int trial=0;trial<2000;++trial) {
         std::vector<MeshEvictionCandidate> options;std::size_t possible=0;
