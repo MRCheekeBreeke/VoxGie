@@ -40,8 +40,12 @@ with tempfile.TemporaryDirectory() as d:
         n=int(e['frames']);assert n>0 and e['backend'] in ('OPENGL','VULKAN','TEST','MIXED')
         assert 0<=int(e['over_100ms'])<=int(e['over_33_3ms'])<=int(e['over_16_7ms'])<=n
         assert 0<=int(e['loading_frames'])<=n and 0<=int(e['paused_frames'])<=n
-        for kind in ('frame','scene_cpu','present_cpu'):
+        assert 0<=int(e['gl_frames'])<=n
+        assert 0<=int(e['gl_terrain_draws_max'])<=int(e['gl_mesh_entries_max'])
+        for kind in ('frame','scene_cpu','present_cpu','gl_prepare_cpu','gl_prune_cpu','gl_terrain_draw_cpu'):
             assert 0<=float(e[kind+'_ms_mean'])<=float(e[kind+'_ms_max'])
+        if not int(e['gl_frames']):
+            assert all(float(e[k+'_cpu_ms_max'])==0 for k in ('gl_prepare','gl_prune','gl_terrain_draw'))
     assert any(e['event']=='request' and e['peer']=='local' for e in events)
     assert any(e['event']=='local_chunk_snapshot_batch' and e['role']=='client' and any(row[6]=='ok' for row in e['entries']) for e in events)
     servers=list(logs.glob('server-*.jsonl'));assert len(servers)==2

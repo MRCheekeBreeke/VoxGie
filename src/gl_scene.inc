@@ -1,6 +1,11 @@
 // OpenGL 2.1 compatibility backend. Included here to share Cache/Hit without
 // exposing client-side networking types to the engine.
 #include "gl_shaders.hpp"
+// CPU submission timings only; asynchronous GPU execution is not measured.
+struct GLSceneTiming {
+    double prepare_ms=0,prune_ms=0,terrain_draw_ms=0;
+    std::size_t mesh_entries=0,terrain_draws=0;
+};
 class GLScene {
     // Positions stay full precision for large/rotated entity geometry. Colour
     // and axis normals use normalized bytes, shrinking terrain VBOs by 38%.
@@ -225,7 +230,8 @@ public:
     std::uint64_t mesh_builds() const {return mesh_builds_;}
     std::size_t gpu_bytes() const {return gpu_bytes_;}
     bool entity_budget_hit() const {return rejected_entities_>0;}
-    void render(const std::shared_ptr<const Cache>& cache_snapshot, const EntitySnapshot& entities,const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist, Hit selected,int brush, const std::shared_ptr<const ChunkOrderView>& order) {
+    void render(const std::shared_ptr<const Cache>& cache_snapshot, const EntitySnapshot& entities,const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist, Hit selected,int brush, const std::shared_ptr<const ChunkOrderView>& order, GLSceneTiming* timing=nullptr) {
+        if(timing)*timing={};
         const Cache& cache=*cache_snapshot;
         priority_eye_=eye;farthest_valid_=false;Vec3 eye_chunk{std::int64_t(std::floor(eye.x/16)),std::int64_t(std::floor(eye.y/16)),std::int64_t(std::floor(eye.z/16))};
         if(!(eye_chunk==priority_chunk_)) {priority_chunk_=eye_chunk;++priority_generation_;}
@@ -258,6 +264,7 @@ public:
         glEnableClientState_(GL_VERTEX_ARRAY); glEnableClientState_(GL_COLOR_ARRAY);glEnableClientState_(GL_NORMAL_ARRAY);glEnableClientState_(GL_TEXTURE_COORD_ARRAY);
         active_texture_(GL_TEXTURE0);glBindTexture_(GL_TEXTURE_2D,material_texture_);use_(program_);
         uniform1i_(atlas_location_,0);uniform1f_(max_distance_,float(maxdist));
+        auto phase_start=timing?Clock::now():Clock::time_point{};
         if(previous_cache_!=cache_snapshot) {++cache_epoch_;if(worker_)worker_->discard_stale(cache);}
         if(order_!=order) { order_=order; cursor_=0; }
         static const ChunkOrderView empty_order;
@@ -300,6 +307,7 @@ public:
             if(cursor_>=ordered.size())cursor_=0;
             consider(ordered[cursor_++]);++scanned;
         }
+        if(timing) {auto now=Clock::now();timing->prepare_ms=std::chrono::duration<double,std::milli>(now-phase_start).count();phase_start=now;}
         // Drop meshes outside the cache when the player moves or distance shrinks.
         if(previous_cache_!=cache_snapshot) {
             for(auto it=meshes_.begin();it!=meshes_.end();) {
@@ -307,6 +315,7 @@ public:
             }
             previous_cache_=cache_snapshot;
         }
+        if(timing) {auto now=Clock::now();timing->prune_ms=std::chrono::duration<double,std::milli>(now-phase_start).count();timing->mesh_entries=meshes_.size();phase_start=now;}
         const ChunkFrustum frustum(maxdist,aspect);
         for(auto& [c,m]:meshes_) {
             if(!m.buffer) continue;
@@ -317,8 +326,9 @@ public:
             uniform1f_(y_phase_,float(static_cast<std::uint64_t>(c.y*16)&63u));
             uniform1f_(z_phase_,float(static_cast<std::uint64_t>(c.z*16)&63u));
             uniform3f_(chunk_offset_,float(double(c.x*16)-x_origin),float(double(c.y*16)-y_origin),float(double(c.z*16)-z_origin));
-            draw_vertices(m.buffer,m.count);
+            draw_vertices(m.buffer,m.count);if(timing)++timing->terrain_draws;
         }
+        if(timing)timing->terrain_draw_ms=std::chrono::duration<double,std::milli>(Clock::now()-phase_start).count();
         uniform3f_(chunk_offset_,0,0,0);
         // Entity VBOs are keyed by immutable geometry revision; the worker
         // prepares geometry while the render thread owns all GL resources.

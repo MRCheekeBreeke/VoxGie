@@ -1585,8 +1585,10 @@ int main(int argc,char** argv) {
     // Aggregated CPU-side timing is diagnostic, not a GPU timer. Logging can
     // be disabled; sampling does not retain per-frame data or player input.
     struct FrameStats {
-        unsigned count=0,over_16=0,over_33=0,over_100=0,paused=0,loading=0,backends=0;
+        unsigned count=0,over_16=0,over_33=0,over_100=0,paused=0,loading=0,backends=0,gl_frames=0;
         double frame_sum=0,frame_max=0,scene_sum=0,scene_max=0,present_sum=0,present_max=0;
+        double gl_prepare_sum=0,gl_prepare_max=0,gl_prune_sum=0,gl_prune_max=0,gl_draw_sum=0,gl_draw_max=0;
+        std::size_t gl_mesh_entries_max=0,gl_terrain_draws_max=0;
     } frame_stats;
     auto last_frame_log=last;
     bool sent_click=false, sent_pause=false, sent_resume=false, sent_second_pause=false;
@@ -1830,11 +1832,11 @@ int main(int argc,char** argv) {
         Vector eye{player.feet.x,player.feet.y+16.2,player.feet.z};
         Hit selected;
         if(!paused && !loading && !chat_active && network.connected() && entities_ready) selected=trace_scene(cache,visual_entities,eye,look(yaw,pitch),50);
-        auto render_start=Clock::now();
+        auto render_start=Clock::now();GLSceneTiming gl_timing{};
         SDL_SetRenderDrawColor(renderer,0,0,0,255); SDL_RenderClear(renderer);
         if(gl_scene) {
             SDL_RenderFlush(renderer);
-            gl_scene->render(cache_snapshot,visual_entities,others,eye,yaw,pitch,settings.distance*double(chunk_edge),selected,brush_radius,network.order_snapshot());
+            gl_scene->render(cache_snapshot,visual_entities,others,eye,yaw,pitch,settings.distance*double(chunk_edge),selected,brush_radius,network.order_snapshot(),session_log.active()?&gl_timing:nullptr);
 #ifdef VOXGIE_HEADLESS_TEST
             if(gl_scene->entity_budget_hit()) {
                 std::cerr<<"OpenGL entity mesh limit; switching to raycast\n";
@@ -1987,6 +1989,14 @@ int main(int argc,char** argv) {
             frame_stats.over_16+=elapsed>16.667;frame_stats.over_33+=elapsed>33.333;frame_stats.over_100+=elapsed>100.;
             frame_stats.scene_sum+=render_ms;frame_stats.scene_max=std::max(frame_stats.scene_max,render_ms);
             frame_stats.present_sum+=present;frame_stats.present_max=std::max(frame_stats.present_max,present);
+            if(gl_scene) {
+                ++frame_stats.gl_frames;
+                frame_stats.gl_prepare_sum+=gl_timing.prepare_ms;frame_stats.gl_prepare_max=std::max(frame_stats.gl_prepare_max,gl_timing.prepare_ms);
+                frame_stats.gl_prune_sum+=gl_timing.prune_ms;frame_stats.gl_prune_max=std::max(frame_stats.gl_prune_max,gl_timing.prune_ms);
+                frame_stats.gl_draw_sum+=gl_timing.terrain_draw_ms;frame_stats.gl_draw_max=std::max(frame_stats.gl_draw_max,gl_timing.terrain_draw_ms);
+                frame_stats.gl_mesh_entries_max=std::max(frame_stats.gl_mesh_entries_max,gl_timing.mesh_entries);
+                frame_stats.gl_terrain_draws_max=std::max(frame_stats.gl_terrain_draws_max,gl_timing.terrain_draws);
+            }
             frame_stats.paused+=paused;frame_stats.loading+=loading;frame_stats.backends|=gl_scene?1u:vk_scene?2u:4u;
             if(present_end-last_frame_log>=std::chrono::seconds(2)) {
                 const double n=frame_stats.count;
@@ -1996,7 +2006,16 @@ int main(int argc,char** argv) {
                     {"over_100ms",std::to_string(frame_stats.over_100)},{"scene_cpu_ms_mean",std::to_string(frame_stats.scene_sum/n)},
                     {"scene_cpu_ms_max",std::to_string(frame_stats.scene_max)},{"present_cpu_ms_mean",std::to_string(frame_stats.present_sum/n)},
                     {"present_cpu_ms_max",std::to_string(frame_stats.present_max)},{"paused_frames",std::to_string(frame_stats.paused)},
-                    {"loading_frames",std::to_string(frame_stats.loading)},{"backend",frame_stats.backends==1?"OPENGL":frame_stats.backends==2?"VULKAN":frame_stats.backends==4?"TEST":"MIXED"}});
+                    {"loading_frames",std::to_string(frame_stats.loading)},{"backend",frame_stats.backends==1?"OPENGL":frame_stats.backends==2?"VULKAN":frame_stats.backends==4?"TEST":"MIXED"},
+                    {"gl_frames",std::to_string(frame_stats.gl_frames)},
+                    {"gl_prepare_cpu_ms_mean",std::to_string(frame_stats.gl_frames?frame_stats.gl_prepare_sum/frame_stats.gl_frames:0)},
+                    {"gl_prepare_cpu_ms_max",std::to_string(frame_stats.gl_prepare_max)},
+                    {"gl_prune_cpu_ms_mean",std::to_string(frame_stats.gl_frames?frame_stats.gl_prune_sum/frame_stats.gl_frames:0)},
+                    {"gl_prune_cpu_ms_max",std::to_string(frame_stats.gl_prune_max)},
+                    {"gl_terrain_draw_cpu_ms_mean",std::to_string(frame_stats.gl_frames?frame_stats.gl_draw_sum/frame_stats.gl_frames:0)},
+                    {"gl_terrain_draw_cpu_ms_max",std::to_string(frame_stats.gl_draw_max)},
+                    {"gl_mesh_entries_max",std::to_string(frame_stats.gl_mesh_entries_max)},
+                    {"gl_terrain_draws_max",std::to_string(frame_stats.gl_terrain_draws_max)}});
                 frame_stats={};last_frame_log=present_end;
             }
         }

@@ -1,4 +1,4 @@
-import os, socket, subprocess, sys, tempfile, time
+import json, os, socket, subprocess, sys, tempfile, time
 from pathlib import Path
 
 with tempfile.TemporaryDirectory() as directory:
@@ -27,7 +27,7 @@ with tempfile.TemporaryDirectory() as directory:
                 return tuple(pixels[i:i+3])
             edit(3)
             image=Path(directory)/'gl.ppm'; early=Path(directory)/'early.ppm'; settings=Path(directory)/'settings'
-            env={**os.environ,'SDL_VIDEODRIVER':'x11','LIBGL_ALWAYS_SOFTWARE':'1'}
+            env={**os.environ,'SDL_VIDEODRIVER':'x11','LIBGL_ALWAYS_SOFTWARE':'1','VOXGIE_LOG_DIR':str(Path(directory)/'logs')}
             args=[sys.argv[2],'--port',str(port),'--settings',str(settings),'--smoke',str(image),
                   '--smoke-seconds','9','--gl-smoke','--early-smoke',str(early)]
             game=subprocess.Popen(args,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
@@ -40,6 +40,14 @@ with tempfile.TemporaryDirectory() as directory:
             out,err=game.communicate(timeout=30)
             assert game.returncode==0,(out.decode(errors='replace'),err.decode(errors='replace'))
             assert b'backend: OPENGL' in out,out
+            events=[json.loads(line) for path in (Path(directory)/'logs').glob('client-*.jsonl') for line in path.read_text(encoding='utf-8').splitlines()]
+            timings=[e for e in events if e['event']=='frame_timing' and int(e['gl_frames'])>0]
+            assert timings and any(int(e['gl_mesh_entries_max'])>0 for e in timings)
+            for e in timings:
+                assert 0<int(e['gl_frames'])<=int(e['frames'])
+                assert 0<=int(e['gl_terrain_draws_max'])<=int(e['gl_mesh_entries_max'])
+                for phase in ('gl_prepare','gl_prune','gl_terrain_draw'):
+                    assert 0<=float(e[phase+'_cpu_ms_mean'])<=float(e[phase+'_cpu_ms_max'])
             assert 'renderer 1' in settings.read_text().splitlines() and 'fullscreen 1' in settings.read_text().splitlines()
             before,after=pixel(early),pixel(image)
             assert sum(abs(a-b) for a,b in zip(before,after))>30,(before,after)
