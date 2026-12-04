@@ -36,6 +36,7 @@
 #include <functional>
 #include <exception>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <fstream>
 #include <iostream>
@@ -1580,6 +1581,8 @@ int main(int argc,char** argv) {
     {
     Network network(port,host,local_transport,&session_log,settings.nickname,secure); EntityInterpolation interpolation;PlayerInterpolation player_interpolation;EntitySnapshot visual_entities;
     auto last=Clock::now(), started=last; int frames=0;
+    const auto* gl_timing_env=std::getenv("VOXGIE_GL_TIMING");
+    const bool gl_timing_enabled=session_log.active() && gl_timing_env && std::strcmp(gl_timing_env,"1")==0;
     double fps=0, frame_ms=0, render_ms=0, max_frame_ms=0;
     int slow_frames=0;
     // Aggregated CPU-side timing is diagnostic, not a GPU timer. Logging can
@@ -1836,7 +1839,7 @@ int main(int argc,char** argv) {
         SDL_SetRenderDrawColor(renderer,0,0,0,255); SDL_RenderClear(renderer);
         if(gl_scene) {
             SDL_RenderFlush(renderer);
-            gl_scene->render(cache_snapshot,visual_entities,others,eye,yaw,pitch,settings.distance*double(chunk_edge),selected,brush_radius,network.order_snapshot(),session_log.active()?&gl_timing:nullptr);
+            gl_scene->render(cache_snapshot,visual_entities,others,eye,yaw,pitch,settings.distance*double(chunk_edge),selected,brush_radius,network.order_snapshot(),gl_timing_enabled?&gl_timing:nullptr);
 #ifdef VOXGIE_HEADLESS_TEST
             if(gl_scene->entity_budget_hit()) {
                 std::cerr<<"OpenGL entity mesh limit; switching to raycast\n";
@@ -1989,7 +1992,7 @@ int main(int argc,char** argv) {
             frame_stats.over_16+=elapsed>16.667;frame_stats.over_33+=elapsed>33.333;frame_stats.over_100+=elapsed>100.;
             frame_stats.scene_sum+=render_ms;frame_stats.scene_max=std::max(frame_stats.scene_max,render_ms);
             frame_stats.present_sum+=present;frame_stats.present_max=std::max(frame_stats.present_max,present);
-            if(gl_scene) {
+            if(gl_scene && gl_timing_enabled) {
                 ++frame_stats.gl_frames;
                 frame_stats.gl_prepare_sum+=gl_timing.prepare_ms;frame_stats.gl_prepare_max=std::max(frame_stats.gl_prepare_max,gl_timing.prepare_ms);
                 frame_stats.gl_prune_sum+=gl_timing.prune_ms;frame_stats.gl_prune_max=std::max(frame_stats.gl_prune_max,gl_timing.prune_ms);
@@ -2007,7 +2010,7 @@ int main(int argc,char** argv) {
                     {"scene_cpu_ms_max",std::to_string(frame_stats.scene_max)},{"present_cpu_ms_mean",std::to_string(frame_stats.present_sum/n)},
                     {"present_cpu_ms_max",std::to_string(frame_stats.present_max)},{"paused_frames",std::to_string(frame_stats.paused)},
                     {"loading_frames",std::to_string(frame_stats.loading)},{"backend",frame_stats.backends==1?"OPENGL":frame_stats.backends==2?"VULKAN":frame_stats.backends==4?"TEST":"MIXED"},
-                    {"gl_frames",std::to_string(frame_stats.gl_frames)},
+                    {"gl_timing_enabled",gl_timing_enabled?"yes":"no"},{"gl_frames",std::to_string(frame_stats.gl_frames)},
                     {"gl_prepare_cpu_ms_mean",std::to_string(frame_stats.gl_frames?frame_stats.gl_prepare_sum/frame_stats.gl_frames:0)},
                     {"gl_prepare_cpu_ms_max",std::to_string(frame_stats.gl_prepare_max)},
                     {"gl_prune_cpu_ms_mean",std::to_string(frame_stats.gl_frames?frame_stats.gl_prune_sum/frame_stats.gl_frames:0)},

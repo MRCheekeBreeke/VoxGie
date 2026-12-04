@@ -27,7 +27,7 @@ with tempfile.TemporaryDirectory() as directory:
                 return tuple(pixels[i:i+3])
             edit(3)
             image=Path(directory)/'gl.ppm'; early=Path(directory)/'early.ppm'; settings=Path(directory)/'settings'
-            env={**os.environ,'SDL_VIDEODRIVER':'x11','LIBGL_ALWAYS_SOFTWARE':'1','VOXGIE_LOG_DIR':str(Path(directory)/'logs')}
+            env={**os.environ,'SDL_VIDEODRIVER':'x11','LIBGL_ALWAYS_SOFTWARE':'1','VOXGIE_LOG_DIR':str(Path(directory)/'logs'),'VOXGIE_GL_TIMING':'1'}
             args=[sys.argv[2],'--port',str(port),'--settings',str(settings),'--smoke',str(image),
                   '--smoke-seconds','9','--gl-smoke','--early-smoke',str(early)]
             game=subprocess.Popen(args,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
@@ -44,6 +44,7 @@ with tempfile.TemporaryDirectory() as directory:
             timings=[e for e in events if e['event']=='frame_timing' and int(e['gl_frames'])>0]
             assert timings and any(int(e['gl_mesh_entries_max'])>0 for e in timings)
             for e in timings:
+                assert e['gl_timing_enabled']=='yes'
                 assert 0<int(e['gl_frames'])<=int(e['frames'])
                 assert 0<=int(e['gl_terrain_draws_max'])<=int(e['gl_mesh_entries_max'])
                 for phase in ('gl_prepare','gl_prune','gl_terrain_draw'):

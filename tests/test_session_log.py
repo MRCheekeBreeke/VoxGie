@@ -2,7 +2,7 @@ import json, os, socket, subprocess, sys, tempfile, time
 from pathlib import Path
 
 with tempfile.TemporaryDirectory() as d:
-    base=Path(d); logs=base/'logs'; env={**os.environ,'VOXGIE_LOG_DIR':str(logs),'SDL_VIDEODRIVER':'dummy'}
+    base=Path(d); logs=base/'logs'; env={**os.environ,'VOXGIE_LOG_DIR':str(logs),'SDL_VIDEODRIVER':'dummy','VOXGIE_GL_TIMING':'0'}
     with socket.socket() as s: s.bind(('127.0.0.1',0)); port=s.getsockname()[1]
     server=subprocess.Popen([sys.argv[1],str(port),str(base/'world')],stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env)
     try:
@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory() as d:
         n=int(e['frames']);assert n>0 and e['backend'] in ('OPENGL','VULKAN','TEST','MIXED')
         assert 0<=int(e['over_100ms'])<=int(e['over_33_3ms'])<=int(e['over_16_7ms'])<=n
         assert 0<=int(e['loading_frames'])<=n and 0<=int(e['paused_frames'])<=n
-        assert 0<=int(e['gl_frames'])<=n
+        assert e['gl_timing_enabled']=='no' and int(e['gl_frames'])==0
         assert 0<=int(e['gl_terrain_draws_max'])<=int(e['gl_mesh_entries_max'])
         for kind in ('frame','scene_cpu','present_cpu','gl_prepare_cpu','gl_prune_cpu','gl_terrain_draw_cpu'):
             assert 0<=float(e[kind+'_ms_mean'])<=float(e[kind+'_ms_max'])
