@@ -8,14 +8,14 @@ template<class Query>
 std::array<unsigned char,4> ambient_corners(Vec3 cell,int axis,int direction,Query&& query) {
     const int u=(axis+1)%3,v=(axis+2)%3;
     std::int64_t p[]={cell.x,cell.y,cell.z}; p[axis]+=direction;
-    auto solid=[&](int du,int dv) { auto a=p[u],b=p[v];p[u]+=du;p[v]+=dv;bool hit=query(Vec3{p[0],p[1],p[2]})!=air;p[u]=a;p[v]=b;return hit; };
-    std::array<unsigned char,4> result{};
-    constexpr int us[]={-1,1,1,-1},vs[]={-1,-1,1,1};
-    for(int i=0;i<4;++i) {
-        bool a=solid(us[i],0),b=solid(0,vs[i]),corner=solid(us[i],vs[i]);
-        result[i]=static_cast<unsigned char>((a&&b)?0:3-int(a)-int(b)-int(corner));
-    }
-    return result;
+    const auto base_u=p[u],base_v=p[v];
+    auto solid=[&](int du,int dv) { p[u]=base_u+du;p[v]=base_v+dv;return query(Vec3{p[0],p[1],p[2]})!=air; };
+    const bool u_neg=solid(-1,0),u_pos=solid(1,0),v_neg=solid(0,-1),v_pos=solid(0,1);
+    auto corner=[&](bool a,bool b,int du,int dv) {
+        return static_cast<unsigned char>((a&&b)?0:3-int(a)-int(b)-int(solid(du,dv)));
+    };
+    return {corner(u_neg,v_neg,-1,-1),corner(u_pos,v_neg,1,-1),
+            corner(u_pos,v_pos,1,1),corner(u_neg,v_pos,-1,1)};
 }
 inline float ambient_factor(unsigned char level) { return .55f+.15f*level; }
 }

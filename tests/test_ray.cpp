@@ -35,6 +35,294 @@ static std::array<std::uint64_t,36> reference_mesh_signature(const Cache& cache,
     return out;
 }
 int main(int argc, char** argv) {
+    auto ref_ambient=[](Vec3 cell,int axis,int direction,auto&& query) {
+        const int u=(axis+1)%3,v=(axis+2)%3;
+        std::int64_t p[]={cell.x,cell.y,cell.z};p[axis]+=direction;
+        auto solid=[&](int du,int dv) {auto a=p[u],b=p[v];p[u]+=du;p[v]+=dv;bool hit=query(Vec3{p[0],p[1],p[2]})!=air;p[u]=a;p[v]=b;return hit;};
+        std::array<unsigned char,4> out{};
+        constexpr int us[]={-1,1,1,-1},vs[]={-1,-1,1,1};
+        for(int i=0;i<4;++i) {
+            bool a=solid(us[i],0),b=solid(0,vs[i]),c=solid(us[i],vs[i]);
+            out[i]=static_cast<unsigned char>((a&&b)?0:3-int(a)-int(b)-int(c));
+        }
+        return out;
+    };
+    auto ref_build_terrain_mesh=[&](const Cache& cache,Vec3 c)->std::vector<MeshQuad> {
+        auto current=cache.get(c);if(!current || current->empty)return {};
+        if(current->uniform>0) {
+            bool enclosed=true;
+            for(auto d:std::array<Vec3,6>{Vec3{-1,0,0},Vec3{1,0,0},Vec3{0,-1,0},Vec3{0,1,0},Vec3{0,0,-1},Vec3{0,0,1}}) {
+                auto n=cache.get({c.x+d.x,c.y+d.y,c.z+d.z});if(!n || n->uniform<=0) {enclosed=false;break;}
+            }
+            if(enclosed)return {};
+        }
+        // Standalone reference sky/light/mesh pipeline using unbatched Cache lookups.
+        auto ref_sky=[&]()->std::shared_ptr<const SkyField> {
+            if(!valid_chunk_position(c) || !cache.sky_column(c))return {};
+            Vec3 base{c.x*16,c.y*16,c.z*16};
+            Vec3 lo{std::max(-coordinate_limit,base.x-15),std::max(-vertical_coordinate_limit,base.y-15),std::max(-coordinate_limit,base.z-15)};
+            Vec3 hi{std::min(coordinate_limit-1,base.x+30),std::min(vertical_coordinate_limit-1,base.y+30),std::min(coordinate_limit-1,base.z+30)};
+            const int width=int(hi.x-lo.x+1),height=int(hi.y-lo.y+1),depth=int(hi.z-lo.z+1);
+            struct Column {std::int64_t top{},solid{},rim{};bool known=false,filtered=false,rim_known=false;};
+            std::vector<Column> columns(std::size_t(width)*depth);
+            auto lookup=[&](std::int64_t x,std::int64_t z)->std::optional<std::pair<std::int64_t,std::int64_t>> {
+                Vec3 p{x,base.y,z};if(!valid_voxel_position(p))return std::nullopt;
+                auto a=address_of(p);auto col=cache.sky_column(a.chunk);if(!col)return std::nullopt;
+                auto i=std::size_t(a.x+16*a.z);return std::pair{col->heights[i],col->filtered?col->solid[i]:col->heights[i]};
+            };
+            for(int z=0;z<depth;++z)for(int x=0;x<width;++x) {
+                auto wx=lo.x+x,wz=lo.z+z;auto& col=columns[std::size_t(x)+std::size_t(width)*z];
+                auto centre=lookup(wx,wz);if(!centre)continue;
+                col.known=true;col.top=centre->first;col.solid=centre->second;col.filtered=col.top>col.solid;
+                auto l=lookup(wx-1,wz),r=lookup(wx+1,wz),bk=lookup(wx,wz-1),fr=lookup(wx,wz+1);
+                if(l && r && bk && fr) {col.rim_known=true;col.rim=std::min({l->second,r->second,bk->second,fr->second});}
+            }
+            auto f=propagate_sky_levels(lo,width,height,depth,
+                [&](Vec3 p) {auto a=address_of(p);auto ch=cache.get(a.chunk);if(!ch)return true;auto v=ch->blocks[index(a.x,a.y,a.z)];return v!=air && !is_foliage(v);},
+                [&](Vec3 p) {
+                    const auto& col=columns[std::size_t(p.x-lo.x)+std::size_t(width)*std::size_t(p.z-lo.z)];
+                    if(!col.known || p.y<=col.solid)return std::uint8_t(0);
+                    auto d=col.rim_known?std::clamp<std::int64_t>(col.rim-p.y,0,26):0;
+                    return std::min<std::uint8_t>(col.filtered && p.y<=col.top?9:15,std::uint8_t(15-d/2));
+                });
+            return f?std::make_shared<const SkyField>(std::move(*f)):std::shared_ptr<const SkyField>{};
+        };
+        LightCells rgb_cells;
+        if(valid_chunk_position(c)) {
+            const Vec3 base{c.x*16,c.y*16,c.z*16};
+            auto within=[&](Vec3 p,int m){return p.x>=base.x-m && p.x<=base.x+15+m && p.y>=base.y-m && p.y<=base.y+15+m && p.z>=base.z-m && p.z<=base.z+15+m;};
+            std::vector<LightSource> sources;
+            for(int y=-1;y<=1;++y)for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x)if(auto ch=cache.get({c.x+x,c.y+y,c.z+z})) {
+                Vec3 corner{(c.x+x)*16,(c.y+y)*16,(c.z+z)*16};
+                for(auto [n,v]:ch->lamps) {
+                    Vec3 p{corner.x+std::int64_t(n%16),corner.y+std::int64_t(n/256),corner.z+std::int64_t((n/16)%16)};
+                    if(!within(p,15))continue;
+                    sources.push_back({p,v==red_lamp?RgbLight{15,0,0}:v==green_lamp?RgbLight{0,15,0}:RgbLight{0,0,15}});
+                }
+            }
+            if(!sources.empty()) {
+                rgb_cells=propagate_rgb(sources,[&](Vec3 p){if(!within(p,15))return true;auto a=address_of(p);auto ch=cache.get(a.chunk);return !ch || ch->blocks[index(a.x,a.y,a.z)]!=air;});
+                for(auto it=rgb_cells.begin();it!=rgb_cells.end();)if(!within(it->first,1))it=rgb_cells.erase(it);else ++it;
+            }
+        }
+        const bool has_col=cache.sky_column(c)!=nullptr;
+        std::shared_ptr<const SkyField> sky;bool attempted=false;
+        auto face_key=[&](Vec3 p)->std::uint32_t {
+            Vec3 world{c.x*16+p.x,c.y*16+p.y,c.z*16+p.z};
+            auto it=rgb_cells.find(world);RgbLight rgb=it==rgb_cells.end()?RgbLight{}:it->second;
+            std::uint8_t s=15;
+            if(has_col) {
+                if(attempted)s=sky?sky->at(world):std::uint8_t(15);
+                else {
+                    bool direct15=false;
+                    if(valid_voxel_position(world)) {
+                        auto a=address_of(world);auto ch=cache.get(a.chunk);
+                        if(ch && cache.sky_column(a.chunk)) {
+                            auto b=ch->blocks[index(a.x,a.y,a.z)];
+                            if((b==air || is_foliage(b)) && cache.direct_sky_level(world)==15)direct15=true;
+                        }
+                    }
+                    if(!direct15) {sky=ref_sky();attempted=true;s=sky?sky->at(world):std::uint8_t(15);}
+                }
+            }
+            return std::uint32_t(s)|(std::uint32_t(rgb.r)<<4)|(std::uint32_t(rgb.g)<<8)|(std::uint32_t(rgb.b)<<12);
+        };
+        NeighborQuery outside=[&](Vec3 p){return sample(cache,{c.x*16+p.x,c.y*16+p.y,c.z*16+p.z},false);};
+        std::function<std::uint32_t(Vec3)> fk=face_key;
+        std::vector<MeshQuad> result;
+        for(int axis=0;axis<3;++axis)for(int dir:{-1,1}) {
+            const int u=(axis+1)%3,v=(axis+2)%3;
+            for(int slice=0;slice<chunk_edge;++slice) {
+                std::array<Voxel,256> mask{};std::array<std::uint32_t,256> light{};std::array<std::array<unsigned char,4>,256> shades{};
+                auto query=[&](Vec3 p)->Voxel {return p.x>=0 && p.x<16 && p.y>=0 && p.y<16 && p.z>=0 && p.z<16?current->blocks[index(int(p.x),int(p.y),int(p.z))]:outside(p);};
+                for(int b=0;b<16;++b)for(int a=0;a<16;++a) {
+                    int p[3]{};p[axis]=slice;p[u]=a;p[v]=b;
+                    auto mat=current->blocks[index(p[0],p[1],p[2])];if(mat==air)continue;
+                    int n[3]={p[0],p[1],p[2]};n[axis]+=dir;
+                    Voxel adj=n[axis]>=0 && n[axis]<16?current->blocks[index(n[0],n[1],n[2])]:outside({n[0],n[1],n[2]});
+                    if(adj==air) {mask[a+16*b]=mat;light[a+16*b]=fk({n[0],n[1],n[2]});shades[a+16*b]=ref_ambient(Vec3{p[0],p[1],p[2]},axis,dir,query);}
+                }
+                for(int b=0;b<16;++b)for(int a=0;a<16;++a) {
+                    auto mat=mask[a+16*b];if(mat==air)continue;
+                    auto sh=shades[a+16*b];bool flat=sh[0]==sh[1] && sh[0]==sh[2] && sh[0]==sh[3];
+                    auto matches=[&](int i){return flat && mask[i]==mat && shades[i]==sh && light[i]==light[a+16*b];};
+                    int w=1,h=1;while(a+w<16 && matches(a+w+16*b))++w;
+                    for(;b+h<16;++h) {bool ok=true;for(int i=0;i<w;++i)if(!matches(a+i+16*(b+h))){ok=false;break;}if(!ok)break;}
+                    for(int j=0;j<h;++j)for(int i=0;i<w;++i)mask[a+i+16*(b+j)]=air;
+                    auto pt=[&](int du,int dv){int p[3]{};p[axis]=slice+(dir>0?1:0);p[u]=a+du;p[v]=b+dv;return MeshPoint{p[0],p[1],p[2]};};
+                    MeshQuad q{};q.material=mat;q.light_key=light[a+16*b];q.axis=axis;q.direction=dir;
+                    if(dir>0){q.corners={pt(0,0),pt(w,0),pt(w,h),pt(0,h)};q.ambient=sh;}
+                    else {q.corners={pt(0,0),pt(0,h),pt(w,h),pt(w,0)};q.ambient={sh[0],sh[3],sh[2],sh[1]};}
+                    result.push_back(q);
+                }
+            }
+        }
+        return result;
+    };
+    if(argc==2 && std::string(argv[1])=="--terrain-mesh-equivalence") {
+        // Exhaustive check of all 6 faces x 256 exterior 8-neighbour masks.
+        constexpr int dus[8]={-1,0,1,1,1,0,-1,-1},dvs[8]={-1,-1,-1,0,1,1,1,0};
+        for(int axis=0;axis<3;++axis)for(int dir:{-1,1})for(int mask=0;mask<256;++mask) {
+            const int u=(axis+1)%3,v=(axis+2)%3;
+            const std::int64_t base_c[3]={5,6,7};
+            std::size_t queries=0;
+            auto q=[&](Vec3 p)->Voxel {
+                ++queries;
+                std::int64_t coords[3]={p.x,p.y,p.z};
+                int du=int(coords[u]-base_c[u]),dv=int(coords[v]-base_c[v]);
+                for(int k=0;k<8;++k)if(dus[k]==du && dvs[k]==dv)return (mask&(1<<k))?stone:air;
+                return air;
+            };
+            auto expected=ref_ambient(Vec3{5,6,7},axis,dir,q);
+            queries=0;
+            auto got=ambient_corners(Vec3{5,6,7},axis,dir,q);
+            if(expected!=got || queries>8 || (mask==0b10101010 && queries!=4))return 1;
+        }
+        auto equal_quads=[](const std::vector<MeshQuad>& a,const std::vector<MeshQuad>& b) {
+            if(a.size()!=b.size())return false;
+            for(std::size_t i=0;i<a.size();++i) {
+                for(int k=0;k<4;++k)if(a[i].corners[k].x!=b[i].corners[k].x || a[i].corners[k].y!=b[i].corners[k].y || a[i].corners[k].z!=b[i].corners[k].z)return false;
+                if(a[i].ambient!=b[i].ambient || a[i].material!=b[i].material || a[i].light_key!=b[i].light_key || a[i].axis!=b[i].axis || a[i].direction!=b[i].direction)return false;
+            }
+            return true;
+        };
+        auto populate_region=[](Cache& cache,Vec3 base,int mode,std::mt19937& rng) {
+            auto uniform_stone=std::make_shared<CachedChunk>();uniform_stone->empty=false;uniform_stone->uniform=stone;uniform_stone->blocks.fill(stone);
+            for(int dy=-1;dy<=1;++dy)for(int dz=-1;dz<=1;++dz)for(int dx=-1;dx<=1;++dx) {
+                Vec3 pos{base.x+dx,base.y+dy,base.z+dz};
+                if(!valid_chunk_position(pos))continue;
+                if(mode==3 && (dx!=0 || dy!=0 || dz!=0) && (rng()%4==0))continue; // missing neighbors
+                if(mode==4) {if(!(mode==4 && dx==1 && dy==0 && dz==0 && (rng()%2==0)))cache.set(pos,uniform_stone);continue;}
+                auto ch=std::make_shared<CachedChunk>();
+                for(int z=0;z<16;++z)for(int x=0;x<16;++x) {
+                    int wx=int(dx*16+x),wz=int(dz*16+z);
+                    int h=4+((wx*7+wz*13)&7)-((wx*3-wz*5)&3);
+                    for(int y=0;y<16;++y) {
+                        int wy=dy*16+y;
+                        Voxel v=wy<h?stone:wy==h?grass:air;
+                        if(mode==1 && wy==h+4 && ((wx+wz)&1)==0)v=oak_leaves;
+                        if(mode==1 && wy==h+6 && (wx&3)==1)v=stone; // overhang
+                        if(mode==2 && wy==h+1 && x==8 && z==8 && dy==0)v=(dx==0?red_lamp:dz==0?green_lamp:blue_lamp);
+                        if(v!=air)ch->empty=false;
+                        ch->blocks[index(x,y,z)]=v;
+                    }
+                }
+                ch->index_lamps();cache.set(pos,ch);
+            }
+            for(int dz=-1;dz<=1;++dz)for(int dx=-1;dx<=1;++dx) {
+                Vec3 col_pos{base.x+dx,0,base.z+dz};
+                if(mode==3 && dx==1 && dz==-1)continue; // missing sky column
+                auto col=std::make_shared<SkyColumn>();col->filtered=(mode==1);
+                col->heights.fill(-vertical_coordinate_limit-1);col->solid.fill(-vertical_coordinate_limit-1);
+                for(int z=0;z<16;++z)for(int x=0;x<16;++x) {
+                    std::int64_t top=-vertical_coordinate_limit-1,sol=-vertical_coordinate_limit-1;
+                    for(int dy=1;dy>=-1;--dy)if(auto ch=cache.get({base.x+dx,base.y+dy,base.z+dz})) {
+                        for(int y=15;y>=0;--y) {
+                            auto v=ch->blocks[index(x,y,z)];if(v==air)continue;
+                            auto wy=(base.y+dy)*16+y;
+                            if(top==-vertical_coordinate_limit-1)top=wy;
+                            if(!is_foliage(v) && sol==-vertical_coordinate_limit-1) {sol=wy;break;}
+                        }
+                    }
+                    col->heights[std::size_t(x+16*z)]=top;col->solid[std::size_t(x+16*z)]=sol;
+                }
+                cache.set_sky(col_pos,col);
+            }
+        };
+        std::mt19937 rng(20261204);
+        constexpr auto lo_x=-(coordinate_limit/chunk_edge),hi_x=coordinate_limit/chunk_edge-1;
+        const std::array<Vec3,8> centres={
+            Vec3{0,0,0},Vec3{-9,0,-9},Vec3{7,-1,8},Vec3{lo_x,0,lo_x},
+            Vec3{hi_x,0,hi_x},Vec3{0,-vertical_chunk_limit,0},Vec3{0,vertical_chunk_limit-1,0},Vec3{-1,2,15}
+        };
+        std::size_t total_quads=0;
+        for(auto centre:centres)for(int mode=0;mode<5;++mode) {
+            Cache a,b;populate_region(a,centre,mode,rng);
+            // Also inject an out-of-domain sky entry at world borders to prove
+            // valid_voxel_position clamping is preserved.
+            if(centre.x==lo_x) {auto extra=std::make_shared<SkyColumn>();extra->heights.fill(999999);extra->solid.fill(999999);a.set_sky({lo_x-1,0,centre.z},extra);}
+            b=a;
+            auto expected=ref_build_terrain_mesh(a,centre);
+            auto got=build_terrain_mesh(b,centre);
+            if(!equal_quads(expected,got)) {
+                std::cerr<<"Terrain mesh mismatch at "<<centre.x<<","<<centre.y<<","<<centre.z<<" mode="<<mode<<" expected="<<expected.size()<<" got="<<got.size()<<"\n";
+                return 2;
+            }
+            total_quads+=got.size();
+        }
+        // Invalid chunk coordinates and missing center sky columns match too.
+        Cache invalid_cache;
+        if(!build_terrain_mesh(invalid_cache,{lo_x-1,0,0}).empty())return 3;
+        std::cout<<"Terrain mesh equivalence verified across boundaries, foliage, lamps and overhangs: "<<total_quads<<" quads\n";
+        return 0;
+    }
+    if(argc==2 && std::string(argv[1])=="--terrain-mesh-benchmark") {
+        auto make_world=[](int mode) {
+            Cache scene;
+            for(int cz=-1;cz<=8;++cz)for(int cx=-1;cx<=8;++cx) {
+                for(int cy=-1;cy<=1;++cy) {
+                    auto ch=std::make_shared<CachedChunk>();
+                    for(int z=0;z<16;++z)for(int x=0;x<16;++x) {
+                        int wx=cx*16+x,wz=cz*16+z;
+                        int h=5+((wx*11+wz*7)&7)-((wx*5-wz*3)&3);
+                        for(int y=0;y<16;++y) {
+                            int wy=cy*16+y;
+                            Voxel v=wy<h?stone:wy==h?grass:air;
+                            if(mode>=1 && wy==h+4 && ((wx+wz)&1)==0)v=oak_leaves;
+                            if(mode>=1 && wy==h+6 && ((wx^wz)&7)==0)v=stone;
+                            if(mode==2 && cy==0 && wy==h+1 && x==7 && z==7 && ((cx+cz)&1)==0)v=(cx&1)?red_lamp:blue_lamp;
+                            if(v!=air)ch->empty=false;
+                            ch->blocks[index(x,y,z)]=v;
+                        }
+                    }
+                    ch->index_lamps();scene.set({cx-4,cy,cz-4},ch);
+                }
+                auto col=std::make_shared<SkyColumn>();col->filtered=(mode>=1);
+                for(int z=0;z<16;++z)for(int x=0;x<16;++x) {
+                    std::int64_t top=-1000,sol=-1000;
+                    for(int cy=1;cy>=-1;--cy)if(auto ch=scene.get({cx-4,cy,cz-4})) {
+                        for(int y=15;y>=0;--y) {
+                            auto v=ch->blocks[index(x,y,z)];if(v==air)continue;
+                            auto wy=cy*16+y;if(top==-1000)top=wy;if(!is_foliage(v) && sol==-1000){sol=wy;break;}
+                        }
+                    }
+                    col->heights[std::size_t(x+16*z)]=top;col->solid[std::size_t(x+16*z)]=sol;
+                }
+                scene.set_sky({cx-4,0,cz-4},col);
+            }
+            return scene;
+        };
+        const char* names[3]={"open-surface","canopy-overhang","lit-canopy"};
+        const int repeats[3]={6,2,2};
+        for(int mode=0;mode<3;++mode) {
+            const auto proto=make_world(mode);
+            auto measure=[&](bool fast) {
+                std::vector<Cache> copies(repeats[mode]);
+                for(auto& cp:copies) {
+                    // Fresh Cache copy with independent empty memo tables so cold
+                    // sky/RGB builds are measured identically on every pass.
+                    for(int cz=-1;cz<=8;++cz)for(int cx=-1;cx<=8;++cx) {
+                        for(int cy=-1;cy<=1;++cy)cp.set({cx-4,cy,cz-4},std::make_shared<CachedChunk>(*proto.get({cx-4,cy,cz-4})));
+                        cp.set_sky({cx-4,0,cz-4},std::make_shared<SkyColumn>(*proto.sky_column({cx-4,0,cz-4})));
+                    }
+                }
+                std::uint64_t checksum=0;
+                auto start=Clock::now();
+                for(const auto& snap:copies)for(int cz=0;cz<8;++cz)for(int cx=0;cx<8;++cx) {
+                    Vec3 c{cx-4,0,cz-4};
+                    auto quads=fast?build_terrain_mesh(snap,c):ref_build_terrain_mesh(snap,c);
+                    checksum=checksum*1315423911ull+quads.size();
+                    for(const auto& q:quads)checksum=checksum*131+std::uint64_t(q.material*17+q.light_key*3+q.ambient[0]+q.ambient[2]+q.corners[2].x+q.corners[2].z);
+                }
+                auto ms=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+                return std::pair{ms,checksum};
+            };
+            auto a=measure(false),b=measure(true),b2=measure(true),a2=measure(false);
+            std::cout<<names[mode]<<" ("<<(64*repeats[mode])<<" chunks): reference "<<a.first<<"/"<<a2.first<<" ms, optimized "<<b.first<<"/"<<b2.first<<" ms; checksum "<<a.second<<"/"<<b.second<<" (not FPS)\n";
+            if(a.second!=b.second || a.second!=b2.second || a.second!=a2.second)return 1;
+        }
+        return 0;
+    }
     if(argc==2 && std::string(argv[1])=="--scan-budget") {
         // Immediate expiry before step 0 executes zero iterations and sticky-stops.
         {
