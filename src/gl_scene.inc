@@ -308,10 +308,14 @@ public:
             consider(ordered[cursor_++]);++scanned;
         }
         if(timing) {auto now=Clock::now();timing->prepare_ms=std::chrono::duration<double,std::milli>(now-phase_start).count();phase_start=now;}
-        // Drop meshes outside the cache when the player moves or distance shrinks.
+        // An insertion-only descendant cannot invalidate existing meshes.
+        // Unrelated, forked, older or removal-bearing snapshots still require
+        // a full sweep before drawing so stale geometry never survives.
         if(previous_cache_!=cache_snapshot) {
-            for(auto it=meshes_.begin();it!=meshes_.end();) {
-                auto c=it->first;auto chunk=cache.get(c);if(!chunk || chunk->empty) {auto doomed=it++;erase(doomed);} else ++it;
+            if(!previous_cache_ || !cache.retains_mesh_chunks(*previous_cache_)) {
+                for(auto it=meshes_.begin();it!=meshes_.end();) {
+                    auto c=it->first;auto chunk=cache.get(c);if(!chunk || chunk->empty) {auto doomed=it++;erase(doomed);} else ++it;
+                }
             }
             previous_cache_=cache_snapshot;
         }

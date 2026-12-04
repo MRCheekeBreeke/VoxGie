@@ -393,7 +393,9 @@ public:
                 consider(ordered[cursor_++]);++scanned;
             }
             if(previous_cache_!=snapshot) {
-                for(auto it=meshes_.begin();it!=meshes_.end();) {auto chunk=cache.get(it->first);if(!chunk || chunk->empty) {auto old=it++;erase(old);} else ++it;}
+                if(!previous_cache_ || !cache.retains_mesh_chunks(*previous_cache_)) {
+                    for(auto it=meshes_.begin();it!=meshes_.end();) {auto chunk=cache.get(it->first);if(!chunk || chunk->empty) {auto old=it++;erase(old);} else ++it;}
+                }
                 previous_cache_=snapshot;
             }
             Vector f=look(yaw,pitch),right{std::cos(yaw),0,-std::sin(yaw)};

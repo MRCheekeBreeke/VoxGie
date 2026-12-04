@@ -63,6 +63,42 @@ struct SkyColumn {
 using EntitySnapshot = std::vector<std::shared_ptr<const EntityReplica>>;
 struct NetworkStats { std::uint64_t revision_checks=0, full_chunks=0, unchanged_chunks=0; };
 class Cache {
+    // A copied cache is an immutable snapshot until it is explicitly modified.
+    // Only the original writer continues its lineage; a modified copy forks.
+    // This lets renderers prove that a later snapshot has not lost any
+    // non-empty chunks, without trusting unrelated or diverging snapshots.
+    struct MeshLineage {
+        struct Token {};
+        std::shared_ptr<const Token> token=std::make_shared<Token>();
+        std::uint64_t version=0,losses=0;
+        bool writer=true;
+        MeshLineage()=default;
+        MeshLineage(const MeshLineage& other):token(other.token),version(other.version),losses(other.losses),writer(false) {}
+        MeshLineage& operator=(const MeshLineage& other) {
+            if(this!=&other) {token=other.token;version=other.version;losses=other.losses;writer=false;}
+            return *this;
+        }
+        // A moved-from Cache has unspecified container contents. It must not
+        // retain the old writer identity or compare equal to another moved-from
+        // cache; its next change starts a fresh lineage.
+        MeshLineage(MeshLineage&& other) noexcept :token(std::move(other.token)),version(other.version),losses(other.losses),writer(other.writer) {
+            other.version=other.losses=0;other.writer=false;
+        }
+        MeshLineage& operator=(MeshLineage&& other) noexcept {
+            if(this!=&other) {token=std::move(other.token);version=other.version;losses=other.losses;writer=other.writer;other.version=other.losses=0;other.writer=false;}
+            else {token.reset();version=losses=0;writer=false;}
+            return *this;
+        }
+        void change(bool loss) {
+            if(!writer || version==std::numeric_limits<std::uint64_t>::max() || (loss && losses==std::numeric_limits<std::uint64_t>::max())) {
+                token=std::make_shared<Token>();version=0;losses=0;writer=true;
+            }
+            ++version;if(loss)++losses;
+        }
+        bool retains(const MeshLineage& old) const {
+            return token && token==old.token && version>=old.version && losses==old.losses;
+        }
+    } mesh_lineage_;
     struct LightEntry {std::array<std::uint64_t,27> signature{};std::shared_ptr<const LightCells> value;};
     struct LightMemo {std::mutex mutex;std::unordered_map<Vec3,LightEntry,Vec3Hash> chunks;};
     std::shared_ptr<LightMemo> light_memo_=std::make_shared<LightMemo>();
@@ -126,6 +162,7 @@ public:
         if(page==shard->end()) {if(!p)return;page=shard->emplace(key,std::make_shared<Page>()).first;++y->second->pages;}
         else if(page->second.use_count()!=1)page->second=std::make_shared<Page>(*page->second);
         auto& entry=page->second->chunks[slot(c)];
+        mesh_lineage_.change(entry && !entry->empty && (!p || p->empty));
         if(!entry && p) {++count_;++page->second->used;} else if(entry && !p) {--count_;--page->second->used;}
         const bool was_empty=entry && entry->empty, is_empty=p && p->empty;
         if(was_empty!=is_empty) {
@@ -138,6 +175,9 @@ public:
     }
     std::size_t size() const {return count_;}
     bool empty() const {return count_==0;}
+    // A true result proves every non-empty chunk in old remains non-empty;
+    // false only means a full sweep is required, not that a chunk was lost.
+    bool retains_mesh_chunks(const Cache& old) const {return mesh_lineage_.retains(old.mesh_lineage_);}
     const SkyColumn* sky_column(Vec3 c) const {
         c.y=0;const auto& shard=sky_columns_[sky_shard(c)];if(!shard)return nullptr;
         auto it=shard->find(c);return it==shard->end()?nullptr:it->second.get();

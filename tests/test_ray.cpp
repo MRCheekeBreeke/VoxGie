@@ -35,6 +35,86 @@ static std::array<std::uint64_t,36> reference_mesh_signature(const Cache& cache,
     return out;
 }
 int main(int argc, char** argv) {
+    if(argc==2 && std::string(argv[1])=="--mesh-retention-equivalence") {
+        auto solid=std::make_shared<CachedChunk>();solid->empty=false;
+        auto empty=std::make_shared<CachedChunk>();
+        Cache live;Vec3 a{-8,0,7},b{7,-1,-8};live.set(a,solid);
+        Cache first=live;live.set(b,solid);Cache inserted=live;
+        if(!inserted.retains_mesh_chunks(first) || first.retains_mesh_chunks(inserted))return 1;
+        Cache fork=first;fork.set({17,0,0},solid);
+        if(fork.retains_mesh_chunks(inserted) || inserted.retains_mesh_chunks(fork))return 2;
+        live.set(a,empty);Cache removed=live;
+        if(removed.retains_mesh_chunks(inserted))return 3;
+        live.set(a,solid);Cache restored=live;
+        if(restored.retains_mesh_chunks(inserted))return 4;
+        Cache assigned;assigned=inserted;assigned.set(b,{});
+        if(assigned.retains_mesh_chunks(inserted))return 5;
+        Cache independent;independent.set(a,solid);if(independent.retains_mesh_chunks(first))return 6;
+        auto column=std::make_shared<SkyColumn>();Cache sky=restored;sky.set_sky(a,column);
+        if(!sky.retains_mesh_chunks(restored))return 7;
+        Cache moving;moving.set(a,solid);Cache before_move=moving;Cache moved=std::move(moving);
+        if(!moved.retains_mesh_chunks(before_move) || moving.retains_mesh_chunks(moved))return 9;
+        moving.set(b,solid);if(moving.retains_mesh_chunks(moved))return 10;
+        Cache move_assigned;move_assigned=std::move(moved);
+        if(!move_assigned.retains_mesh_chunks(before_move) || moved.retains_mesh_chunks(move_assigned))return 11;
+        moved.set(b,solid);if(moved.retains_mesh_chunks(move_assigned))return 12;
+        Cache self_move;self_move.set(a,solid);Cache before_self_move=self_move;self_move=std::move(self_move);
+        if(self_move.retains_mesh_chunks(before_self_move))return 13;
+        Cache edges;Vec3 edge{-world_chunks/2,vertical_chunk_limit-1,world_chunks/2-1};edges.set(edge,solid);Cache edge_old=edges;
+        edges.set({edge.x-1,edge.y,edge.z},solid);if(!edges.retains_mesh_chunks(edge_old))return 14;
+        edges.set(edge,{});if(edges.retains_mesh_chunks(edge_old))return 15;
+        // Check the implication directly over random publications, forks,
+        // removals, replacements and comparisons in both time directions.
+        Cache changing;std::vector<Cache> snapshots;std::vector<Vec3> coords;
+        for(int i=0;i<120;++i)coords.push_back({i%20-10,i%5-2,i/20-3});
+        std::mt19937 rng(16731);
+        for(int step=0;step<1800;++step) {
+            auto p=coords[rng()%coords.size()];auto choice=rng()%3;
+            changing.set(p,choice==0?std::shared_ptr<const CachedChunk>{}:choice==1?empty:solid);
+            if(step%13==0)snapshots.push_back(changing);
+            if(step%29==0 && !snapshots.empty()) {
+                Cache branch=snapshots[rng()%snapshots.size()];branch.set(p,choice==1?solid:empty);snapshots.push_back(branch);
+            }
+            if(!snapshots.empty()) {
+                const Cache& old=snapshots[rng()%snapshots.size()];
+                for(auto pair:{std::pair<const Cache*,const Cache*>{&changing,&old},{&old,&changing}}) {
+                    if(!pair.first->retains_mesh_chunks(*pair.second))continue;
+                    for(auto q:coords) {
+                        auto before=pair.second->get(q),after=pair.first->get(q);
+                        if(before && !before->empty && (!after || after->empty)) {std::cerr<<"Unsafe mesh retention proof\n";return 8;}
+                    }
+                }
+            }
+        }
+        std::cout<<"Mesh retention proof handles independent, reversed, forked and removed snapshots\n";return 0;
+    }
+    if(argc==2 && std::string(argv[1])=="--mesh-retention-benchmark") {
+        auto solid=std::make_shared<CachedChunk>();solid->empty=false;Cache live;
+        std::vector<Vec3> coords;for(int z=-64;z<64;++z)for(int x=-64;x<64;++x) {coords.push_back({x,0,z});live.set(coords.back(),solid);}
+        std::vector<Cache> snapshots;std::uint64_t sum=0;
+        auto value=[](Vec3 p){return std::uint64_t(Vec3Hash{}(p));};
+        for(auto p:coords)sum+=value(p);
+        for(int n=0;n<120;++n) {
+            live.set({n,1,200},solid);
+            if(n%12==0)live.set(coords[std::size_t(n/12)*100],{});
+            snapshots.push_back(live);
+        }
+        auto reference=[&] {std::uint64_t result=0;auto start=Clock::now();
+            for(const auto& cache:snapshots) {std::uint64_t s=0;for(auto p:coords) {auto c=cache.get(p);if(c && !c->empty)s+=value(p);}result=result*131+s;}
+            return std::pair{std::chrono::duration<double,std::milli>(Clock::now()-start).count(),result};};
+        auto optimized=[&] {std::uint64_t result=0,current=sum;auto remaining=coords;const Cache* previous=nullptr;std::size_t sweeps=0;auto start=Clock::now();
+            for(const auto& cache:snapshots) {
+                if(!previous || !cache.retains_mesh_chunks(*previous)) {
+                    ++sweeps;auto end=std::remove_if(remaining.begin(),remaining.end(),[&](Vec3 p) {auto c=cache.get(p);if(c && !c->empty)return false;current-=value(p);return true;});remaining.erase(end,remaining.end());
+                }
+                result=result*131+current;previous=&cache;
+            }
+            std::cout<<"Sweep count "<<sweeps<<"/"<<snapshots.size()<<"; ";
+            return std::pair{std::chrono::duration<double,std::milli>(Clock::now()-start).count(),result};};
+        auto a=reference(),b=optimized();
+        std::cout<<"mesh cleanup "<<coords.size()<<" entries x "<<snapshots.size()<<" snapshots: full "<<a.first<<" ms, retention proof "<<b.first<<" ms, checksums "<<a.second<<" "<<b.second<<" (not FPS)\n";
+        return a.second==b.second?0:1;
+    }
     if(argc==2 && (std::string(argv[1])=="--mesh-signature-equivalence" || std::string(argv[1])=="--mesh-signature-benchmark" || std::string(argv[1])=="--mesh-signature-benchmark-dense")) {
         const bool bench=std::string(argv[1])!="--mesh-signature-equivalence";
         const bool dense=std::string(argv[1])=="--mesh-signature-benchmark-dense";
@@ -669,6 +749,24 @@ int main(int argc, char** argv) {
                 else for(int i=0;i<3;++i) if(std::abs(int((pixel>>(16-8*i))&255)-int(((expected_color>>(8*i))&255)*0.84))>4) {std::cerr<<"OpenGL large-Y world texture mismatch\n";return 1;}
                 if(run==6 && (lit_pixel[0]<=int((pixel>>16)&255)+5 || std::abs(lit_pixel[1]-int((pixel>>8)&255))>2 || std::abs(lit_pixel[2]-int(pixel&255))>2)) {std::cerr<<"OpenGL RGB rendering/removal mismatch\n";return 1;}
             }
+            // Insertion-only snapshots can skip a sweep, but removal and a
+            // fork must delete geometry even when the order never revisits it.
+            {
+                GLScene tracking(win);if(!tracking.init())return 1;
+                Cache live;auto block=std::make_shared<CachedChunk>();block->empty=false;block->blocks[index(8,8,8)]=stone;
+                Vec3 pos{-1,0,-1};live.set(pos,block);auto first=std::make_shared<Cache>(live);
+                auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{pos});
+                auto none=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{});
+                auto draw=[&](const std::shared_ptr<Cache>& c,const std::shared_ptr<const ChunkOrderView>& o) {SDL_RenderFlush(renderer);tracking.render(c,{},{},Vector{-8,8,-8},0,0,64,Hit{},0,o);};
+                draw(first,order);if(!tracking.has_chunk_geometry(pos))return 1;
+                live.set({5,0,5},block);auto extended=std::make_shared<Cache>(live);
+                if(!extended->retains_mesh_chunks(*first))return 1;
+                draw(extended,none);if(!tracking.has_chunk_geometry(pos))return 1;
+                live.set(pos,{});auto removed=std::make_shared<Cache>(live);
+                draw(removed,none);if(tracking.has_chunk_geometry(pos)) {std::cerr<<"OpenGL stale mesh after descendant removal\n";return 1;}
+                draw(first,order);Cache fork=*first;fork.set(pos,{});auto diverged=std::make_shared<Cache>(fork);
+                draw(diverged,none);if(tracking.has_chunk_geometry(pos)) {std::cerr<<"OpenGL stale mesh after snapshot fork\n";return 1;}
+            }
             // All six outward voxel faces must survive back-face culling.
             {
                 GLScene faces(win);if(!faces.init())return 1;
@@ -882,6 +980,22 @@ int main(int argc, char** argv) {
                     changed->set({0,0,0},edited);gpu.render(changed,{},{},Vector{8,8.2,8},0,0,64,Hit{},0,order);
                     if(gpu.signature_checks()==checks) {std::cerr<<"Vulkan changed snapshot not checked\n";return 1;}
                 }
+            }
+            // The same snapshot-retention rules must hold for Vulkan.
+            {
+                VulkanScene tracking;if(!tracking.init())return 1;
+                Cache live;auto block=std::make_shared<CachedChunk>();block->empty=false;block->blocks[index(8,8,8)]=stone;
+                Vec3 pos{-1,0,-1};live.set(pos,block);auto first=std::make_shared<Cache>(live);
+                auto order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{pos});
+                auto none=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{});
+                auto draw=[&](const std::shared_ptr<Cache>& c,const std::shared_ptr<const ChunkOrderView>& o) {return tracking.render(c,{},{},Vector{-8,8,-8},0,0,64,Hit{},0,o)!=nullptr;};
+                if(!draw(first,order) || !tracking.has_chunk_geometry(pos))return 1;
+                live.set({5,0,5},block);auto extended=std::make_shared<Cache>(live);
+                if(!extended->retains_mesh_chunks(*first) || !draw(extended,none) || !tracking.has_chunk_geometry(pos))return 1;
+                live.set(pos,{});auto removed=std::make_shared<Cache>(live);
+                if(!draw(removed,none) || tracking.has_chunk_geometry(pos)) {std::cerr<<"Vulkan stale mesh after descendant removal\n";return 1;}
+                if(!draw(first,order))return 1;Cache fork=*first;fork.set(pos,{});auto diverged=std::make_shared<Cache>(fork);
+                if(!draw(diverged,none) || tracking.has_chunk_geometry(pos)) {std::cerr<<"Vulkan stale mesh after snapshot fork\n";return 1;}
             }
             // All six outward voxel faces must survive back-face culling.
             {
