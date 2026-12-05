@@ -24,6 +24,7 @@ GraphicsSettings load_settings(const std::filesystem::path& path) {
         int value=0;std::istringstream number(raw);if(!(number>>value) || !number.eof())continue;
         if (key=="distance" && valid_distance(value)) { s.distance=value; saw_distance=true; }
         else if (key=="total_distance" && valid_total_distance(value)) { s.total_distance=value; saw_total_distance=true; }
+        else if (key=="lod_distant_x2" && (value==0 || value==1)) s.lod_distant_x2=value!=0;
         else if (key=="resolution" && (value==240 || value==320 || value==400)) s.resolution=value;
         else if (key=="vsync" && (value==0 || value==1)) s.vsync=value!=0;
         else if (key=="fullscreen" && (value==0 || value==1)) s.fullscreen=value!=0;
@@ -50,7 +51,7 @@ bool save_settings(const std::filesystem::path& path, const GraphicsSettings& s,
     {
         std::ofstream out(tmp,std::ios::trunc);
         if (!out) { error="Cannot write settings"; return false; }
-        out << "distance " << s.distance << "\ntotal_distance " << s.total_distance << "\nresolution " << s.resolution << "\nfullscreen " << s.fullscreen << "\nvsync " << s.vsync << "\nopengl_present " << s.opengl_present << "\nrenderer "
+        out << "distance " << s.distance << "\ntotal_distance " << s.total_distance << "\nlod_distant_x2 " << s.lod_distant_x2 << "\nresolution " << s.resolution << "\nfullscreen " << s.fullscreen << "\nvsync " << s.vsync << "\nopengl_present " << s.opengl_present << "\nrenderer "
 #ifdef VOXGIE_HEADLESS_TEST
             << s.renderer
 #else

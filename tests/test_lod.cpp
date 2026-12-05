@@ -322,6 +322,42 @@ int main(int argc, char** argv) {
         worker.discard_stale(LodLayout::compute({0, 0, 0}, 8, 8), TerrainVersion::biomes, nullptr);
     }
 
-    std::cout << "LOD clipmap layout, tree summaries, meshes, skirts, edits and worker verified\n";
+    // 6. Experimental LOD_DISTANT_X2 (total_radius up to 4096 chunks, level 7, S=128)
+    // and sky-high giant tree representation above y=160.
+    {
+        const auto std_max = LodLayout::compute({10, 0, -6}, 16, 2048);
+        CHECK(std_max.enabled && std_max.max_level == 6 && std_max.total_radius == 2048);
+
+        const auto x2_layout = LodLayout::compute({10, 0, -6}, 16, 4096);
+        CHECK(x2_layout.enabled && x2_layout.max_level == 7 && x2_layout.total_radius == 4096);
+        for (int lvl = 0; lvl < x2_layout.max_level; ++lvl) {
+            const auto& inner = x2_layout.boxes[lvl];
+            const auto& outer = x2_layout.boxes[lvl + 1];
+            const std::int64_t g = std::int64_t{1} << (lvl + 1);
+            CHECK((inner.x0 & (g - 1)) == 0 && (inner.x1 & (g - 1)) == 0);
+            CHECK((inner.y0 & (g - 1)) == 0 && (inner.y1 & (g - 1)) == 0);
+            CHECK((inner.z0 & (g - 1)) == 0 && (inner.z1 & (g - 1)) == 0);
+            CHECK(outer.x0 <= inner.x0 && outer.x1 >= inner.x1);
+            CHECK(outer.z0 <= inner.z0 && outer.z1 >= inner.z1);
+        }
+        const auto l7_faces = build_lod_mesh(TerrainVersion::biomes, 7, {1, 0, 1}, 0x3Fu, nullptr);
+        CHECK(!l7_faces.empty());
+
+        // Find a giant tree reaching above y=160 and verify LOD 2 mesh includes its upper crown.
+        bool verified_giant_lod = false;
+        for (int gz = -60; gz <= 60 && !verified_giant_lod; ++gz) {
+            for (int gx = -60; gx <= 60 && !verified_giant_lod; ++gx) {
+                const auto t = describe_world_tree(TerrainVersion::biomes, gx, gz);
+                if (!t.valid || t.base_y + t.height < 168) continue;
+                const std::int64_t lx = (t.x >= 0) ? (t.x / 64) : ((t.x - 63) / 64);
+                const std::int64_t lz = (t.z >= 0) ? (t.z / 64) : ((t.z - 63) / 64);
+                const auto sky_lod2 = build_lod_mesh(TerrainVersion::biomes, 2, {lx, 2, lz}, 0, nullptr);
+                if (!sky_lod2.empty()) verified_giant_lod = true;
+            }
+        }
+        CHECK(verified_giant_lod);
+    }
+
+    std::cout << "LOD clipmap layout (including X2 L7), tree summaries, meshes, skirts, edits and worker verified\n";
     return 0;
 }

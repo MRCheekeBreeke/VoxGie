@@ -439,11 +439,18 @@ int main() {
     {
         World w;Storage s(natural);s.load(w);Scene scene(w,s);
         auto tree=generate_biome_tree(-6,-6);CHECK(!tree.blocks.empty());
-        Vec3 base{};bool have=false;
-        for(const auto& [p,v]:tree.blocks)if(v!=oak_leaves && v!=spruce_leaves && v!=pine_leaves && v!=birch_leaves && v!=maple_leaves)
-            if(!have || p.y<base.y){base=p;have=true;}
-        CHECK(have);base.y+=3;
-        auto response=scene.break_blocks(base,5);CHECK(response.starts_with("OK ") && scene.has_bodies());
+        const std::int64_t cut_y=tree.collar_y+2;
+        std::int64_t sx=0,sz=0,count=0;
+        for(const auto& [p,v]:tree.blocks)if(p.y==cut_y && v!=oak_leaves && v!=spruce_leaves && v!=pine_leaves && v!=birch_leaves && v!=maple_leaves) {
+            sx+=p.x;sz+=p.z;++count;
+        }
+        CHECK(count>0);
+        Vec3 base{sx/count,cut_y,sz/count};
+        auto response=scene.break_blocks(base,5);
+        for(const auto& [p,v]:tree.blocks)if(p.y==cut_y && v!=oak_leaves && v!=spruce_leaves && v!=pine_leaves && v!=birch_leaves && v!=maple_leaves && w.get(p)!=air && !scene.has_bodies()) {
+            response=scene.break_blocks(p,5);
+        }
+        CHECK(response.starts_with("OK ") && scene.has_bodies());
         auto mass=scene.bodies()[0].body.cells().size();CHECK(mass>8);
         // Use the extracted natural geometry in a controlled flat-ground test;
         // procedural terrain and support can differ between platforms.
@@ -505,18 +512,23 @@ int main() {
     const std::array<std::pair<int,int>,5> species_fixtures={{{-6,-15},{0,-11},{9,-15},{0,-15},{-13,-15}}};
     for(std::size_t species=0;species<species_fixtures.size();++species) {
         auto [gx,gz]=species_fixtures[species];auto tree=generate_biome_tree(gx,gz);
-        CHECK(!tree.blocks.empty());Vec3 base{};bool found=false;
+        CHECK(!tree.blocks.empty());
         for(auto [p,v]:tree.blocks)if(v==oak_bark||v==oak_wood||v==spruce_bark||v==spruce_wood||v==pine_bark||v==pine_wood||v==birch_bark||v==birch_wood||v==maple_bark||v==maple_wood) {
+            (void)p;
             CHECK((v-oak_bark)/3==species);
-            if(!found||p.y<base.y){base=p;found=true;}
         }
-        CHECK(found);base.y+=3;std::int64_t sx=0,sz=0,count=0;
-        for(auto [p,v]:tree.blocks)if(p.y==base.y && (v==oak_bark||v==oak_wood||v==spruce_bark||v==spruce_wood||v==pine_bark||v==pine_wood||v==birch_bark||v==birch_wood||v==maple_bark||v==maple_wood)){sx+=p.x;sz+=p.z;++count;}
-        CHECK(count);base.x=sx/count;base.z=sz/count;
+        const std::int64_t cut_y=tree.collar_y+2;
+        std::int64_t sx=0,sz=0,count=0;
+        for(auto [p,v]:tree.blocks)if(p.y==cut_y && (v==oak_bark||v==oak_wood||v==spruce_bark||v==spruce_wood||v==pine_bark||v==pine_wood||v==birch_bark||v==birch_wood||v==maple_bark||v==maple_wood)){sx+=p.x;sz+=p.z;++count;}
+        CHECK(count);Vec3 base{sx/count,cut_y,sz/count};
         auto path=dir/("species-"+std::to_string(species));fs::create_directories(path);
         {
             World w;Storage s(path);s.load(w);Scene scene(w,s);
-            CHECK(scene.break_blocks(base,5).starts_with("OK ") && scene.has_bodies());
+            auto response=scene.break_blocks(base,5);
+            for(auto [p,v]:tree.blocks)if(p.y==cut_y && (v==oak_bark||v==oak_wood||v==spruce_bark||v==spruce_wood||v==pine_bark||v==pine_wood||v==birch_bark||v==birch_wood||v==maple_bark||v==maple_wood) && w.get(p)!=air && !scene.has_bodies()) {
+                response=scene.break_blocks(p,5);
+            }
+            CHECK(response.starts_with("OK ") && scene.has_bodies());
             if(species==0) {
                 CHECK(scene.bodies()[0].body.cells().size()>4096);
                 // Old v10 replicas cannot represent large rotated bodies.

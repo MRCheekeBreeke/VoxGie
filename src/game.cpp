@@ -1476,7 +1476,7 @@ bool save_screenshot(SDL_Renderer* renderer, const char* path) {
 }
 }
 int main(int argc,char** argv) {
-    unsigned port=0, smoke_seconds=3; std::string screenshot, early_screenshot, host="127.0.0.1"; bool exercise=false, fly_smoke=false, graphics_smoke=false, debug_smoke=false, brush_smoke=false, jump_smoke=false, gl_smoke=false, external=false, menu_smoke=false, loading_smoke=false, lan_smoke=false, discover_smoke=false, social_smoke=false, social_menu_smoke=false;
+    unsigned port=0, smoke_seconds=3; std::string screenshot, early_screenshot, host="127.0.0.1"; bool exercise=false, fly_smoke=false, graphics_smoke=false, debug_smoke=false, brush_smoke=false, jump_smoke=false, gl_smoke=false, external=false, menu_smoke=false, experimental_smoke=false, loading_smoke=false, lan_smoke=false, discover_smoke=false, social_smoke=false, social_menu_smoke=false;
     std::filesystem::path world_path, settings_path, secure_key,cert_file,private_file,server_cert; std::string nickname_override,secure_identity; bool session_logging=true;
     for(int i=1;i<argc;++i) {
         std::string arg=argv[i];
@@ -1513,6 +1513,7 @@ int main(int argc,char** argv) {
         else if(arg=="--jump-smoke") jump_smoke=true;
         else if(arg=="--gl-smoke") gl_smoke=true;
         else if(arg=="--menu-smoke") menu_smoke=true;
+        else if(arg=="--experimental-smoke") experimental_smoke=true;
         else if(arg=="--loading-smoke") loading_smoke=true;
         else if(arg=="--lan-smoke") lan_smoke=true;
         else if(arg=="--discover-smoke") discover_smoke=true;
@@ -1520,7 +1521,7 @@ int main(int argc,char** argv) {
         else if(arg=="--social-menu-smoke") {social_menu_smoke=true;social_smoke=true;}
         else { std::cerr<<"Usage: voxgie_game [--port PORT] [--smoke screenshot.ppm]\n";return 1; }
     }
-    if ((exercise || fly_smoke || graphics_smoke || debug_smoke || brush_smoke || jump_smoke || gl_smoke || menu_smoke || loading_smoke || lan_smoke || discover_smoke || social_smoke || !early_screenshot.empty()) && screenshot.empty()) { std::cerr << "--exercise requires --smoke\n"; return 1; }
+    if ((exercise || fly_smoke || graphics_smoke || debug_smoke || brush_smoke || jump_smoke || gl_smoke || menu_smoke || experimental_smoke || loading_smoke || lan_smoke || discover_smoke || social_smoke || !early_screenshot.empty()) && screenshot.empty()) { std::cerr << "--exercise requires --smoke\n"; return 1; }
     if(host!="127.0.0.1" && !external) { std::cerr<<"--host requires --port\n";return 1; }
     if (external && !world_path.empty()) { std::cerr << "--world cannot be used with --port\n"; return 1; }
     if((!secure_key.empty() || !cert_file.empty() || !private_file.empty() || !server_cert.empty()) && !external) {std::cerr<<"Secure transport requires --port\n";return 1;}
@@ -1604,7 +1605,7 @@ int main(int argc,char** argv) {
     std::vector<std::uint32_t> pixels(static_cast<std::size_t>(rw)*rh);
 #endif
     Player player; double yaw=0,pitch=-0.12;
-    bool paused=false, graphics=false, debug=false, running=true, jump_requested=false; int dragging_slider=0, brush_radius=0; Voxel selected_lamp=red_lamp; SDL_SetRelativeMouseMode(SDL_TRUE);
+    bool paused=false, graphics=false, experimental=false, debug=false, running=true, jump_requested=false; int dragging_slider=0, brush_radius=0; Voxel selected_lamp=red_lamp; SDL_SetRelativeMouseMode(SDL_TRUE);
     auto save_config = [&] { std::string error; if(!save_settings(settings_path,settings,error)) { graphics_message="SETTINGS SAVE FAILED"; session_log.write("error",{{"message","settings save failed"},{"detail",error}}); std::cerr<<error<<'\n'; } };
 #ifdef VOXGIE_HEADLESS_TEST
     auto set_quality = [&] {
@@ -1628,6 +1629,11 @@ int main(int argc,char** argv) {
         bool next=!settings.vsync;
         if(SDL_RenderSetVSync(renderer,next?1:0)!=0) {graphics_message="VSYNC CHANGE UNAVAILABLE";return;}
         settings.vsync=next;graphics_message.clear();save_config();
+    };
+    auto set_lod_distant_x2 = [&] {
+        settings.lod_distant_x2=!settings.lod_distant_x2;
+        graphics_message.clear();
+        save_config();
     };
 #ifdef VOXGIE_HEADLESS_TEST
     // Private software fixture fallback; not exposed in the shipped game.
@@ -1674,8 +1680,8 @@ int main(int argc,char** argv) {
         save_config();
     };
     // Interactive front end. CLI --port and automated smoke runs retain direct launch.
-    if((screenshot.empty() && !external) || menu_smoke || discover_smoke || social_menu_smoke) {
-        enum class Menu { main, servers, settings }; Menu page=Menu::main;
+    if((screenshot.empty() && !external) || menu_smoke || experimental_smoke || discover_smoke || social_menu_smoke) {
+        enum class Menu { main, servers, settings, experimental }; Menu page=Menu::main;
         bool chosen=false, editing_nickname=false;std::string nickname_backup; int menu_stage=0; auto menu_start=Clock::now();
         std::string address="127.0.0.1:27022", menu_message;
         struct FoundServer { std::string ip; unsigned port; Clock::time_point seen; };
@@ -1699,7 +1705,7 @@ int main(int argc,char** argv) {
         };
         while(running && !chosen) {
             auto now=Clock::now();
-            if(menu_smoke || discover_smoke || social_menu_smoke) {
+            if(menu_smoke || experimental_smoke || discover_smoke || social_menu_smoke) {
                 auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(now-menu_start).count();
                 auto click=[&](int x,int y){SDL_Event ev{};ev.type=SDL_MOUSEBUTTONDOWN;ev.button.button=SDL_BUTTON_LEFT;ev.button.windowID=SDL_GetWindowID(win);SDL_RenderLogicalToWindow(renderer,float(x),float(y),&ev.button.x,&ev.button.y);SDL_PushEvent(&ev);};
                 if(social_menu_smoke) {
@@ -1710,6 +1716,13 @@ int main(int argc,char** argv) {
                         std::snprintf(ev.text.text,sizeof(ev.text.text),"%s","\xd0\xba");SDL_PushEvent(&ev);++menu_stage;
                     } else if(menu_stage==2 && elapsed>450) {SDL_Event key{};key.type=SDL_KEYDOWN;key.key.keysym.sym=SDLK_RETURN;SDL_PushEvent(&key);++menu_stage;}
                     else if(menu_stage==3 && elapsed>600) {click(480,240);++menu_stage;}
+                } else if(experimental_smoke) {
+                    if(menu_stage==0 && elapsed>150) {click(480,360);++menu_stage;}
+                    else if(menu_stage==1 && elapsed>300) {click(595,117);++menu_stage;}
+                    else if(menu_stage==2 && elapsed>450) {click(480,205);++menu_stage;}
+                    else if(menu_stage==3 && elapsed>600) {click(480,450);++menu_stage;}
+                    else if(menu_stage==4 && elapsed>750) {click(480,450);++menu_stage;}
+                    else if(menu_stage==5 && elapsed>900) {click(480,240);++menu_stage;}
                 } else if(menu_smoke) {
                     if(menu_stage==0 && elapsed>200) {click(480,360);++menu_stage;}
                     else if(menu_stage==1 && elapsed>400) {
@@ -1757,7 +1770,11 @@ int main(int argc,char** argv) {
                         else if(key==SDLK_BACKSPACE) erase_last_utf8(settings.nickname);
                         continue;
                     }
-                    if(key==SDLK_ESCAPE) { if(page==Menu::main) running=false; else {page=Menu::main;SDL_StopTextInput();} }
+                    if(key==SDLK_ESCAPE) {
+                        if(page==Menu::main) running=false;
+                        else if(page==Menu::experimental) page=Menu::settings;
+                        else {page=Menu::main;SDL_StopTextInput();}
+                    }
                     else if(page==Menu::servers && key==SDLK_BACKSPACE && !address.empty()) address.pop_back();
                     else if(page==Menu::servers && key==SDLK_RETURN) select_address(address);
                     else if(page==Menu::settings && key==SDLK_d) step_distance();
@@ -1767,6 +1784,8 @@ int main(int argc,char** argv) {
 #endif
                     else if(page==Menu::settings && key==SDLK_f) set_fullscreen();
                     else if(page==Menu::settings && key==SDLK_t) set_vsync();
+                    else if(page==Menu::settings && key==SDLK_e) page=Menu::experimental;
+                    else if(page==Menu::experimental && key==SDLK_x) set_lod_distant_x2();
                 }
                 if(e.type==SDL_MOUSEBUTTONDOWN && e.button.button==SDL_BUTTON_LEFT) {
                     int x=e.button.x,y=e.button.y;
@@ -1782,7 +1801,8 @@ int main(int argc,char** argv) {
                         else if(y>=260 && y<404) {auto i=std::size_t((y-260)/24);if(i<found.size()) select_address(found[i].ip+":"+std::to_string(found[i].port));}
                         else if(y>=430 && y<470) {page=Menu::main;SDL_StopTextInput();}
                     } else if(page==Menu::settings && x>=260 && x<=700) {
-                        if(y>=145 && y<185) step_distance();
+                        if(x>=490 && y>=100 && y<134) page=Menu::experimental;
+                        else if(y>=145 && y<185) step_distance();
 #ifdef VOXGIE_HEADLESS_TEST
                         else if(y>=200 && y<240) set_quality();
 #endif
@@ -1790,6 +1810,9 @@ int main(int argc,char** argv) {
                         else if(y>=330 && y<370) step_total_distance();
                         else if(y>=380 && y<420) set_vsync();
                         else if(y>=430 && y<470) page=Menu::main;
+                    } else if(page==Menu::experimental && x>=260 && x<=700) {
+                        if(y>=185 && y<225) set_lod_distant_x2();
+                        else if(y>=430 && y<470) page=Menu::settings;
                     }
                 }
             }
@@ -1804,8 +1827,10 @@ int main(int argc,char** argv) {
                 text(renderer,420,353,"SETTINGS",2,{235,245,237,255});text(renderer,456,413,"QUIT",2,{235,245,237,255});
             } else if(page==Menu::settings) {
                 const int eff_native=effective_distance(settings.distance);
-                const int eff_total=effective_total_distance(settings.distance,settings.total_distance);
-                text(renderer,390,112,"SETTINGS",2,{225,240,226,255});
+                const int eff_total=effective_total_distance(settings);
+                text(renderer,260,110,"GRAPHICS",2,{225,240,226,255});
+                rect(renderer,490,100,210,34,{66,92,108,255});
+                text(renderer,504,110,"E EXPERIMENTAL",2,{210,238,255,255});
                 for(int y:{145,255,330,380,430}) rect(renderer,260,y,440,40,{53,95,77,255});
 #ifdef VOXGIE_HEADLESS_TEST
                 rect(renderer,260,200,440,40,{53,95,77,255});
@@ -1815,10 +1840,20 @@ int main(int argc,char** argv) {
                 text(renderer,275,212,"R  RESOLUTION " + std::to_string(settings.resolution),2,{235,245,237,255});
 #endif
                 text(renderer,275,267,settings.fullscreen?"F  FULLSCREEN ON":"F  FULLSCREEN OFF",2,{235,245,237,255});
-                text(renderer,275,342,"L  TOTAL DIST " + std::to_string(eff_total) + (eff_total>eff_native?" LOD":""),2,{235,245,237,255});
+                text(renderer,275,342,"L  TOTAL DIST " + std::to_string(eff_total) + (eff_total>eff_native?(settings.lod_distant_x2?" LOD X2":" LOD"):""),2,{235,245,237,255});
                 text(renderer,275,392,settings.vsync?"T  VSYNC ON":"T  VSYNC OFF",2,{235,245,237,255});
                 text(renderer,445,442,"BACK",2,{235,245,237,255});
                 if(!graphics_message.empty()) text(renderer,260,490,graphics_message,1,{255,190,170,255});
+            } else if(page==Menu::experimental) {
+                const int eff_total=effective_total_distance(settings);
+                text(renderer,260,110,"EXPERIMENTAL FEATURES",2,{210,238,255,255});
+                text(renderer,260,144,"EXTREME HORIZON OPTIONS - MAY INCREASE GPU AND CPU LOAD",1,{255,205,165,255});
+                rect(renderer,260,185,440,40,settings.lod_distant_x2?SDL_Color{83,150,110,255}:SDL_Color{53,95,77,255});
+                text(renderer,275,197,settings.lod_distant_x2?"X  LOD_DISTANT_X2: ON":"X  LOD_DISTANT_X2: OFF",2,{235,245,237,255});
+                text(renderer,260,242,"DOUBLES DISTANT LOD RADIUS UP TO 4096 CHUNKS (6554 M)",1,{190,220,200,255});
+                text(renderer,260,260,"EFFECTIVE TOTAL VIEW: " + std::to_string(eff_total) + " CHUNKS (" + std::to_string((eff_total*16+5)/10) + " M)",1,{190,220,200,255});
+                rect(renderer,260,430,440,40,{53,95,77,255});
+                text(renderer,395,442,"BACK TO GRAPHICS",2,{235,245,237,255});
             } else {
                 text(renderer,220,116,"IPV4 ADDRESS AND PORT  CLICK TO CLEAR",1,{190,220,200,255});
                 rect(renderer,220,143,520,40,{40,68,61,255});text(renderer,232,155,address,2,{235,245,237,255});
@@ -1899,7 +1934,8 @@ int main(int argc,char** argv) {
     } frame_stats;
     auto last_frame_log=last;
     bool sent_click=false, sent_pause=false, sent_resume=false, sent_second_pause=false;
-    int graphics_stage=0, brush_stage=0, jump_stage=0, gl_stage=0, lan_stage=0, social_stage=0;
+    int graphics_stage=0, exp_stage=0, brush_stage=0, jump_stage=0, gl_stage=0, lan_stage=0, social_stage=0;
+    double prev_fog_dist=0.0; int prev_fog_total_dist=0; bool fog_regressed=false;
     double jump_start=0, jump_peak=-10000;
     bool early_saved=false, lan_confirm=false, chat_active=false, show_players=false;
     std::string chat_input, chat_notice;
@@ -1968,6 +2004,14 @@ int main(int argc,char** argv) {
             else if(gl_stage==5 && elapsed>2000) { click(480,475);++gl_stage; }
             else if(gl_stage==6 && elapsed>2300) { click(480,280);++gl_stage; }
         }
+        if(experimental_smoke && !loading) {
+            auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(now-started).count();
+            auto press=[](SDL_Keycode key) { SDL_Event e{};e.type=SDL_KEYDOWN;e.key.keysym.sym=key;SDL_PushEvent(&e); };
+            auto click=[&](float x,float y) { SDL_Event e{};e.type=SDL_MOUSEBUTTONDOWN;e.button.button=SDL_BUTTON_LEFT;e.button.windowID=SDL_GetWindowID(win);SDL_RenderLogicalToWindow(renderer,x,y,&e.button.x,&e.button.y);SDL_PushEvent(&e); };
+            if(exp_stage==0 && elapsed>500) { press(SDLK_ESCAPE);++exp_stage; }
+            else if(exp_stage==1 && elapsed>850) { click(480,336);++exp_stage; }
+            else if(exp_stage==2 && elapsed>1200) { click(595,114);++exp_stage; }
+        }
         if (jump_smoke && jump_stage==0 && now-started>std::chrono::seconds(2)) {
             jump_start=player.feet.y; jump_peak=jump_start;
             SDL_Event e{}; e.type=SDL_KEYDOWN; e.key.keysym.sym=SDLK_SPACE; SDL_PushEvent(&e); ++jump_stage;
@@ -2029,8 +2073,13 @@ int main(int argc,char** argv) {
                 if(key==SDLK_F3) { debug=!debug; continue; }
                 if(key==SDLK_ESCAPE) {
                     if(dragging_slider) { dragging_slider=0; save_config(); }
-                    if(graphics) graphics=false;
+                    if(experimental) experimental=false;
+                    else if(graphics) graphics=false;
                     else { paused=!paused; SDL_SetRelativeMouseMode(paused?SDL_FALSE:SDL_TRUE); }
+                    continue;
+                }
+                if(experimental) {
+                    if(key==SDLK_x) set_lod_distant_x2();
                     continue;
                 }
                 if(graphics) {
@@ -2041,6 +2090,7 @@ int main(int argc,char** argv) {
 #endif
                     else if(key==SDLK_f) set_fullscreen();
                     else if(key==SDLK_t) set_vsync();
+                    else if(key==SDLK_e) { dragging_slider=0; experimental=true; }
                     else if(key==SDLK_n) step_time_of_day();
                     continue;
                 }
@@ -2051,12 +2101,12 @@ int main(int argc,char** argv) {
                 else if(paused && key==SDLK_q) running=false;
             }
             if(!paused && e.type==SDL_MOUSEMOTION) { yaw+=e.motion.xrel*0.0025; pitch=std::clamp(pitch-e.motion.yrel*0.0025,-1.54,1.54); }
-            if (paused && graphics && dragging_slider && e.type==SDL_MOUSEMOTION) {
+            if (paused && graphics && !experimental && dragging_slider && e.type==SDL_MOUSEMOTION) {
                 if(dragging_slider==1) set_distance_from_x(float(e.motion.x));
                 else set_total_distance_from_x(float(e.motion.x));
                 continue;
             }
-            if (paused && graphics && dragging_slider && e.type==SDL_MOUSEBUTTONUP && e.button.button==SDL_BUTTON_LEFT) {
+            if (paused && graphics && !experimental && dragging_slider && e.type==SDL_MOUSEBUTTONUP && e.button.button==SDL_BUTTON_LEFT) {
                 if(dragging_slider==1) set_distance_from_x(float(e.button.x));
                 else set_total_distance_from_x(float(e.button.x));
                 dragging_slider=0; save_config(); continue;
@@ -2064,8 +2114,12 @@ int main(int argc,char** argv) {
             if(paused && e.type==SDL_MOUSEBUTTONDOWN && e.button.button==SDL_BUTTON_LEFT) {
                 // SDL_RenderSetLogicalSize already transforms SDL mouse events into logical coordinates.
                 const float mx=float(e.button.x), my=float(e.button.y);
-                if(graphics && mx>=255 && mx<=705) {
-                    if(my>=170 && my<210) { set_distance_from_x(mx); dragging_slider=1; }
+                if(experimental && mx>=255 && mx<=705) {
+                    if(my>=195 && my<235) set_lod_distant_x2();
+                    else if(my>=455 && my<495) experimental=false;
+                } else if(graphics && mx>=255 && mx<=705) {
+                    if(mx>=485 && my>=96 && my<132) { dragging_slider=0; experimental=true; }
+                    else if(my>=170 && my<210) { set_distance_from_x(mx); dragging_slider=1; }
 #ifdef VOXGIE_HEADLESS_TEST
                     else if(my>=215 && my<255) set_quality();
 #endif
@@ -2156,7 +2210,7 @@ int main(int argc,char** argv) {
         Hit selected;
         if(!paused && !loading && !chat_active && network.connected() && entities_ready) selected=trace_scene(cache,visual_entities,eye,look(yaw,pitch),50);
         const int native_dist=effective_distance(settings.distance);
-        const int total_dist=effective_total_distance(settings.distance,settings.total_distance);
+        const int total_dist=effective_total_distance(settings);
         auto render_start=Clock::now();GLSceneTiming gl_timing{};
         SDL_SetRenderDrawColor(renderer,0,0,0,255); SDL_RenderClear(renderer);
         if(gl_scene) {
@@ -2168,6 +2222,11 @@ int main(int argc,char** argv) {
             const Vec3 stream_centre_chunk=address_of(pos).chunk;
             SDL_RenderFlush(renderer);
             gl_scene->render(cache_snapshot,visual_entities,others,eye,yaw,pitch,gl_maxdist,selected,brush_radius,network.order_snapshot(),gl_timing_enabled?&gl_timing:nullptr,native_dist,total_dist,lod_terrain_ver,lod_edits,stream_centre_chunk,day_phase,cloud_time);
+            if(!loading) {
+                const double cur_fog=gl_scene->current_fog_distance();
+                if(prev_fog_total_dist==total_dist && prev_fog_dist<=gl_maxdist+0.01 && cur_fog+0.01<prev_fog_dist) fog_regressed=true;
+                prev_fog_dist=cur_fog; prev_fog_total_dist=total_dist;
+            }
 #ifdef VOXGIE_HEADLESS_TEST
             if(gl_scene->entity_budget_hit()) {
                 std::cerr<<"OpenGL entity mesh limit; switching to raycast\n";
@@ -2240,9 +2299,24 @@ int main(int argc,char** argv) {
         }
         if(paused && !loading) {
             rect(renderer,0,0,960,540,{4,12,15,170});
-            if(graphics) {
+            if(experimental) {
                 rect(renderer,225,85,510,440,{20,39,40,245});
-                text(renderer,345,102,"GRAPHICS",3,{237,248,239,255});
+                text(renderer,255,104,"EXPERIMENTAL",3,{210,238,255,255});
+                text(renderer,255,146,"EXTREME GRAPHICS FEATURES - HIGH MEMORY AND GPU LOAD",1,{255,205,165,255});
+                text(renderer,255,166,"PRESS X OR CLICK TO TOGGLE:",1,{180,205,190,255});
+                rect(renderer,255,195,450,40,settings.lod_distant_x2?SDL_Color{83,150,110,255}:SDL_Color{47,72,67,255});
+                text(renderer,270,209,settings.lod_distant_x2?"X  LOD_DISTANT_X2: ON":"X  LOD_DISTANT_X2: OFF",2,{230,244,233,255});
+                text(renderer,255,252,"DOUBLES CLIPMAP LOD HORIZON UP TO 4096 CHUNKS (6554 M)",1,{190,220,200,255});
+                text(renderer,255,270,"ADDS ULTRA-WIDE LOD 7 RING WITH STABILIZED FAR FOG",1,{190,220,200,255});
+                text(renderer,255,296,"EFFECTIVE TOTAL VIEW: " + std::to_string(total_dist) + " CHUNKS (" + std::to_string((total_dist*16+5)/10) + " M)",1,{160,235,194,255});
+                rect(renderer,255,455,450,40,{93,166,127,255});
+                text(renderer,382,469,"BACK TO GRAPHICS",2,{12,35,25,255});
+                if(!graphics_message.empty()) text(renderer,260,506,graphics_message,1,{255,190,170,255});
+            } else if(graphics) {
+                rect(renderer,225,85,510,440,{20,39,40,245});
+                text(renderer,255,104,"GRAPHICS",3,{237,248,239,255});
+                rect(renderer,485,96,220,36,{66,92,108,255});
+                text(renderer,502,107,"E EXPERIMENTAL",2,{210,238,255,255});
                 text(renderer,260,150,"D  NATIVE DETAIL " + std::to_string(native_dist) + " CHUNKS (" + std::to_string((native_dist*16+5)/10) + " M / 1X VOXELS)",1,{190,220,200,255});
                 rect(renderer,255,170,450,40,{47,72,67,255});
                 rect(renderer,300,188,380,5,{120,155,145,255});
@@ -2256,10 +2330,11 @@ int main(int argc,char** argv) {
 #endif
                 rect(renderer,255,260,450,40,{47,72,67,255});
                 text(renderer,270,274,settings.fullscreen?"F  FULLSCREEN ON":"F  FULLSCREEN OFF",2,{230,244,233,255});
-                text(renderer,260,316,"L  TOTAL VIEW " + std::to_string(total_dist) + " CHUNKS (" + std::to_string((total_dist*16+5)/10) + (total_dist>native_dist?" M / SMOOTH LOD)":" M / LOD OFF)"),1,{190,220,200,255});
+                text(renderer,260,316,"L  TOTAL VIEW " + std::to_string(total_dist) + " CHUNKS (" + std::to_string((total_dist*16+5)/10) + (total_dist>native_dist?(settings.lod_distant_x2?" M / SMOOTH LOD X2)":" M / SMOOTH LOD)"):" M / LOD OFF)"),1,{190,220,200,255});
                 rect(renderer,255,336,450,40,{47,72,67,255});
                 rect(renderer,300,354,380,5,{120,155,145,255});
-                auto tot_it=std::lower_bound(total_distance_steps.begin(),total_distance_steps.end(),total_dist);
+                const int base_tot_dist=effective_total_distance(settings.distance,settings.total_distance,false);
+                auto tot_it=std::lower_bound(total_distance_steps.begin(),total_distance_steps.end(),base_tot_dist);
                 auto tot_index=tot_it==total_distance_steps.end()?std::ptrdiff_t(total_distance_steps.size()-1):std::distance(total_distance_steps.begin(),tot_it);
                 int tot_knob=300+int(tot_index*380/(total_distance_steps.size()-1));
                 rect(renderer,tot_knob-5,346,10,20,{155,232,184,255});
@@ -2289,7 +2364,7 @@ int main(int argc,char** argv) {
             early_saved=true;
         }
         if(!screenshot.empty() && Clock::now()-started>std::chrono::seconds(smoke_seconds)) {
-            if(!network.connected() || cache.empty() || (exercise && (!player.flying || !paused || !sent_resume || !sent_second_pause)) || (graphics_smoke && (!debug || !graphics || settings.distance!=1024 || graphics_stage!=10 || !graphics_message.empty() || settings.resolution!=400 || !settings.fullscreen || settings.opengl_present)) || (debug_smoke && !debug) || (brush_smoke && (!player.flying || brush_radius!=2 || brush_stage!=3)) || (loading_smoke && loading) || (lan_smoke && (lan_stage!=4 || lan.status!=0)) || (discover_smoke && !external) || (social_smoke && (social_stage!=2 || !show_players || social_status!=1 || social_players.empty() || social_messages.empty() || social_messages.back().text!="\xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82")) || (jump_smoke && (jump_stage!=1 || jump_peak<jump_start+5 || std::abs(player.feet.y-jump_start)>0.1)) || (gl_smoke && (!gl_scene || gl_stage!=7 || !settings.fullscreen || paused || gl_scene->mesh_count()==0)) || !save_screenshot(renderer,screenshot.c_str())) { std::cerr<<"Smoke test failed: "<<status<<" stage="<<graphics_stage<<" debug="<<debug<<" graphics="<<graphics<<" distance="<<settings.distance<<" resolution="<<settings.resolution<<" fullscreen="<<settings.fullscreen<<" message="<<graphics_message<<'\n';result=1; }
+            if(!network.connected() || cache.empty() || fog_regressed || (exercise && (!player.flying || !paused || !sent_resume || !sent_second_pause)) || (graphics_smoke && (!debug || !graphics || settings.distance!=1024 || graphics_stage!=10 || !graphics_message.empty() || settings.resolution!=400 || !settings.fullscreen || settings.opengl_present)) || (experimental_smoke && (!paused || !graphics || !experimental || exp_stage!=3 || !settings.lod_distant_x2)) || (debug_smoke && !debug) || (brush_smoke && (!player.flying || brush_radius!=2 || brush_stage!=3)) || (loading_smoke && loading) || (lan_smoke && (lan_stage!=4 || lan.status!=0)) || (discover_smoke && !external) || (social_smoke && (social_stage!=2 || !show_players || social_status!=1 || social_players.empty() || social_messages.empty() || social_messages.back().text!="\xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82")) || (jump_smoke && (jump_stage!=1 || jump_peak<jump_start+5 || std::abs(player.feet.y-jump_start)>0.1)) || (gl_smoke && (!gl_scene || gl_stage!=7 || !settings.fullscreen || paused || gl_scene->mesh_count()==0)) || !save_screenshot(renderer,screenshot.c_str())) { std::cerr<<"Smoke test failed: "<<status<<" stage="<<graphics_stage<<" debug="<<debug<<" graphics="<<graphics<<" experimental="<<experimental<<" distance="<<settings.distance<<" resolution="<<settings.resolution<<" fullscreen="<<settings.fullscreen<<" lod_x2="<<settings.lod_distant_x2<<" fog_regressed="<<fog_regressed<<" message="<<graphics_message<<'\n';result=1; }
             if(social_smoke && result==0)std::cout<<"SOCIAL SMOKE OK "<<social_players.size()<<" "<<social_messages.size()<<std::endl;
             std::cout << "Frames: " << frames << " in " << std::chrono::duration<double>(Clock::now()-started).count() << " seconds; loaded chunks: " << cache.size() << "; full chunks: " << net_stats.full_chunks << "; same chunks: " << net_stats.unchanged_chunks << "; backend: " << (gl_scene?"OPENGL":"TEST") << "; max frame ms: " << max_frame_ms << "; frames over 100ms: " << slow_frames << "\n";
             running=false;

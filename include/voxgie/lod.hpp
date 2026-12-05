@@ -19,7 +19,7 @@
 
 namespace voxgie {
 
-inline constexpr int max_lod_level = 6; // S = 2^level in {2, 4, 8, 16, 32, 64} voxels
+inline constexpr int max_lod_level = 7; // S = 2^level in {2, 4, 8, 16, 32, 64, 128} voxels
 inline constexpr std::uint32_t lod_seam_skirt_flag = 1u << 16;
 
 // Half-open box [x0, x1) x [y0, y1) x [z0, z1) in native 16-voxel chunk coordinates.

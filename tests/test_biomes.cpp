@@ -1,6 +1,7 @@
 #include "voxgie/world.hpp"
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <deque>
 #include <iostream>
@@ -106,5 +107,71 @@ int main() {
             }
         }
     }
-    std::cout<<"Biomes, tree species, connectivity and chunk consistency verified\n";
+    // Tree morphology diversity across all 5 species: human-scale saplings to towering giants,
+    // 1..3 trunks, straight vs strongly curved trunks, and both surface & underground roots.
+    {
+        std::array<int,5> min_h; min_h.fill(1000);
+        std::array<int,5> max_h{};
+        std::array<int,4> trunk_hist{};
+        int straight_trunks=0, strongly_curved_trunks=0;
+        int underground_root_trees=0, surface_root_trees=0, sky_giant_voxels=0;
+
+        for(int gz=-90;gz<=90;gz+=3) {
+            for(int gx=-90;gx<=90;gx+=3) {
+                const auto summary=describe_world_tree(TerrainVersion::biomes,gx,gz);
+                if(!summary.valid)continue;
+                const auto tree=generate_biome_tree(gx,gz);
+                CHECK(!tree.blocks.empty());
+                CHECK(tree.blocks.size()<30000);
+                int sp=-1;
+                for(const auto& [p,v]:tree.blocks) { (void)p; if(species(v)>=0) { sp=species(v); break; } }
+                CHECK(sp>=0 && sp<5);
+                min_h[sp]=std::min(min_h[sp],tree.height);
+                max_h[sp]=std::max(max_h[sp],tree.height);
+                CHECK(tree.trunks>=1 && tree.trunks<=3);
+                ++trunk_hist[tree.trunks];
+                CHECK(tree.roots>=3);
+
+                const double lean_mag=std::hypot(summary.lean_x,summary.lean_z);
+                if(lean_mag<0.5)++straight_trunks;
+                if(lean_mag>=8.0)++strongly_curved_trunks;
+
+                bool has_underground=false, has_surface_root=false;
+                for(const auto& [p,v]:tree.blocks) {
+                    if(species(v)>=0) {
+                        if(p.y>162) {
+                            const auto a=address_of(p);
+                            CHECK(world.get(p)==v && world.chunk(a.chunk)[index(a.x,a.y,a.z)]==v);
+                            ++sky_giant_voxels;
+                        }
+                        continue;
+                    }
+                    const auto rdx=std::abs(p.x-summary.x), rdz=std::abs(p.z-summary.z);
+                    if(p.y<=tree.ground_y-2 && (rdx*rdx+rdz*rdz)<=16) {
+                        has_underground=true;
+                        // Underground root replaces soil in generated world chunks.
+                        if(!underground_root_trees) {
+                            const auto a=address_of(p);
+                            CHECK(world.get(p)==v && world.chunk(a.chunk)[index(a.x,a.y,a.z)]==v);
+                        }
+                    }
+                    if(p.y>=tree.ground_y+1 && p.y<=tree.ground_y+3 && (rdx*rdx+rdz*rdz)>=25 && (rdx*rdx+rdz*rdz)<=256) {
+                        has_surface_root=true;
+                    }
+                }
+                if(has_underground)++underground_root_trees;
+                if(has_surface_root)++surface_root_trees;
+            }
+        }
+        for(int sp=0;sp<5;++sp) {
+            CHECK(min_h[sp]<=26);  // human-sized saplings (~1.6m..2.6m) for every species
+            CHECK(max_h[sp]>=110); // colossal ancient trees for every species
+        }
+        CHECK(max_h[3]>=135);      // towering giant spruces
+        CHECK(trunk_hist[1]>0 && trunk_hist[2]>0 && trunk_hist[3]>0);
+        CHECK(straight_trunks>10 && strongly_curved_trunks>10);
+        CHECK(underground_root_trees>50 && surface_root_trees>30);
+        CHECK(sky_giant_voxels>0);
+    }
+    std::cout<<"Biomes, tree species, size/trunk/curve/root diversity and chunk consistency verified\n";
 }

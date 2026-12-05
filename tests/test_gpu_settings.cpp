@@ -9,23 +9,24 @@ int main(int argc,char** argv) {
     if(argc!=2)return 1;
     const std::filesystem::path path=argv[1];std::filesystem::remove(path);
     auto defaults=load_settings(path);
-    CHECK(defaults.renderer==1 && !defaults.vsync && defaults.distance==4 && defaults.total_distance==4);
+    CHECK(defaults.renderer==1 && !defaults.vsync && !defaults.lod_distant_x2 && defaults.distance==4 && defaults.total_distance==4);
     CHECK(valid_total_distance(3) && valid_total_distance(64) && valid_total_distance(2048) && !valid_total_distance(2) && !valid_total_distance(4096));
     CHECK(effective_total_distance(16,4)==16 && effective_total_distance(16,512)==512 && effective_total_distance(1024,32)==63 && effective_total_distance(1024,2048)==2048);
+    CHECK(effective_total_distance(16,16,true)==32 && effective_total_distance(16,512,true)==1024 && effective_total_distance(16,2048,true)==4096);
     {std::ofstream f(path);f<<"renderer 0\nvsync 1\nvulkan_width 640\n";}
     auto migrated=load_settings(path);
-    CHECK(migrated.renderer==1 && migrated.vsync && migrated.distance==4 && migrated.total_distance==4);
+    CHECK(migrated.renderer==1 && migrated.vsync && !migrated.lod_distant_x2 && migrated.distance==4 && migrated.total_distance==4);
     // Legacy config with distance but no total_distance migrates total_distance to match distance.
     {std::ofstream f(path);f<<"renderer 2\nvsync 1\nfullscreen 1\ndistance 32\nvulkan_width 640\n";}
     migrated=load_settings(path);
     CHECK(migrated.renderer==1 && migrated.vsync && migrated.fullscreen && migrated.distance==32 && migrated.total_distance==32);
-    migrated.renderer=2;migrated.vsync=false;migrated.distance=16;migrated.total_distance=2048;
+    migrated.renderer=2;migrated.vsync=false;migrated.distance=16;migrated.total_distance=2048;migrated.lod_distant_x2=true;
     std::string error;CHECK(save_settings(path,migrated,error));
-    {std::ifstream in(path);std::string saved((std::istreambuf_iterator<char>(in)),{});CHECK(saved.find("renderer 1\n")!=std::string::npos && saved.find("distance 16\n")!=std::string::npos && saved.find("total_distance 2048\n")!=std::string::npos && saved.find("vulkan_width")==std::string::npos);}
+    {std::ifstream in(path);std::string saved((std::istreambuf_iterator<char>(in)),{});CHECK(saved.find("renderer 1\n")!=std::string::npos && saved.find("distance 16\n")!=std::string::npos && saved.find("total_distance 2048\n")!=std::string::npos && saved.find("lod_distant_x2 1\n")!=std::string::npos && saved.find("vulkan_width")==std::string::npos);}
     auto restored=load_settings(path);
-    CHECK(restored.renderer==1 && !restored.vsync && restored.distance==16 && restored.total_distance==2048);
-    {std::ofstream f(path);f<<"renderer 99\nvsync 9\ntotal_distance 99999\nvulkan_width 123\n";}
+    CHECK(restored.renderer==1 && !restored.vsync && restored.lod_distant_x2 && effective_total_distance(restored)==4096 && restored.distance==16 && restored.total_distance==2048);
+    {std::ofstream f(path);f<<"renderer 99\nvsync 9\nlod_distant_x2 9\ntotal_distance 99999\nvulkan_width 123\n";}
     auto invalid=load_settings(path);
-    CHECK(invalid.renderer==1 && !invalid.vsync && invalid.total_distance==4);
+    CHECK(invalid.renderer==1 && !invalid.vsync && !invalid.lod_distant_x2 && invalid.total_distance==4);
     std::filesystem::remove(path);std::cout<<"Legacy renderer settings, total_distance migration and VSync verified\n";
 }

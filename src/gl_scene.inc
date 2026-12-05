@@ -71,7 +71,7 @@ class GLScene {
     GLint sky_fog_color_=-1, sun_light_color_=-1, ambient_floor_=-1;
     GLint cloud_tex_loc_=-1, cloud_eye_dist_=-1, cloud_origin_scale_=-1, cloud_opacity_=-1;
     GLint cloud_lit_color_=-1, cloud_shade_color_=-1, cloud_fog_color_=-1;
-    static constexpr int biome_tex_size=192;
+    static constexpr int biome_tex_size=384;
     static constexpr std::int64_t biome_tex_step=384;
     static constexpr int cloud_tex_size=256;
     bool biome_map_valid_=false;
@@ -405,7 +405,7 @@ class GLScene {
             return true;
         }
         const std::int64_t surf_min_wy=(version==TerrainVersion::legacy)?-38:-42;
-        const std::int64_t surf_max_wy=(version==TerrainVersion::legacy)?24:134;
+        const std::int64_t surf_max_wy=(version==TerrainVersion::legacy)?24:(version==TerrainVersion::biomes?224:134);
         const std::int64_t band_ly0=floor_div_lod(surf_min_wy-3*s,cell_world);
         const std::int64_t band_ly1=floor_div_lod(surf_max_wy+s,cell_world);
         if((cell.coord.y<band_ly0 || cell.coord.y>band_ly1) && (!edits || edits->region_signature(cell)==0)) {
@@ -646,6 +646,7 @@ public:
     std::size_t lod_gpu_bytes() const { return lod_gpu_bytes_; }
     int active_lod_levels() const { return lod_layout_.enabled ? lod_layout_.max_level : 0; }
     std::uint64_t lod_mesh_builds() const { return lod_mesh_builds_; }
+    double current_fog_distance() const noexcept { return smooth_fog_dist_; }
     bool has_chunk_geometry(Vec3 c) const {auto it=meshes_.find(c);return it!=meshes_.end() && it->second.buffer!=0;}
     std::uint64_t signature_checks() const {return signature_checks_;}
     bool budget_hit() const { return rejected_meshes_>0 || rejected_entities_>0; }
@@ -774,6 +775,8 @@ public:
             if(terrain_version!=lod_version_) {
                 clear_all_lod();
                 lod_version_=terrain_version;
+                fog_dist_initialized_=false;
+                smooth_fog_dist_=0.0;
             }
             const LodLayout desired_layout=LodLayout::compute(clipmap_centre,native_chunks,total_chunks);
             const bool layout_changed=(desired_layout.enabled!=lod_layout_.enabled ||
@@ -926,7 +929,11 @@ public:
             }
         }
 
-        // Compute continuous fog horizon distance (tracks loaded LOD frontier in async mode).
+        // Compute continuous fog horizon distance.
+        // Crucially, clipmap ring transitions during player movement temporarily introduce
+        // unready trailing/child cells (already covered by held LOD 0 or retiring parent VBOs),
+        // which must NEVER pull smooth_fog_dist_ inward or cause fog pulsing while moving.
+        // smooth_fog_dist_ only moves inward if the user explicitly reduced maxdist.
         double fog_maxdist=maxdist;
         if(native_chunks>0 && lod_worker_) {
             const double native_world=double(native_chunks*chunk_edge);
@@ -938,10 +945,11 @@ public:
                 smooth_fog_dist_=frontier_dist;
                 fog_dist_initialized_=true;
             } else {
-                const double rate=(frontier_dist<smooth_fog_dist_)?8.0:5.5;
+                const double target_dist=std::min(maxdist,std::max(smooth_fog_dist_,frontier_dist));
+                const double rate=(target_dist<smooth_fog_dist_)?6.0:4.5;
                 const double alpha=1.0-std::exp(-frame_dt*rate);
-                smooth_fog_dist_+=(frontier_dist-smooth_fog_dist_)*alpha;
-                if(std::abs(frontier_dist-smooth_fog_dist_)<0.5)smooth_fog_dist_=frontier_dist;
+                smooth_fog_dist_+=(target_dist-smooth_fog_dist_)*alpha;
+                if(std::abs(target_dist-smooth_fog_dist_)<0.5)smooth_fog_dist_=target_dist;
             }
             fog_maxdist=std::max(native_world*0.5,smooth_fog_dist_);
         } else {
@@ -990,7 +998,7 @@ public:
         if(enable_biome_tint)ensure_biome_map(eye.x,eye.z,terrain_version);
 
         glMatrixMode_(GL_PROJECTION); glPushMatrix_(); glLoadIdentity_();
-        const double n=render_maxdist>2048.0?0.5:0.2;
+        const double n=render_maxdist>32768.0?0.85:(render_maxdist>2048.0?0.5:0.2);
         const double f=std::max(render_maxdist*1.18+96.0,use_unified_fog?2600.0:256.0);
         const double aspect=960.0/540;
         glFrustum_(-aspect*.65*n,aspect*.65*n,-.65*n,.65*n,n,f);

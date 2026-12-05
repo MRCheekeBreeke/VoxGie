@@ -65,6 +65,7 @@ struct OrganicTree {
     std::unordered_map<Vec3,Voxel,Vec3Hash> blocks;
     std::unordered_map<Vec3,std::vector<std::pair<std::size_t,Voxel>>,Vec3Hash> by_chunk;
     int trunks=0, hollows=0, branch_levels=0;
+    int ground_y=0, collar_y=0, height=0, roots=0;
 };
 OrganicTree generate_organic_tree(std::int64_t grid_x,std::int64_t grid_z, bool expanded = false, bool fuller = false);
 OrganicTree generate_biome_tree(std::int64_t grid_x,std::int64_t grid_z);
@@ -76,6 +77,7 @@ struct DistantTreeSummary {
     std::int64_t x = 0, base_y = 0, z = 0;
     int height = 0, crown_start = 0;
     double crown_radius = 0, trunk_radius = 1.5;
+    double lean_x = 0.0, lean_z = 0.0;
     Voxel bark = oak_bark, leaves = oak_leaves;
 };
 DistantTreeSummary describe_world_tree(TerrainVersion version, std::int64_t grid_x, std::int64_t grid_z) noexcept;
