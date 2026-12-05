@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <optional>
 #include <vector>
 #include <unordered_map>
@@ -66,6 +67,17 @@ struct OrganicTree {
 };
 OrganicTree generate_organic_tree(std::int64_t grid_x,std::int64_t grid_z, bool expanded = false, bool fuller = false);
 OrganicTree generate_biome_tree(std::int64_t grid_x,std::int64_t grid_z);
+int terrain_ground_height(TerrainVersion version, std::int64_t x, std::int64_t z) noexcept;
+Voxel terrain_ground_voxel(TerrainVersion version, Biome biome, int ground_y, std::int64_t y, bool surface_cell) noexcept;
+std::shared_ptr<const OrganicTree> cached_world_tree(TerrainVersion version, std::int64_t grid_x, std::int64_t grid_z);
+struct DistantTreeSummary {
+    bool valid = false, conical = false;
+    std::int64_t x = 0, base_y = 0, z = 0;
+    int height = 0, crown_start = 0;
+    double crown_radius = 0, trunk_radius = 1.5;
+    Voxel bark = oak_bark, leaves = oak_leaves;
+};
+DistantTreeSummary describe_world_tree(TerrainVersion version, std::int64_t grid_x, std::int64_t grid_z) noexcept;
 struct SkyOccluders {
     std::array<std::int64_t,256> all{},solid{};
 };

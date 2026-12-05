@@ -2106,8 +2106,34 @@ int main(int argc, char** argv) {
             if(pixel({std::make_shared<const EntityReplica>(turned)})!=sky) {std::cerr<<"Rotated entity did not leave the view\n";return 1;}
             auto moved=*obj;if(!moved.set_pose({100,0,0},.25))return 1;
             if(pixel({std::make_shared<const EntityReplica>(moved)})!=sky || pixel({})!=sky) {std::cerr<<"OpenGL entity pose/removal failed\n";return 1;}
+            // Distant LOD rings must render terrain beyond an empty native Cache,
+            // and disabling LOD must release all LOD GPU buffers cleanly.
+            {
+                GLScene lod_gpu(win);if(!lod_gpu.init())return 1;
+                auto empty_cache=std::make_shared<Cache>();
+                const int ground_y=terrain_ground_height(TerrainVersion::biomes,8,160);
+                const Vector lod_eye{8.0,double(ground_y)+28.0,-24.0};
+                SDL_RenderFlush(renderer);
+                lod_gpu.render(empty_cache,{},{},lod_eye,0.0,-0.32,64.0,Hit{},0,order);
+                SDL_Rect probe{480,360,1,1};std::uint32_t sky_only=0;
+                if(SDL_RenderReadPixels(renderer,&probe,SDL_PIXELFORMAT_ARGB8888,&sky_only,4)!=0)return 1;
+                for(int pass=0;pass<40;++pass) {
+                    SDL_RenderFlush(renderer);
+                    lod_gpu.render(empty_cache,{},{},lod_eye,0.0,-0.32,double(32*chunk_edge),Hit{},0,order,nullptr,3,32,TerrainVersion::biomes,nullptr);
+                }
+                std::uint32_t with_lod=0;
+                if(SDL_RenderReadPixels(renderer,&probe,SDL_PIXELFORMAT_ARGB8888,&with_lod,4)!=0)return 1;
+                if(lod_gpu.lod_drawable_count()==0 || lod_gpu.lod_gpu_bytes()==0 || lod_gpu.active_lod_levels()==0 || with_lod==sky_only) {
+                    std::cerr<<"OpenGL distant LOD terrain did not render\n";return 1;
+                }
+                SDL_RenderFlush(renderer);
+                lod_gpu.render(empty_cache,{},{},lod_eye,0.0,-0.32,64.0,Hit{},0,order,nullptr,4,4,TerrainVersion::biomes,nullptr);
+                if(lod_gpu.lod_drawable_count()!=0 || lod_gpu.lod_gpu_bytes()!=0 || lod_gpu.active_lod_levels()!=0) {
+                    std::cerr<<"OpenGL LOD buffers were not released when disabled\n";return 1;
+                }
+            }
         }
-        SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();std::cout<<"OpenGL large positive/negative height, material and separate entity rendering verified\n";return 0;
+        SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();std::cout<<"OpenGL large positive/negative height, material, LOD and separate entity rendering verified\n";return 0;
     }
 #ifdef VOXGIE_VULKAN_FIXTURE
     if(argc==2 && std::string(argv[1])=="--vulkan-benchmark") {

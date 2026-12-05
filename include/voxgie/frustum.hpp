@@ -13,5 +13,10 @@ public:
         return z>=-radius && z<=maxdist_+radius &&
             std::abs(x)<=z*x_slope_+x_margin_ && std::abs(y)<=z*y_slope+y_margin_;
     }
+    bool visible_scaled(double x,double y,double z,double scale) const noexcept {
+        const double r=radius*scale;
+        return z>=-r && z<=maxdist_+r &&
+            std::abs(x)<=z*x_slope_+x_margin_*scale && std::abs(y)<=z*y_slope+y_margin_*scale;
+    }
 };
 }

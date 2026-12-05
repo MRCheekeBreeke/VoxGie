@@ -7,6 +7,7 @@
 #include "voxgie/session_log.hpp"
 #include "voxgie/social.hpp"
 #include "voxgie/settings.hpp"
+#include "voxgie/lod.hpp"
 #include "voxgie/chunk_order.hpp"
 #include "voxgie/cache_prune.hpp"
 #include "voxgie/mesh.hpp"
@@ -518,6 +519,7 @@ class Network {
     Point position_{8,40,8}, spawn_{};
     bool spawn_ready_=false;
     int terrain_version_=0; // zero means the server did not provide world metadata
+    std::shared_ptr<const LodEditSnapshot> lod_edits_;
     std::vector<RemotePlayer> players_;
     std::vector<SocialPlayer> social_players_;
     std::deque<SocialMessage> social_messages_;
@@ -629,20 +631,36 @@ class Network {
         EntityStream entity_stream(angular_mode);
         bool chunk_entity_supported=entity_mode,chunk_sky_supported=entity_mode,state_entity_supported=entity_mode;
         std::unordered_map<Vec3,Entry,Vec3Hash> chunks;
+        std::unordered_map<Vec3,std::pair<std::shared_ptr<const CachedChunk>,std::uint64_t>,Vec3Hash> edited_chunks;
+        bool lod_edits_dirty=false;
+        auto build_lod_edits=[&]() -> std::shared_ptr<const LodEditSnapshot> {
+            if(edited_chunks.empty())return {};
+            std::vector<LodEditSnapshot::Entry> items;
+            items.reserve(edited_chunks.size());
+            for(const auto& [coord,val]:edited_chunks)items.push_back({coord,val.first,val.second});
+            return std::make_shared<const LodEditSnapshot>(std::move(items));
+        };
         Cache live_cache;
         std::uint64_t cache_generation=0, snapshot_generation=0;
         Clock::time_point last_snapshot{};
         bool snapshot_published=false;
         auto publish_cache_snapshot=[&](bool force) {
-            if(cache_generation==snapshot_generation)return;
+            if(cache_generation==snapshot_generation && !lod_edits_dirty)return;
             const auto now=Clock::now();
             if(!force && snapshot_published && now-last_snapshot<std::chrono::milliseconds(100))return;
-            auto next=std::make_shared<const Cache>(live_cache);
-            snapshot_generation=cache_generation;
+            std::shared_ptr<const Cache> next;
+            if(cache_generation!=snapshot_generation) {
+                next=std::make_shared<const Cache>(live_cache);
+                snapshot_generation=cache_generation;
+                snapshot_published=!next->empty();
+            }
+            std::shared_ptr<const LodEditSnapshot> next_edits;
+            const bool update_edits=lod_edits_dirty;
+            if(update_edits) {next_edits=build_lod_edits();lod_edits_dirty=false;}
             last_snapshot=now;
-            snapshot_published=!next->empty();
             std::lock_guard lock(mutex_);
-            snapshot_=std::move(next);
+            if(next)snapshot_=std::move(next);
+            if(update_edits)lod_edits_=std::move(next_edits);
         };
         std::unordered_map<Vec3,std::shared_ptr<const CachedChunk>,Vec3Hash> pending_chunks;
         struct PendingSky {Vec3 chunk;std::shared_ptr<const SkyColumn> column;bool dirty=false;};
@@ -702,16 +720,21 @@ class Network {
             if(had_pending) {pending_chunks.clear();pending_sky.clear();}
             std::shared_ptr<const Cache> next_cache;
             const auto now=Clock::now();
-            if(cache_generation!=snapshot_generation && ((had_pending && geometry_changed) || !snapshot_published || now-last_snapshot>=std::chrono::milliseconds(100))) {
+            const bool due=(had_pending && geometry_changed) || !snapshot_published || now-last_snapshot>=std::chrono::milliseconds(100);
+            if(cache_generation!=snapshot_generation && due) {
                 next_cache=std::make_shared<const Cache>(live_cache);
                 snapshot_generation=cache_generation;
                 last_snapshot=now;
                 snapshot_published=!next_cache->empty();
             }
+            std::shared_ptr<const LodEditSnapshot> next_edits;
+            const bool update_edits=(lod_edits_dirty && due);
+            if(update_edits) {next_edits=build_lod_edits();lod_edits_dirty=false;last_snapshot=now;}
             published_entities=objects;
             std::lock_guard lock(mutex_);
             entities_ready_=true;
             if(next_cache)snapshot_=std::move(next_cache);
+            if(update_edits)lod_edits_=std::move(next_edits);
             entities_=std::move(objects);
         };
         std::uint64_t world_revision=0; bool revision_seen=false;
@@ -956,6 +979,25 @@ class Network {
                     dense->index_lamps();chunk=dense;
                 }
             }
+            if(revision>0) {
+                auto& slot=edited_chunks[target];
+                if(slot.second!=static_cast<std::uint64_t>(revision) || slot.first!=chunk) {
+                    slot={chunk,static_cast<std::uint64_t>(revision)};
+                    lod_edits_dirty=true;
+                }
+                if(edited_chunks.size()>4096) {
+                    auto farthest=edited_chunks.begin();
+                    std::int64_t best_d2=-1;
+                    for(auto it=edited_chunks.begin();it!=edited_chunks.end();++it) {
+                        const auto dx=it->first.x-scan_centre.x,dy=it->first.y-scan_centre.y,dz=it->first.z-scan_centre.z;
+                        const auto d2=dx*dx+dy*dy+dz*dz;
+                        if(d2>best_d2) {best_d2=d2;farthest=it;}
+                    }
+                    edited_chunks.erase(farthest);
+                }
+            } else if(edited_chunks.erase(target)>0) {
+                lod_edits_dirty=true;
+            }
             // CHUNK_ENTITY reads both in one server operation; on older v9
             // servers, query the list after the chunk. A tree may detach between
             // the previous list and this read. Retain old terrain until all
@@ -995,6 +1037,11 @@ public:
     void remove(Vec3 p, int radius) { std::lock_guard lock(mutex_); if (edits_.size()<16) edits_.push_back({p,radius,air}); else message_="EDIT QUEUE FULL"; }
     void place(Vec3 p,Voxel material) { std::lock_guard lock(mutex_); if(edits_.size()<16) edits_.push_back({p,0,material}); else message_="EDIT QUEUE FULL"; }
     int terrain_version() {std::lock_guard lock(mutex_);return terrain_version_;}
+    void lod_state(TerrainVersion& version,std::shared_ptr<const LodEditSnapshot>& edits) {
+        std::lock_guard lock(mutex_);
+        version=(terrain_version_>=1 && terrain_version_<=7)?static_cast<TerrainVersion>(terrain_version_):TerrainVersion::biomes;
+        edits=lod_edits_;
+    }
     void social_snapshot(std::vector<SocialPlayer>& players,std::vector<SocialMessage>& messages,int& status,std::uint64_t* self=nullptr,std::string* notice=nullptr) {std::lock_guard lock(mutex_);players=social_players_;messages.assign(social_messages_.begin(),social_messages_.end());status=social_status_;if(self)*self=player_id_;if(notice)*notice=social_notice_;}
     bool send_chat(std::string text) {std::lock_guard lock(mutex_);if(social_status_!=1 || !valid_chat(text) || outgoing_chat_.size()>=8)return false;outgoing_chat_.push_back(std::move(text));return true;}
     bool connected() const { return connected_; }
@@ -1506,7 +1553,7 @@ int main(int argc,char** argv) {
     std::vector<std::uint32_t> pixels(static_cast<std::size_t>(rw)*rh);
 #endif
     Player player; double yaw=0,pitch=-0.12;
-    bool paused=false, graphics=false, debug=false, running=true, dragging_slider=false, jump_requested=false; int brush_radius=0; Voxel selected_lamp=red_lamp; SDL_SetRelativeMouseMode(SDL_TRUE);
+    bool paused=false, graphics=false, debug=false, running=true, jump_requested=false; int dragging_slider=0, brush_radius=0; Voxel selected_lamp=red_lamp; SDL_SetRelativeMouseMode(SDL_TRUE);
     auto save_config = [&] { std::string error; if(!save_settings(settings_path,settings,error)) { graphics_message="SETTINGS SAVE FAILED"; session_log.write("error",{{"message","settings save failed"},{"detail",error}}); std::cerr<<error<<'\n'; } };
 #ifdef VOXGIE_HEADLESS_TEST
     auto set_quality = [&] {
@@ -1548,9 +1595,27 @@ int main(int argc,char** argv) {
         auto i=static_cast<std::size_t>(std::lround(t*(distance_steps.size()-1)));
         settings.distance=distance_steps[i];
     };
+    auto set_total_distance_from_x = [&](float x) {
+        double t=std::clamp((double(x)-300.0)/380.0,0.0,1.0);
+        auto i=static_cast<std::size_t>(std::lround(t*(total_distance_steps.size()-1)));
+        settings.total_distance=total_distance_steps[i];
+    };
     auto step_distance = [&] {
         auto it=std::find(distance_steps.begin(),distance_steps.end(),settings.distance);
         settings.distance=(it==distance_steps.end() || ++it==distance_steps.end()) ? distance_steps.front() : *it;
+        save_config();
+    };
+    auto step_total_distance = [&] {
+        const int min_native=effective_distance(settings.distance);
+        const int cur_total=effective_total_distance(settings.distance,settings.total_distance);
+        auto it=std::upper_bound(total_distance_steps.begin(),total_distance_steps.end(),cur_total);
+        if(it==total_distance_steps.end()) {
+            auto reset_it=std::lower_bound(total_distance_steps.begin(),total_distance_steps.end(),min_native);
+            if(reset_it!=total_distance_steps.end() && *reset_it>min_native && reset_it!=total_distance_steps.begin())--reset_it;
+            settings.total_distance=reset_it==total_distance_steps.end()?total_distance_steps.front():*reset_it;
+        } else {
+            settings.total_distance=*it;
+        }
         save_config();
     };
     // Interactive front end. CLI --port and automated smoke runs retain direct launch.
@@ -1641,6 +1706,7 @@ int main(int argc,char** argv) {
                     else if(page==Menu::servers && key==SDLK_BACKSPACE && !address.empty()) address.pop_back();
                     else if(page==Menu::servers && key==SDLK_RETURN) select_address(address);
                     else if(page==Menu::settings && key==SDLK_d) step_distance();
+                    else if(page==Menu::settings && key==SDLK_l) step_total_distance();
 #ifdef VOXGIE_HEADLESS_TEST
                     else if(page==Menu::settings && key==SDLK_r) set_quality();
 #endif
@@ -1666,7 +1732,8 @@ int main(int argc,char** argv) {
                         else if(y>=200 && y<240) set_quality();
 #endif
                         else if(y>=255 && y<295) set_fullscreen();
-                        else if(y>=365 && y<405) set_vsync();
+                        else if(y>=330 && y<370) step_total_distance();
+                        else if(y>=380 && y<420) set_vsync();
                         else if(y>=430 && y<470) page=Menu::main;
                     }
                 }
@@ -1681,17 +1748,20 @@ int main(int argc,char** argv) {
                 text(renderer,390,233,"SINGLEPLAYER",2,{235,245,237,255});text(renderer,426,293,"SERVERS",2,{235,245,237,255});
                 text(renderer,420,353,"SETTINGS",2,{235,245,237,255});text(renderer,456,413,"QUIT",2,{235,245,237,255});
             } else if(page==Menu::settings) {
+                const int eff_native=effective_distance(settings.distance);
+                const int eff_total=effective_total_distance(settings.distance,settings.total_distance);
                 text(renderer,390,112,"SETTINGS",2,{225,240,226,255});
-                for(int y:{145,255,365,430}) rect(renderer,260,y,440,40,{53,95,77,255});
+                for(int y:{145,255,330,380,430}) rect(renderer,260,y,440,40,{53,95,77,255});
 #ifdef VOXGIE_HEADLESS_TEST
                 rect(renderer,260,200,440,40,{53,95,77,255});
 #endif
-                text(renderer,275,157,"D  DISTANCE " + std::to_string(settings.distance),2,{235,245,237,255});
+                text(renderer,275,157,"D  NATIVE DIST " + std::to_string(eff_native),2,{235,245,237,255});
 #ifdef VOXGIE_HEADLESS_TEST
                 text(renderer,275,212,"R  RESOLUTION " + std::to_string(settings.resolution),2,{235,245,237,255});
 #endif
                 text(renderer,275,267,settings.fullscreen?"F  FULLSCREEN ON":"F  FULLSCREEN OFF",2,{235,245,237,255});
-                text(renderer,275,377,settings.vsync?"T  VSYNC ON":"T  VSYNC OFF",2,{235,245,237,255});
+                text(renderer,275,342,"L  TOTAL DIST " + std::to_string(eff_total) + (eff_total>eff_native?" LOD":""),2,{235,245,237,255});
+                text(renderer,275,392,settings.vsync?"T  VSYNC ON":"T  VSYNC OFF",2,{235,245,237,255});
                 text(renderer,445,442,"BACK",2,{235,245,237,255});
                 if(!graphics_message.empty()) text(renderer,260,490,graphics_message,1,{255,190,170,255});
             } else {
@@ -1769,7 +1839,8 @@ int main(int argc,char** argv) {
         unsigned count=0,over_16=0,over_33=0,over_100=0,paused=0,loading=0,backends=0,gl_frames=0;
         double frame_sum=0,frame_max=0,scene_sum=0,scene_max=0,present_sum=0,present_max=0;
         double gl_prepare_sum=0,gl_prepare_max=0,gl_prune_sum=0,gl_prune_max=0,gl_draw_sum=0,gl_draw_max=0;
-        std::size_t gl_mesh_entries_max=0,gl_terrain_draws_max=0;
+        double gl_lod_prepare_sum=0,gl_lod_prepare_max=0,gl_lod_draw_sum=0,gl_lod_draw_max=0;
+        std::size_t gl_mesh_entries_max=0,gl_terrain_draws_max=0,gl_lod_mesh_entries_max=0,gl_lod_draws_max=0,gl_lod_gpu_bytes_max=0;
     } frame_stats;
     auto last_frame_log=last;
     bool sent_click=false, sent_pause=false, sent_resume=false, sent_second_pause=false;
@@ -1888,13 +1959,14 @@ int main(int argc,char** argv) {
                 if(!paused && key==SDLK_t) {chat_active=true;chat_notice.clear();chat_input.clear();SDL_SetRelativeMouseMode(SDL_FALSE);SDL_StartTextInput();continue;}
                 if(key==SDLK_F3) { debug=!debug; continue; }
                 if(key==SDLK_ESCAPE) {
-                    if(dragging_slider) { dragging_slider=false; save_config(); }
+                    if(dragging_slider) { dragging_slider=0; save_config(); }
                     if(graphics) graphics=false;
                     else { paused=!paused; SDL_SetRelativeMouseMode(paused?SDL_FALSE:SDL_TRUE); }
                     continue;
                 }
                 if(graphics) {
                     if(key==SDLK_d) step_distance();
+                    else if(key==SDLK_l) step_total_distance();
 #ifdef VOXGIE_HEADLESS_TEST
                     else if(key==SDLK_r) set_quality();
 #endif
@@ -1908,19 +1980,26 @@ int main(int argc,char** argv) {
                 else if(paused && key==SDLK_q) running=false;
             }
             if(!paused && e.type==SDL_MOUSEMOTION) { yaw+=e.motion.xrel*0.0025; pitch=std::clamp(pitch-e.motion.yrel*0.0025,-1.54,1.54); }
-            if (paused && graphics && dragging_slider && e.type==SDL_MOUSEMOTION) { set_distance_from_x(float(e.motion.x)); continue; }
+            if (paused && graphics && dragging_slider && e.type==SDL_MOUSEMOTION) {
+                if(dragging_slider==1) set_distance_from_x(float(e.motion.x));
+                else set_total_distance_from_x(float(e.motion.x));
+                continue;
+            }
             if (paused && graphics && dragging_slider && e.type==SDL_MOUSEBUTTONUP && e.button.button==SDL_BUTTON_LEFT) {
-                set_distance_from_x(float(e.button.x)); dragging_slider=false; save_config(); continue;
+                if(dragging_slider==1) set_distance_from_x(float(e.button.x));
+                else set_total_distance_from_x(float(e.button.x));
+                dragging_slider=0; save_config(); continue;
             }
             if(paused && e.type==SDL_MOUSEBUTTONDOWN && e.button.button==SDL_BUTTON_LEFT) {
                 // SDL_RenderSetLogicalSize already transforms SDL mouse events into logical coordinates.
                 const float mx=float(e.button.x), my=float(e.button.y);
                 if(graphics && mx>=255 && mx<=705) {
-                    if(my>=170 && my<210) { set_distance_from_x(mx); dragging_slider=true; }
+                    if(my>=170 && my<210) { set_distance_from_x(mx); dragging_slider=1; }
 #ifdef VOXGIE_HEADLESS_TEST
                     else if(my>=215 && my<255) set_quality();
 #endif
                     else if(my>=260 && my<300) set_fullscreen();
+                    else if(my>=336 && my<376) { set_total_distance_from_x(mx); dragging_slider=2; }
                     else if(my>=405 && my<445) set_vsync();
                     else if(my>=455 && my<495) { graphics=false; }
                 } else if(!graphics && mx>=350 && mx<=610) {
@@ -1999,11 +2078,17 @@ int main(int argc,char** argv) {
         Vector eye{player.feet.x,player.feet.y+16.2,player.feet.z};
         Hit selected;
         if(!paused && !loading && !chat_active && network.connected() && entities_ready) selected=trace_scene(cache,visual_entities,eye,look(yaw,pitch),50);
+        const int native_dist=effective_distance(settings.distance);
+        const int total_dist=effective_total_distance(settings.distance,settings.total_distance);
         auto render_start=Clock::now();GLSceneTiming gl_timing{};
         SDL_SetRenderDrawColor(renderer,0,0,0,255); SDL_RenderClear(renderer);
         if(gl_scene) {
+            TerrainVersion lod_terrain_ver=TerrainVersion::biomes;
+            std::shared_ptr<const LodEditSnapshot> lod_edits;
+            if(total_dist>native_dist)network.lod_state(lod_terrain_ver,lod_edits);
+            const double gl_maxdist=total_dist>native_dist?double(total_dist*chunk_edge):settings.distance*double(chunk_edge);
             SDL_RenderFlush(renderer);
-            gl_scene->render(cache_snapshot,visual_entities,others,eye,yaw,pitch,settings.distance*double(chunk_edge),selected,brush_radius,network.order_snapshot(),gl_timing_enabled?&gl_timing:nullptr);
+            gl_scene->render(cache_snapshot,visual_entities,others,eye,yaw,pitch,gl_maxdist,selected,brush_radius,network.order_snapshot(),gl_timing_enabled?&gl_timing:nullptr,native_dist,total_dist,lod_terrain_ver,lod_edits);
 #ifdef VOXGIE_HEADLESS_TEST
             if(gl_scene->entity_budget_hit()) {
                 std::cerr<<"OpenGL entity mesh limit; switching to raycast\n";
@@ -2056,9 +2141,9 @@ int main(int argc,char** argv) {
             text(renderer,18,102,"XYZ VOXELS " + fmt(player.feet.x) + " / " + fmt(player.feet.y) + " / " + fmt(player.feet.z),1,{235,244,236,255});
             auto cp=address_of(pos).chunk;
             text(renderer,18,120,"CHUNK " + std::to_string(cp.x) + " / " + std::to_string(cp.y) + " / " + std::to_string(cp.z),1,{235,244,236,255});
-            text(renderer,18,138,"DIST " + std::to_string(settings.distance) + " / LOAD RADIUS " + std::to_string(effective_distance(settings.distance)) + " / LOADED " + std::to_string(cache.size()),1,{235,244,236,255});
+            text(renderer,18,138,"DIST NATIVE " + std::to_string(native_dist) + " / TOTAL " + std::to_string(total_dist) + " / LOADED " + std::to_string(cache.size()),1,{235,244,236,255});
             text(renderer,18,156,"PLAYERS " + std::to_string(others.size()+1),1,{235,244,236,255});
-            text(renderer,18,174,(gl_scene ? "OPENGL SCENE  MESHES " + std::to_string(gl_scene->mesh_count()) : "TEST FIXTURE") + "  SDL " + driver,1,{235,244,236,255});
+            text(renderer,18,174,(gl_scene ? "OPENGL MESHES " + std::to_string(gl_scene->mesh_count()) + "  LOD " + std::to_string(gl_scene->lod_drawable_count()) + " (L" + std::to_string(gl_scene->active_lod_levels()) + ")" : "TEST FIXTURE") + "  SDL " + driver,1,{235,244,236,255});
             text(renderer,18,192,external?"SERVER " + host : "SERVER EMBEDDED LOCALHOST",1,{235,244,236,255});
             text(renderer,18,210,gl_scene && gl_scene->budget_hit()?"OPENGL MESH BUDGET HIT":"NETWORK " + status,1,{235,244,236,255});
             text(renderer,18,228,"REV CHECKS " + std::to_string(net_stats.revision_checks) + " / FULL " + std::to_string(net_stats.full_chunks) + " / SAME " + std::to_string(net_stats.unchanged_chunks),1,{235,244,236,255});
@@ -2078,7 +2163,7 @@ int main(int argc,char** argv) {
             if(graphics) {
                 rect(renderer,225,85,510,440,{20,39,40,245});
                 text(renderer,345,102,"GRAPHICS",3,{237,248,239,255});
-                text(renderer,270,146,"DISTANCE " + std::to_string(settings.distance) + " CHUNKS / STREAMING",1,{190,220,200,255});
+                text(renderer,260,150,"D  NATIVE DETAIL " + std::to_string(native_dist) + " CHUNKS (" + std::to_string((native_dist*16+5)/10) + " M / 1X VOXELS)",1,{190,220,200,255});
                 rect(renderer,255,170,450,40,{47,72,67,255});
                 rect(renderer,300,188,380,5,{120,155,145,255});
                 auto slider_it=std::find(distance_steps.begin(),distance_steps.end(),settings.distance);
@@ -2091,7 +2176,14 @@ int main(int argc,char** argv) {
 #endif
                 rect(renderer,255,260,450,40,{47,72,67,255});
                 text(renderer,270,274,settings.fullscreen?"F  FULLSCREEN ON":"F  FULLSCREEN OFF",2,{230,244,233,255});
-                text(renderer,270,353,"ACTUAL LOAD RADIUS MAX 63 CHUNKS",1,{180,195,185,255});
+                text(renderer,260,316,"L  TOTAL VIEW " + std::to_string(total_dist) + " CHUNKS (" + std::to_string((total_dist*16+5)/10) + (total_dist>native_dist?" M / SMOOTH LOD)":" M / LOD OFF)"),1,{190,220,200,255});
+                rect(renderer,255,336,450,40,{47,72,67,255});
+                rect(renderer,300,354,380,5,{120,155,145,255});
+                auto tot_it=std::lower_bound(total_distance_steps.begin(),total_distance_steps.end(),total_dist);
+                auto tot_index=tot_it==total_distance_steps.end()?std::ptrdiff_t(total_distance_steps.size()-1):std::distance(total_distance_steps.begin(),tot_it);
+                int tot_knob=300+int(tot_index*380/(total_distance_steps.size()-1));
+                rect(renderer,tot_knob-5,346,10,20,{155,232,184,255});
+                text(renderer,260,384,"DRAG SLIDERS OR PRESS D / L",1,{180,195,185,255});
                 rect(renderer,255,405,450,40,{47,72,67,255});
                 text(renderer,270,419,settings.vsync?"T  VSYNC ON":"T  VSYNC OFF",2,{230,244,233,255});
                 rect(renderer,255,455,450,40,{93,166,127,255});
@@ -2135,8 +2227,13 @@ int main(int argc,char** argv) {
                 frame_stats.gl_prepare_sum+=gl_timing.prepare_ms;frame_stats.gl_prepare_max=std::max(frame_stats.gl_prepare_max,gl_timing.prepare_ms);
                 frame_stats.gl_prune_sum+=gl_timing.prune_ms;frame_stats.gl_prune_max=std::max(frame_stats.gl_prune_max,gl_timing.prune_ms);
                 frame_stats.gl_draw_sum+=gl_timing.terrain_draw_ms;frame_stats.gl_draw_max=std::max(frame_stats.gl_draw_max,gl_timing.terrain_draw_ms);
+                frame_stats.gl_lod_prepare_sum+=gl_timing.lod_prepare_ms;frame_stats.gl_lod_prepare_max=std::max(frame_stats.gl_lod_prepare_max,gl_timing.lod_prepare_ms);
+                frame_stats.gl_lod_draw_sum+=gl_timing.lod_draw_ms;frame_stats.gl_lod_draw_max=std::max(frame_stats.gl_lod_draw_max,gl_timing.lod_draw_ms);
                 frame_stats.gl_mesh_entries_max=std::max(frame_stats.gl_mesh_entries_max,gl_timing.mesh_entries);
                 frame_stats.gl_terrain_draws_max=std::max(frame_stats.gl_terrain_draws_max,gl_timing.terrain_draws);
+                frame_stats.gl_lod_mesh_entries_max=std::max(frame_stats.gl_lod_mesh_entries_max,gl_timing.lod_mesh_entries);
+                frame_stats.gl_lod_draws_max=std::max(frame_stats.gl_lod_draws_max,gl_timing.lod_draws);
+                frame_stats.gl_lod_gpu_bytes_max=std::max(frame_stats.gl_lod_gpu_bytes_max,gl_timing.lod_gpu_bytes);
             }
             frame_stats.paused+=paused;frame_stats.loading+=loading;frame_stats.backends|=gl_scene?1u:4u;
             if(present_end-last_frame_log>=std::chrono::seconds(2)) {
@@ -2155,8 +2252,15 @@ int main(int argc,char** argv) {
                     {"gl_prune_cpu_ms_max",std::to_string(frame_stats.gl_prune_max)},
                     {"gl_terrain_draw_cpu_ms_mean",std::to_string(frame_stats.gl_frames?frame_stats.gl_draw_sum/frame_stats.gl_frames:0)},
                     {"gl_terrain_draw_cpu_ms_max",std::to_string(frame_stats.gl_draw_max)},
+                    {"gl_lod_prepare_cpu_ms_mean",std::to_string(frame_stats.gl_frames?frame_stats.gl_lod_prepare_sum/frame_stats.gl_frames:0)},
+                    {"gl_lod_prepare_cpu_ms_max",std::to_string(frame_stats.gl_lod_prepare_max)},
+                    {"gl_lod_draw_cpu_ms_mean",std::to_string(frame_stats.gl_frames?frame_stats.gl_lod_draw_sum/frame_stats.gl_frames:0)},
+                    {"gl_lod_draw_cpu_ms_max",std::to_string(frame_stats.gl_lod_draw_max)},
                     {"gl_mesh_entries_max",std::to_string(frame_stats.gl_mesh_entries_max)},
-                    {"gl_terrain_draws_max",std::to_string(frame_stats.gl_terrain_draws_max)}});
+                    {"gl_terrain_draws_max",std::to_string(frame_stats.gl_terrain_draws_max)},
+                    {"gl_lod_mesh_entries_max",std::to_string(frame_stats.gl_lod_mesh_entries_max)},
+                    {"gl_lod_draws_max",std::to_string(frame_stats.gl_lod_draws_max)},
+                    {"gl_lod_gpu_bytes_max",std::to_string(frame_stats.gl_lod_gpu_bytes_max)}});
                 frame_stats={};last_frame_log=present_end;
             }
         }

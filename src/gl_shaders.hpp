@@ -26,6 +26,8 @@ static constexpr const char* gl_scene_frag=R"GLSL(
 #version 120
 uniform sampler2D atlas;
 uniform float max_distance;
+uniform float pixel_world_scale;
+uniform float horizon_fade;
 varying vec3 position;
 varying vec3 normal;
 varying float material;
@@ -33,6 +35,15 @@ varying float distance_to_eye;
 varying float ambient;
 varying vec3 block_light;
 varying float sunlight;
+vec3 sample_atlas_mip(float u, float v, float layer, float m) {
+    float scale=exp2(-m);
+    float tile=64.0*scale;
+    float tx=mod(floor(u*scale),tile);
+    float ty=mod(floor(v*scale),tile);
+    float x_off=128.0-128.0*scale;
+    vec2 uv=vec2((x_off+tx+0.5)/128.0,(layer*64.0+ty+0.5)/1600.0);
+    return texture2D(atlas,uv).rgb;
+}
 void main() {
     int id=int(floor(material+0.5));
     float layer=7.0;
@@ -46,11 +57,18 @@ void main() {
     vec3 cell=floor(position-normal*0.001);
     float u=abs(normal.x)>0.5?cell.z:cell.x;
     float v=abs(normal.y)>0.5?cell.z:cell.y;
-    vec2 uv=vec2((mod(u,64.0)+0.5)/64.0,(mod(v,64.0)+layer*64.0+0.5)/1600.0);
-    vec3 color=texture2D(atlas,uv).rgb;
+    float lod=clamp(log2(max(distance_to_eye*pixel_world_scale,1.0)),0.0,6.0);
+    float m0=floor(lod);
+    vec3 color=sample_atlas_mip(u,v,layer,m0);
+    float blend=lod-m0;
+    if(blend>0.001) {
+        color=mix(color,sample_atlas_mip(u,v,layer,min(m0+1.0,6.0)),blend);
+    }
     color*=(normal.y>0.5?1.0:abs(normal.x)>0.5?0.72:0.84)*ambient;
     color*=vec3(0.08+0.92*sunlight)+block_light*0.85;
-    float fog=clamp((distance_to_eye-max_distance*0.5)/(max_distance*0.5),0.0,1.0)*0.8;
+    float fog=horizon_fade>0.5
+        ? smoothstep(max_distance*0.45,max_distance*0.98,distance_to_eye)
+        : clamp((distance_to_eye-max_distance*0.5)/(max_distance*0.5),0.0,1.0)*0.8;
     gl_FragColor=vec4(mix(color,vec3(.59,.72,.80),fog),1.0);
 }
 )GLSL";

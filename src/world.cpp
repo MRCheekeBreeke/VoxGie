@@ -133,18 +133,22 @@ bool leaf_shape(Vec3 p) noexcept {
     return coords[plane]==normal && length<=2 && width<=(length==2 ? 0 : 1);
 }
 std::shared_ptr<const OrganicTree> cached_organic(std::int64_t x,std::int64_t z,bool expanded,bool fuller,bool biome) {
-    static std::mutex mutex;
-    static std::unordered_map<Vec3,std::shared_ptr<const OrganicTree>,Vec3Hash> cache;
-    static std::deque<Vec3> insertion_order;
-    // Bound retained geometry even if callers inspect many grid cells. Active
-    // shared_ptrs remain valid when an entry is evicted.
-    constexpr std::size_t cache_limit=96;
+    struct Shard {
+        std::mutex mutex;
+        std::unordered_map<Vec3,std::shared_ptr<const OrganicTree>,Vec3Hash> cache;
+        std::deque<Vec3> insertion_order;
+    };
+    static constexpr std::size_t shard_count=16, shard_limit=32;
+    static std::array<Shard,shard_count> shards;
+    // Bound retained geometry across shards even when LOD workers inspect many
+    // grid cells concurrently. Active shared_ptrs remain valid on eviction.
     Vec3 key{x,biome ? 3 : fuller ? 2 : expanded ? 1 : 0,z};
-    std::lock_guard lock(mutex);
-    auto it=cache.find(key); if(it!=cache.end()) return it->second;
+    auto& s=shards[Vec3Hash{}(key)%shard_count];
+    std::lock_guard lock(s.mutex);
+    auto it=s.cache.find(key); if(it!=s.cache.end()) return it->second;
     auto result=std::make_shared<const OrganicTree>(biome ? generate_biome_tree(x,z) : generate_organic_tree(x,z,expanded,fuller));
-    if(cache.size()>=cache_limit) {cache.erase(insertion_order.front());insertion_order.pop_front();}
-    cache.emplace(key,result);insertion_order.push_back(key);return result;
+    if(s.cache.size()>=shard_limit) {s.cache.erase(s.insertion_order.front());s.insertion_order.pop_front();}
+    s.cache.emplace(key,result);s.insertion_order.push_back(key);return result;
 }
 std::vector<std::shared_ptr<const OrganicTree>> organic_near(std::int64_t x,std::int64_t z,bool expanded,bool fuller,bool biome) {
     std::vector<std::shared_ptr<const OrganicTree>> trees;
@@ -188,6 +192,84 @@ Biome biome_at(std::int64_t x,std::int64_t z) noexcept {
     if(temperature < -.05) return Biome::taiga;
     if(moisture > .12) return Biome::forest;
     return Biome::temperate;
+}
+int terrain_ground_height(TerrainVersion version, std::int64_t x, std::int64_t z) noexcept {
+    return version==TerrainVersion::legacy ? height(x,z) : natural_height(x,z);
+}
+Voxel terrain_ground_voxel(TerrainVersion version, Biome biome, int ground_y, std::int64_t y, bool surface_cell) noexcept {
+    if(version==TerrainVersion::legacy) {
+        if(surface_cell) return grass;
+        return ground_y-y<=15 ? dirt : stone;
+    }
+    const auto depth = surface_cell ? std::int64_t{0} : std::max<std::int64_t>(1, ground_y - y);
+    Voxel v = ground(ground_y - depth, ground_y);
+    if(version==TerrainVersion::biomes) {
+        if(biome==Biome::desert && depth<5) v=sand;
+        if(biome==Biome::tundra && surface_cell && ground_y>=-13) v=snow;
+    }
+    return v;
+}
+std::shared_ptr<const OrganicTree> cached_world_tree(TerrainVersion version, std::int64_t gx, std::int64_t gz) {
+    if(version<TerrainVersion::organic) return {};
+    const auto seed_base=mix(std::uint64_t(gx)^mix(std::uint64_t(gz)+781));
+    auto s1=mix(seed_base); double xx=double(gx*80)+12+double(s1%1000000)/1000000.0*56;
+    auto s2=mix(s1); double zz=double(gz*80)+12+double(s2%1000000)/1000000.0*56;
+    auto s3=mix(s2); double r3=double(s3%1000000)/1000000.0;
+    const bool expanded=version!=TerrainVersion::organic;
+    if((std::abs(xx)<105 && std::abs(zz)<105) || (!expanded && (xx<-470 || xx>470 || zz<-470 || zz>470)) || r3<0.2) return {};
+    return cached_organic(gx,gz,expanded,version==TerrainVersion::canopy,version==TerrainVersion::biomes);
+}
+DistantTreeSummary describe_world_tree(TerrainVersion version, std::int64_t gx, std::int64_t gz) noexcept {
+    DistantTreeSummary out{};
+    if(version==TerrainVersion::legacy) return out;
+    auto seed=mix(std::uint64_t(gx)^mix(std::uint64_t(gz)+781));
+    auto rnd=[&] {seed=mix(seed);return double(seed%1000000)/1000000.0;};
+    const double xx=double(gx*80)+12+rnd()*56, zz=double(gz*80)+12+rnd()*56;
+    if(version==TerrainVersion::natural || version==TerrainVersion::leafy) {
+        const auto ix=std::int64_t(xx), iz=std::int64_t(zz);
+        if((std::abs(xx)<105 && std::abs(zz)<105) || xx<-500 || xx>500 || zz<-500 || zz>500 || rnd()<0.2) return out;
+        const int by=natural_height(ix,iz)+1;
+        if(by<-11 || by>22) return out;
+        out.valid=true; out.x=ix; out.base_y=by; out.z=iz;
+        out.height=48+int(rnd()*35); out.trunk_radius=2.3+rnd()*1.6;
+        out.crown_start=int(out.height*0.42); out.crown_radius=18.5;
+        return out;
+    }
+    const bool expanded=version!=TerrainVersion::organic;
+    const bool fuller=version==TerrainVersion::canopy || version==TerrainVersion::biomes;
+    if((std::abs(xx)<105 && std::abs(zz)<105) || (!expanded && (xx<-470 || xx>470 || zz<-470 || zz>470)) || rnd()<0.2) return out;
+    if(fuller && (xx<-coordinate_limit+56 || xx>=coordinate_limit-56 || zz<-coordinate_limit+56 || zz>=coordinate_limit-56)) return out;
+    const auto x=std::int64_t(std::floor(xx)), z=std::int64_t(std::floor(zz));
+    const int ground_y=natural_height(x,z);
+    if(ground_y<-11 || ground_y>=22) return out;
+    int species=0;
+    if(version==TerrainVersion::biomes) {
+        const auto biome=biome_at(x,z);
+        const auto choice=mix(std::uint64_t(gx)^mix(std::uint64_t(gz)+11233));
+        if(biome==Biome::desert || (biome==Biome::tundra && choice%5!=0)) return out;
+        if(biome==Biome::taiga) species=(choice%5==0?1:choice%2?3:4);
+        else if(biome==Biome::tundra) species=3;
+        else {int n=int(choice%8);species=n<3?0:n<5?1:n<7?2:n==7?4:3;}
+    }
+    out.valid=true; out.x=x; out.base_y=ground_y+1; out.z=z;
+    if(species<=2) {
+        const int trunks=rnd()<0.28 ? (rnd()<0.2 ? 3 : 2) : 1;
+        out.height=51+int(rnd()*28);
+        out.crown_start=int(out.height*0.38);
+        out.crown_radius=fuller ? 19.0 : 16.5;
+        out.trunk_radius=trunks>1 ? 3.5 : 2.5;
+        out.bark=species==1?birch_bark:species==2?maple_bark:oak_bark;
+        out.leaves=species==1?birch_leaves:species==2?maple_leaves:oak_leaves;
+    } else {
+        out.conical=true;
+        out.height=55+int(rnd()*26);
+        out.crown_start=species==3 ? 13 : out.height*53/100;
+        out.crown_radius=species==3 ? 16.0 : 13.0;
+        out.trunk_radius=2.0;
+        out.bark=species==3?spruce_bark:pine_bark;
+        out.leaves=species==3?spruce_leaves:pine_leaves;
+    }
+    return out;
 }
 OrganicTree generate_organic_tree(std::int64_t gx,std::int64_t gz,bool expanded,bool fuller) {
     OrganicTree tree;

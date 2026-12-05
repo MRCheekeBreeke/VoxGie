@@ -1,10 +1,13 @@
 // OpenGL 2.1 compatibility backend. Included here to share Cache/Hit without
 // exposing client-side networking types to the engine.
 #include "gl_shaders.hpp"
+#include "voxgie/lod.hpp"
 // CPU submission timings only; asynchronous GPU execution is not measured.
 struct GLSceneTiming {
     double prepare_ms=0,prune_ms=0,terrain_draw_ms=0;
     std::size_t mesh_entries=0,terrain_draws=0;
+    double lod_prepare_ms=0,lod_draw_ms=0;
+    std::size_t lod_mesh_entries=0,lod_draws=0,lod_gpu_bytes=0;
 };
 class GLScene {
     // Positions stay full precision for large/rotated entity geometry. Colour
@@ -18,6 +21,9 @@ class GLScene {
     };
     static_assert(sizeof(Vertex)==32);
     struct Mesh { GLuint buffer=0; int count=0; std::array<std::uint64_t,36> signature{}; std::uint64_t checked_epoch=0; bool rejected=false; std::uint64_t memory_generation=0,priority_generation=0; std::size_t required_bytes=0,draw_index=no_drawable_mesh; };
+    using LodSignature = typename LodMeshWorker<Vertex>::Signature;
+    struct LodDrawable { LodCell cell{}; GLuint buffer=0; int count=0; };
+    struct LodMesh { GLuint buffer=0; int count=0; LodSignature signature{}; bool ready=false; bool rejected=false; std::uint64_t memory_generation=0; std::size_t required_bytes=0,draw_index=no_drawable_mesh; };
 #define GL_BASE_LIST(X) \
     X(glGetIntegerv) X(glGetError) X(glPushAttrib) X(glPopAttrib) X(glPushClientAttrib) X(glPopClientAttrib) \
     X(glMatrixMode) X(glPushMatrix) X(glPopMatrix) X(glLoadIdentity) X(glLoadMatrixd) X(glTranslated) X(glRotated) X(glFrustum) X(glViewport) \
@@ -51,12 +57,24 @@ class GLScene {
     PFNGLACTIVETEXTUREPROC active_texture_=nullptr;
     PFNGLCLIENTACTIVETEXTUREARBPROC client_active_texture_=nullptr;
     GLuint program_=0, material_texture_=0, stream_buffer_=0;
-    GLint phase_=-1, max_distance_=-1, atlas_location_=-1,chunk_offset_=-1;
+    GLint phase_=-1, max_distance_=-1, atlas_location_=-1, chunk_offset_=-1, pixel_world_scale_=-1, horizon_fade_=-1;
     SDL_Window* window_;
     std::unique_ptr<TerrainMeshWorker<Vertex>> worker_;
     std::unique_ptr<EntityMeshWorker<Vertex>> entity_worker_;
+    std::unique_ptr<LodMeshWorker<Vertex>> lod_worker_;
     std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
     DrawableMeshList<GLuint> draw_meshes_;
+    std::unordered_map<LodCell,LodMesh,LodCellHash> lod_meshes_;
+    std::vector<LodDrawable> lod_draw_meshes_;
+    LodLayout lod_layout_{};
+    TerrainVersion lod_version_=TerrainVersion::biomes;
+    std::shared_ptr<const LodEditSnapshot> lod_edits_prev_;
+    std::vector<LodTarget> lod_targets_;
+    std::size_t lod_cursor_=0, lod_gpu_bytes_=0;
+    std::uint64_t lod_memory_generation_=0, lod_mesh_builds_=0;
+    std::size_t lod_budget_=256u*1024u*1024u;
+    std::unordered_set<Vec3,Vec3Hash> held_lod1_cells_;
+    std::unordered_set<LodCell,LodCellHash> suppressed_lod_cells_;
     std::vector<MeshEvictionCandidate> eviction_candidates_;
     std::vector<GLuint> doomed_buffers_;
     std::vector<Vec3> lost_coords_;
@@ -77,6 +95,42 @@ class GLScene {
     std::size_t budget_=256u*1024u*1024u;
     static constexpr std::array<Vec3,6> neighbors={Vec3{-1,0,0},Vec3{1,0,0},Vec3{0,-1,0},Vec3{0,1,0},Vec3{0,0,-1},Vec3{0,0,1}};
     static Vec3 add(Vec3 a, Vec3 b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
+    static std::int64_t floor_div_lod(std::int64_t n,std::int64_t d) noexcept {
+        const auto q=n/d,r=n%d;return q-(r<0?1:0);
+    }
+    static std::vector<std::uint32_t> build_mip_atlas() {
+        constexpr int atlas_w=128,atlas_h=texture_size*texture_layers;
+        std::vector<std::uint32_t> atlas(std::size_t(atlas_w)*std::size_t(atlas_h),0u);
+        for(int layer=0;layer<texture_layers;++layer) {
+            const int y0=layer*texture_size;
+            const std::size_t src_base=std::size_t(layer)*texture_size*texture_size;
+            for(int y=0;y<texture_size;++y) {
+                for(int x=0;x<texture_size;++x) {
+                    atlas[std::size_t(y0+y)*atlas_w+std::size_t(x)]=material_pixels[src_base+std::size_t(y)*texture_size+std::size_t(x)];
+                }
+            }
+            for(int m=1;m<=6;++m) {
+                const int prev_size=texture_size>>(m-1),cur_size=texture_size>>m;
+                const int prev_x=128-2*prev_size,cur_x=128-2*cur_size;
+                for(int y=0;y<cur_size;++y) {
+                    for(int x=0;x<cur_size;++x) {
+                        const std::uint32_t p00=atlas[std::size_t(y0+2*y)*atlas_w+std::size_t(prev_x+2*x)];
+                        const std::uint32_t p10=atlas[std::size_t(y0+2*y)*atlas_w+std::size_t(prev_x+2*x+1)];
+                        const std::uint32_t p01=atlas[std::size_t(y0+2*y+1)*atlas_w+std::size_t(prev_x+2*x)];
+                        const std::uint32_t p11=atlas[std::size_t(y0+2*y+1)*atlas_w+std::size_t(prev_x+2*x+1)];
+                        std::uint32_t packed=0;
+                        for(int c=0;c<4;++c) {
+                            const int shift=c*8;
+                            const std::uint32_t avg=((p00>>shift&255u)+(p10>>shift&255u)+(p01>>shift&255u)+(p11>>shift&255u)+2u)>>2;
+                            packed|=avg<<shift;
+                        }
+                        atlas[std::size_t(y0+y)*atlas_w+std::size_t(cur_x+x)]=packed;
+                    }
+                }
+            }
+        }
+        return atlas;
+    }
     std::array<std::uint64_t,36> signature(const Cache& cache,Vec3 c) {++signature_checks_;return cache.mesh_signature(c);}
     void flush_doomed_buffers() {
         if(!doomed_buffers_.empty()) {
@@ -98,6 +152,143 @@ class GLScene {
         doomed_buffers_.reserve(doomed_buffers_.size()+1);
         erase_defer_delete(it);
         flush_doomed_buffers();
+    }
+    void erase_lod_defer_delete(typename std::unordered_map<LodCell,LodMesh,LodCellHash>::iterator it) {
+        if(it->second.buffer) {
+            doomed_buffers_.push_back(it->second.buffer);
+            lod_gpu_bytes_-=std::size_t(it->second.count)*sizeof(Vertex);
+            ++lod_memory_generation_;
+            const std::size_t idx=it->second.draw_index;
+            if(idx<lod_draw_meshes_.size()) {
+                const std::size_t last=lod_draw_meshes_.size()-1;
+                if(idx!=last) {
+                    lod_draw_meshes_[idx]=lod_draw_meshes_[last];
+                    auto moved=lod_meshes_.find(lod_draw_meshes_[idx].cell);
+                    if(moved!=lod_meshes_.end())moved->second.draw_index=idx;
+                }
+                lod_draw_meshes_.pop_back();
+            }
+        }
+        lod_meshes_.erase(it);
+    }
+    void clear_all_lod() {
+        if(!lod_meshes_.empty()) {
+            doomed_buffers_.reserve(doomed_buffers_.size()+lod_draw_meshes_.size());
+            for(const auto& d:lod_draw_meshes_)if(d.buffer)doomed_buffers_.push_back(d.buffer);
+            flush_doomed_buffers();
+            lod_draw_meshes_.clear();
+            lod_meshes_.clear();
+            lod_gpu_bytes_=0;
+            ++lod_memory_generation_;
+        }
+        lod_targets_.clear();
+        lod_cursor_=0;
+        lod_layout_={};
+        lod_edits_prev_.reset();
+        held_lod1_cells_.clear();
+        suppressed_lod_cells_.clear();
+        if(lod_worker_)lod_worker_->discard_stale(lod_layout_,lod_version_,nullptr);
+    }
+    double lod_priority_distance(const LodCell& cell) const noexcept {
+        const double s=double(std::int64_t{1}<<cell.level);
+        const double x=(double(cell.coord.x)+0.5)*16.0*s-priority_eye_.x;
+        const double y=(double(cell.coord.y)+0.5)*16.0*s-priority_eye_.y;
+        const double z=(double(cell.coord.z)+0.5)*16.0*s-priority_eye_.z;
+        return x*x+y*y+z*z;
+    }
+    void evict_lod_farther(const LodCell& target,std::size_t bytes) {
+        if(bytes<=lod_budget_-lod_gpu_bytes_)return;
+        const double target_d2=lod_priority_distance(target);
+        struct Cand {LodCell cell;double d2;std::size_t bytes;};
+        std::vector<Cand> cands;
+        cands.reserve(lod_draw_meshes_.size());
+        std::size_t reclaimable=0;
+        for(const auto& m:lod_draw_meshes_) {
+            const double d2=lod_priority_distance(m.cell);
+            if(d2>target_d2 && m.count>0) {
+                const std::size_t b=std::size_t(m.count)*sizeof(Vertex);
+                cands.push_back({m.cell,d2,b});
+                reclaimable+=b;
+            }
+        }
+        const std::size_t needed=bytes-(lod_budget_-lod_gpu_bytes_);
+        if(reclaimable<needed)return;
+        std::sort(cands.begin(),cands.end(),[](const Cand& a,const Cand& b){return a.d2>b.d2;});
+        std::size_t freed=0;
+        doomed_buffers_.reserve(doomed_buffers_.size()+cands.size());
+        for(const auto& c:cands) {
+            if(freed>=needed)break;
+            auto it=lod_meshes_.find(c.cell);
+            if(it==lod_meshes_.end())continue;
+            const auto sig=it->second.signature;
+            erase_lod_defer_delete(it);
+            lod_meshes_.emplace(c.cell,LodMesh{0,0,sig,false,true,lod_memory_generation_,c.bytes,no_drawable_mesh});
+            freed+=c.bytes;
+        }
+        flush_doomed_buffers();
+    }
+    void install_lod_mesh(const LodCell& cell,const LodSignature& sig,const std::vector<Vertex>& vertices) {
+        auto it=lod_meshes_.find(cell);
+        if(it!=lod_meshes_.end()) {
+            doomed_buffers_.reserve(doomed_buffers_.size()+1);
+            erase_lod_defer_delete(it);
+            flush_doomed_buffers();
+        }
+        if(vertices.empty()) {
+            lod_meshes_.emplace(cell,LodMesh{0,0,sig,true,false,0,0,no_drawable_mesh});
+            return;
+        }
+        const std::size_t bytes=vertices.size()*sizeof(Vertex);
+        if(bytes>lod_budget_) {
+            lod_meshes_.emplace(cell,LodMesh{0,0,sig,false,true,lod_memory_generation_,bytes,no_drawable_mesh});
+            return;
+        }
+        evict_lod_farther(cell,bytes);
+        if(bytes>lod_budget_-lod_gpu_bytes_) {
+            lod_meshes_.emplace(cell,LodMesh{0,0,sig,false,true,lod_memory_generation_,bytes,no_drawable_mesh});
+            return;
+        }
+        for(int i=0;i<16 && glGetError_()!=GL_NO_ERROR;++i) {}
+        GLuint buffer=0; gen_(1,&buffer); bind_(GL_ARRAY_BUFFER,buffer);
+        data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(bytes),vertices.data(),GL_STATIC_DRAW);
+        if(!buffer || glGetError_()!=GL_NO_ERROR) {
+            if(buffer)del_(1,&buffer);
+            lod_meshes_.emplace(cell,LodMesh{0,0,sig,false,true,lod_memory_generation_,bytes,no_drawable_mesh});
+            return;
+        }
+        const int count=static_cast<int>(vertices.size());
+        const std::size_t draw_idx=lod_draw_meshes_.size();
+        lod_draw_meshes_.push_back({cell,buffer,count});
+        try {
+            lod_meshes_.emplace(cell,LodMesh{buffer,count,sig,true,false,0,0,draw_idx});
+        } catch(...) {
+            lod_draw_meshes_.pop_back();
+            del_(1,&buffer);
+            throw;
+        }
+        lod_gpu_bytes_+=bytes;
+    }
+    bool is_lod_cell_ready(const LodCell& cell,TerrainVersion version,const LodEditSnapshot* edits) const noexcept {
+        if(!lod_layout_.contains_lod_cell(cell))return false;
+        const std::int64_t s=std::int64_t{1}<<cell.level;
+        const std::int64_t cell_world=16*s;
+        const std::int64_t surf_min_wy=(version==TerrainVersion::legacy)?-48:-80;
+        const std::int64_t surf_max_wy=(version==TerrainVersion::legacy)?32:176;
+        const std::int64_t band_ly0=floor_div_lod(surf_min_wy-s,cell_world);
+        const std::int64_t band_ly1=floor_div_lod(surf_max_wy+s,cell_world);
+        if((cell.coord.y<band_ly0 || cell.coord.y>band_ly1) && (!edits || edits->region_signature(cell)==0)) {
+            return true;
+        }
+        if(cell.level==lod_layout_.max_level) {
+            const double cx_world=double(lod_layout_.centre.x)*16.0+8.0;
+            const double cz_world=double(lod_layout_.centre.z)*16.0+8.0;
+            const double wx=(double(cell.coord.x)+0.5)*double(cell_world)-cx_world;
+            const double wz=(double(cell.coord.z)+0.5)*double(cell_world)-cz_world;
+            const double max_r=double(lod_layout_.total_radius*16)+double(cell_world)*1.5;
+            if(wx*wx+wz*wz>max_r*max_r)return true;
+        }
+        auto it=lod_meshes_.find(cell);
+        return it!=lod_meshes_.end() && it->second.ready;
     }
     double priority_distance(Vec3 c) const {
         double x=c.x*16.0+8-priority_eye_.x,y=c.y*16.0+8-priority_eye_.y,z=c.z*16.0+8-priority_eye_.z;
@@ -206,7 +397,7 @@ class GLScene {
         draw_vertices(stream_buffer_,static_cast<int>(vertices.size()));
     }
 public:
-    explicit GLScene(SDL_Window* window,std::size_t budget=256u*1024u*1024u,bool async_mesh=false): window_(window),worker_(async_mesh?std::make_unique<TerrainMeshWorker<Vertex>>(encode_mesh):nullptr),entity_worker_(async_mesh?std::make_unique<EntityMeshWorker<Vertex>>(encode_entity):nullptr),budget_(budget) {}
+    explicit GLScene(SDL_Window* window,std::size_t budget=256u*1024u*1024u,bool async_mesh=false): window_(window),worker_(async_mesh?std::make_unique<TerrainMeshWorker<Vertex>>(encode_mesh):nullptr),entity_worker_(async_mesh?std::make_unique<EntityMeshWorker<Vertex>>(encode_entity):nullptr),lod_worker_(async_mesh?std::make_unique<LodMeshWorker<Vertex>>(encode_mesh):nullptr),budget_(budget) {}
     bool init() {
 #define LOAD_GL(name) name##_ = reinterpret_cast<decltype(name##_)>(SDL_GL_GetProcAddress(#name)); if(!name##_) return false;
         GL_BASE_LIST(LOAD_GL)
@@ -240,18 +431,21 @@ public:
         GLint linked=0;if(program_) get_program_(program_,GL_LINK_STATUS,&linked);
         if(!linked) {char log[2048]{};if(program_)program_log_(program_,sizeof(log),nullptr,log);std::cerr<<"OpenGL shader link: "<<log<<'\n';return false;}
         phase_=uniform_location_(program_,"phase");max_distance_=uniform_location_(program_,"max_distance");atlas_location_=uniform_location_(program_,"atlas");chunk_offset_=uniform_location_(program_,"chunk_offset");
+        pixel_world_scale_=uniform_location_(program_,"pixel_world_scale");horizon_fade_=uniform_location_(program_,"horizon_fade");
         glGenTextures_(1,&material_texture_);if(!material_texture_) return false;
         active_texture_(GL_TEXTURE0);glBindTexture_(GL_TEXTURE_2D,material_texture_);
         glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
         glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
-        glTexImage2D_(GL_TEXTURE_2D,0,GL_RGBA,texture_size,texture_size*texture_layers,0,GL_RGBA,GL_UNSIGNED_BYTE,material_pixels.data());
+        const auto mip_atlas=build_mip_atlas();
+        glTexImage2D_(GL_TEXTURE_2D,0,GL_RGBA,128,texture_size*texture_layers,0,GL_RGBA,GL_UNSIGNED_BYTE,mip_atlas.data());
         return glGetError_()==GL_NO_ERROR;
     }
     ~GLScene() {
-        worker_.reset();entity_worker_.reset();
+        worker_.reset();entity_worker_.reset();lod_worker_.reset();
         if(del_) {
-            doomed_buffers_.reserve(doomed_buffers_.size()+draw_meshes_.size()+entity_meshes_.size()+1);
+            doomed_buffers_.reserve(doomed_buffers_.size()+draw_meshes_.size()+lod_draw_meshes_.size()+entity_meshes_.size()+1);
             for(const auto& mesh:draw_meshes_.items()) doomed_buffers_.push_back(mesh.buffer);
+            for(const auto& mesh:lod_draw_meshes_) if(mesh.buffer) doomed_buffers_.push_back(mesh.buffer);
             for(auto& [_,mesh]:entity_meshes_) if(mesh.buffer) doomed_buffers_.push_back(mesh.buffer);
             if(stream_buffer_)doomed_buffers_.push_back(stream_buffer_);
             flush_doomed_buffers();
@@ -261,23 +455,29 @@ public:
     }
     std::size_t mesh_count() const { return meshes_.size(); }
     std::size_t drawable_mesh_count() const { return draw_meshes_.size(); }
+    std::size_t lod_mesh_count() const { return lod_meshes_.size(); }
+    std::size_t lod_drawable_count() const { return lod_draw_meshes_.size(); }
+    std::size_t lod_gpu_bytes() const { return lod_gpu_bytes_; }
+    int active_lod_levels() const { return lod_layout_.enabled ? lod_layout_.max_level : 0; }
+    std::uint64_t lod_mesh_builds() const { return lod_mesh_builds_; }
     bool has_chunk_geometry(Vec3 c) const {auto it=meshes_.find(c);return it!=meshes_.end() && it->second.buffer!=0;}
     std::uint64_t signature_checks() const {return signature_checks_;}
     bool budget_hit() const { return rejected_meshes_>0 || rejected_entities_>0; }
     std::uint64_t mesh_builds() const {return mesh_builds_;}
     std::size_t gpu_bytes() const {return gpu_bytes_;}
     bool entity_budget_hit() const {return rejected_entities_>0;}
-    void render(const std::shared_ptr<const Cache>& cache_snapshot, const EntitySnapshot& entities,const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist, Hit selected,int brush, const std::shared_ptr<const ChunkOrderView>& order, GLSceneTiming* timing=nullptr) {
+    void render(const std::shared_ptr<const Cache>& cache_snapshot, const EntitySnapshot& entities,const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist, Hit selected,int brush, const std::shared_ptr<const ChunkOrderView>& order, GLSceneTiming* timing=nullptr, int native_chunks=0, int total_chunks=0, TerrainVersion terrain_version=TerrainVersion::biomes, const std::shared_ptr<const LodEditSnapshot>& lod_edits=nullptr) {
         if(timing)*timing={};
         const Cache& cache=*cache_snapshot;
         priority_eye_=eye;farthest_valid_=false;Vec3 eye_chunk{std::int64_t(std::floor(eye.x/16)),std::int64_t(std::floor(eye.y/16)),std::int64_t(std::floor(eye.z/16))};
         if(!(eye_chunk==priority_chunk_)) {priority_chunk_=eye_chunk;++priority_generation_;}
+        const bool lod_requested=(native_chunks>0 && total_chunks>native_chunks);
         // SDL's renderer state is restored exactly so its HUD can be queued afterward.
         glPushAttrib_(GL_ALL_ATTRIB_BITS); glPushClientAttrib_(GL_CLIENT_ALL_ATTRIB_BITS);
         GLint old_program=0; glGetIntegerv_(GL_CURRENT_PROGRAM,&old_program); use_(0);
         GLint old_matrix=0; glGetIntegerv_(GL_MATRIX_MODE,&old_matrix);
         glMatrixMode_(GL_PROJECTION); glPushMatrix_(); glLoadIdentity_();
-        const double n=0.2, f=std::max(maxdist+32,256.0), aspect=960.0/540;
+        const double n=maxdist>2048.0?0.5:0.2, f=std::max(maxdist*1.15+64.0,256.0), aspect=960.0/540;
         glFrustum_(-aspect*.65*n,aspect*.65*n,-.65*n,.65*n,n,f);
         Vector forward=look(yaw,pitch),right{std::cos(yaw),0,-std::sin(yaw)};
         Vector up{-std::sin(yaw)*std::sin(pitch),std::cos(pitch),-std::cos(yaw)*std::sin(pitch)};
@@ -293,7 +493,7 @@ public:
         glDisable_(GL_BLEND); glDisable_(GL_CULL_FACE); glDisable_(GL_LIGHTING); glDisable_(GL_ALPHA_TEST); glEnable_(GL_DEPTH_TEST);
         glDepthMask_(GL_TRUE); glDepthFunc_(GL_LEQUAL); glClearColor_(0.59f,0.72f,0.80f,1); glClear_(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
         glEnable_(GL_FOG); glFogi_(GL_FOG_MODE,GL_LINEAR); GLfloat fog[]={.59f,.72f,.80f,1}; glFogfv_(GL_FOG_COLOR,fog);
-        glFogf_(GL_FOG_START,float(maxdist*.5)); glFogf_(GL_FOG_END,float(maxdist));
+        glFogf_(GL_FOG_START,float(maxdist*(lod_requested?0.45:0.5))); glFogf_(GL_FOG_END,float(maxdist*(lod_requested?0.98:1.0)));
         // The +Z-forward camera reflects the view basis, so outward terrain
         // winding appears clockwise in the OpenGL framebuffer.
         glEnable_(GL_CULL_FACE);glCullFace_(GL_BACK);glFrontFace_(GL_CW);
@@ -301,6 +501,8 @@ public:
         glEnableClientState_(GL_VERTEX_ARRAY); glEnableClientState_(GL_COLOR_ARRAY);glEnableClientState_(GL_NORMAL_ARRAY);glEnableClientState_(GL_TEXTURE_COORD_ARRAY);
         active_texture_(GL_TEXTURE0);glBindTexture_(GL_TEXTURE_2D,material_texture_);use_(program_);
         uniform1i_(atlas_location_,0);uniform1f_(max_distance_,float(maxdist));
+        if(pixel_world_scale_>=0)uniform1f_(pixel_world_scale_,float(1.30/double(std::max(vh,1))));
+        if(horizon_fade_>=0)uniform1f_(horizon_fade_,lod_requested?1.0f:0.0f);
         auto phase_start=timing?Clock::now():Clock::time_point{};
         // At the end of the previous render, every mesh entry corresponds to
         // a non-empty chunk in previous_cache_. Remove stale meshes up front
@@ -387,9 +589,163 @@ public:
             }
         }
         if(timing) {auto now=Clock::now();timing->prepare_ms=std::chrono::duration<double,std::milli>(now-phase_start).count();timing->mesh_entries=meshes_.size();phase_start=now;}
+
+        // Distant clipmap LOD preparation & seamless parent/child transition state.
+        held_lod1_cells_.clear();
+        suppressed_lod_cells_.clear();
+        if(!lod_requested) {
+            if(!lod_meshes_.empty() || lod_layout_.enabled)clear_all_lod();
+        } else {
+            if(terrain_version!=lod_version_) {
+                clear_all_lod();
+                lod_version_=terrain_version;
+            }
+            const LodLayout desired_layout=LodLayout::compute(eye_chunk,native_chunks,total_chunks);
+            const bool layout_changed=(desired_layout.enabled!=lod_layout_.enabled ||
+                                       desired_layout.max_level!=lod_layout_.max_level ||
+                                       desired_layout.total_radius!=lod_layout_.total_radius ||
+                                       desired_layout.boxes!=lod_layout_.boxes);
+            const bool edits_changed=(lod_edits!=lod_edits_prev_);
+            if(layout_changed || edits_changed) {
+                lod_layout_=desired_layout;
+                lod_edits_prev_=lod_edits;
+                lod_targets_=build_lod_targets(lod_layout_,terrain_version,lod_edits.get());
+                lod_cursor_=0;
+                if(lod_worker_)lod_worker_->discard_stale(lod_layout_,terrain_version,lod_edits.get());
+            }
+            auto lod_start=Clock::now();
+            int lod_installed=0;
+            if(lod_worker_) {
+                typename LodMeshWorker<Vertex>::Result result;
+                while(lod_installed<32 && Clock::now()-lod_start<std::chrono::milliseconds(2) && lod_worker_->pop(result)) {
+                    if(result.error)std::rethrow_exception(result.error);
+                    if(!lod_layout_.contains_lod_cell(result.cell))continue;
+                    const std::uint8_t bmask=lod_layout_.border_mask(result.cell.level,result.cell.coord);
+                    const std::uint64_t esig=lod_edits?lod_edits->region_signature(result.cell):0;
+                    if(result.signature==LodSignature{terrain_version,bmask,esig}) {
+                        install_lod_mesh(result.cell,result.signature,result.vertices);
+                        ++lod_installed;
+                    }
+                }
+            }
+            // Reconcile out-of-ring LOD cells: hold old geometry only while its
+            // finer/coarser replacement is still building, preventing both gaps and Z-fighting.
+            for(auto it=lod_meshes_.begin();it!=lod_meshes_.end();) {
+                const LodCell cell=it->first;
+                if(lod_layout_.contains_lod_cell(cell)) {++it;continue;}
+                if(!it->second.buffer) {auto doomed=it++;erase_lod_defer_delete(doomed);continue;}
+                const std::int64_t g=std::int64_t{1}<<cell.level;
+                const Vec3 probe{cell.coord.x*g,cell.coord.y*g,cell.coord.z*g};
+                const int new_level=lod_layout_.level_for_chunk(probe);
+                if(new_level<0) {
+                    auto doomed=it++;erase_lod_defer_delete(doomed);continue;
+                }
+                if(new_level>cell.level) {
+                    const std::int64_t pg=std::int64_t{1}<<new_level;
+                    const LodCell parent{new_level,{floor_div_lod(probe.x,pg),floor_div_lod(probe.y,pg),floor_div_lod(probe.z,pg)}};
+                    if(is_lod_cell_ready(parent,terrain_version,lod_edits.get())) {
+                        auto doomed=it++;erase_lod_defer_delete(doomed);continue;
+                    }
+                    ++it;continue;
+                }
+                if(new_level==0) {
+                    if(cell.level>1) {
+                        auto doomed=it++;erase_lod_defer_delete(doomed);continue;
+                    }
+                    bool all_native_ready=true;
+                    for(int dy=0;dy<2 && all_native_ready;++dy)
+                        for(int dz=0;dz<2 && all_native_ready;++dz)
+                            for(int dx=0;dx<2 && all_native_ready;++dx) {
+                                const Vec3 nc{probe.x+dx,probe.y+dy,probe.z+dz};
+                                auto ch=cache.get(nc);
+                                if(ch && ch->empty)continue;
+                                auto mit=meshes_.find(nc);
+                                if(!ch || mit==meshes_.end() || mit->second.rejected)all_native_ready=false;
+                            }
+                    if(all_native_ready) {
+                        auto doomed=it++;erase_lod_defer_delete(doomed);continue;
+                    }
+                    held_lod1_cells_.insert(cell.coord);
+                    ++it;continue;
+                }
+                // new_level in [1, cell.level - 1]: check finer LOD children.
+                const int shift=cell.level-new_level;
+                if(shift>2) {
+                    auto doomed=it++;erase_lod_defer_delete(doomed);continue;
+                }
+                const int sub=1<<shift;
+                bool all_children_ready=true;
+                for(int dy=0;dy<sub && all_children_ready;++dy)
+                    for(int dz=0;dz<sub && all_children_ready;++dz)
+                        for(int dx=0;dx<sub && all_children_ready;++dx) {
+                            const LodCell child{new_level,{cell.coord.x*sub+dx,cell.coord.y*sub+dy,cell.coord.z*sub+dz}};
+                            if(!is_lod_cell_ready(child,terrain_version,lod_edits.get()))all_children_ready=false;
+                        }
+                if(all_children_ready) {
+                    auto doomed=it++;erase_lod_defer_delete(doomed);continue;
+                }
+                for(int dy=0;dy<sub;++dy)
+                    for(int dz=0;dz<sub;++dz)
+                        for(int dx=0;dx<sub;++dx)
+                            suppressed_lod_cells_.insert(LodCell{new_level,{cell.coord.x*sub+dx,cell.coord.y*sub+dy,cell.coord.z*sub+dz}});
+                ++it;
+            }
+            flush_doomed_buffers();
+
+            TerrainScanCapacity lod_capacity(lod_worker_.get());
+            int lod_built=0;
+            auto consider_lod=[&](const LodTarget& target) {
+                const std::uint64_t esig=lod_edits?lod_edits->region_signature(target.cell):0;
+                const LodSignature sig{terrain_version,target.border_mask,esig};
+                auto it=lod_meshes_.find(target.cell);
+                if(it!=lod_meshes_.end() && it->second.signature==sig &&
+                   (!it->second.rejected || it->second.memory_generation==lod_memory_generation_)) {
+                    return;
+                }
+                if(lod_worker_) {
+                    if(lod_capacity.submit(target.cell,sig,lod_edits)) {++lod_mesh_builds_;++lod_built;}
+                } else {
+                    ++lod_mesh_builds_;++lod_built;
+                    auto faces=build_lod_mesh(terrain_version,target.cell.level,target.cell.coord,target.border_mask,lod_edits.get());
+                    install_lod_mesh(target.cell,sig,encode_mesh(faces));
+                }
+            };
+            const int max_lod_builds=lod_worker_?32:8;
+            for(std::size_t i=0;i<std::min<std::size_t>(64,lod_targets_.size()) && lod_built<max_lod_builds && !lod_capacity.full();++i) {
+                if(!lod_worker_ && lod_built && Clock::now()-lod_start>=std::chrono::milliseconds(4))break;
+                consider_lod(lod_targets_[i]);
+            }
+            std::size_t lod_scanned=0;
+            while(!lod_targets_.empty() && lod_scanned<512 && lod_built<max_lod_builds && !lod_capacity.full()) {
+                if(!lod_worker_ && lod_built && Clock::now()-lod_start>=std::chrono::milliseconds(4))break;
+                if(lod_worker_ && (lod_scanned&63u)==0 && Clock::now()-lod_start>=std::chrono::milliseconds(2))break;
+                if(lod_cursor_>=lod_targets_.size())lod_cursor_=0;
+                consider_lod(lod_targets_[lod_cursor_++]);
+                ++lod_scanned;
+            }
+            if(timing) {
+                auto now=Clock::now();
+                timing->lod_prepare_ms=std::chrono::duration<double,std::milli>(now-phase_start).count();
+                timing->lod_mesh_entries=lod_meshes_.size();
+                timing->lod_gpu_bytes=lod_gpu_bytes_;
+                phase_start=now;
+            }
+        }
+
         const ChunkFrustum frustum(maxdist,aspect);
         for(const auto& m:draw_meshes_.items()) {
             const Vec3 c=m.coord;
+            if(lod_layout_.enabled) {
+                if(lod_layout_.boxes[0].contains_chunk(c)) {
+                    if(!held_lod1_cells_.empty() && held_lod1_cells_.contains(Vec3{floor_div_lod(c.x,2),floor_div_lod(c.y,2),floor_div_lod(c.z,2)}))continue;
+                } else {
+                    const int cov_level=lod_layout_.level_for_chunk(c);
+                    if(cov_level<1)continue;
+                    const std::int64_t g=std::int64_t{1}<<cov_level;
+                    const LodCell cov_cell{cov_level,{floor_div_lod(c.x,g),floor_div_lod(c.y,g),floor_div_lod(c.z,g)}};
+                    if(is_lod_cell_ready(cov_cell,terrain_version,lod_edits.get()))continue;
+                }
+            }
             Vector offset{c.x*16.0+8-eye.x,c.y*16.0+8-eye.y,c.z*16.0+8-eye.z};
             double z=dot(offset,forward),x=dot(offset,right),y=dot(offset,up);
             if(!frustum.visible(x,y,z))continue;
@@ -400,7 +756,32 @@ public:
             uniform3f_(chunk_offset_,float(double(c.x*16)-x_origin),float(double(c.y*16)-y_origin),float(double(c.z*16)-z_origin));
             draw_vertices(m.buffer,m.count);if(timing)++timing->terrain_draws;
         }
-        if(timing)timing->terrain_draw_ms=std::chrono::duration<double,std::milli>(Clock::now()-phase_start).count();
+        if(timing) {
+            auto now=Clock::now();
+            timing->terrain_draw_ms=std::chrono::duration<double,std::milli>(now-phase_start).count();
+            phase_start=now;
+        }
+        if(lod_layout_.enabled && !lod_draw_meshes_.empty()) {
+            for(const auto& m:lod_draw_meshes_) {
+                if(!suppressed_lod_cells_.empty() && suppressed_lod_cells_.contains(m.cell))continue;
+                const std::int64_t s=std::int64_t{1}<<m.cell.level;
+                const double scale=double(s);
+                const std::int64_t wx0=m.cell.coord.x*16*s;
+                const std::int64_t wy0=m.cell.coord.y*16*s;
+                const std::int64_t wz0=m.cell.coord.z*16*s;
+                Vector offset{double(wx0)+8.0*scale-eye.x,double(wy0)+8.0*scale-eye.y,double(wz0)+8.0*scale-eye.z};
+                double z=dot(offset,forward),x=dot(offset,right),y=dot(offset,up);
+                if(!frustum.visible_scaled(x,y,z,scale))continue;
+                uniform3f_(phase_,
+                    float(static_cast<std::uint64_t>(wx0)&63u),
+                    float(static_cast<std::uint64_t>(wy0)&63u),
+                    float(static_cast<std::uint64_t>(wz0)&63u));
+                uniform3f_(chunk_offset_,float(double(wx0)-x_origin),float(double(wy0)-y_origin),float(double(wz0)-z_origin));
+                draw_vertices(m.buffer,m.count);
+                if(timing)++timing->lod_draws;
+            }
+            if(timing)timing->lod_draw_ms=std::chrono::duration<double,std::milli>(Clock::now()-phase_start).count();
+        }
         uniform3f_(chunk_offset_,0,0,0);
         // Entity VBOs are keyed by immutable geometry revision; the worker
         // prepares geometry while the render thread owns all GL resources.

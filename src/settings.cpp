@@ -16,12 +16,14 @@
 namespace voxgie {
 GraphicsSettings load_settings(const std::filesystem::path& path) {
     GraphicsSettings s; std::ifstream in(path); std::string line;
+    bool saw_distance=false, saw_total_distance=false;
     while(std::getline(in,line)) {
         std::istringstream row(line);std::string key,raw,extra;
         if(!(row>>key>>raw) || (row>>extra))continue;
         if(key=="nickname_hex") {std::string nick;if(social_unhex(raw,nick,social_nick_bytes) && valid_nickname(nick))s.nickname=std::move(nick);continue;}
         int value=0;std::istringstream number(raw);if(!(number>>value) || !number.eof())continue;
-        if (key=="distance" && valid_distance(value)) s.distance=value;
+        if (key=="distance" && valid_distance(value)) { s.distance=value; saw_distance=true; }
+        else if (key=="total_distance" && valid_total_distance(value)) { s.total_distance=value; saw_total_distance=true; }
         else if (key=="resolution" && (value==240 || value==320 || value==400)) s.resolution=value;
         else if (key=="vsync" && (value==0 || value==1)) s.vsync=value!=0;
         else if (key=="fullscreen" && (value==0 || value==1)) s.fullscreen=value!=0;
@@ -34,6 +36,7 @@ GraphicsSettings load_settings(const std::filesystem::path& path) {
         }
         else if (key=="opengl_present" && (value==0 || value==1)) s.opengl_present=value!=0;
     }
+    if(saw_distance && !saw_total_distance) s.total_distance=s.distance;
     return s;
 }
 bool save_settings(const std::filesystem::path& path, const GraphicsSettings& s, std::string& error) {
@@ -47,7 +50,7 @@ bool save_settings(const std::filesystem::path& path, const GraphicsSettings& s,
     {
         std::ofstream out(tmp,std::ios::trunc);
         if (!out) { error="Cannot write settings"; return false; }
-        out << "distance " << s.distance << "\nresolution " << s.resolution << "\nfullscreen " << s.fullscreen << "\nvsync " << s.vsync << "\nopengl_present " << s.opengl_present << "\nrenderer "
+        out << "distance " << s.distance << "\ntotal_distance " << s.total_distance << "\nresolution " << s.resolution << "\nfullscreen " << s.fullscreen << "\nvsync " << s.vsync << "\nopengl_present " << s.opengl_present << "\nrenderer "
 #ifdef VOXGIE_HEADLESS_TEST
             << s.renderer
 #else
