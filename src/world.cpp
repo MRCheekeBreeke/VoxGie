@@ -170,10 +170,11 @@ std::vector<std::shared_ptr<const OrganicTree>> organic_near(std::int64_t x,std:
     return trees;
 }
 Voxel overlay_tree(Voxel base,Voxel tree) {
+    if(base==water) return base;
     if(base==air || is_foliage(base)) return tree;
     if(!is_foliage(tree)) {
-        if(base==grass || base==dirt || base==sand || base==gravel || base==snow) return tree;
         if((base==oak_bark && tree==oak_wood) || (base==spruce_bark && tree==spruce_wood) || (base==pine_bark && tree==pine_wood) || (base==birch_bark && tree==birch_wood) || (base==maple_bark && tree==maple_wood)) return tree;
+        if(is_solid_material(base) && !(base>=oak_bark && base<=maple_leaves) && !(base>=red_lamp && base<=blue_lamp)) return tree;
     }
     return base;
 }
@@ -191,21 +192,453 @@ Voxel natural_voxel(Vec3 p,const std::vector<Tree>& trees,int h,TerrainVersion v
 }
 
 }
-Biome biome_at(std::int64_t x,std::int64_t z) noexcept {
-    const auto temperature=field(x,z,2500,811), moisture=field(x,z,1900,1309);
-    if(temperature < -.34) return Biome::tundra;
-    if(temperature > .28 && moisture < -.10) return Biome::desert;
-    if(temperature < -.05) return Biome::taiga;
-    if(moisture > .12) return Biome::forest;
+namespace {
+
+inline double smooth01(double t) noexcept {
+    t = std::clamp(t, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+inline double smooth_range(double e0, double e1, double v) noexcept {
+    return smooth01((v - e0) / (e1 - e0));
+}
+
+// Continuous C1-smooth value noise in [-1, +1] accepting real-valued (warped) coordinates.
+double ffield(double x, double z, double scale, std::uint64_t seed) noexcept {
+    const double sx = x / scale, sz = z / scale;
+    const double fx0 = std::floor(sx), fz0 = std::floor(sz);
+    const auto gx = static_cast<std::int64_t>(fx0), gz = static_cast<std::int64_t>(fz0);
+    double tx = sx - fx0, tz = sz - fz0;
+    tx = tx * tx * (3.0 - 2.0 * tx);
+    tz = tz * tz * (3.0 - 2.0 * tz);
+    auto sample = [&](std::int64_t a, std::int64_t b) noexcept -> double {
+        return double(mix(static_cast<std::uint64_t>(a) ^ mix(static_cast<std::uint64_t>(b) + seed)) % 20001u) / 10000.0 - 1.0;
+    };
+    const double a = sample(gx, gz) * (1.0 - tx) + sample(gx + 1, gz) * tx;
+    const double b = sample(gx, gz + 1) * (1.0 - tx) + sample(gx + 1, gz + 1) * tx;
+    return a * (1.0 - tz) + b * tz;
+}
+
+inline double ridge_noise(double x, double z, double scale, std::uint64_t seed) noexcept {
+    const double r = 1.0 - std::abs(ffield(x, z, scale, seed));
+    return r * r;
+}
+
+struct ClimateFields {
+    double wx = 0.0, wz = 0.0;
+    double temp = 0.0;
+    double moist = 0.0;
+    double uplift = 0.0;
+    double lith = 0.0;
+};
+
+ClimateFields sample_climate(std::int64_t x, std::int64_t z) noexcept {
+    const double dx = double(x), dz = double(z);
+    const double wx = dx + ffield(dx, dz, 920.0, 4101) * 185.0 + ffield(dx, dz, 310.0, 4109) * 42.0;
+    const double wz = dz + ffield(dx, dz, 920.0, 4201) * 185.0 + ffield(dx, dz, 310.0, 4209) * 42.0;
+    const double temp   = ffield(wx, wz, 3100.0, 811)  * 0.78 + ffield(wx, wz, 1050.0, 823)  * 0.22;
+    const double moist  = ffield(wx, wz, 2400.0, 1309) * 0.76 + ffield(wx, wz, 820.0,  1321) * 0.24;
+    const double uplift = ffield(wx, wz, 2950.0, 2111) * 0.74 + ffield(wx, wz, 1120.0, 2137) * 0.26;
+    const double lith   = ffield(wx, wz, 2150.0, 3307) * 0.80 + ffield(wx, wz, 680.0,  3319) * 0.20;
+    return {wx, wz, temp, moist, uplift, lith};
+}
+
+struct ElevationCore {
+    double h = 10.0;
+    int water_y = -1000;
+    std::uint8_t flags = 0;
+};
+
+// Pure cave-free Earth topography + hydrology evaluator:
+// mountains, sopki, sheer cliffs/mesas, incised ravines, hummocks, pits/sinkholes,
+// meandering rivers, lowland lakes, and watertight Voronoi highland tarns.
+ElevationCore eval_earth_core(std::int64_t x, std::int64_t z, const ClimateFields& cf) noexcept {
+    const double dx = double(x), dz = double(z);
+    const double r_origin = std::hypot(dx, dz);
+
+    // Smooth spawn clearing (<120 voxels = gentle dry meadow; 120..1080 = full valleys,
+    // rivers, lakes, ravines, cliffs & sopki; >=1080 = full towering mountain ranges).
+    const double spawn_open = smooth_range(115.0, 285.0, r_origin);
+    const double macro_orogeny = smooth_range(1080.0, 1560.0, r_origin);
+
+    const double wx = cf.wx, wz = cf.wz;
+
+    // 1. Continental base & lake basins (y in [-52 .. +44])
+    double base_h = 11.0 + cf.uplift * 34.0 + ffield(wx, wz, 480.0, 5003) * 14.0;
+    if (cf.uplift < -0.22) {
+        const double lake_t = smooth_range(-0.22, -0.68, cf.uplift);
+        base_h -= lake_t * 54.0;
+    }
+
+    // 2. Sopki & rolling hills (conical/domed hills +30..+155 voxels)
+    const double sopka_a = std::max(0.0, ffield(wx, wz, 430.0, 5107));
+    const double sopka_b = std::max(0.0, ffield(dx, dz, 215.0, 5119));
+    const double sopka_dome = (sopka_a * sopka_a * 88.0 + sopka_b * sopka_b * sopka_b * 46.0)
+                            * (0.38 + 0.62 * smooth_range(-0.20, 0.35, cf.uplift));
+    base_h += sopka_dome;
+
+    // 3. Steep escarpments, river bluffs, karst scarps & badlands mesas (sheer cliffs!)
+    const double cliff_zone = std::max(
+        smooth_range(-0.22, -0.46, cf.lith) * smooth_range(-0.18, 0.15, cf.uplift), // limestone karst bluffs
+        smooth_range(0.18, 0.36, cf.temp) * (1.0 - smooth_range(-0.02, 0.12, cf.moist)) * smooth_range(0.02, 0.28, cf.lith) // badlands mesas
+    );
+    std::uint8_t flags = 0;
+    if (cliff_zone > 0.01) {
+        const double raw_step = ffield(dx + ffield(dx, dz, 140.0, 5209) * 22.0,
+                                       dz + ffield(dx, dz, 140.0, 5227) * 22.0, 290.0, 5231);
+        // Steep non-linear terrace compression -> sheer cliff walls between flat benches
+        const double t1 = smooth_range(-0.16, -0.03, raw_step);
+        const double t2 = smooth_range(0.24, 0.36, raw_step);
+        const double mesa_lift = (t1 * 42.0 + t2 * 48.0) * cliff_zone * (0.45 + 0.55 * macro_orogeny);
+        base_h += mesa_lift;
+        if ((raw_step > -0.18 && raw_step < -0.01) || (raw_step > 0.22 && raw_step < 0.38)) {
+            flags |= 8u;
+        }
+    }
+
+    // 4. High Orogenic Mountain Ranges & Jagged Alpine Ridges (up to +418 voxels!)
+    const double mtn_mask = smooth_range(0.10, 0.58, cf.uplift) * macro_orogeny;
+    if (mtn_mask > 0.001) {
+        const double r1 = ridge_noise(wx, wz, 1280.0, 6007);
+        const double r2 = ridge_noise(wx * 1.07, wz * 1.07, 490.0, 6029);
+        const double r3 = ridge_noise(dx, dz, 185.0, 6043);
+        const double crag = ridge_noise(dx, dz, 72.0, 6053);
+        double mtn_h = (r1 * 215.0 + r1 * r2 * 115.0 + r2 * r3 * 46.0 + crag * 18.0) * mtn_mask;
+        // Steepened alpine cirque/horn walls on upper ridges
+        if (r1 > 0.62) {
+            mtn_h += smooth_range(0.62, 0.92, r1) * 42.0 * mtn_mask;
+        }
+        base_h += mtn_h;
+    }
+
+    // 5. Meandering River Network (continuous channels carving valleys & river bluffs down to water_y = 0)
+    const double r_warp_x = dx + ffield(dx, dz, 540.0, 7001) * 145.0 + ffield(dx, dz, 170.0, 7013) * 34.0;
+    const double r_warp_z = dz + ffield(dx, dz, 540.0, 7027) * 145.0 + ffield(dx, dz, 170.0, 7039) * 34.0;
+    const double r_band = std::abs(ffield(r_warp_x, r_warp_z, 1680.0, 7103));
+    // River corridor carves through lowlands, foothills, and gorges right down to base water level y = 0
+    const double valley_mask = 1.0 - smooth_range(0.0, 0.095, r_band);
+    if (valley_mask > 0.001 && spawn_open > 0.25) {
+        const double ch_width = 0.017 + 0.010 * (0.5 + 0.5 * ffield(dx, dz, 620.0, 7121));
+        const double channel_t = 1.0 - smooth_range(0.0, ch_width, r_band);
+        const double gorge_cut = smooth_range(0.0, 0.055, ch_width * 2.4 - r_band);
+        // Carve valley down toward river grade, creating dramatic cut-bank bluffs where hills meet the river!
+        const double river_bed = -10.0 - 14.0 * channel_t - 5.0 * (0.5 + 0.5 * ffield(dx, dz, 95.0, 7151)) * channel_t;
+        const double blend = std::clamp((valley_mask * 0.72 + gorge_cut * 0.28) * smooth_range(160.0, 310.0, r_origin), 0.0, 1.0);
+        base_h = base_h * (1.0 - blend) + river_bed * blend;
+        if (channel_t > 0.15 && blend > 0.65) flags |= 1u;
+    }
+
+    // 6. Incised Ravines & Gullies (Овраги и балки — sharp erosional cuts -12..-44 voxels)
+    const double gx_w = dx + ffield(dx, dz, 190.0, 7307) * 38.0;
+    const double gz_w = dz + ffield(dx, dz, 190.0, 7321) * 38.0;
+    const double gully_f = std::abs(ffield(gx_w, gz_w, 410.0, 7333));
+    const double gully_gate = smooth_range(0.18, 0.52, ffield(dx, dz, 760.0, 7349)) * smooth_range(165.0, 300.0, r_origin);
+    if (gully_f < 0.055 && gully_gate > 0.02 && !(flags & 1u)) {
+        const double gt = 1.0 - smooth_range(0.0, 0.055, gully_f);
+        // Steep V/U ravine wall profile
+        const double ravine_cut = (gt * gt * (34.0 + 16.0 * macro_orogeny)) * gully_gate;
+        base_h -= ravine_cut;
+        if (ravine_cut > 6.5) flags |= 4u;
+    }
+
+    // 7. Micro-relief: Hummocks/Tussocks (Кочки +2..+7) & Pits/Hollows/Sinkholes (Ямы -6..-24)
+    const double hum_cell = ffield(dx, dz, 17.0, 7507);
+    const double hum_patch = smooth_range(0.05, 0.45, cf.moist) + 0.45 * smooth_range(-0.28, -0.45, cf.temp);
+    if (hum_cell > 0.32 && hum_patch > 0.12 && !(flags & 1u)) {
+        const double kh = smooth_range(0.32, 0.88, hum_cell) * (3.2 + 3.8 * std::min(1.0, hum_patch)) * spawn_open;
+        base_h += kh;
+        if (kh >= 2.0) flags |= 16u;
+    }
+
+    const double pit_cell = ffield(dx, dz, 64.0, 7603);
+    const double pit_fine = ffield(dx, dz, 29.0, 7621);
+    if (pit_cell < -0.56 && spawn_open > 0.45 && !(flags & 1u)) {
+        const double karst_boost = (cf.lith < -0.30) ? 1.65 : 1.0;
+        const double pit_depth = smooth_range(-0.56, -0.90, pit_cell) * (11.0 + 7.0 * std::abs(pit_fine)) * karst_boost;
+        base_h -= pit_depth;
+        if (pit_depth >= 4.5) flags |= 32u;
+    }
+
+    // Gentle natural micro-undulation everywhere
+    base_h += ffield(dx, dz, 46.0, 7703) * 2.4 + ffield(dx, dz, 19.0, 7717) * 0.85;
+
+    // 8. Watertight Perched Highland Ponds / Mountain Tarns inside Voronoi cells
+    int water_y = -1000;
+    if (spawn_open > 0.75 && !(flags & 1u)) {
+        constexpr std::int64_t tarn_grid = 260;
+        const std::int64_t cgx = floor_div(x, tarn_grid), cgz = floor_div(z, tarn_grid);
+        const std::uint64_t cseed = mix(static_cast<std::uint64_t>(cgx) ^ mix(static_cast<std::uint64_t>(cgz) + 8803));
+        // ~18% of cells host a natural kettle pond or alpine tarn
+        if ((cseed % 100u) < 18u) {
+            const double cx = double(cgx * tarn_grid) + 72.0 + double((cseed >> 8) % 116u);
+            const double cz = double(cgz * tarn_grid) + 72.0 + double((cseed >> 16) % 116u);
+            const double d_tarn = std::hypot(dx - cx, dz - cz);
+            const double r_tarn = 26.0 + double((cseed >> 24) % 24u); // 26..49 voxels, well inside 72-voxel cell margin!
+            if (d_tarn < r_tarn + 16.0) {
+                const auto c_cf = sample_climate(static_cast<std::int64_t>(cx), static_cast<std::int64_t>(cz));
+                if (c_cf.moist > -0.12 && c_cf.uplift > -0.10) {
+                    // Deterministic flat water mirror anchored strictly to cell center elevation
+                    double center_ref = 11.0 + c_cf.uplift * 34.0 + ffield(c_cf.wx, c_cf.wz, 480.0, 5003) * 14.0;
+                    const double c_r_orig = std::hypot(cx, cz);
+                    const double c_orog = smooth_range(1080.0, 1560.0, c_r_orig);
+                    const double c_mtn = smooth_range(0.10, 0.58, c_cf.uplift) * c_orog;
+                    if (c_mtn > 0.001) {
+                        const double cr1 = ridge_noise(c_cf.wx, c_cf.wz, 1280.0, 6007);
+                        center_ref += cr1 * 165.0 * c_mtn;
+                    }
+                    const int tarn_surface = std::clamp(static_cast<int>(std::floor(center_ref)) - 2, 4, 240);
+                    const double rim_blend = 1.0 - smooth_range(r_tarn * 0.55, r_tarn + 14.0, d_tarn);
+                    const double bowl = 1.0 - smooth_range(0.0, r_tarn, d_tarn);
+                    const double target_bed = double(tarn_surface) + 3.5 - bowl * (13.0 + double((cseed >> 32) % 9u));
+                    base_h = base_h * (1.0 - rim_blend) + target_bed * rim_blend;
+                    if (d_tarn < r_tarn + 2.0 && base_h < double(tarn_surface)) {
+                        water_y = tarn_surface;
+                        flags |= 2u;
+                    }
+                }
+            }
+        }
+    }
+
+    // Blend spawn meadow smoothly inside r < 285 and enforce sky-rig safety cap inside r < 1080
+    const double spawn_meadow = 9.0 + ffield(dx, dz, 72.0, 7901) * 4.5 + ffield(dx, dz, 28.0, 7919) * 1.5;
+    base_h = spawn_meadow * (1.0 - spawn_open) + base_h * spawn_open;
+    if (r_origin < 1120.0) {
+        const double near_cap = 110.0 + 315.0 * smooth_range(1040.0, 1120.0, r_origin);
+        if (base_h > near_cap) base_h = near_cap;
+    }
+
+    const int final_y = std::clamp(static_cast<int>(std::floor(base_h)), -94, 422);
+
+    // Regional sea/river/lake base water table at y = 0 (outside spawn clearing)
+    if (spawn_open > 0.45 && final_y < 0) {
+        // Lowland lakes, river channels, and coastal/wetland basins fill to y = 0;
+        // dry upland ravines/pits stay dry unless connected to river/lake basin!
+        if ((flags & 1u) || cf.uplift < -0.14 || (cf.moist > 0.24 && cf.uplift < 0.08)) {
+            water_y = std::max(water_y, 0);
+            if (!(flags & 1u)) flags |= 2u;
+        }
+    }
+
+    return {double(final_y), water_y, flags};
+}
+
+Biome classify_earth_biome(const ClimateFields& cf, int ground_y) noexcept {
+    // High-mountain altitudinal belts (like real Earth!)
+    const double eff_temp = cf.temp - std::max(0.0, double(ground_y - 110)) * 0.0024;
+    if (ground_y >= 295 || (ground_y >= 225 && eff_temp < -0.24)) return Biome::glacier;
+    if (ground_y >= 175) return Biome::alpine;
+
+    if (eff_temp < -0.37) return Biome::tundra;
+    if (eff_temp > 0.25 && cf.moist < -0.08) {
+        return (cf.lith > 0.14) ? Biome::badlands : Biome::desert;
+    }
+    if (eff_temp < -0.07) return Biome::taiga;
+    if (cf.moist > 0.33 && cf.uplift < 0.10) return Biome::wetland;
+    if (eff_temp > 0.04 && cf.moist < -0.15) return Biome::steppe;
+    if (cf.lith < -0.34 && cf.moist > -0.10) return Biome::karst;
+    if (cf.moist > 0.14) return Biome::forest;
+    if (cf.lith > 0.22 && cf.moist > -0.10) return Biome::birch_grove;
     return Biome::temperate;
+}
+
+} // namespace
+
+EarthColumn sample_earth_column(TerrainVersion version, std::int64_t x, std::int64_t z) noexcept {
+    EarthColumn out{};
+    if (version == TerrainVersion::legacy) {
+        out.ground_y = height(x, z);
+        out.biome = Biome::temperate;
+        return out;
+    }
+    if (version != TerrainVersion::biomes) {
+        out.ground_y = natural_height(x, z);
+        out.biome = Biome::temperate;
+        return out;
+    }
+    const auto cf = sample_climate(x, z);
+    const auto center = eval_earth_core(x, z, cf);
+    const auto cf_px = sample_climate(x + 2, z);
+    const auto cf_pz = sample_climate(x, z + 2);
+    const double dhx = (eval_earth_core(x + 2, z, cf_px).h - center.h) * 0.5;
+    const double dhz = (eval_earth_core(x, z + 2, cf_pz).h - center.h) * 0.5;
+    const double grad = std::hypot(dhx, dhz);
+
+    out.ground_y = static_cast<int>(center.h);
+    out.water_y = center.water_y;
+    out.biome = classify_earth_biome(cf, out.ground_y);
+    out.slope = static_cast<std::uint8_t>(std::clamp(std::lround(grad * 4.0), 0L, 255L));
+    out.flags = center.flags;
+    if (grad >= 1.35) out.flags |= 8u; // sheer cliff face
+    // In extreme polar glacier interiors, shallow tarns freeze solid into glacial blue ice.
+    if (out.water_y > out.ground_y && out.biome == Biome::glacier && cf.temp < -0.52 &&
+        !(out.flags & 1u) && (out.water_y - out.ground_y) <= 6) {
+        out.ground_y = out.water_y;
+        out.water_y = -1024;
+        out.flags = static_cast<std::uint8_t>((out.flags & ~(2u | 32u)) | 64u);
+    }
+    out.lithology = static_cast<std::int8_t>(std::clamp(std::lround(cf.lith * 100.0), -100L, 100L));
+    return out;
+}
+
+Voxel sample_earth_voxel(const EarthColumn& col, std::int64_t x, std::int64_t y, std::int64_t z, bool surface_hint) noexcept {
+    if (y > col.ground_y) {
+        if (col.water_y > col.ground_y && y <= col.water_y) {
+            return water;
+        }
+        return air;
+    }
+    // Deep planetary mantle below -144 is solid stone (matches uniform chunk < -160)
+    if (y < -144) return stone;
+
+    const std::int64_t depth = surface_hint ? std::int64_t{0} : (std::int64_t(col.ground_y) - y);
+    const bool submerged = (col.water_y > col.ground_y);
+    const bool shoreline = (!submerged && col.water_y >= col.ground_y - 2 && col.water_y > -900);
+    if (depth > 52) return stone;
+
+    const bool steep_cliff = (col.slope >= 6);    // >= 1.5 voxels/voxel rise -> bare rock cliff!
+    const bool talus_slope = (!steep_cliff && col.slope >= 4); // scree / talus slope
+    const std::uint64_t hmix = mix(static_cast<std::uint64_t>(x) ^ mix(static_cast<std::uint64_t>(z) + static_cast<std::uint64_t>(y * 131)));
+    const int jitter = int(hmix & 7u);
+
+    // Select regional bedrock lithology (depth 1..52)
+    Voxel bedrock = stone;
+    if (col.biome == Biome::badlands) {
+        const int band = int(floor_div(y + (jitter >> 1), 4) % 5);
+        bedrock = (band == 0 || band == 2) ? terracotta : (band == 4 ? clay : sandstone);
+    } else if (col.biome == Biome::desert) {
+        bedrock = sandstone;
+    } else if (col.biome == Biome::karst || col.lithology < -32) {
+        bedrock = (depth > 32 && (hmix & 3u) == 0) ? stone : limestone;
+    } else if (col.biome == Biome::glacier || col.biome == Biome::alpine) {
+        bedrock = (col.lithology > 25) ? basalt : (col.lithology < -10 ? granite : slate);
+    } else if (col.lithology > 42) {
+        bedrock = (depth > 16) ? basalt : granite;
+    } else if (col.lithology > 14) {
+        bedrock = granite;
+    } else if (col.ground_y > 125) {
+        bedrock = slate;
+    }
+
+    // Sheer cliffs & deep ravine walls expose stratified rock directly at the surface!
+    if (steep_cliff && depth <= 14) {
+        if (col.biome == Biome::badlands) {
+            const int band = int((y + 512) % 7);
+            return (band <= 2) ? terracotta : (band == 3 ? clay : sandstone);
+        }
+        if ((col.flags & 4u) && depth <= 3 && col.ground_y < 90) {
+            return (y & 2) ? clay : gravel; // eroded ravine wall strata
+        }
+        return bedrock;
+    }
+
+    // Underwater riverbeds & lakebeds (alluvial silt, clay, sand & gravel bars)
+    if (submerged) {
+        const int wdepth = col.water_y - col.ground_y;
+        if (depth <= 3) {
+            if (col.biome == Biome::glacier) return ice;
+            if (wdepth <= 2) return (jitter < 4) ? sand : gravel;
+            if (col.flags & 1u) return (jitter < 3) ? gravel : (jitter < 6 ? silt : clay);
+            return (wdepth >= 7) ? silt : clay;
+        }
+        if (depth <= 9) return clay;
+        return bedrock;
+    }
+
+    // Beaches, river point-bars & lakeshores
+    if (shoreline && depth <= 3) {
+        if (col.biome == Biome::tundra || col.biome == Biome::glacier) return (jitter < 3) ? ice : gravel;
+        if (col.biome == Biome::wetland) return (depth == 0 && jitter < 4) ? peat : silt;
+        return (jitter < 5) ? sand : (jitter == 5 ? clay : gravel);
+    }
+
+    // Surface & shallow soil horizons by biome
+    if (depth == 0) {
+        switch (col.biome) {
+        case Biome::glacier:
+            return ((col.flags & 64u) || col.slope >= 4 || jitter < 3) ? ice : snow;
+        case Biome::alpine:
+            if (col.ground_y > 265) return (jitter < 5) ? snow : slate;
+            if (talus_slope) return (jitter < 5) ? gravel : slate;
+            return (jitter < 3) ? moss : (jitter < 5 ? grass : granite);
+        case Biome::tundra:
+            if (col.flags & 16u) return (jitter < 4) ? moss : peat;
+            return (jitter == 0) ? moss : (jitter == 1 ? gravel : snow);
+        case Biome::desert:
+            return sand;
+        case Biome::badlands:
+            return (col.ground_y > 48 || talus_slope) ? terracotta : ((jitter < 4) ? sandstone : sand);
+        case Biome::wetland:
+            if (col.flags & 16u) return (jitter < 5) ? moss : peat;
+            return (jitter < 4) ? peat : (jitter < 6 ? moss : grass);
+        case Biome::taiga:
+            if (talus_slope) return (jitter < 4) ? moss : granite;
+            return (jitter < 3) ? podzol : (jitter < 5 ? moss : grass);
+        case Biome::karst:
+            if (col.flags & 32u) return (jitter < 4) ? limestone : moss;
+            return (talus_slope && jitter < 5) ? limestone : grass;
+        case Biome::steppe:
+            if (talus_slope || (col.ground_y > 95 && jitter < 3)) return granite;
+            return grass;
+        case Biome::forest:
+            if (col.flags & 16u) return moss;
+            return (jitter == 0) ? podzol : (jitter == 1 ? moss : grass);
+        case Biome::birch_grove:
+        case Biome::temperate:
+            if (col.flags & 32u) return (jitter < 3) ? clay : gravel;
+            return grass;
+        }
+    }
+
+    // Shallow subsurface soil horizons (depth 1..14)
+    if (col.biome == Biome::glacier) {
+        if (depth <= 4) return snow;
+        if (depth <= 11) return ice;
+        return bedrock;
+    }
+    if (col.biome == Biome::desert) {
+        if (depth <= 6) return sand;
+        if (depth <= 14) return sandstone;
+        return bedrock;
+    }
+    if (col.biome == Biome::badlands) {
+        const int band = int((y + 512) % 6);
+        if (depth <= 16) return (band < 3) ? terracotta : (band == 3 ? clay : sandstone);
+        return bedrock;
+    }
+    if (col.biome == Biome::wetland) {
+        if (depth <= 4) return peat;
+        if (depth <= 9) return silt;
+        if (depth <= 14) return clay;
+        return bedrock;
+    }
+    if (col.biome == Biome::alpine) {
+        if (depth <= 4) return talus_slope ? gravel : dirt;
+        return bedrock;
+    }
+    if (col.biome == Biome::tundra) {
+        if (depth <= 3) return peat;
+        if (depth <= 8) return gravel;
+        return bedrock;
+    }
+    if (col.biome == Biome::karst) {
+        if (depth <= 4) return dirt;
+        return limestone;
+    }
+    if (talus_slope && depth <= 5) return gravel;
+    if ((col.flags & 4u) && depth <= 5) return clay;
+    if (depth <= 9) return (col.biome == Biome::taiga && depth <= 2) ? podzol : dirt;
+    if (depth <= 13 && (hmix & 3u) == 0) return clay;
+    return bedrock;
+}
+
+Biome biome_at(std::int64_t x,std::int64_t z) noexcept {
+    return sample_earth_column(TerrainVersion::biomes, x, z).biome;
 }
 std::array<float,3> biome_grass_tint(TerrainVersion version, std::int64_t x, std::int64_t z) noexcept {
     if(version != TerrainVersion::biomes) return {1.0f, 1.0f, 1.0f};
-    const double temperature=field(x,z,2500,811), moisture=field(x,z,1900,1309);
-    auto sstep=[](double e0, double e1, double v) noexcept {
-        const double t=std::clamp((v-e0)/(e1-e0), 0.0, 1.0);
-        return t*t*(3.0-2.0*t);
-    };
+    const auto cf = sample_climate(x, z);
+    const double temperature = cf.temp, moisture = cf.moist;
     auto blend3=[](const std::array<float,3>& a, const std::array<float,3>& b, double w) noexcept {
         const float wf=static_cast<float>(w);
         return std::array<float,3>{
@@ -214,25 +647,36 @@ std::array<float,3> biome_grass_tint(TerrainVersion version, std::int64_t x, std
             a[2]+(b[2]-a[2])*wf
         };
     };
-    constexpr std::array<float,3> c_temperate{1.06f, 1.08f, 0.88f};
-    constexpr std::array<float,3> c_forest   {0.70f, 1.14f, 0.68f};
-    constexpr std::array<float,3> c_desert   {1.42f, 1.00f, 0.62f};
-    constexpr std::array<float,3> c_taiga    {0.68f, 0.88f, 1.18f};
-    constexpr std::array<float,3> c_tundra   {0.96f, 0.86f, 1.12f};
+    constexpr std::array<float,3> c_temperate  {1.05f, 1.09f, 0.86f};
+    constexpr std::array<float,3> c_birch      {1.00f, 1.16f, 0.80f};
+    constexpr std::array<float,3> c_forest     {0.68f, 1.16f, 0.66f};
+    constexpr std::array<float,3> c_wetland    {0.78f, 1.02f, 0.62f};
+    constexpr std::array<float,3> c_steppe     {1.28f, 1.07f, 0.68f};
+    constexpr std::array<float,3> c_desert     {1.45f, 1.00f, 0.60f};
+    constexpr std::array<float,3> c_taiga      {0.66f, 0.88f, 1.19f};
+    constexpr std::array<float,3> c_tundra     {0.97f, 0.85f, 1.12f};
 
-    const double w_forest = sstep(0.075, 0.165, moisture);
-    const double w_desert = sstep(0.235, 0.325, temperature) * (1.0 - sstep(-0.145, -0.055, moisture));
-    const double w_taiga  = 1.0 - sstep(-0.095, -0.005, temperature);
-    const double w_tundra = 1.0 - sstep(-0.385, -0.295, temperature);
+    const double w_birch   = smooth_range(0.14, 0.30, cf.lith) * (1.0 - smooth_range(0.10, 0.20, moisture));
+    const double w_forest  = smooth_range(0.09, 0.19, moisture);
+    const double w_wetland = smooth_range(0.28, 0.40, moisture) * (1.0 - smooth_range(0.04, 0.16, cf.uplift));
+    const double w_steppe  = smooth_range(0.00, 0.10, temperature) * (1.0 - smooth_range(-0.20, -0.10, moisture));
+    const double w_desert  = smooth_range(0.20, 0.30, temperature) * (1.0 - smooth_range(-0.13, -0.04, moisture));
+    const double w_taiga   = 1.0 - smooth_range(-0.12, -0.02, temperature);
+    const double w_tundra  = 1.0 - smooth_range(-0.42, -0.32, temperature);
 
-    auto c = blend3(c_temperate, c_forest, w_forest);
+    auto c = blend3(c_temperate, c_birch, w_birch);
+    c = blend3(c, c_forest, w_forest);
+    c = blend3(c, c_wetland, w_wetland);
+    c = blend3(c, c_steppe, w_steppe);
     c = blend3(c, c_desert, w_desert);
     c = blend3(c, c_taiga, w_taiga);
     c = blend3(c, c_tundra, w_tundra);
     return c;
 }
 int terrain_ground_height(TerrainVersion version, std::int64_t x, std::int64_t z) noexcept {
-    return version==TerrainVersion::legacy ? height(x,z) : natural_height(x,z);
+    if(version==TerrainVersion::legacy) return height(x,z);
+    if(version==TerrainVersion::biomes) return sample_earth_column(version,x,z).ground_y;
+    return natural_height(x,z);
 }
 Voxel terrain_ground_voxel(TerrainVersion version, Biome biome, int ground_y, std::int64_t y, bool surface_cell) noexcept {
     if(version==TerrainVersion::legacy) {
@@ -242,8 +686,10 @@ Voxel terrain_ground_voxel(TerrainVersion version, Biome biome, int ground_y, st
     const auto depth = surface_cell ? std::int64_t{0} : std::max<std::int64_t>(1, ground_y - y);
     Voxel v = ground(ground_y - depth, ground_y);
     if(version==TerrainVersion::biomes) {
-        if(biome==Biome::desert && depth<5) v=sand;
-        if(biome==Biome::tundra && surface_cell && ground_y>=-13) v=snow;
+        EarthColumn col{};
+        col.ground_y = ground_y;
+        col.biome = biome;
+        return sample_earth_voxel(col, 0, surface_cell ? ground_y : y, 0, surface_cell);
     }
     return v;
 }
@@ -280,16 +726,42 @@ BiomeTreePlan plan_biome_tree(std::int64_t gx, std::int64_t gz) noexcept {
         return out;
     }
     const auto x = std::int64_t(std::floor(xx)), z = std::int64_t(std::floor(zz));
-    const int ground_y = natural_height(x, z);
-    if (ground_y < -11 || ground_y >= 22) return out;
-    const auto biome = biome_at(x, z);
+    const auto col = sample_earth_column(TerrainVersion::biomes, x, z);
+    const int ground_y = col.ground_y;
+    // Never spawn underwater, above alpine treeline, or on sheer cliffs / water edges.
+    if (col.water_y > ground_y || ground_y < -48 || ground_y > 240 || col.slope >= 5) return out;
+    {
+        const auto c_nx = sample_earth_column(TerrainVersion::biomes, x - 4, z);
+        const auto c_px = sample_earth_column(TerrainVersion::biomes, x + 4, z);
+        const auto c_nz = sample_earth_column(TerrainVersion::biomes, x, z - 4);
+        const auto c_pz = sample_earth_column(TerrainVersion::biomes, x, z + 4);
+        if (c_nx.water_y > c_nx.ground_y || c_px.water_y > c_px.ground_y ||
+            c_nz.water_y > c_nz.ground_y || c_pz.water_y > c_pz.ground_y) {
+            return out;
+        }
+        if (std::abs(c_px.ground_y - c_nx.ground_y) > 9 || std::abs(c_pz.ground_y - c_nz.ground_y) > 9) {
+            return out;
+        }
+    }
+    const auto biome = col.biome;
     const auto choice = mix(std::uint64_t(gx) ^ mix(std::uint64_t(gz) + 11233));
-    if (biome == Biome::desert || (biome == Biome::tundra && choice % 5 != 0)) return out;
+    if (biome == Biome::desert || biome == Biome::glacier) return out;
+    if (biome == Biome::badlands && choice % 16 != 0) return out;
+    if (biome == Biome::tundra && choice % 5 != 0) return out;
+    if (biome == Biome::alpine && (ground_y > 220 || choice % 3 != 0)) return out;
+    if (biome == Biome::steppe && choice % 6 != 0) return out;
+    if (biome == Biome::wetland && choice % 3 == 0) return out;
 
     int species = 0;
     if (biome == Biome::taiga) species = (choice % 5 == 0 ? 1 : choice % 2 ? 3 : 4);
     else if (biome == Biome::tundra) species = 3;
-    else { int n = int(choice % 8); species = n < 3 ? 0 : n < 5 ? 1 : n < 7 ? 2 : n == 7 ? 4 : 3; }
+    else if (biome == Biome::alpine) species = (choice % 3 == 0 ? 4 : 3);
+    else if (biome == Biome::badlands) species = 4;
+    else if (biome == Biome::steppe) species = (choice % 3 == 0 ? 1 : 4);
+    else if (biome == Biome::birch_grove) { int n = int(choice % 10); species = n < 7 ? 1 : (n < 9 ? 2 : 0); }
+    else if (biome == Biome::wetland) { int n = int(choice % 6); species = n < 3 ? 1 : (n < 5 ? 0 : 3); }
+    else if (biome == Biome::karst) { int n = int(choice % 7); species = n < 3 ? 0 : (n < 5 ? 2 : 4); }
+    else { int n = int(choice % 9); species = n < 3 ? 0 : n < 5 ? 1 : n < 7 ? 2 : n == 7 ? 4 : 3; }
 
     std::uint64_t tseed = mix(seed ^ 0xd6e8feb86659fd93ULL);
     auto trnd = [&] { tseed = mix(tseed); return double(tseed % 1000000) / 1000000.0; };
@@ -297,10 +769,13 @@ BiomeTreePlan plan_biome_tree(std::int64_t gx, std::int64_t gz) noexcept {
     const double u_size = trnd();
     const double u_inner = trnd();
     int h = 56;
-    if (biome == Biome::tundra) {
-        if (u_size < 0.45) h = 16 + int(u_inner * 11.0);      // 16..26 (human-height tundra sapling)
+    if (biome == Biome::tundra || biome == Biome::alpine || biome == Biome::badlands) {
+        if (u_size < 0.45) h = 16 + int(u_inner * 11.0);      // 16..26 (human-height tundra/alpine sapling)
         else if (u_size < 0.84) h = 27 + int(u_inner * 17.0); // 27..43
         else h = 44 + int(u_inner * 17.0);                    // 44..60
+    } else if (biome == Biome::steppe) {
+        if (u_size < 0.42) h = 18 + int(u_inner * 14.0);
+        else h = 33 + int(u_inner * 28.0);
     } else {
         if (u_size < 0.17) {
             h = 16 + int(u_inner * 11.0); // 16..26 (tiny human-sized sapling, all species)
@@ -316,7 +791,9 @@ BiomeTreePlan plan_biome_tree(std::int64_t gx, std::int64_t gz) noexcept {
             else h = 112 + int(u_inner * 35.0);                              // 112..146
         }
     }
-    h = std::min(h, int(206 - (ground_y + 1)));
+    const double r_origin = std::hypot(double(x), double(z));
+    const int sky_cap = (r_origin < 1120.0) ? 176 : 446;
+    h = std::clamp(std::min(h, sky_cap - (ground_y + 1)), 16, 158);
 
     const double u_trunks = trnd();
     const double u_trunks2 = trnd();
@@ -635,7 +1112,7 @@ OrganicTree generate_biome_tree(std::int64_t gx,std::int64_t gz) {
     auto clamp_goal = [&](Vec3 p) noexcept -> Vec3 {
         p.x = std::clamp(p.x, cell_min_x + 4, cell_max_x - 4);
         p.z = std::clamp(p.z, cell_min_z + 4, cell_max_z - 4);
-        p.y = std::clamp<std::int64_t>(p.y, -56, 218);
+        p.y = std::clamp<std::int64_t>(p.y, -110, 458);
         return p;
     };
     auto put_wood = [&](Vec3 p, Voxel v) {
@@ -644,8 +1121,8 @@ OrganicTree generate_biome_tree(std::int64_t gx,std::int64_t gz) {
         if (!added && (v == wood || is_foliage(it->second))) it->second = v;
     };
     auto put_leaf = [&](Vec3 p) {
-        if (valid_voxel_position(p) && p.x >= cell_min_x && p.x <= cell_max_x && p.z >= cell_min_z && p.z <= cell_max_z && p.y <= 221) {
-            if (p.y <= std::int64_t(natural_height(p.x, p.z) + 2)) return;
+        if (valid_voxel_position(p) && p.x >= cell_min_x && p.x <= cell_max_x && p.z >= cell_min_z && p.z <= cell_max_z && p.y <= 462) {
+            if (p.y <= std::int64_t(terrain_ground_height(TerrainVersion::biomes, p.x, p.z) + 2)) return;
             tree.blocks.try_emplace(p, leaves);
         }
     };
@@ -825,7 +1302,7 @@ OrganicTree generate_biome_tree(std::int64_t gx,std::int64_t gz) {
         const auto& main_spine = built_trunks[0].spine;
 
         auto clamp_soil_y = [&](std::int64_t rx, std::int64_t rz, std::int64_t target_y) noexcept {
-            const int gh = natural_height(rx, rz);
+            const int gh = terrain_ground_height(TerrainVersion::biomes, rx, rz);
             return std::clamp<std::int64_t>(target_y, std::int64_t(gh - 6), std::int64_t(ground_y + 5));
         };
 
@@ -854,7 +1331,7 @@ OrganicTree generate_biome_tree(std::int64_t gx,std::int64_t gz) {
             const double d1 = total_len * 0.36;
             const std::int64_t x1 = x + std::int64_t(std::llround(ca * d1));
             const std::int64_t z1 = z + std::int64_t(std::llround(sa * d1));
-            const int gh1 = natural_height(x1, z1);
+            const int gh1 = terrain_ground_height(TerrainVersion::biomes, x1, z1);
             const std::int64_t y1 = clamp_soil_y(x1, z1, surface_exposed ? (gh1 + 1 + (plan.height >= 80 ? 1 : 0)) : gh1);
             step_disk(cur, {x1, y1, z1}, r_start);
             max_root_y = std::max(max_root_y, cur.y);
@@ -864,7 +1341,7 @@ OrganicTree generate_biome_tree(std::int64_t gx,std::int64_t gz) {
             const double wiggle = (rnd() - 0.5) * (total_len * 0.24);
             const std::int64_t x2 = x + std::int64_t(std::llround(ca * d2 + cp * wiggle));
             const std::int64_t z2 = z + std::int64_t(std::llround(sa * d2 + sp * wiggle));
-            const int gh2 = natural_height(x2, z2);
+            const int gh2 = terrain_ground_height(TerrainVersion::biomes, x2, z2);
             const std::int64_t y2 = clamp_soil_y(x2, z2, surface_exposed ? (gh2 + (rnd() < 0.55 ? 1 : 0)) : (gh2 - 2));
             step_disk(cur, {x2, y2, z2}, std::max(0.70, r_start * 0.68));
             max_root_y = std::max(max_root_y, cur.y);
@@ -873,7 +1350,7 @@ OrganicTree generate_biome_tree(std::int64_t gx,std::int64_t gz) {
             // Waypoint 3: Underground root tip plunging into dirt/sand
             const std::int64_t x3 = x + std::int64_t(std::llround(ca * total_len + cp * wiggle * 1.3));
             const std::int64_t z3 = z + std::int64_t(std::llround(sa * total_len + sp * wiggle * 1.3));
-            const int gh3 = natural_height(x3, z3);
+            const int gh3 = terrain_ground_height(TerrainVersion::biomes, x3, z3);
             const std::int64_t y3 = clamp_soil_y(x3, z3, gh3 - under_depth);
             step_disk(cur, {x3, y3, z3}, 0.70);
             max_root_y = std::max(max_root_y, cur.y);
@@ -884,7 +1361,7 @@ OrganicTree generate_biome_tree(std::int64_t gx,std::int64_t gz) {
                 const double flen = 2.5 + rnd() * 3.0;
                 const std::int64_t fx = mid_root.x + std::int64_t(std::llround(std::cos(fork_a) * flen));
                 const std::int64_t fz = mid_root.z + std::int64_t(std::llround(std::sin(fork_a) * flen));
-                const std::int64_t fy = clamp_soil_y(fx, fz, natural_height(fx, fz) - (2 + int(rnd() * 4)));
+                const std::int64_t fy = clamp_soil_y(fx, fz, terrain_ground_height(TerrainVersion::biomes, fx, fz) - (2 + int(rnd() * 4)));
                 Vec3 fcur = mid_root;
                 step_disk(fcur, {fx, fy, fz}, 0.70);
             }
@@ -1256,9 +1733,10 @@ std::optional<Voxel> World::known_uniform_chunk(Vec3 c,bool include_body_view) c
         if(base>16)return air;
         if(base+chunk_edge-1 < -31)return stone;
     } else {
-        const auto sky_top=(terrain_==TerrainVersion::biomes)?std::int64_t{224}:std::int64_t{160};
+        const auto sky_top=(terrain_==TerrainVersion::biomes)?std::int64_t{464}:std::int64_t{160};
+        const auto stone_floor=(terrain_==TerrainVersion::biomes)?std::int64_t{-160}:std::int64_t{-64};
         if(base>sky_top)return air;
-        if(base+chunk_edge-1 < -64)return stone;
+        if(base+chunk_edge-1 < stone_floor)return stone;
     }
     return std::nullopt;
 }
@@ -1266,21 +1744,54 @@ Chunk World::generate_chunk(Vec3 c) const {
     Chunk out{};
     const auto base_y = c.y * chunk_edge;
     if(terrain_!=TerrainVersion::legacy) {
-        const auto sky_top=(terrain_==TerrainVersion::biomes)?std::int64_t{224}:std::int64_t{160};
+        const auto sky_top=(terrain_==TerrainVersion::biomes)?std::int64_t{464}:std::int64_t{160};
+        const auto stone_floor=(terrain_==TerrainVersion::biomes)?std::int64_t{-160}:std::int64_t{-64};
         if(base_y>sky_top) { out.fill(air); return out; }
-        if(base_y+chunk_edge-1 < -64) { out.fill(stone); return out; }
-        if(terrain_==TerrainVersion::organic || terrain_==TerrainVersion::expanded || terrain_==TerrainVersion::canopy || terrain_==TerrainVersion::biomes) {
-            for(int z=0;z<chunk_edge;++z) for(int x=0;x<chunk_edge;++x) {
-                auto wx=c.x*chunk_edge+x,wz=c.z*chunk_edge+z;int h=natural_height(wx,wz);
-                auto biome=terrain_==TerrainVersion::biomes ? biome_at(wx,wz) : Biome::temperate;
-                for(int y=0;y<chunk_edge;++y) {
-                    auto wy=base_y+y;auto v=ground(wy,h);
-                    if(biome==Biome::desert && wy<=h && h-wy<5) v=sand;
-                    if(biome==Biome::tundra && wy==h && h>=-13) v=snow;
-                    out[index(x,y,z)]=v;
+        if(base_y+chunk_edge-1 < stone_floor) { out.fill(stone); return out; }
+        if(terrain_==TerrainVersion::biomes) {
+            if(base_y > 184) {
+                const auto cx0 = c.x * chunk_edge, cz0 = c.z * chunk_edge;
+                const int pmax = std::max({
+                    int(sample_earth_column(TerrainVersion::biomes, cx0, cz0).ground_y),
+                    int(sample_earth_column(TerrainVersion::biomes, cx0 + 15, cz0).ground_y),
+                    int(sample_earth_column(TerrainVersion::biomes, cx0, cz0 + 15).ground_y),
+                    int(sample_earth_column(TerrainVersion::biomes, cx0 + 15, cz0 + 15).ground_y),
+                    int(sample_earth_column(TerrainVersion::biomes, cx0 + 8, cz0 + 8).ground_y)
+                });
+                if(base_y > std::int64_t(pmax) + 196) {
+                    out.fill(air);
+                    return out;
                 }
             }
-            for(const auto& tree:organic_near(c.x*chunk_edge+8,c.z*chunk_edge+8,terrain_!=TerrainVersion::organic,terrain_==TerrainVersion::canopy,terrain_==TerrainVersion::biomes)) {
+            int chunk_max_ground = -32768;
+            int chunk_min_ground = 32767;
+            for(int z=0;z<chunk_edge;++z) for(int x=0;x<chunk_edge;++x) {
+                const auto wx=c.x*chunk_edge+x, wz=c.z*chunk_edge+z;
+                const auto col=sample_earth_column(TerrainVersion::biomes,wx,wz);
+                chunk_max_ground=std::max({chunk_max_ground,int(col.ground_y),int(col.water_y)});
+                chunk_min_ground=std::min(chunk_min_ground,int(col.ground_y));
+                for(int y=0;y<chunk_edge;++y) {
+                    const auto wy=base_y+y;
+                    out[index(x,y,z)]=sample_earth_voxel(col,wx,wy,wz,false);
+                }
+            }
+            if(base_y <= std::int64_t(chunk_max_ground) + 188 && base_y + chunk_edge - 1 >= std::int64_t(chunk_min_ground) - 16) {
+                for(const auto& tree:organic_near(c.x*chunk_edge+8,c.z*chunk_edge+8,true,false,true)) {
+                    auto it=tree->by_chunk.find(c);if(it==tree->by_chunk.end())continue;
+                    for(auto [i,v]:it->second) out[i]=overlay_tree(out[i],v);
+                }
+            }
+            return out;
+        }
+        if(terrain_==TerrainVersion::organic || terrain_==TerrainVersion::expanded || terrain_==TerrainVersion::canopy) {
+            for(int z=0;z<chunk_edge;++z) for(int x=0;x<chunk_edge;++x) {
+                auto wx=c.x*chunk_edge+x,wz=c.z*chunk_edge+z;int h=natural_height(wx,wz);
+                for(int y=0;y<chunk_edge;++y) {
+                    auto wy=base_y+y;
+                    out[index(x,y,z)]=ground(wy,h);
+                }
+            }
+            for(const auto& tree:organic_near(c.x*chunk_edge+8,c.z*chunk_edge+8,terrain_!=TerrainVersion::organic,terrain_==TerrainVersion::canopy,false)) {
                 auto it=tree->by_chunk.find(c);if(it==tree->by_chunk.end())continue;
                 for(auto [i,v]:it->second) out[i]=overlay_tree(out[i],v);
             }
@@ -1306,14 +1817,18 @@ Chunk World::generate_chunk(Vec3 c) const {
     return out;
 }
 bool World::is_ground_anchor(Vec3 p,Voxel current) const noexcept {
-    const auto sky_top=(terrain_==TerrainVersion::biomes)?std::int64_t{224}:std::int64_t{160};
-    if(!valid_voxel_position(p) || current==air || is_grain(current) || is_water(current) || p.y>sky_top)return false;
+    const auto sky_top=(terrain_==TerrainVersion::biomes)?std::int64_t{464}:std::int64_t{160};
+    if(!valid_voxel_position(p) || current==air || current==water || is_grain(current) || is_water(current) || p.y>sky_top)return false;
+    if(terrain_==TerrainVersion::biomes) {
+        const auto col=sample_earth_column(TerrainVersion::biomes,p.x,p.z);
+        if(p.y>std::int64_t(col.ground_y)-4)return false;
+        return current==sample_earth_voxel(col,p.x,p.y,p.z,false);
+    }
     const auto h=terrain_==TerrainVersion::legacy?height(p.x,p.z):natural_height(p.x,p.z);
     if(p.y>std::int64_t(h)-4)return false;
     // Only the original ground material is a boundary condition: a block of a
     // different material placed in an excavated cave is not made immovable.
     Voxel generated=terrain_==TerrainVersion::legacy?generated_voxel(p):ground(p.y,h);
-    if(terrain_==TerrainVersion::biomes && biome_at(p.x,p.z)==Biome::desert && h-p.y<5)generated=sand;
     return current==generated;
 }
 Voxel World::get(Vec3 p) const {
@@ -1321,17 +1836,24 @@ Voxel World::get(Vec3 p) const {
     auto it = chunks_.find(a.chunk);
     if(it!=chunks_.end()) return it->second[index(a.x,a.y,a.z)];
     if(terrain_==TerrainVersion::legacy) return generated_voxel(p);
-    const auto sky_top=(terrain_==TerrainVersion::biomes)?std::int64_t{224}:std::int64_t{160};
+    const auto sky_top=(terrain_==TerrainVersion::biomes)?std::int64_t{464}:std::int64_t{160};
+    const auto stone_floor=(terrain_==TerrainVersion::biomes)?std::int64_t{-160}:std::int64_t{-64};
     if(p.y>sky_top) return air;
-    if(p.y<-64) return stone;
-    if(terrain_==TerrainVersion::organic || terrain_==TerrainVersion::expanded || terrain_==TerrainVersion::canopy || terrain_==TerrainVersion::biomes) {
-        int h=natural_height(p.x,p.z);Voxel v=ground(p.y,h);
-        if(terrain_==TerrainVersion::biomes) {
-            auto biome=biome_at(p.x,p.z);
-            if(biome==Biome::desert && p.y<=h && h-p.y<5) v=sand;
-            if(biome==Biome::tundra && p.y==h && h>=-13) v=snow;
+    if(p.y<stone_floor) return stone;
+    if(terrain_==TerrainVersion::biomes) {
+        const auto col=sample_earth_column(TerrainVersion::biomes,p.x,p.z);
+        Voxel v=sample_earth_voxel(col,p.x,p.y,p.z,false);
+        if(p.y >= std::int64_t(col.ground_y) - 16 && p.y <= std::int64_t(col.ground_y) + 190) {
+            for(const auto& tree:organic_near(p.x,p.z,true,false,true)) {
+                auto tit=tree->blocks.find(p);
+                if(tit!=tree->blocks.end()) v=overlay_tree(v,tit->second);
+            }
         }
-        for(const auto& tree:organic_near(p.x,p.z,terrain_!=TerrainVersion::organic,terrain_==TerrainVersion::canopy,terrain_==TerrainVersion::biomes)) {auto it=tree->blocks.find(p);if(it!=tree->blocks.end()) v=overlay_tree(v,it->second);}
+        return v;
+    }
+    if(terrain_==TerrainVersion::organic || terrain_==TerrainVersion::expanded || terrain_==TerrainVersion::canopy) {
+        int h=natural_height(p.x,p.z);Voxel v=ground(p.y,h);
+        for(const auto& tree:organic_near(p.x,p.z,terrain_!=TerrainVersion::organic,terrain_==TerrainVersion::canopy,false)) {auto it=tree->blocks.find(p);if(it!=tree->blocks.end()) v=overlay_tree(v,it->second);}
         return v;
     }
     return natural_voxel(p,nearby_trees(p.x,p.z),natural_height(p.x,p.z),terrain_);
@@ -1347,16 +1869,14 @@ Chunk World::view_chunk(Vec3 c) const {
 std::optional<SkyOccluders> World::sky_layers(std::int64_t x,std::int64_t z) const {
     if(!valid_chunk_position({x,0,z}))return std::nullopt;
     const Vec3 key{x,0,z};auto cached=sky_cache_.find(key);if(cached!=sky_cache_.end())return cached->second;
-    // Generated terrain is solid below -64 and empty above chunk Y=10.
-    // For edits below -64, inspect each edited chunk and the chunk below it,
-    // which also covers arbitrary gaps without iterating the enormous Y range.
-    const std::int64_t top_cy = (terrain_ == TerrainVersion::biomes) ? 14 : 10;
+    const std::int64_t bottom_cy = (terrain_ == TerrainVersion::biomes) ? -11 : -5;
+    const std::int64_t top_cy = (terrain_ == TerrainVersion::biomes) ? 29 : 10;
     std::vector<std::int64_t> heights;
-    for(std::int64_t y=-5;y<=top_cy;++y)heights.push_back(y);
+    for(std::int64_t y=bottom_cy;y<=top_cy;++y)heights.push_back(y);
     auto add=[&](Vec3 c) {
         if(c.x!=x || c.z!=z)return;
         heights.push_back(c.y);
-        if(c.y <= -5 && c.y > -vertical_chunk_limit)heights.push_back(c.y-1);
+        if(c.y <= bottom_cy && c.y > -vertical_chunk_limit)heights.push_back(c.y-1);
     };
     auto collect=[&](const auto& columns) {
         auto it=columns.find(key);
@@ -1374,7 +1894,7 @@ std::optional<SkyOccluders> World::sky_layers(std::int64_t x,std::int64_t z) con
             for(int ly=15;ly>=0;--ly) {
                 auto v=cells[index(lx,ly,lz)];if(v==air)continue;
                 if(result.all[n]==-vertical_coordinate_limit-1)result.all[n]=cy*16+ly;
-                if(!is_foliage(v)) {result.solid[n]=cy*16+ly;--remaining;break;}
+                if(!is_sky_translucent(v)) {result.solid[n]=cy*16+ly;--remaining;break;}
             }
         }
         if(!remaining)break;
@@ -1397,7 +1917,7 @@ void World::set_body_overlay(const std::unordered_map<Vec3,Voxel,Vec3Hash>& cell
     for(auto c:dirty){++revisions_[c];record_change(c);}
 }
 bool World::set(Vec3 p, Voxel value) {
-    if (!valid_voxel_position(p) || value > blue_lamp) return false;
+    if (!valid_voxel_position(p) || (value != air && !is_solid_material(value))) return false;
     auto a = address_of(p);
     auto it = chunks_.find(a.chunk);
     if (it != chunks_.end() && it->second[index(a.x,a.y,a.z)] == value) return true;

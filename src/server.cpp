@@ -61,10 +61,13 @@ std::string player_request(Client& client, const std::vector<Client>& clients, c
         client.x=8.0+double((client.id % 8)*10); client.z=8.0+double(((client.id / 8)%8)*10);
         client.y=40.0;
         if(world.terrain_version()!=voxgie::TerrainVersion::legacy) {
-            // Place the entire player footprint above terrain, including edits.
-            int top=-64;
+            // Place the entire player footprint above solid terrain, including edits.
+            int top=-96;
             for(int z=int(client.z)-3;z<int(client.z)+3;++z) for(int x=int(client.x)-3;x<int(client.x)+3;++x)
-                for(int y=160;y>=-64;--y) if(world.view_get({x,y,z})!=voxgie::air) {top=std::max(top,y);break;}
+                for(int y=472;y>=-96;--y) {
+                    const auto v=world.view_get({x,y,z});
+                    if(v!=voxgie::air && v!=voxgie::water) {top=std::max(top,y);break;}
+                }
             client.y=std::max(40.0,top+1.0);
         }
         return "OK " + std::to_string(client.id) + " " + std::to_string(client.x) + " " + std::to_string(client.y) + " " + std::to_string(client.z) + "\n";

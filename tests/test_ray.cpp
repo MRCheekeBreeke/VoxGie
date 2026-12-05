@@ -2244,11 +2244,11 @@ int main(int argc, char** argv) {
                 {
                     std::int64_t fx=0,fz=0,dx=0,dz=0;
                     bool found_f=false,found_d=false;
-                    for(std::int64_t z=-14080;z<=14080 && (!found_f || !found_d);z+=320) {
-                        for(std::int64_t x=-14080;x<=14080 && (!found_f || !found_d);x+=320) {
+                    for(std::int64_t z=-25600;z<=25600 && (!found_f || !found_d);z+=320) {
+                        for(std::int64_t x=-25600;x<=25600 && (!found_f || !found_d);x+=320) {
                             const auto b=biome_at(x,z);
-                            if(biome_at(x-512,z)==b && biome_at(x+512,z)==b &&
-                               biome_at(x,z-512)==b && biome_at(x,z+512)==b) {
+                            if(biome_at(x-384,z)==b && biome_at(x+384,z)==b &&
+                               biome_at(x,z-384)==b && biome_at(x,z+384)==b) {
                                 if(b==Biome::forest && !found_f) {fx=x/16;fz=z/16;found_f=true;}
                                 if(b==Biome::desert && !found_d) {dx=x/16;dz=z/16;found_d=true;}
                             }
@@ -2903,7 +2903,18 @@ int main(int argc, char** argv) {
     for(auto x : {-4000,-1,0,5000}) for(auto z : {-3000,0,1234}) {
         auto name=biome_label(7,{x,0,z});
         auto b=biome_at(x,z);
-        const char* expected=b==Biome::temperate?"TEMPERATE":b==Biome::forest?"FOREST":b==Biome::taiga?"TAIGA":b==Biome::tundra?"TUNDRA":"DESERT";
+        const char* expected=
+            b==Biome::temperate?"TEMPERATE":
+            b==Biome::forest?"FOREST":
+            b==Biome::taiga?"TAIGA":
+            b==Biome::tundra?"TUNDRA":
+            b==Biome::desert?"DESERT":
+            b==Biome::steppe?"STEPPE":
+            b==Biome::birch_grove?"BIRCH GROVE":
+            b==Biome::wetland?"WETLAND":
+            b==Biome::alpine?"ALPINE":
+            b==Biome::glacier?"GLACIER":
+            b==Biome::badlands?"BADLANDS":"KARST";
         if(name!=expected)return 1;
     }
     // Material maps are sampled by world voxel, repeat every 64 and wrap negatives.

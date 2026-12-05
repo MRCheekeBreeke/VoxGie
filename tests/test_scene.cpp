@@ -509,7 +509,24 @@ int main() {
     // voxel limit. Cut through the centre of the trunk, not one edge/root.
     // Every species must create a separate body. A balanced body need not
     // rotate without an external impulse; an unstable one can rotate.
-    const std::array<std::pair<int,int>,5> species_fixtures={{{-6,-15},{0,-11},{9,-15},{0,-15},{-13,-15}}};
+    std::array<std::pair<int,int>,5> species_fixtures{};
+    std::array<bool,5> found_species{};
+    for(int gz=-32;gz<=32;++gz) {
+        for(int gx=-32;gx<=32;++gx) {
+            if(std::all_of(found_species.begin(),found_species.end(),[](bool b){return b;})) break;
+            const auto summary=describe_world_tree(TerrainVersion::biomes,gx,gz);
+            if(!summary.valid) continue;
+            const std::size_t sp=static_cast<std::size_t>((summary.bark-oak_bark)/3);
+            if(sp>=5 || found_species[sp]) continue;
+            if(sp==0 && summary.height<96) continue;
+            auto cand=generate_biome_tree(gx,gz);
+            if(cand.blocks.empty()) continue;
+            if(sp==0 && cand.blocks.size()<=4400) continue;
+            species_fixtures[sp]={gx,gz};
+            found_species[sp]=true;
+        }
+    }
+    for(bool ok:found_species) CHECK(ok);
     for(std::size_t species=0;species<species_fixtures.size();++species) {
         auto [gx,gz]=species_fixtures[species];auto tree=generate_biome_tree(gx,gz);
         CHECK(!tree.blocks.empty());

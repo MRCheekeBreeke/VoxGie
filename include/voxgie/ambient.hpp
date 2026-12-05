@@ -9,7 +9,11 @@ std::array<unsigned char,4> ambient_corners(Vec3 cell,int axis,int direction,Que
     const int u=(axis+1)%3,v=(axis+2)%3;
     std::int64_t p[]={cell.x,cell.y,cell.z}; p[axis]+=direction;
     const auto base_u=p[u],base_v=p[v];
-    auto solid=[&](int du,int dv) { p[u]=base_u+du;p[v]=base_v+dv;return query(Vec3{p[0],p[1],p[2]})!=air; };
+    auto solid=[&](int du,int dv) {
+        p[u]=base_u+du;p[v]=base_v+dv;
+        const auto vq=query(Vec3{p[0],p[1],p[2]});
+        return vq!=air && vq!=water;
+    };
     const bool u_neg=solid(-1,0),u_pos=solid(1,0),v_neg=solid(0,-1),v_pos=solid(0,1);
     auto corner=[&](bool a,bool b,int du,int dv) {
         return static_cast<unsigned char>((a&&b)?0:3-int(a)-int(b)-int(solid(du,dv)));

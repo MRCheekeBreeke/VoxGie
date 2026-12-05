@@ -36,7 +36,7 @@ std::vector<MeshQuad> mesh_chunk_fast(const Chunk& chunk, Outside&& outside, boo
                 if(material==air) continue;
                 int n[3]={p[0],p[1],p[2]}; n[axis]+=dir;
                 Voxel adjacent=n[axis]>=0 && n[axis]<chunk_edge ? chunk[index(n[0],n[1],n[2])] : outside(Vec3{n[0],n[1],n[2]});
-                if(adjacent==air) {
+                if(adjacent==air || (material!=water && adjacent==water)) {
                     const int cell=a+chunk_edge*b;
                     mask[cell]=material;
                     light[cell]=face_level(Vec3{n[0],n[1],n[2]});

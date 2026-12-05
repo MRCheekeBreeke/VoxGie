@@ -126,7 +126,7 @@ public:
         std::vector<Vertex> vertices;
         std::exception_ptr error;
     };
-    static constexpr std::size_t limit = 64;
+    static constexpr std::size_t limit = 192;
 private:
     struct Job {
         LodCell cell{};
@@ -173,7 +173,7 @@ public:
         : encode_(std::move(encode)) {
         if (worker_count == 0) {
             const unsigned hw = std::thread::hardware_concurrency();
-            worker_count = hw >= 10 ? 4 : (hw >= 6 ? 3 : (hw >= 4 ? 2 : 1));
+            worker_count = hw >= 14 ? 6 : (hw >= 10 ? 4 : (hw >= 6 ? 3 : (hw >= 4 ? 2 : 1)));
         }
         threads_.reserve(worker_count);
         try {

@@ -79,7 +79,7 @@ std::string handle_request(World& w, std::string_view line, Storage* storage, bo
         for(int dy=-r;dy<=r;++dy) for(int dz=-r;dz<=r;++dz) for(int dx=-r;dx<=r;++dx) {
             if(dx*dx+dy*dy+dz*dz>r*r) continue;
             Vec3 q{p.x+dx,p.y+dy,p.z+dz};
-            if(!valid_voxel_position(q) || w.get(q)==air) continue;
+            if(!valid_voxel_position(q) || w.get(q)==air || w.get(q)==water) continue;
             auto a=address_of(q); auto it=changed.find(a.chunk);
             if(it==changed.end()) it=changed.emplace(a.chunk,w.chunk(a.chunk)).first;
             it->second[index(a.x,a.y,a.z)]=air; ++count;
@@ -97,7 +97,7 @@ std::string handle_request(World& w, std::string_view line, Storage* storage, bo
     if (t[0] == "WATER") return "OK " + std::to_string(water_amount(w.get(p))) + "\n";
     if (t[0] == "PLACE") {
         if(material < red_lamp || material > water) return "ERR material\n";
-        if(w.view_get(p)!=air || w.has_body_voxel(p)) return "ERR occupied\n";
+        if((w.view_get(p)!=air && w.get(p)!=water) || w.has_body_voxel(p)) return "ERR occupied\n";
     } else {
         if (material < 0 || material > max_material) return "ERR material\n";
         if (w.has_body_voxel(p)) return "ERR occupied\n";

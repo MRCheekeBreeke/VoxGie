@@ -27,10 +27,18 @@ enum : Voxel { air = 0, grass = 1, dirt = 2, stone = 3, sand = 4, gravel = 5, oa
     pine_bark = 12, pine_wood = 13, pine_leaves = 14,
     birch_bark = 15, birch_wood = 16, birch_leaves = 17,
     maple_bark = 18, maple_wood = 19, maple_leaves = 20, snow = 21,
-    red_lamp = 22, green_lamp = 23, blue_lamp = 24, water = 25 };
-inline constexpr Voxel max_material = water;
+    red_lamp = 22, green_lamp = 23, blue_lamp = 24, water = 25,
+    clay = 26, silt = 27, peat = 28, moss = 29, podzol = 30,
+    limestone = 31, sandstone = 32, terracotta = 33, slate = 34, granite = 35, basalt = 36, ice = 37 };
+inline constexpr Voxel max_material = ice;
 constexpr bool is_foliage(Voxel v) noexcept {
     return v==oak_leaves || v==spruce_leaves || v==pine_leaves || v==birch_leaves || v==maple_leaves;
+}
+constexpr bool is_sky_translucent(Voxel v) noexcept {
+    return is_foliage(v) || v==water;
+}
+constexpr bool is_solid_material(Voxel v) noexcept {
+    return v!=air && v<=max_material && v!=water;
 }
 inline constexpr Voxel water_base = 0x40; // eight stored values encode 1..8 units
 inline constexpr std::uint64_t max_water_units = 65536;
@@ -40,8 +48,8 @@ constexpr Voxel make_water(unsigned amount) noexcept {return static_cast<Voxel>(
 // High bit is an internal chunk-state flag, not a new material. The underlying
 // ID is retained and is what existing clients receive over the protocol.
 inline constexpr Voxel grain_flag = 0x80;
-constexpr bool is_grain(Voxel v) noexcept {return v>grain_flag && v<=grain_flag+blue_lamp;}
-constexpr bool valid_stored_voxel(Voxel v) noexcept {return v<=blue_lamp || is_grain(v) || is_water(v);}
+constexpr bool is_grain(Voxel v) noexcept {return v>grain_flag && v<=grain_flag+max_material && static_cast<Voxel>(v-grain_flag)!=water;}
+constexpr bool valid_stored_voxel(Voxel v) noexcept {return v<=max_material || is_grain(v) || is_water(v);}
 constexpr Voxel material_of(Voxel v) noexcept {return is_grain(v)?static_cast<Voxel>(v-grain_flag):is_water(v)?Voxel(water):v;}
 constexpr Voxel make_grain(Voxel v) noexcept {return static_cast<Voxel>(grain_flag+v);}
 struct Vec3 {
@@ -57,7 +65,31 @@ using Chunk = std::array<Voxel, chunk_volume>;
 std::size_t index(int x, int y, int z) noexcept;
 Voxel generated_voxel(Vec3 p) noexcept;
 enum class TerrainVersion { legacy = 1, natural = 2, leafy = 3, organic = 4, expanded = 5, canopy = 6, biomes = 7 };
-enum class Biome { temperate, forest, taiga, tundra, desert };
+enum class Biome {
+    temperate = 0,
+    forest = 1,
+    taiga = 2,
+    tundra = 3,
+    desert = 4,
+    steppe = 5,
+    wetland = 6,
+    badlands = 7,
+    karst = 8,
+    alpine = 9,
+    glacier = 10,
+    birch_grove = 11
+};
+inline constexpr int biome_count = 12;
+struct EarthColumn {
+    int ground_y = 0;         // solid ground top Y (inclusive)
+    int water_y = -1000;      // static water surface Y (inclusive) when > ground_y
+    Biome biome = Biome::temperate;
+    std::uint8_t slope = 0;   // local gradient magnitude (*4) for cliff/talus strata
+    std::uint8_t flags = 0;   // 1=river, 2=lake/tarn, 4=ravine, 8=cliff, 16=hummock, 32=pit, 64=frozen_water
+    std::int8_t lithology = 0;// rock province selector
+};
+EarthColumn sample_earth_column(TerrainVersion version, std::int64_t x, std::int64_t z) noexcept;
+Voxel sample_earth_voxel(const EarthColumn& col, std::int64_t x, std::int64_t y, std::int64_t z, bool surface_hint = false) noexcept;
 Biome biome_at(std::int64_t x,std::int64_t z) noexcept;
 std::array<float,3> biome_grass_tint(TerrainVersion version, std::int64_t x, std::int64_t z) noexcept;
 // Deterministic, unedited geometry of a tree in one 80-voxel world grid cell.

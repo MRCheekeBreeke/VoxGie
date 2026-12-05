@@ -361,7 +361,7 @@ bool Storage::commit(World& world,const std::vector<std::pair<Vec3,Chunk>>& inpu
 }
 bool Storage::set(World& world, Vec3 p, Voxel value, std::string& error) {
     if(poisoned_) {error="storage"; return false;}
-    if (!valid_voxel_position(p) || value > blue_lamp) { error="range"; return false; }
+    if (!valid_voxel_position(p) || (value != air && !is_solid_material(value))) { error="range"; return false; }
     if (world.get(p) == value) return true;
     auto a = address_of(p);
     if (!world.can_modify(a.chunk)) { error="capacity"; return false; }

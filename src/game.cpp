@@ -373,7 +373,7 @@ public:
             [&](Vec3 p) {
                 const int dx=int(p.x-base.x)+16,dy=int(p.y-base.y)+16,dz=int(p.z-base.z)+16;
                 auto chunk=local.chunks[(dx>>4)+3*((dz>>4)+3*(dy>>4))];if(!chunk)return true;
-                auto v=chunk->blocks[index(dx&15,dy&15,dz&15)];return v!=air && !is_foliage(v);
+                auto v=chunk->blocks[index(dx&15,dy&15,dz&15)];return v!=air && !is_sky_translucent(v);
             },
             [&](Vec3 p) {
                 const auto& col=columns[std::size_t(p.x-lo.x)+std::size_t(width)*std::size_t(p.z-lo.z)];
@@ -430,7 +430,9 @@ public:
             if(!within(p,15))return true;
             const int dx=int(p.x-base.x)+16,dy=int(p.y-base.y)+16,dz=int(p.z-base.z)+16;
             auto chunk=chunks[(dx>>4)+3*((dz>>4)+3*(dy>>4))];
-            return !chunk || chunk->blocks[index(dx&15,dy&15,dz&15)]!=air;
+            if(!chunk)return true;
+            auto v=chunk->blocks[index(dx&15,dy&15,dz&15)];
+            return v!=air && v!=water;
         });
         for(auto it=values.begin();it!=values.end();) if(!within(it->first,1))it=values.erase(it);else ++it;
         auto result=std::make_shared<const LightCells>(std::move(values));
@@ -488,7 +490,7 @@ public:
                 auto* col=neighborhood_.sky[(lx>>4)+3*(lz>>4)];
                 if(chunk && col) {
                     auto block=chunk->blocks[index(lx&15,ly&15,lz&15)];
-                    if(block==air || is_foliage(block)) {
+                    if(block==air || is_sky_translucent(block)) {
                         const auto cell=std::size_t((lx&15)+16*(lz&15));
                         const auto top=(col->filtered?col->solid:col->heights)[cell];
                         if(world.y>top && (!col->filtered || world.y>col->heights[cell])) {
@@ -510,7 +512,7 @@ public:
                 auto a=address_of(world);auto chunk=cache_.get(a.chunk);
                 if(chunk && cache_.sky_column(a.chunk)) {
                     auto block=chunk->blocks[index(a.x,a.y,a.z)];
-                    if((block==air || is_foliage(block)) && cache_.direct_sky_level(world)==15)return 15;
+                    if((block==air || is_sky_translucent(block)) && cache_.direct_sky_level(world)==15)return 15;
                 }
             }
         }
@@ -1080,6 +1082,13 @@ std::string biome_label(int version,Vec3 pos) {
         case Biome::taiga:return "TAIGA";
         case Biome::tundra:return "TUNDRA";
         case Biome::desert:return "DESERT";
+        case Biome::steppe:return "STEPPE";
+        case Biome::birch_grove:return "BIRCH GROVE";
+        case Biome::wetland:return "WETLAND";
+        case Biome::alpine:return "ALPINE";
+        case Biome::glacier:return "GLACIER";
+        case Biome::badlands:return "BADLANDS";
+        case Biome::karst:return "KARST";
     }
     return "UNKNOWN";
 }
@@ -1094,10 +1103,10 @@ Voxel sample(const Cache& cache, Vec3 p, bool unknown_solid) {
 std::vector<MeshQuad> build_terrain_mesh(const Cache& cache,Vec3 c) {
     auto current=cache.get(c);if(!current || current->empty)return {};
     auto neighborhood=cache.neighborhood(c);
-    if(current->uniform>0) {
+    if(current->uniform>0 && current->uniform!=int(water)) {
         bool enclosed=true;
         for(std::size_t idx:std::array<std::size_t,6>{12,14,4,22,10,16}) {
-            auto n=neighborhood.chunks[idx];if(!n || n->uniform<=0) {enclosed=false;break;}
+            auto n=neighborhood.chunks[idx];if(!n || n->uniform<=0 || n->uniform==int(water)) {enclosed=false;break;}
         }
         if(enclosed)return {};
     }
@@ -1254,7 +1263,7 @@ public:
     }
 };
 struct Hit { Voxel voxel=air; Vec3 cell{}; Vector normal{}; double dist=0; const EntityReplica* entity=nullptr; Vec3 local{},local_normal{}; };
-Hit trace(const Cache& cache, Vector pos, Vector dir, double maxdist) {
+Hit trace(const Cache& cache, Vector pos, Vector dir, double maxdist, bool skip_water=false) {
     std::int64_t x=std::floor(pos.x),y=std::floor(pos.y),z=std::floor(pos.z);
     auto initial=[](double p,double d,std::int64_t c) { return d==0 ? 1e30 : ((d>0 ? c+1.0 : double(c))-p)/d; };
     auto delta=[](double d) { return d==0 ? 1e30 : std::abs(1.0/d); };
@@ -1303,15 +1312,15 @@ Hit trace(const Cache& cache, Vector pos, Vector dir, double maxdist) {
             continue;
         }
         Voxel v=current->blocks[index(int(x-c.x*16),int(y-c.y*16),int(z-c.z*16))];
-        if(v!=air) return {v,cell,n,distance};
+        if(v!=air && (!skip_water || v!=water)) return {v,cell,n,distance};
         if(tx<ty && tx<tz) { distance=tx;tx+=dx;x+=sx;n={double(-sx),0,0}; }
         else if(ty<tz) { distance=ty;ty+=dy;y+=sy;n={0,double(-sy),0}; }
         else { distance=tz;tz+=dz;z+=sz;n={0,0,double(-sz)}; }
     }
     return {air,{}, {}, std::min(distance,maxdist)};
 }
-Hit trace_scene(const Cache& cache,const EntitySnapshot& entities,Vector pos,Vector dir,double maxdist) {
-    auto hit=trace(cache,pos,dir,maxdist);
+Hit trace_scene(const Cache& cache,const EntitySnapshot& entities,Vector pos,Vector dir,double maxdist,bool skip_water=false) {
+    auto hit=trace(cache,pos,dir,maxdist,skip_water);
     for(const auto& entity:entities) {
         auto result=entity->trace({pos.x,pos.y,pos.z},{dir.x,dir.y,dir.z},hit.dist);
         if(result && result->distance<hit.dist) {
@@ -1632,6 +1641,7 @@ int main(int argc,char** argv) {
     };
     auto set_lod_distant_x2 = [&] {
         settings.lod_distant_x2=!settings.lod_distant_x2;
+        if(settings.lod_distant_x2 && settings.total_distance<1024) settings.total_distance=2048;
         graphics_message.clear();
         save_config();
     };
@@ -2148,7 +2158,7 @@ int main(int argc,char** argv) {
                 if(!entities_ready)continue;
                 Vector eye{player.feet.x,player.feet.y+16.2,player.feet.z};
                 const auto& picking=same_entity_geometry(visual_entities,*entities)?visual_entities:*entities;
-                auto hit=trace_scene(*cache,picking,eye,look(yaw,pitch),50);
+                auto hit=trace_scene(*cache,picking,eye,look(yaw,pitch),50,true);
                 if(hit.voxel && hit.voxel!=255) {
                     if(e.button.button==SDL_BUTTON_LEFT) {
                         if(hit.entity)network.remove_entity(hit.entity->id(),hit.entity->revision(),hit.local,brush_radius);
@@ -2157,7 +2167,8 @@ int main(int argc,char** argv) {
                     else if(!(hit.entity && hit.entity->rotation_pivot())) {
                         Vec3 place{hit.cell.x+std::int64_t(hit.normal.x),hit.cell.y+std::int64_t(hit.normal.y),hit.cell.z+std::int64_t(hit.normal.z)};
                         auto a=address_of(place);
-                        if(valid_voxel_position(place) && cache->get(a.chunk) && sample(*cache,place,false)==air && !entity_solid(*entities,place) && !entity_solid(picking,place) && !player_collides(player.feet,[&](Vec3 p){return p==place;})) network.place(place,selected_lamp);
+                        const Voxel cur_place=sample(*cache,place,false);
+                        if(valid_voxel_position(place) && cache->get(a.chunk) && (cur_place==air || cur_place==water) && !entity_solid(*entities,place) && !entity_solid(picking,place) && !player_collides(player.feet,[&](Vec3 p){return p==place;})) network.place(place,selected_lamp);
                     }
                 }
             }
@@ -2208,7 +2219,7 @@ int main(int argc,char** argv) {
         if(jump_stage) jump_peak=std::max(jump_peak,player.feet.y);
         Vector eye{player.feet.x,player.feet.y+16.2,player.feet.z};
         Hit selected;
-        if(!paused && !loading && !chat_active && network.connected() && entities_ready) selected=trace_scene(cache,visual_entities,eye,look(yaw,pitch),50);
+        if(!paused && !loading && !chat_active && network.connected() && entities_ready) selected=trace_scene(cache,visual_entities,eye,look(yaw,pitch),50,true);
         const int native_dist=effective_distance(settings.distance);
         const int total_dist=effective_total_distance(settings);
         auto render_start=Clock::now();GLSceneTiming gl_timing{};

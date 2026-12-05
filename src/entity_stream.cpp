@@ -133,7 +133,7 @@ bool EntityStream::apply_page(std::string_view response) {
         for(auto& tok:ct)if(!next_token(rest,tok))return false;
         BodyCell cell{};int material=0;
         if(!integer(ct[0],cell.position.x) || !integer(ct[1],cell.position.y) || !integer(ct[2],cell.position.z) ||
-           !integer(ct[3],material) || material<=air || material>blue_lamp ||
+           !integer(ct[3],material) || material<=air || material>max_material || material==water ||
            cell.position.x < -2*coordinate_limit || cell.position.x >= 2*coordinate_limit ||
            cell.position.z < -2*coordinate_limit || cell.position.z >= 2*coordinate_limit ||
            cell.position.y < -2*vertical_coordinate_limit || cell.position.y >= 2*vertical_coordinate_limit)return false;

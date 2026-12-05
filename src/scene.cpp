@@ -14,7 +14,7 @@ constexpr std::array<Vec3,6> dirs={Vec3{1,0,0},Vec3{-1,0,0},Vec3{0,1,0},Vec3{0,-
 constexpr std::size_t body_limit=64;
 // Sand/gravel and already active grains use the separate granular solver;
 // water is a fluid, not a bonded rigid voxel.
-bool structural_material(Voxel v) {return v>=grass && v<=blue_lamp && v!=sand && v!=gravel;}
+bool structural_material(Voxel v) {return is_solid_material(v) && v!=sand && v!=gravel;}
 Vec3 world_pos(const VoxelBody& b,Vec3 p,bool display) {
     auto o=b.origin();return {o.x+p.x,o.y+p.y+(display && b.offset_y()>=0.5?1:0),o.z+p.z};
 }
@@ -118,7 +118,8 @@ void Scene::refresh_view() {
     auto solid=[&](Vec3 p) {
         auto a=address_of(p);auto it=chunks.find(a.chunk);
         if(it==chunks.end())it=chunks.emplace(a.chunk,world_.chunk(a.chunk)).first;
-        return it->second[index(a.x,a.y,a.z)]!=air;
+        auto v=it->second[index(a.x,a.y,a.z)];
+        return v!=air && v!=water;
     };
     for(const auto& b:bodies_) {
         if(b.rotation) {
@@ -175,7 +176,7 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
     for(int y=-radius;y<=radius;++y)for(int z=-radius;z<=radius;++z)for(int x=-radius;x<=radius;++x) {
         if(x*x+y*y+z*z>radius*radius)continue;
         Vec3 p{centre.x+x,centre.y+y,centre.z+z};
-        if(valid_voxel_position(p) && read(p)!=air){write(p,air);removed_positions.push_back(p);++removed;}
+        if(valid_voxel_position(p)){auto cur=read(p);if(cur!=air && cur!=water){write(p,air);removed_positions.push_back(p);++removed;}}
     }
     std::vector<StoredBody> next;next.reserve(bodies_.size());bool changed_bodies=false;std::uint64_t next_id=next_id_;
     std::vector<std::pair<Vec3,Voxel>> grain_cells;
@@ -206,7 +207,7 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
     std::unordered_set<Vec3,Vec3Hash> body_cells;
     for(const auto& b:next)for(auto q:occupied_cells(b))body_cells.insert(q);
     for(auto [p,v]:grain_cells) {
-        if(!valid_voxel_position(p) || read(p)!=air || body_cells.contains(p))return "ERR occupied\n";
+        if(!valid_voxel_position(p) || (read(p)!=air && read(p)!=water) || body_cells.contains(p))return "ERR occupied\n";
         write(p,v);
     }
     if(next.size()>body_limit)return "ERR capacity\n";
@@ -310,7 +311,7 @@ std::string Scene::break_entity(std::uint64_t id,std::uint64_t revision,Vec3 loc
         if(!valid_voxel_position(p) || occupied.contains(p))return "ERR occupied\n";
         auto a=address_of(p);auto chunk=changed.find(a.chunk);
         if(chunk==changed.end())chunk=changed.emplace(a.chunk,world_.chunk(a.chunk)).first;
-        auto& dest=chunk->second[index(a.x,a.y,a.z)];if(dest!=air)return "ERR occupied\n";dest=v;
+        auto& dest=chunk->second[index(a.x,a.y,a.z)];if(dest!=air && dest!=water)return "ERR occupied\n";dest=v;
     }
     std::vector<std::pair<Vec3,Chunk>> updates;updates.reserve(changed.size());for(auto& entry:changed)updates.push_back(entry);
     std::string error;if(!storage_.set_scene(world_,updates,next,error))return "ERR "+(error.empty()?std::string("storage"):error)+"\n";
@@ -329,7 +330,8 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
     auto terrain=[&](Vec3 p) {
         auto a=address_of(p);auto it=collision_chunks.find(a.chunk);
         if(it==collision_chunks.end())it=collision_chunks.emplace(a.chunk,world_.chunk(a.chunk)).first;
-        return it->second[index(a.x,a.y,a.z)]!=air;
+        auto v=it->second[index(a.x,a.y,a.z)];
+        return v!=air && v!=water;
     };
     std::vector<bool> supported;supported.reserve(bodies_.size());
     for(auto& b:bodies_) {
@@ -421,7 +423,7 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
         auto a=address_of(p);auto it=changed.find(a.chunk);if(it==changed.end())it=changed.emplace(a.chunk,world_.chunk(a.chunk)).first;
         it->second[index(a.x,a.y,a.z)]=v;
     };
-    auto free=[&](Vec3 p){return valid_voxel_position(p) && read(p)==air && !world_.has_body_voxel(p) && !external_blocked(p);};
+    auto free=[&](Vec3 p){auto rv=valid_voxel_position(p)?read(p):Voxel(stone);return valid_voxel_position(p) && (rv==air || rv==water) && !world_.has_body_voxel(p) && !external_blocked(p);};
     constexpr std::array<Vec3,4> lateral={Vec3{1,0,0},Vec3{0,0,1},Vec3{-1,0,0},Vec3{0,0,-1}};
     const auto count=std::min<std::size_t>(grains.size(),256);
     if(!grains.empty())grain_cursor_%=grains.size();

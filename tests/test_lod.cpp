@@ -239,7 +239,7 @@ int main(int argc, char** argv) {
             for (std::int64_t ly = ly0; ly <= ly1; ++ly) {
                 const auto quads = build_lod_mesh(TerrainVersion::biomes, 1, {1, ly, cz}, 0x0001u);
                 for (const auto& q : quads) {
-                    const bool ground_mat = (q.material >= grass && q.material <= gravel) || q.material == snow;
+                    const bool ground_mat = (is_solid_material(q.material) && !is_foliage(q.material)) || q.material == water;
                     if (q.axis == 1 && q.direction > 0 && ground_mat) {
                         int x_min = 1000, z_min = 1000, z_max = -1000, y_val = 0;
                         for (const auto& pt : q.corners) {
@@ -356,6 +356,39 @@ int main(int argc, char** argv) {
             }
         }
         CHECK(verified_giant_lod);
+
+        // Verify planetary LOD 1..7 represents high mountains (y >= 256), static water surfaces,
+        // new geological rock/soil strata (clay..ice), and O(1) far-horizon forest canopy on L6..L7.
+        bool saw_high_peak_lod = false;
+        bool saw_water_lod = false;
+        bool saw_new_strata_lod = false;
+        bool saw_far_canopy_l7 = false;
+
+        for (int lz = -6; lz <= 6; ++lz) {
+            for (int lx = -6; lx <= 6; ++lx) {
+                const auto l6 = build_lod_mesh(TerrainVersion::biomes, 6, {lx, 0, lz}, 0, nullptr);
+                for (const auto& q : l6) {
+                    if (q.material == water) saw_water_lod = true;
+                    if (q.material >= clay && q.material <= ice) saw_new_strata_lod = true;
+                }
+                if (!saw_high_peak_lod) {
+                    const auto l4_upper = build_lod_mesh(TerrainVersion::biomes, 4, {lx * 2, 1, lz * 2}, 0, nullptr);
+                    if (!l4_upper.empty()) saw_high_peak_lod = true;
+                }
+            }
+        }
+        for (int lz = -4; lz <= 4 && !saw_far_canopy_l7; ++lz) {
+            for (int lx = -4; lx <= 4 && !saw_far_canopy_l7; ++lx) {
+                const auto l7 = build_lod_mesh(TerrainVersion::biomes, 7, {lx, 0, lz}, 0, nullptr);
+                for (const auto& q : l7) {
+                    if (is_foliage(q.material)) { saw_far_canopy_l7 = true; break; }
+                }
+            }
+        }
+        CHECK(saw_high_peak_lod);
+        CHECK(saw_water_lod);
+        CHECK(saw_new_strata_lod);
+        CHECK(saw_far_canopy_l7);
     }
 
     std::cout << "LOD clipmap layout (including X2 L7), tree summaries, meshes, skirts, edits and worker verified\n";

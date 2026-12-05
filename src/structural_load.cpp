@@ -15,8 +15,12 @@ BondStrength default_bond_strength(Voxel v) noexcept {
     // Weight-equivalent prototype thresholds. Not a measurement or calibrated
     // physical model; shear is deliberately weaker than vertical bonds.
     switch(v) {
-    case grass: case dirt: return {3000000,1500000};
-    case stone: return {50000000,25000000};
+    case grass: case dirt: case podzol: return {3000000,1500000};
+    case clay: case silt: return {3500000,1750000};
+    case peat: case moss: return {1800000,900000};
+    case stone: case slate: case granite: case basalt: return {50000000,25000000};
+    case limestone: case sandstone: case terracotta: return {35000000,17500000};
+    case ice: return {8000000,4000000};
     case sand: case gravel: return {1000000,500000};
     case snow: return {300000,150000};
     case oak_bark: case oak_wood: case birch_bark: case birch_wood: case maple_bark: case maple_wood:
