@@ -57,6 +57,9 @@ class GLScene {
     std::unique_ptr<EntityMeshWorker<Vertex>> entity_worker_;
     std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
     DrawableMeshList<GLuint> draw_meshes_;
+    std::vector<MeshEvictionCandidate> eviction_candidates_;
+    std::vector<GLuint> doomed_buffers_;
+    std::vector<Vec3> lost_coords_;
     struct EntityGpu {std::uint64_t revision=0;Vec3 anchor{};GLuint buffer=0;int count=0;bool rejected=false;std::uint64_t memory_generation=0;};
     std::unordered_map<std::uint64_t,EntityGpu> entity_meshes_;
     void erase_entity(decltype(entity_meshes_)::iterator it) {
@@ -75,13 +78,26 @@ class GLScene {
     static constexpr std::array<Vec3,6> neighbors={Vec3{-1,0,0},Vec3{1,0,0},Vec3{0,-1,0},Vec3{0,1,0},Vec3{0,0,-1},Vec3{0,0,1}};
     static Vec3 add(Vec3 a, Vec3 b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
     std::array<std::uint64_t,36> signature(const Cache& cache,Vec3 c) {++signature_checks_;return cache.mesh_signature(c);}
-    void erase(typename std::unordered_map<Vec3,Mesh,Vec3Hash>::iterator it) {
+    void flush_doomed_buffers() {
+        if(!doomed_buffers_.empty()) {
+            if(del_)del_(static_cast<GLsizei>(doomed_buffers_.size()),doomed_buffers_.data());
+            doomed_buffers_.clear();
+        }
+    }
+    void erase_defer_delete(typename std::unordered_map<Vec3,Mesh,Vec3Hash>::iterator it) {
         if(it->second.buffer) {
-            del_(1,&it->second.buffer);gpu_bytes_-=std::size_t(it->second.count)*sizeof(Vertex);++memory_generation_;
+            doomed_buffers_.push_back(it->second.buffer);
+            gpu_bytes_-=std::size_t(it->second.count)*sizeof(Vertex);++memory_generation_;
             draw_meshes_.erase(it->second.draw_index,meshes_);
         }
         if(it->second.rejected)--rejected_meshes_;
-        farthest_valid_=false;meshes_.erase(it);
+        if(farthest_valid_ && priority_distance(it->first)>=farthest_distance_)farthest_valid_=false;
+        meshes_.erase(it);
+    }
+    void erase(typename std::unordered_map<Vec3,Mesh,Vec3Hash>::iterator it) {
+        doomed_buffers_.reserve(doomed_buffers_.size()+1);
+        erase_defer_delete(it);
+        flush_doomed_buffers();
     }
     double priority_distance(Vec3 c) const {
         double x=c.x*16.0+8-priority_eye_.x,y=c.y*16.0+8-priority_eye_.y,z=c.z*16.0+8-priority_eye_.z;
@@ -98,14 +114,22 @@ class GLScene {
     }
     void evict_farther(Vec3 target,std::size_t bytes) {
         if(bytes<=budget_-gpu_bytes_)return;
-        std::vector<MeshEvictionCandidate> candidates;candidates.reserve(draw_meshes_.size());
-        for(const auto& mesh:draw_meshes_.items())candidates.push_back({mesh.coord,priority_distance(mesh.coord),std::size_t(mesh.count)*sizeof(Vertex)});
-        auto plan=mesh_eviction_plan(std::move(candidates),priority_distance(target),bytes-(budget_-gpu_bytes_));
+        const double target_d2=priority_distance(target);
+        eviction_candidates_.clear();
+        for(const auto& mesh:draw_meshes_.items()) {
+            const double d2=priority_distance(mesh.coord);
+            if(d2>target_d2 && mesh.count>0)eviction_candidates_.push_back({mesh.coord,d2,std::size_t(mesh.count)*sizeof(Vertex)});
+        }
+        auto plan=mesh_eviction_plan(eviction_candidates_,target_d2,bytes-(budget_-gpu_bytes_));
+        if(plan.empty())return;
+        doomed_buffers_.reserve(doomed_buffers_.size()+plan.size());
         for(auto coord:plan) {
             auto it=meshes_.find(coord);if(it==meshes_.end())continue;
-            auto sig=it->second.signature;auto req=std::size_t(it->second.count)*sizeof(Vertex);erase(it);
+            auto sig=it->second.signature;auto req=std::size_t(it->second.count)*sizeof(Vertex);
+            erase_defer_delete(it);
             meshes_.emplace(coord,Mesh{0,0,sig,0,true,memory_generation_,priority_generation_,req});++rejected_meshes_;
         }
+        flush_doomed_buffers();
     }
     static void quad(std::vector<Vertex>& vertices,const MeshQuad& q,RgbLight light,float sunlight=1) {
         constexpr std::array<int,6> standard={0,1,2,0,2,3}, flipped={1,2,3,1,3,0};
@@ -225,9 +249,13 @@ public:
     }
     ~GLScene() {
         worker_.reset();entity_worker_.reset();
-        if(del_) for(const auto& mesh:draw_meshes_.items()) del_(1,&mesh.buffer);
-        if(del_) for(auto& [_,mesh]:entity_meshes_) if(mesh.buffer) del_(1,&mesh.buffer);
-        if(stream_buffer_ && del_)del_(1,&stream_buffer_);
+        if(del_) {
+            doomed_buffers_.reserve(doomed_buffers_.size()+draw_meshes_.size()+entity_meshes_.size()+1);
+            for(const auto& mesh:draw_meshes_.items()) doomed_buffers_.push_back(mesh.buffer);
+            for(auto& [_,mesh]:entity_meshes_) if(mesh.buffer) doomed_buffers_.push_back(mesh.buffer);
+            if(stream_buffer_)doomed_buffers_.push_back(stream_buffer_);
+            flush_doomed_buffers();
+        }
         if(material_texture_ && glDeleteTextures_) glDeleteTextures_(1,&material_texture_);
         if(program_ && delete_program_) delete_program_(program_);
     }
@@ -275,21 +303,50 @@ public:
         uniform1i_(atlas_location_,0);uniform1f_(max_distance_,float(maxdist));
         auto phase_start=timing?Clock::now():Clock::time_point{};
         // At the end of the previous render, every mesh entry corresponds to
-        // a non-empty chunk in previous_cache_. Worker results installed below
-        // are validated against this snapshot before they can enter meshes_.
-        const bool retained=previous_cache_ && cache.retains_mesh_chunks(*previous_cache_);
-        if(previous_cache_!=cache_snapshot) {++cache_epoch_;if(worker_)worker_->discard_stale(cache);}
+        // a non-empty chunk in previous_cache_. Remove stale meshes up front
+        // (incrementally along a single-writer lineage when bounded, or via a
+        // full sweep otherwise) so pruned VBO bytes are reclaimed before
+        // installing new worker results and all remaining entries stay valid.
+        if(previous_cache_!=cache_snapshot) {
+            ++cache_epoch_;
+            if(worker_)worker_->discard_stale(cache);
+            if(previous_cache_ && !cache.retains_mesh_chunks(*previous_cache_)) {
+                if(cache.lost_mesh_chunks_since(*previous_cache_,lost_coords_,meshes_.size())) {
+                    doomed_buffers_.reserve(doomed_buffers_.size()+std::min(lost_coords_.size(),draw_meshes_.size()));
+                    for(Vec3 c:lost_coords_) {
+                        auto it=meshes_.find(c);
+                        if(it!=meshes_.end()) {
+                            auto chunk=cache.get(c);
+                            if(!chunk || chunk->empty)erase_defer_delete(it);
+                        }
+                    }
+                } else {
+                    doomed_buffers_.reserve(doomed_buffers_.size()+draw_meshes_.size());
+                    for(auto it=meshes_.begin();it!=meshes_.end();) {
+                        auto c=it->first;auto chunk=cache.get(c);
+                        if(!chunk || chunk->empty) {auto doomed=it++;erase_defer_delete(doomed);}
+                        else ++it;
+                    }
+                }
+                flush_doomed_buffers();
+            }
+            previous_cache_=cache_snapshot;
+        }
+        if(timing) {auto now=Clock::now();timing->prune_ms=std::chrono::duration<double,std::milli>(now-phase_start).count();phase_start=now;}
         if(order_!=order) { order_=order; cursor_=0; }
         static const ChunkOrderView empty_order;
         const auto& ordered=order_ ? *order_ : empty_order;
         // Bounded work per frame; near chunks are reconsidered every frame for edits.
-        auto start=Clock::now(); int built=0;
+        auto start=Clock::now(); int built=0,installed=0;
         if(worker_) {
             TerrainMeshWorker<Vertex>::Result result;
             while(Clock::now()-start<std::chrono::milliseconds(4) && worker_->pop(result)) {
                 if(result.error)std::rethrow_exception(result.error);
                 auto chunk=cache.get(result.coord);
-                if(chunk && !chunk->empty && signature(cache,result.coord)==result.signature)install_mesh(result.coord,result.signature,result.vertices);
+                if(chunk && !chunk->empty && signature(cache,result.coord)==result.signature) {
+                    install_mesh(result.coord,result.signature,result.vertices);
+                    ++installed;
+                }
             }
         }
         TerrainScanCapacity capacity(worker_.get());
@@ -301,7 +358,7 @@ public:
         };
         auto consider=[&](Vec3 pos) {
             auto current=cache.get(pos);const bool nonempty=current && !current->empty;
-            auto it=find_candidate_mesh(meshes_,pos,nonempty,retained);
+            auto it=find_candidate_mesh(meshes_,pos,nonempty,true);
             if(!nonempty) {if(it!=meshes_.end()) {scan_budget.note_heavy_step();erase(it);}return;}
             if(it==meshes_.end()) {built+=request(pos);return;}
             if(it->second.rejected && (it->second.memory_generation!=memory_generation_ || it->second.priority_generation!=priority_generation_)) {
@@ -318,28 +375,18 @@ public:
         for(std::size_t i=0;i<std::min<std::size_t>(343,ordered.size()) && built<8 && !capacity.full();++i) {
             // A single mesh can exceed the budget, but do not start another
             // expensive build in the same frame after that happens.
-            if(built && Clock::now()-start>=std::chrono::milliseconds(4))break;
+            if((built || installed) && Clock::now()-start>=std::chrono::milliseconds(4))break;
             consider(ordered[i]);
         }
         std::size_t scanned=0;
-        while(!ordered.empty() && scanned<4096 && built<8 && !capacity.full() &&
-              scan_budget.allow_step([&]{return Clock::now()-start>=std::chrono::milliseconds(4);})) {
-            if(cursor_>=ordered.size())cursor_=0;
-            consider(ordered[cursor_++]);++scanned;
-        }
-        if(timing) {auto now=Clock::now();timing->prepare_ms=std::chrono::duration<double,std::milli>(now-phase_start).count();phase_start=now;}
-        // An insertion-only descendant cannot invalidate existing meshes.
-        // Unrelated, forked, older or removal-bearing snapshots still require
-        // a full sweep before drawing so stale geometry never survives.
-        if(previous_cache_!=cache_snapshot) {
-            if(!retained) {
-                for(auto it=meshes_.begin();it!=meshes_.end();) {
-                    auto c=it->first;auto chunk=cache.get(c);if(!chunk || chunk->empty) {auto doomed=it++;erase(doomed);} else ++it;
-                }
+        if(!(installed && Clock::now()-start>=std::chrono::milliseconds(4))) {
+            while(!ordered.empty() && scanned<4096 && built<8 && !capacity.full() &&
+                  scan_budget.allow_step([&]{return Clock::now()-start>=std::chrono::milliseconds(4);})) {
+                if(cursor_>=ordered.size())cursor_=0;
+                consider(ordered[cursor_++]);++scanned;
             }
-            previous_cache_=cache_snapshot;
         }
-        if(timing) {auto now=Clock::now();timing->prune_ms=std::chrono::duration<double,std::milli>(now-phase_start).count();timing->mesh_entries=meshes_.size();phase_start=now;}
+        if(timing) {auto now=Clock::now();timing->prepare_ms=std::chrono::duration<double,std::milli>(now-phase_start).count();timing->mesh_entries=meshes_.size();phase_start=now;}
         const ChunkFrustum frustum(maxdist,aspect);
         for(const auto& m:draw_meshes_.items()) {
             const Vec3 c=m.coord;

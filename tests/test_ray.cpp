@@ -1114,6 +1114,7 @@ int main(int argc, char** argv) {
         Cache changing;std::vector<Cache> snapshots;std::vector<Vec3> coords;
         for(int i=0;i<120;++i)coords.push_back({i%20-10,i%5-2,i/20-3});
         std::mt19937 rng(16731);
+        std::vector<Vec3> lost;
         for(int step=0;step<1800;++step) {
             auto p=coords[rng()%coords.size()];auto choice=rng()%3;
             changing.set(p,choice==0?std::shared_ptr<const CachedChunk>{}:choice==1?empty:solid);
@@ -1124,42 +1125,146 @@ int main(int argc, char** argv) {
             if(!snapshots.empty()) {
                 const Cache& old=snapshots[rng()%snapshots.size()];
                 for(auto pair:{std::pair<const Cache*,const Cache*>{&changing,&old},{&old,&changing}}) {
-                    if(!pair.first->retains_mesh_chunks(*pair.second))continue;
-                    for(auto q:coords) {
-                        auto before=pair.second->get(q),after=pair.first->get(q);
-                        if(before && !before->empty && (!after || after->empty)) {std::cerr<<"Unsafe mesh retention proof\n";return 8;}
+                    if(pair.first->retains_mesh_chunks(*pair.second)) {
+                        for(auto q:coords) {
+                            auto before=pair.second->get(q),after=pair.first->get(q);
+                            if(before && !before->empty && (!after || after->empty)) {std::cerr<<"Unsafe mesh retention proof\n";return 8;}
+                        }
+                    }
+                    if(pair.first->lost_mesh_chunks_since(*pair.second,lost)) {
+                        std::unordered_set<Vec3,Vec3Hash> reported(lost.begin(),lost.end());
+                        for(auto q:coords) {
+                            auto before=pair.second->get(q),after=pair.first->get(q);
+                            if(before && !before->empty && (!after || after->empty) && !reported.contains(q)) {
+                                std::cerr<<"Incomplete lost_mesh_chunks_since report\n";return 16;
+                            }
+                        }
                     }
                 }
             }
         }
-        std::cout<<"Mesh retention proof handles independent, reversed, forked and removed snapshots\n";return 0;
+        // Writer ring wraparound after snapshots were captured must force a
+        // conservative false return rather than reading overwritten slots.
+        {
+            Cache wrap_writer;
+            wrap_writer.set({0,0,0},solid);wrap_writer.set({1,0,0},solid);
+            Cache snap_a=wrap_writer;
+            wrap_writer.set({0,0,0},{});
+            Cache snap_b=wrap_writer;
+            if(!snap_b.lost_mesh_chunks_since(snap_a,lost) || lost.size()!=1 || !(lost[0]==Vec3{0,0,0}))return 17;
+            if(snap_b.lost_mesh_chunks_since(snap_a,lost,0))return 18;
+            for(int i=0;i<33000;++i) {
+                Vec3 c{10+i,0,0};wrap_writer.set(c,solid);wrap_writer.set(c,{});
+            }
+            if(snap_b.lost_mesh_chunks_since(snap_a,lost)) {
+                std::cerr<<"lost_mesh_chunks_since did not detect concurrent ring wraparound\n";return 19;
+            }
+        }
+        // Concurrent writer + snapshot reader stress check (also exercises TSan).
+        {
+            std::mutex mtx;
+            auto shared_snap=std::make_shared<const Cache>();
+            std::atomic<bool> done{false};
+            std::thread writer_thread([&] {
+                Cache writer;
+                for(int i=0;i<2400;++i) {
+                    Vec3 c{i%32-16,(i/32)%4-2,i%16-8};
+                    writer.set(c,solid);
+                    if(i%3==0)writer.set({(i+5)%32-16,0,0},{});
+                    if(i%5==0)writer.set_sky(c,column);
+                    if(i%8==0) {
+                        auto next=std::make_shared<const Cache>(writer);
+                        std::lock_guard lock(mtx);
+                        shared_snap=std::move(next);
+                    }
+                }
+                auto final_snap=std::make_shared<const Cache>(writer);
+                {std::lock_guard lock(mtx);shared_snap=std::move(final_snap);}
+                done=true;
+            });
+            std::shared_ptr<const Cache> prev;
+            std::unordered_set<Vec3,Vec3Hash> tracked;
+            std::vector<Vec3> delta;
+            while(!done.load()) {
+                std::shared_ptr<const Cache> cur;
+                {std::lock_guard lock(mtx);cur=shared_snap;}
+                if(cur!=prev) {
+                    if(prev && !cur->retains_mesh_chunks(*prev)) {
+                        if(cur->lost_mesh_chunks_since(*prev,delta,tracked.size())) {
+                            for(auto c:delta) {auto ch=cur->get(c);if(!ch || ch->empty)tracked.erase(c);}
+                        } else {
+                            for(auto it=tracked.begin();it!=tracked.end();) {auto ch=cur->get(*it);if(!ch || ch->empty)it=tracked.erase(it);else ++it;}
+                        }
+                    }
+                    for(int x=-16;x<16;++x) {Vec3 c{x,0,0};auto ch=cur->get(c);if(ch && !ch->empty)tracked.insert(c);}
+                    for(auto c:tracked) {auto ch=cur->get(c);if(!ch || ch->empty)std::abort();}
+                    prev=std::move(cur);
+                }
+            }
+            writer_thread.join();
+        }
+        std::cout<<"Mesh retention proof handles independent, reversed, forked, concurrent and removed snapshots\n";return 0;
     }
     if(argc==2 && std::string(argv[1])=="--mesh-retention-benchmark") {
-        auto solid=std::make_shared<CachedChunk>();solid->empty=false;Cache live;
-        std::vector<Vec3> coords;for(int z=-64;z<64;++z)for(int x=-64;x<64;++x) {coords.push_back({x,0,z});live.set(coords.back(),solid);}
-        std::vector<Cache> snapshots;std::uint64_t sum=0;
+        auto solid=std::make_shared<CachedChunk>();solid->empty=false;
+        Cache writer;
+        std::vector<Vec3> coords;
+        for(int y=-2;y<2;++y)for(int z=-64;z<64;++z)for(int x=-64;x<64;++x) {coords.push_back({x,y,z});writer.set(coords.back(),solid);}
+        Cache base=writer;
+        std::vector<Cache> snapshots;
         auto value=[](Vec3 p){return std::uint64_t(Vec3Hash{}(p));};
-        for(auto p:coords)sum+=value(p);
-        for(int n=0;n<120;++n) {
-            live.set({n,1,200},solid);
-            if(n%12==0)live.set(coords[std::size_t(n/12)*100],{});
-            snapshots.push_back(live);
+        for(int n=0;n<60;++n) {
+            for(int k=0;k<256;++k)writer.set(coords[std::size_t(n*256+k)],{});
+            snapshots.push_back(writer);
         }
-        auto reference=[&] {std::uint64_t result=0;auto start=Clock::now();
-            for(const auto& cache:snapshots) {std::uint64_t s=0;for(auto p:coords) {auto c=cache.get(p);if(c && !c->empty)s+=value(p);}result=result*131+s;}
-            return std::pair{std::chrono::duration<double,std::milli>(Clock::now()-start).count(),result};};
-        auto optimized=[&] {std::uint64_t result=0,current=sum;auto remaining=coords;const Cache* previous=nullptr;std::size_t sweeps=0;auto start=Clock::now();
+        auto run_full=[&] {
+            std::unordered_map<Vec3,std::uint64_t,Vec3Hash> meshes;meshes.reserve(coords.size());
+            std::uint64_t current=0,result=0;
+            for(auto p:coords) {auto v=value(p);meshes.emplace(p,v);current+=v;}
+            const Cache* previous=&base;
+            auto start=Clock::now();
             for(const auto& cache:snapshots) {
-                if(!previous || !cache.retains_mesh_chunks(*previous)) {
-                    ++sweeps;auto end=std::remove_if(remaining.begin(),remaining.end(),[&](Vec3 p) {auto c=cache.get(p);if(c && !c->empty)return false;current-=value(p);return true;});remaining.erase(end,remaining.end());
+                if(!cache.retains_mesh_chunks(*previous)) {
+                    for(auto it=meshes.begin();it!=meshes.end();) {
+                        auto c=cache.get(it->first);
+                        if(!c || c->empty) {current-=it->second;it=meshes.erase(it);} else ++it;
+                    }
                 }
                 result=result*131+current;previous=&cache;
             }
-            std::cout<<"Sweep count "<<sweeps<<"/"<<snapshots.size()<<"; ";
-            return std::pair{std::chrono::duration<double,std::milli>(Clock::now()-start).count(),result};};
-        auto a=reference(),b=optimized();
-        std::cout<<"mesh cleanup "<<coords.size()<<" entries x "<<snapshots.size()<<" snapshots: full "<<a.first<<" ms, retention proof "<<b.first<<" ms, checksums "<<a.second<<" "<<b.second<<" (not FPS)\n";
-        return a.second==b.second?0:1;
+            return std::pair{std::chrono::duration<double,std::milli>(Clock::now()-start).count(),result};
+        };
+        auto run_inc=[&] {
+            std::unordered_map<Vec3,std::uint64_t,Vec3Hash> meshes;meshes.reserve(coords.size());
+            std::uint64_t current=0,result=0;
+            for(auto p:coords) {auto v=value(p);meshes.emplace(p,v);current+=v;}
+            const Cache* previous=&base;
+            std::vector<Vec3> lost;
+            auto start=Clock::now();
+            for(const auto& cache:snapshots) {
+                if(!cache.retains_mesh_chunks(*previous)) {
+                    if(cache.lost_mesh_chunks_since(*previous,lost,meshes.size())) {
+                        for(Vec3 p:lost) {
+                            auto it=meshes.find(p);
+                            if(it!=meshes.end()) {
+                                auto c=cache.get(p);
+                                if(!c || c->empty) {current-=it->second;meshes.erase(it);}
+                            }
+                        }
+                    } else {
+                        for(auto it=meshes.begin();it!=meshes.end();) {
+                            auto c=cache.get(it->first);
+                            if(!c || c->empty) {current-=it->second;it=meshes.erase(it);} else ++it;
+                        }
+                    }
+                }
+                result=result*131+current;previous=&cache;
+            }
+            return std::pair{std::chrono::duration<double,std::milli>(Clock::now()-start).count(),result};
+        };
+        auto a1=run_full(),b1=run_inc(),b2=run_inc(),a2=run_full();
+        std::cout<<"mesh cleanup "<<coords.size()<<" entries x "<<snapshots.size()<<" prune snapshots (256 lost each): full sweep "<<a1.first<<" / "<<a2.first<<" ms, incremental "<<b1.first<<" / "<<b2.first<<" ms, checksums "<<a1.second<<" "<<b1.second<<" (not FPS)\n";
+        return (a1.second==b1.second && b1.second==b2.second && a1.second==a2.second)?0:1;
     }
     if(argc==2 && (std::string(argv[1])=="--mesh-signature-equivalence" || std::string(argv[1])=="--mesh-signature-benchmark" || std::string(argv[1])=="--mesh-signature-benchmark-dense")) {
         const bool bench=std::string(argv[1])!="--mesh-signature-equivalence";

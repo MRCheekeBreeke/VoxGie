@@ -74,8 +74,13 @@ class Cache {
     // This lets renderers prove that a later snapshot has not lost any
     // non-empty chunks, without trusting unrelated or diverging snapshots.
     struct MeshLineage {
-        struct Token {};
-        std::shared_ptr<const Token> token=std::make_shared<Token>();
+        struct Token {
+            static constexpr std::size_t ring_size=32768;
+            mutable std::mutex mutex;
+            std::vector<Vec3> lost;
+            std::uint64_t total_losses=0;
+        };
+        std::shared_ptr<Token> token=std::make_shared<Token>();
         std::uint64_t version=0,losses=0;
         bool writer=true;
         MeshLineage()=default;
@@ -95,14 +100,33 @@ class Cache {
             else {token.reset();version=losses=0;writer=false;}
             return *this;
         }
-        void change(bool loss) {
+        void change(bool loss,Vec3 coord={}) {
             if(!writer || version==std::numeric_limits<std::uint64_t>::max() || (loss && losses==std::numeric_limits<std::uint64_t>::max())) {
                 token=std::make_shared<Token>();version=0;losses=0;writer=true;
             }
-            ++version;if(loss)++losses;
+            ++version;
+            if(loss) {
+                std::lock_guard lock(token->mutex);
+                if(token->lost.size()<Token::ring_size)token->lost.push_back(coord);
+                else token->lost[static_cast<std::size_t>(token->total_losses%Token::ring_size)]=coord;
+                losses=++token->total_losses;
+            }
         }
         bool retains(const MeshLineage& old) const {
             return token && token==old.token && version>=old.version && losses==old.losses;
+        }
+        bool lost_since(const MeshLineage& old,std::vector<Vec3>& out,std::size_t max_count) const {
+            out.clear();
+            if(!token || token!=old.token || version<old.version || losses<old.losses)return false;
+            const auto delta=losses-old.losses;
+            if(delta==0)return true;
+            if(delta>Token::ring_size || delta>max_count)return false;
+            std::lock_guard lock(token->mutex);
+            if(token->total_losses-old.losses>Token::ring_size)return false;
+            out.reserve(static_cast<std::size_t>(delta));
+            for(std::uint64_t i=old.losses;i<losses;++i)
+                out.push_back(token->lost[static_cast<std::size_t>(i%Token::ring_size)]);
+            return true;
         }
     } mesh_lineage_;
     struct LightEntry {std::array<std::uint64_t,27> signature{};std::shared_ptr<const LightCells> value;};
@@ -112,11 +136,22 @@ class Cache {
     static constexpr std::size_t sky_shards=64,sky_limit=4096;
     std::array<std::shared_ptr<SkyColumns>,sky_shards> sky_columns_{};
     std::size_t sky_size_=0,sky_evict_=0;
+    static void cow_unique_acquire() noexcept {
+#if defined(__SANITIZE_THREAD__)
+#elif defined(__has_feature)
+#if !__has_feature(thread_sanitizer)
+        std::atomic_thread_fence(std::memory_order_acquire);
+#endif
+#else
+        std::atomic_thread_fence(std::memory_order_acquire);
+#endif
+    }
     static std::size_t sky_shard(Vec3 c) {return Vec3Hash{}(c)%sky_shards;}
     SkyColumns& writable_sky(std::size_t shard) {
         auto& p=sky_columns_[shard];
         if(!p)p=std::make_shared<SkyColumns>();
         else if(p.use_count()!=1)p=std::make_shared<SkyColumns>(*p);
+        else cow_unique_acquire();
         return *p;
     }
     struct SkyEntry {std::array<std::uint64_t,36> signature{};std::shared_ptr<const SkyField> value;};
@@ -135,6 +170,7 @@ class Cache {
         auto& p=empty_counts_[shard];
         if(!p)p=std::make_shared<EmptyCounts>();
         else if(p.use_count()!=1)p=std::make_shared<EmptyCounts>(*p);
+        else cow_unique_acquire();
         return *p;
     }
     std::size_t count_=0;
@@ -161,14 +197,17 @@ public:
         auto y=slices_.find(c.y);
         if(y==slices_.end()) {if(!p)return;y=slices_.emplace(c.y,std::make_shared<Slice>()).first;}
         else if(y->second.use_count()!=1) y->second=std::make_shared<Slice>(*y->second);
+        else cow_unique_acquire();
         auto key=page_key(c);auto& shard=y->second->shards[Vec3Hash{}(key)%page_shards];
         if(!shard) {if(!p)return;shard=std::make_shared<Pages>();}
         else if(shard.use_count()!=1)shard=std::make_shared<Pages>(*shard);
+        else cow_unique_acquire();
         auto page=shard->find(key);
         if(page==shard->end()) {if(!p)return;page=shard->emplace(key,std::make_shared<Page>()).first;++y->second->pages;}
         else if(page->second.use_count()!=1)page->second=std::make_shared<Page>(*page->second);
+        else cow_unique_acquire();
         auto& entry=page->second->chunks[slot(c)];
-        mesh_lineage_.change(entry && !entry->empty && (!p || p->empty));
+        mesh_lineage_.change(entry && !entry->empty && (!p || p->empty),c);
         if(!entry && p) {++count_;++page->second->used;} else if(entry && !p) {--count_;--page->second->used;}
         const bool was_empty=entry && entry->empty, is_empty=p && p->empty;
         if(was_empty!=is_empty) {
@@ -184,6 +223,13 @@ public:
     // A true result proves every non-empty chunk in old remains non-empty;
     // false only means a full sweep is required, not that a chunk was lost.
     bool retains_mesh_chunks(const Cache& old) const {return mesh_lineage_.retains(old.mesh_lineage_);}
+    // Enumerate coordinates that transitioned out of the non-empty state along
+    // a single writer lineage since old. Returns false if old is unrelated,
+    // forked, newer, or separated by more losses than the bounded ring/caller
+    // limit, in which case the caller must fall back to a full sweep.
+    bool lost_mesh_chunks_since(const Cache& old,std::vector<Vec3>& out,std::size_t max_count=MeshLineage::Token::ring_size) const {
+        return mesh_lineage_.lost_since(old.mesh_lineage_,out,max_count);
+    }
     const SkyColumn* sky_column(Vec3 c) const {
         c.y=0;const auto& shard=sky_columns_[sky_shard(c)];if(!shard)return nullptr;
         auto it=shard->find(c);return it==shard->end()?nullptr:it->second.get();
@@ -463,12 +509,8 @@ Vector look(double yaw, double pitch) { return {std::sin(yaw)*std::cos(pitch),st
 class Network {
     struct Entry { std::shared_ptr<const CachedChunk> chunk; Clock::time_point updated; std::int64_t revision; };
     std::mutex mutex_;
-    std::unordered_map<Vec3,Entry,Vec3Hash> chunks_;
-    Cache live_cache_;
     std::shared_ptr<const ChunkOrderView> order_snapshot_;
     std::shared_ptr<const Cache> snapshot_ = std::make_shared<Cache>();
-    std::uint64_t cache_generation_=0, snapshot_generation_=0;
-    Clock::time_point last_snapshot_{};
     struct Edit { Vec3 position; int radius; Voxel material; std::uint64_t entity_id=0,entity_revision=0; };
     std::deque<Edit> edits_;
     Vec3 centre_{0,2,0};
@@ -586,6 +628,22 @@ class Network {
         auto last_state=Clock::time_point{}, last_revision_check=Clock::time_point{},last_entities=Clock::time_point{};
         EntityStream entity_stream(angular_mode);
         bool chunk_entity_supported=entity_mode,chunk_sky_supported=entity_mode,state_entity_supported=entity_mode;
+        std::unordered_map<Vec3,Entry,Vec3Hash> chunks;
+        Cache live_cache;
+        std::uint64_t cache_generation=0, snapshot_generation=0;
+        Clock::time_point last_snapshot{};
+        bool snapshot_published=false;
+        auto publish_cache_snapshot=[&](bool force) {
+            if(cache_generation==snapshot_generation)return;
+            const auto now=Clock::now();
+            if(!force && snapshot_published && now-last_snapshot<std::chrono::milliseconds(100))return;
+            auto next=std::make_shared<const Cache>(live_cache);
+            snapshot_generation=cache_generation;
+            last_snapshot=now;
+            snapshot_published=!next->empty();
+            std::lock_guard lock(mutex_);
+            snapshot_=std::move(next);
+        };
         std::unordered_map<Vec3,std::shared_ptr<const CachedChunk>,Vec3Hash> pending_chunks;
         struct PendingSky {Vec3 chunk;std::shared_ptr<const SkyColumn> column;bool dirty=false;};
         std::unordered_map<Vec3,PendingSky,Vec3Hash> pending_sky;
@@ -615,33 +673,45 @@ class Network {
             }
             if(response=="ERR command") {sky_supported=false;sky_refresh.clear();sky_queued.clear();return true;}
             auto column=parse_sky(response,sky2_supported);if(!column)return false;
-            std::lock_guard lock(mutex_);live_cache_.set_sky(c,std::move(column));++cache_generation_;return true;
+            live_cache.set_sky(c,std::move(column));++cache_generation;
+            publish_cache_snapshot(false);
+            return true;
         };
         static const auto empty_entities=std::make_shared<const EntitySnapshot>();
+        std::shared_ptr<const EntitySnapshot> published_entities=empty_entities;
         auto publish_entities=[&] {
             const bool complete=entity_stream.complete();
-            std::shared_ptr<const EntitySnapshot> objects;
-            if(complete) {
-                auto snap=entity_stream.snapshot();
-                objects=snap.empty()?empty_entities:std::make_shared<const EntitySnapshot>(std::move(snap));
+            if(!complete) {
+                std::lock_guard lock(mutex_);
+                entities_ready_=false;
+                return; // Retain the previous visible objects until replacement is complete.
             }
-            std::lock_guard lock(mutex_);
-            entities_ready_=complete;
-            if(!complete)return; // Retain the previous visible objects until replacement is complete.
-            bool geometry_changed=objects->size()!=entities_->size();
+            auto snap=entity_stream.snapshot();
+            std::shared_ptr<const EntitySnapshot> objects=snap.empty()?empty_entities:std::make_shared<const EntitySnapshot>(std::move(snap));
+            bool geometry_changed=objects->size()!=published_entities->size();
             if(!geometry_changed)for(std::size_t i=0;i<objects->size();++i) {
-                if((*objects)[i]->id()!=(*entities_)[i]->id() || (*objects)[i]->revision()!=(*entities_)[i]->revision()) {geometry_changed=true;break;}
+                if((*objects)[i]->id()!=(*published_entities)[i]->id() || (*objects)[i]->revision()!=(*published_entities)[i]->revision()) {geometry_changed=true;break;}
             }
-            if(geometry_changed && sky_supported)for(auto c:live_cache_.sky_keys())queue_sky(c);
-            for(const auto& [coord,chunk]:pending_chunks) if(chunks_.contains(coord)) {live_cache_.set(coord,chunk);++cache_generation_;}
-            for(const auto& [coord,sky]:pending_sky) if(chunks_.contains(sky.chunk)) {
-                live_cache_.set_sky(coord,sky.column);++cache_generation_;
+            if(geometry_changed && sky_supported)for(auto c:live_cache.sky_keys())queue_sky(c);
+            for(const auto& [coord,chunk]:pending_chunks) if(chunks.contains(coord)) {live_cache.set(coord,chunk);++cache_generation;}
+            for(const auto& [coord,sky]:pending_sky) if(chunks.contains(sky.chunk)) {
+                live_cache.set_sky(coord,sky.column);++cache_generation;
                 if(sky_supported && (geometry_changed || sky.dirty))queue_sky(coord);
             }
-            if(!pending_chunks.empty() || !pending_sky.empty()) {
-                pending_chunks.clear();pending_sky.clear();
-                if(geometry_changed) {snapshot_=std::make_shared<Cache>(live_cache_);snapshot_generation_=cache_generation_;last_snapshot_=Clock::now();}
+            const bool had_pending=!pending_chunks.empty() || !pending_sky.empty();
+            if(had_pending) {pending_chunks.clear();pending_sky.clear();}
+            std::shared_ptr<const Cache> next_cache;
+            const auto now=Clock::now();
+            if(cache_generation!=snapshot_generation && ((had_pending && geometry_changed) || !snapshot_published || now-last_snapshot>=std::chrono::milliseconds(100))) {
+                next_cache=std::make_shared<const Cache>(live_cache);
+                snapshot_generation=cache_generation;
+                last_snapshot=now;
+                snapshot_published=!next_cache->empty();
             }
+            published_entities=objects;
+            std::lock_guard lock(mutex_);
+            entities_ready_=true;
+            if(next_cache)snapshot_=std::move(next_cache);
             entities_=std::move(objects);
         };
         std::uint64_t world_revision=0; bool revision_seen=false;
@@ -650,6 +720,7 @@ class Network {
         std::array<std::shared_ptr<const CachedChunk>,max_material+1> uniform;
         for (int i=0;i<=max_material;++i) { auto c=std::make_shared<CachedChunk>(); c->blocks.fill(static_cast<Voxel>(i)); c->empty=(i==0); c->uniform=i; if(i>=red_lamp) c->index_lamps(); uniform[i]=c; }
         while (running_) {
+            publish_cache_snapshot(false);
             if(social_available && Clock::now()-last_social>=std::chrono::milliseconds(500)) {
                 auto begin=Clock::now();
                 if(!request("SOCIAL_POLL "+std::to_string(social_cursor)+" "+std::to_string(social_ping),response)) {fail("CONNECTION LOST");break;}
@@ -721,14 +792,15 @@ class Network {
                     if (!(changes>>tag>>next) || next<world_revision) { fail("REVISION ERROR"); break; }
                     if(tag=="RESET") {
                         if(changes>>extra) { fail("REVISION ERROR"); break; }
-                        std::lock_guard lock(mutex_); if(sky_supported)for(auto c:live_cache_.sky_keys())queue_sky(c); for(auto& [coord,sky]:pending_sky)sky.dirty=true; for(auto& [coord,entry]:chunks_) if(entry.updated!=Clock::time_point{}) { entry.updated=Clock::time_point{}; refresh.push_back(coord); }
+                        if(sky_supported)for(auto c:live_cache.sky_keys())queue_sky(c);
+                        for(auto& [coord,sky]:pending_sky)sky.dirty=true;
+                        for(auto& [coord,entry]:chunks) if(entry.updated!=Clock::time_point{}) { entry.updated=Clock::time_point{}; refresh.push_back(coord); }
                     } else if(tag=="OK") {
                         unsigned count=0; if(!(changes>>count) || count>change_history_limit) { fail("REVISION ERROR"); break; }
                         std::vector<Vec3> changed; changed.reserve(count); bool valid=true;
                         for(unsigned i=0;i<count;++i) { Vec3 c; if(!(changes>>c.x>>c.y>>c.z) || !valid_chunk_position(c)) { valid=false; break; } changed.push_back(c); }
                         if(!valid || (changes>>extra)) { fail("REVISION ERROR"); break; }
-                        std::lock_guard lock(mutex_);
-                        for(auto c:changed) { if(sky_supported && live_cache_.sky_column(c))queue_sky(c); auto sky=pending_sky.find({c.x,0,c.z});if(sky!=pending_sky.end())sky->second.dirty=true; auto it=chunks_.find(c); if(it!=chunks_.end() && it->second.updated!=Clock::time_point{}) { it->second.updated=Clock::time_point{}; refresh.push_back(c); } }
+                        for(auto c:changed) { if(sky_supported && live_cache.sky_column(c))queue_sky(c); auto sky=pending_sky.find({c.x,0,c.z});if(sky!=pending_sky.end())sky->second.dirty=true; auto it=chunks.find(c); if(it!=chunks.end() && it->second.updated!=Clock::time_point{}) { it->second.updated=Clock::time_point{}; refresh.push_back(c); } }
                     } else { fail("REVISION ERROR"); break; }
                     world_revision=next;
                 }
@@ -754,27 +826,39 @@ class Network {
                 auto old_centre=scan_centre; int old_radius=scan_radius;
                 scan_centre=current_centre; scan_radius=current_radius;
                 order=std::make_shared<const ChunkOrderView>(scan_centre,scan_radius); cursor=0;
-                std::lock_guard lock(mutex_); order_snapshot_=order;
-                prune_cached_chunks(chunks_,old_centre,old_radius,scan_centre,scan_radius,[&](Vec3 c) {live_cache_.set(c,{});pending_chunks.erase(c);auto sky=pending_sky.find({c.x,0,c.z});if(sky!=pending_sky.end() && sky->second.chunk==c)pending_sky.erase(sky);++cache_generation_;});
+                { std::lock_guard lock(mutex_); order_snapshot_=order; }
+                prune_cached_chunks(chunks,old_centre,old_radius,scan_centre,scan_radius,[&](Vec3 c) {live_cache.set(c,{});pending_chunks.erase(c);auto sky=pending_sky.find({c.x,0,c.z});if(sky!=pending_sky.end() && sky->second.chunk==c)pending_sky.erase(sky);++cache_generation;});
+                publish_cache_snapshot(false);
             }
             Vec3 target{}; int edit_radius=0; Voxel edit_material=air; std::uint64_t edit_entity=0,edit_revision=0; bool have=false, editing=false, scan_pending=false;
             {
                 std::lock_guard lock(mutex_);
                 if (!edits_.empty()) { target=edits_.front().position; edit_radius=edits_.front().radius; edit_material=edits_.front().material; edit_entity=edits_.front().entity_id; edit_revision=edits_.front().entity_revision; edits_.pop_front(); have=true; editing=true; }
-                else {
-                    while (!refresh.empty() && !have) {
-                        target=refresh.front(); refresh.pop_front();
-                        auto it=chunks_.find(target); have=it!=chunks_.end() && it->second.updated==Clock::time_point{};
-                    }
-                    int scanned=0;
-                    while (!have && cursor<order->size() && scanned++<4096) {
-                        target=(*order)[cursor++]; auto it=chunks_.find(target);
-                        have=it==chunks_.end() || it->second.updated==Clock::time_point{};
-                    }
-                    scan_pending=cursor<order->size();
-                }
             }
-            if (!have) { if(!scan_pending) std::this_thread::sleep_for(std::chrono::milliseconds(20)); continue; }
+            if (!editing) {
+                while (!refresh.empty() && !have) {
+                    target=refresh.front(); refresh.pop_front();
+                    auto it=chunks.find(target); have=it!=chunks.end() && it->second.updated==Clock::time_point{};
+                }
+                int scanned=0;
+                while (!have && cursor<order->size() && scanned++<4096) {
+                    target=(*order)[cursor++]; auto it=chunks.find(target);
+                    have=it==chunks.end() || it->second.updated==Clock::time_point{};
+                }
+                scan_pending=cursor<order->size();
+            }
+            if (!have) {
+                publish_cache_snapshot(false);
+                if(!scan_pending) {
+                    auto wait=std::chrono::milliseconds(20);
+                    if(cache_generation!=snapshot_generation) {
+                        auto rem=std::chrono::duration_cast<std::chrono::milliseconds>(last_snapshot+std::chrono::milliseconds(100)-Clock::now());
+                        if(rem<wait)wait=std::max(std::chrono::milliseconds(1),rem);
+                    }
+                    std::this_thread::sleep_for(wait);
+                }
+                continue;
+            }
             if (editing) {
                 auto cmd=edit_entity ? "ENTITY_BREAK "+std::to_string(edit_entity)+" "+std::to_string(edit_revision)+" "+std::to_string(target.x)+" "+std::to_string(target.y)+" "+std::to_string(target.z)+" "+std::to_string(edit_radius) : std::string(edit_material==air?"BREAK ":"PLACE ")+std::to_string(target.x)+" "+std::to_string(target.y)+" "+std::to_string(target.z)+" "+std::to_string(edit_material==air?edit_radius:int(edit_material));
                 if (!request(cmd,response)) { fail("CONNECTION LOST"); break; }
@@ -792,10 +876,9 @@ class Network {
                 if(edit_entity)continue;
                 target=address_of(target).chunk;
             }
-            bool missing_sky=false;
-            if(sky_supported) {std::lock_guard lock(mutex_);missing_sky=!live_cache_.sky_column(target);}
+            const bool missing_sky=sky_supported && !live_cache.sky_column(target);
             std::int64_t known=-1;
-            { std::lock_guard lock(mutex_); auto it=chunks_.find(target); if (it!=chunks_.end()) known=it->second.revision; }
+            if (auto it=chunks.find(target); it!=chunks.end()) known=it->second.revision;
             std::string args;
             if(!local_ || !entity_mode)args=" "+std::to_string(target.x)+" "+std::to_string(target.y)+" "+std::to_string(target.z)+" "+std::to_string(known);
             bool bundled=false,direct=false;std::shared_ptr<const SkyColumn> bundled_sky;
@@ -837,10 +920,9 @@ class Network {
             }
             if (response=="SAME") {
                 if(known<0) {fail("CHUNK ERROR");break;}
-                {std::lock_guard lock(mutex_); auto it=chunks_.find(target);
-                 if(bundled_sky)pending_sky[{target.x,0,target.z}]={target,bundled_sky};
-                 if (it!=chunks_.end()) it->second.updated=Clock::now();
-                 ++stats_.unchanged_chunks;}
+                if(bundled_sky)pending_sky[{target.x,0,target.z}]={target,bundled_sky};
+                if (auto it=chunks.find(target); it!=chunks.end()) it->second.updated=Clock::now();
+                {std::lock_guard lock(mutex_); ++stats_.unchanged_chunks;}
                 if(chunk_entity_supported)publish_entities();
                 continue;
             }
@@ -883,10 +965,17 @@ class Network {
                     if(!request("ENTITY_LIST",response) || !entity_stream.apply_list(response)) {fail("ENTITY LIST ERROR");break;}
                     last_entities=Clock::now();
                 }
-                {std::lock_guard lock(mutex_);if(bundled_sky)pending_sky[{target.x,0,target.z}]={target,bundled_sky};chunks_[target]={chunk,Clock::now(),revision};pending_chunks[target]=chunk;++stats_.full_chunks;}
+                if(bundled_sky)pending_sky[{target.x,0,target.z}]={target,bundled_sky};
+                chunks[target]={chunk,Clock::now(),revision};
+                pending_chunks[target]=chunk;
+                {std::lock_guard lock(mutex_); ++stats_.full_chunks;}
                 publish_entities();
             } else {
-                std::lock_guard lock(mutex_);chunks_[target]={chunk,Clock::now(),revision};live_cache_.set(target,chunk);++stats_.full_chunks;++cache_generation_;
+                chunks[target]={chunk,Clock::now(),revision};
+                live_cache.set(target,chunk);
+                ++cache_generation;
+                {std::lock_guard lock(mutex_); ++stats_.full_chunks;}
+                publish_cache_snapshot(false);
             }
         }
         close_fd(); connected_=false;
@@ -898,9 +987,6 @@ public:
     bool take_spawn(Point& p) { std::lock_guard lock(mutex_); if(!spawn_ready_) return false; p=spawn_; spawn_ready_=false; return true; }
     std::shared_ptr<const Cache> snapshot(std::string& message, std::vector<RemotePlayer>* players=nullptr, NetworkStats* stats=nullptr, std::shared_ptr<const EntitySnapshot>* entities=nullptr, bool* ready=nullptr) {
         std::lock_guard lock(mutex_);
-        if (cache_generation_!=snapshot_generation_ && (snapshot_->empty() || Clock::now()-last_snapshot_>=std::chrono::milliseconds(100))) {
-            snapshot_=std::make_shared<Cache>(live_cache_); snapshot_generation_=cache_generation_; last_snapshot_=Clock::now();
-        }
         message=message_; if(players) *players=players_; if(stats) *stats=stats_; if(entities)*entities=entities_;if(ready)*ready=entities_ready_;return snapshot_;
     }
     std::shared_ptr<const EntitySnapshot> entity_snapshot(bool& ready) {std::lock_guard lock(mutex_);ready=entities_ready_;return entities_;}

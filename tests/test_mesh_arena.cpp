@@ -1,13 +1,85 @@
 #include "voxgie/mesh_arena.hpp"
 #include "voxgie/mesh_eviction.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <random>
+#include <string>
 #include <vector>
 #define CHECK(x) do { if(!(x)) {std::cerr<<"FAIL "<<__LINE__<<" "<<#x<<'\n';return 1;} } while(0)
-int main() {
+namespace {
+std::vector<voxgie::Vec3> reference_eviction_plan(std::vector<voxgie::MeshEvictionCandidate> candidates,double target_distance2,std::size_t deficit) {
+    if(!deficit)return {};
+    candidates.erase(std::remove_if(candidates.begin(),candidates.end(),[&](const auto& c){return !(c.distance2>target_distance2) || !c.bytes;}),candidates.end());
+    std::sort(candidates.begin(),candidates.end(),[](const auto& a,const auto& b){
+        if(a.distance2!=b.distance2)return a.distance2>b.distance2;
+        if(a.bytes!=b.bytes)return a.bytes>b.bytes;
+        if(a.coord.x!=b.coord.x)return a.coord.x<b.coord.x;
+        if(a.coord.y!=b.coord.y)return a.coord.y<b.coord.y;
+        return a.coord.z<b.coord.z;
+    });
+    std::vector<voxgie::Vec3> result;
+    for(const auto& c:candidates) {
+        result.push_back(c.coord);
+        if(c.bytes>=deficit)return result;
+        deficit-=c.bytes;
+    }
+    return {};
+}
+}
+int main(int argc,char** argv) {
     using namespace voxgie;
+    if(argc==2 && std::string(argv[1])=="--benchmark") {
+        std::mt19937 rng(918273);
+        std::vector<MeshEvictionCandidate> vbos;
+        vbos.reserve(35000);
+        for(int i=0;i<35000;++i) {
+            int x=int(rng()%81)-40,y=int(rng()%9)-4,z=int(rng()%81)-40;
+            double d2=double(x*x+y*y+z*z)*256.0;
+            std::size_t bytes=2048+std::size_t(rng()%10240);
+            vbos.push_back({{x,y,z},d2,bytes});
+        }
+        struct Request {double target_d2;std::size_t deficit;};
+        std::vector<Request> requests;
+        for(int i=0;i<240;++i) {
+            double r=18.0+double(rng()%22);
+            requests.push_back({r*r*256.0,4096+std::size_t(rng()%16384)});
+        }
+        auto mix=[](std::uint64_t h,Vec3 c) {
+            h=h*1315423911u+static_cast<std::uint64_t>(c.x);
+            h=h*1315423911u+static_cast<std::uint64_t>(c.y);
+            return h*1315423911u+static_cast<std::uint64_t>(c.z);
+        };
+        auto bench_ref=[&] {
+            std::uint64_t sum=0;
+            auto t0=std::chrono::steady_clock::now();
+            for(const auto& req:requests) {
+                auto plan=reference_eviction_plan(vbos,req.target_d2,req.deficit);
+                for(auto c:plan)sum=mix(sum,c);
+            }
+            double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
+            return std::pair{ms,sum};
+        };
+        auto bench_opt=[&] {
+            std::uint64_t sum=0;
+            std::vector<MeshEvictionCandidate> scratch;
+            scratch.reserve(vbos.size());
+            auto t0=std::chrono::steady_clock::now();
+            for(const auto& req:requests) {
+                scratch.clear();
+                for(const auto& c:vbos)if(c.distance2>req.target_d2 && c.bytes)scratch.push_back(c);
+                auto plan=mesh_eviction_plan(scratch,req.target_d2,req.deficit);
+                for(auto c:plan)sum=mix(sum,c);
+            }
+            double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
+            return std::pair{ms,sum};
+        };
+        auto a1=bench_ref();auto b1=bench_opt();auto b2=bench_opt();auto a2=bench_ref();
+        CHECK(a1.second==b1.second && b1.second==b2.second && a1.second==a2.second);
+        std::cout<<"mesh_eviction 35k VBOs x 240 installs (30 frames @ 8/frame): ref "<<a1.first<<" / "<<a2.first<<" ms, opt "<<b1.first<<" / "<<b2.first<<" ms (not FPS)\n";
+        return 0;
+    }
     std::vector<MeshEvictionCandidate> candidates{{{1,0,0},100,50},{{2,0,0},400,30},{{3,0,0},900,40},{{4,0,0},25,90}};
     auto plan=mesh_eviction_plan(candidates,100,60);
     CHECK(plan.size()==2 && plan[0]==(Vec3{3,0,0}) && plan[1]==(Vec3{2,0,0}));
@@ -21,17 +93,23 @@ int main() {
         CHECK(first.size()==2 && first[0]==(Vec3{-2,0,-1}) && first[1]==(Vec3{-2,0,1}));
     }
     std::mt19937 policy_rng(65432);
+    std::size_t fast_cases=0,heap_cases=0;
     for(int trial=0;trial<2000;++trial) {
         std::vector<MeshEvictionCandidate> options;std::size_t possible=0;
-        double target=double(policy_rng()%1000);std::size_t deficit=1+policy_rng()%3000;
-        for(int i=0;i<50;++i) {double d=double(policy_rng()%1000);std::size_t bytes=policy_rng()%100;
-            options.push_back({{i,0,0},d,bytes});if(d>target)possible+=bytes;}
+        double target=double(policy_rng()%200);
+        std::size_t deficit=1+policy_rng()%(trial%2?600:4000);
+        for(int i=0;i<60;++i) {
+            double d=double(policy_rng()%200);std::size_t bytes=policy_rng()%100;
+            Vec3 coord{int(policy_rng()%9)-4,int(policy_rng()%5)-2,i};
+            options.push_back({coord,d,bytes});if(d>target)possible+=bytes;
+        }
         auto chosen=mesh_eviction_plan(options,target,deficit);
-        CHECK(chosen.empty()==(possible<deficit));std::size_t freed=0;double previous=1001;
-        for(auto c:chosen) {CHECK(c.x>=0 && c.x<50);const auto& item=options[std::size_t(c.x)];
-            CHECK(item.distance2>target && item.bytes && item.distance2<=previous);previous=item.distance2;freed+=item.bytes;}
-        if(!chosen.empty())CHECK(freed>=deficit);
+        auto expected=reference_eviction_plan(options,target,deficit);
+        CHECK(chosen==expected);
+        CHECK(chosen.empty()==(possible<deficit));
+        if(!chosen.empty()) {if(chosen.size()<=16)++fast_cases;else ++heap_cases;}
     }
+    CHECK(fast_cases>0 && heap_cases>0);
     MeshArena arena(128);CHECK(arena.allocate(40)==0);CHECK(arena.allocate(40)==40);CHECK(arena.allocate(48)==80);
     CHECK(!arena.allocate(1));CHECK(arena.release(40,40));CHECK(!arena.release(40,40));
     CHECK(arena.allocate(20)==40);CHECK(arena.allocate(20)==60);CHECK(arena.release(60,20));
