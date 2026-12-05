@@ -20,6 +20,7 @@
 namespace voxgie {
 
 inline constexpr int max_lod_level = 6; // S = 2^level in {2, 4, 8, 16, 32, 64} voxels
+inline constexpr std::uint32_t lod_seam_skirt_flag = 1u << 16;
 
 // Half-open box [x0, x1) x [y0, y1) x [z0, z1) in native 16-voxel chunk coordinates.
 struct LodBox {
@@ -51,6 +52,8 @@ struct LodCellHash {
 };
 
 // Nested octree-aligned clipmap boxes B_0 subset B_1 subset ... subset B_max_level.
+// border_mask bits 0..5 = touches finer inner ring (-X,+X,-Y,+Y,-Z,+Z);
+// bits 6..11 = touches coarser outer ring (-X,+X,-Y,+Y,-Z,+Z).
 struct LodLayout {
     Vec3 centre{};
     int native_radius = 4;
@@ -69,12 +72,13 @@ struct LodLayout {
         const Vec3 probe{cell.coord.x * g, cell.coord.y * g, cell.coord.z * g};
         return boxes[cell.level].contains_chunk(probe) && !boxes[cell.level - 1].contains_chunk(probe);
     }
-    std::uint8_t border_mask(int level, Vec3 lod_coord) const noexcept;
+    std::uint16_t border_mask(int level, Vec3 lod_coord) const noexcept;
 };
 
 struct LodTarget {
     LodCell cell;
-    std::uint8_t border_mask = 0;
+    std::uint16_t border_mask = 0;
+    float approx_horiz_dist = 0.0f;
 };
 
 // Immutable snapshot of modified (revision > 0) chunks observed by the client,
@@ -102,7 +106,7 @@ std::vector<LodTarget> build_lod_targets(const LodLayout& layout, TerrainVersion
                                          const LodEditSnapshot* edits = nullptr);
 
 std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod_coord,
-                                     std::uint8_t border_mask = 0,
+                                     std::uint16_t border_mask = 0,
                                      const LodEditSnapshot* edits = nullptr);
 
 // Dedicated background worker pool for distant LOD rings so native chunk meshing
@@ -112,7 +116,7 @@ class LodMeshWorker {
 public:
     struct Signature {
         TerrainVersion version = TerrainVersion::biomes;
-        std::uint8_t border_mask = 0;
+        std::uint16_t border_mask = 0;
         std::uint64_t edit_sig = 0;
         bool operator==(const Signature&) const = default;
     };
@@ -122,7 +126,7 @@ public:
         std::vector<Vertex> vertices;
         std::exception_ptr error;
     };
-    static constexpr std::size_t limit = 32;
+    static constexpr std::size_t limit = 64;
 private:
     struct Job {
         LodCell cell{};
@@ -169,7 +173,7 @@ public:
         : encode_(std::move(encode)) {
         if (worker_count == 0) {
             const unsigned hw = std::thread::hardware_concurrency();
-            worker_count = hw >= 8 ? 3 : (hw >= 4 ? 2 : 1);
+            worker_count = hw >= 10 ? 4 : (hw >= 6 ? 3 : (hw >= 4 ? 2 : 1));
         }
         threads_.reserve(worker_count);
         try {
@@ -218,6 +222,10 @@ public:
     bool full() {
         std::lock_guard lock(mutex_);
         return pending_.size() >= limit;
+    }
+    bool idle() {
+        std::lock_guard lock(mutex_);
+        return jobs_.empty() && ready_.empty() && pending_.empty();
     }
     void discard_stale(const LodLayout& layout, TerrainVersion version, const LodEditSnapshot* edits) {
         std::lock_guard lock(mutex_);

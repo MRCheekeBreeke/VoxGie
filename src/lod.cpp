@@ -53,6 +53,40 @@ bool is_wood_or_bark(Voxel v) noexcept {
            v == maple_bark || v == maple_wood;
 }
 
+// Deterministic top world Y (exclusive, i.e. air begins at top_world) for a column
+// at LOD level >= 0 (level 0 = native 1x1 voxel, level >= 1 = 2^level x 2^level cell).
+std::int64_t sample_lod_column_top(TerrainVersion version, int level,
+                                   std::int64_t wx0, std::int64_t wz0,
+                                   int* raw_h_out = nullptr) noexcept {
+    if (level <= 0) {
+        const auto cx = std::clamp(wx0, -coordinate_limit, coordinate_limit - 1);
+        const auto cz = std::clamp(wz0, -coordinate_limit, coordinate_limit - 1);
+        const int h = terrain_ground_height(version, cx, cz);
+        if (raw_h_out) *raw_h_out = h;
+        return std::int64_t(h) + 1;
+    }
+    const std::int64_t s = std::int64_t{1} << level;
+    int h_world = 0;
+    if (s < 16) {
+        const auto cx = std::clamp(wx0 + s / 2, -coordinate_limit, coordinate_limit - 1);
+        const auto cz = std::clamp(wz0 + s / 2, -coordinate_limit, coordinate_limit - 1);
+        h_world = terrain_ground_height(version, cx, cz);
+    } else {
+        const std::int64_t q1 = s / 4, q3 = (3 * s) / 4;
+        const auto sx0 = std::clamp(wx0 + q1, -coordinate_limit, coordinate_limit - 1);
+        const auto sx1 = std::clamp(wx0 + q3, -coordinate_limit, coordinate_limit - 1);
+        const auto sz0 = std::clamp(wz0 + q1, -coordinate_limit, coordinate_limit - 1);
+        const auto sz1 = std::clamp(wz0 + q3, -coordinate_limit, coordinate_limit - 1);
+        const int sum = terrain_ground_height(version, sx0, sz0) +
+                        terrain_ground_height(version, sx1, sz0) +
+                        terrain_ground_height(version, sx0, sz1) +
+                        terrain_ground_height(version, sx1, sz1);
+        h_world = (sum >= 0) ? (sum + 2) / 4 : (sum - 2) / 4;
+    }
+    if (raw_h_out) *raw_h_out = h_world;
+    return floor_div_i64(std::int64_t(h_world) + 1 + s / 2, s) * s;
+}
+
 } // namespace
 
 LodLayout LodLayout::compute(Vec3 centre_chunk, int native_radius, int total_radius) noexcept {
@@ -101,16 +135,20 @@ LodLayout LodLayout::compute(Vec3 centre_chunk, int native_radius, int total_rad
     }
     out.max_level = active_levels;
 
+    // Every LOD ring >= 1 always covers the full surface + forest vertical band [-8, +16)
+    // chunks ([-128, +256) voxels) so flying high never creates horizontal Y-ring seams across terrain.
+    constexpr std::int64_t surf_chunk_y0 = -8;
+    constexpr std::int64_t surf_chunk_y1 = 16;
     for (int level = 1; level <= out.max_level; ++level) {
         const std::int64_t align_step = std::int64_t{1} << (level < out.max_level ? (level + 1) : level);
         const auto& prev = out.boxes[level - 1];
         const int r = ring_radii[level];
         out.boxes[level] = clip_world_box({
             align_down_i64(std::min(prev.x0, centre_chunk.x - r), align_step),
-            align_down_i64(std::min(prev.y0, centre_chunk.y - r), align_step),
+            align_down_i64(std::min({prev.y0, centre_chunk.y - r, surf_chunk_y0}), align_step),
             align_down_i64(std::min(prev.z0, centre_chunk.z - r), align_step),
             align_up_i64(std::max(prev.x1, centre_chunk.x + r + 1), align_step),
-            align_up_i64(std::max(prev.y1, centre_chunk.y + r + 1), align_step),
+            align_up_i64(std::max({prev.y1, centre_chunk.y + r + 1, surf_chunk_y1}), align_step),
             align_up_i64(std::max(prev.z1, centre_chunk.z + r + 1), align_step)
         });
     }
@@ -125,24 +163,23 @@ int LodLayout::level_for_chunk(Vec3 native_chunk) const noexcept {
     return -1;
 }
 
-std::uint8_t LodLayout::border_mask(int level, Vec3 lod_coord) const noexcept {
+std::uint16_t LodLayout::border_mask(int level, Vec3 lod_coord) const noexcept {
     if (!enabled || level < 1 || level > max_level) return 0;
     const std::int64_t g = std::int64_t{1} << level;
     const auto& inner = boxes[level - 1];
     const auto& outer = boxes[level];
-    auto crosses_ring = [&](Vec3 n) noexcept {
-        const Vec3 probe{n.x * g, n.y * g, n.z * g};
-        if (inner.contains_chunk(probe)) return true;
-        if (level < max_level && !outer.contains_chunk(probe)) return true;
-        return false;
+    constexpr std::array<Vec3, 6> dirs = {
+        Vec3{-1, 0, 0}, Vec3{1, 0, 0},
+        Vec3{0, -1, 0}, Vec3{0, 1, 0},
+        Vec3{0, 0, -1}, Vec3{0, 0, 1}
     };
-    std::uint8_t mask = 0;
-    if (crosses_ring({lod_coord.x - 1, lod_coord.y, lod_coord.z})) mask |= 1u << 0;
-    if (crosses_ring({lod_coord.x + 1, lod_coord.y, lod_coord.z})) mask |= 1u << 1;
-    if (crosses_ring({lod_coord.x, lod_coord.y - 1, lod_coord.z})) mask |= 1u << 2;
-    if (crosses_ring({lod_coord.x, lod_coord.y + 1, lod_coord.z})) mask |= 1u << 3;
-    if (crosses_ring({lod_coord.x, lod_coord.y, lod_coord.z - 1})) mask |= 1u << 4;
-    if (crosses_ring({lod_coord.x, lod_coord.y, lod_coord.z + 1})) mask |= 1u << 5;
+    std::uint16_t mask = 0;
+    for (int i = 0; i < 6; ++i) {
+        const Vec3 n{lod_coord.x + dirs[i].x, lod_coord.y + dirs[i].y, lod_coord.z + dirs[i].z};
+        const Vec3 probe{n.x * g, n.y * g, n.z * g};
+        if (inner.contains_chunk(probe)) mask |= static_cast<std::uint16_t>(1u << i);
+        if (level < max_level && !outer.contains_chunk(probe)) mask |= static_cast<std::uint16_t>(1u << (i + 6));
+    }
     return mask;
 }
 
@@ -162,7 +199,6 @@ LodEditSnapshot::LodEditSnapshot(std::vector<Entry> entries) : entries_(std::mov
             mix64((e.chunk ? e.chunk->identity : 0) + 5));
         for (int level = 1; level <= max_lod_level; ++level) {
             const std::int64_t g = std::int64_t{1} << level;
-            // Halo of +/- 1 native chunk in each axis can affect padded [-1..16] cells.
             const std::int64_t lx0 = floor_div_i64(e.coord.x - 1, g), lx1 = floor_div_i64(e.coord.x + 1, g);
             const std::int64_t ly0 = floor_div_i64(e.coord.y - 1, g), ly1 = floor_div_i64(e.coord.y + 1, g);
             const std::int64_t lz0 = floor_div_i64(e.coord.z - 1, g), lz1 = floor_div_i64(e.coord.z + 1, g);
@@ -186,9 +222,10 @@ std::vector<LodTarget> build_lod_targets(const LodLayout& layout, TerrainVersion
                                          const LodEditSnapshot* edits) {
     std::vector<LodTarget> result;
     if (!layout.enabled || layout.max_level <= 0) return result;
+    result.reserve(8192);
 
-    const std::int64_t surf_min_wy = (version == TerrainVersion::legacy) ? -48 : -80;
-    const std::int64_t surf_max_wy = (version == TerrainVersion::legacy) ? 32 : 176;
+    const std::int64_t surf_min_wy = (version == TerrainVersion::legacy) ? -38 : -42;
+    const std::int64_t surf_max_wy = (version == TerrainVersion::legacy) ? 24 : 134;
     const double cx_world = double(layout.centre.x) * 16.0 + 8.0;
     const double cy_world = double(layout.centre.y) * 16.0 + 8.0;
     const double cz_world = double(layout.centre.z) * 16.0 + 8.0;
@@ -198,6 +235,7 @@ std::vector<LodTarget> build_lod_targets(const LodLayout& layout, TerrainVersion
         LodTarget target;
     };
     std::vector<RankedTarget> level_items;
+    level_items.reserve(4096);
 
     for (int level = 1; level <= layout.max_level; ++level) {
         level_items.clear();
@@ -212,26 +250,33 @@ std::vector<LodTarget> build_lod_targets(const LodLayout& layout, TerrainVersion
         const std::int64_t ly0 = outer.y0 / g, ly1 = outer.y1 / g;
         const std::int64_t lz0 = outer.z0 / g, lz1 = outer.z1 / g;
 
-        const std::int64_t band_ly0 = std::max(ly0, floor_div_i64(surf_min_wy - s, cell_world));
+        const std::int64_t band_ly0 = std::max(ly0, floor_div_i64(surf_min_wy - 3 * s, cell_world));
         const std::int64_t band_ly1 = std::min(ly1 - 1, floor_div_i64(surf_max_wy + s, cell_world));
 
-        // Outermost ring is radially clipped to a smooth horizon circle; inner rings
-        // must keep their full aligned box so the coarser outer ring has no corner gaps.
         const double max_horiz_r = double(layout.total_radius * 16) + double(cell_world) * 1.5;
         const double max_horiz_r2 = max_horiz_r * max_horiz_r;
 
-        for (std::int64_t ly = band_ly0; ly <= band_ly1; ++ly) {
-            for (std::int64_t lz = lz0; lz < lz1; ++lz) {
-                for (std::int64_t lx = lx0; lx < lx1; ++lx) {
+        for (std::int64_t lz = lz0; lz < lz1; ++lz) {
+            const std::int64_t wz0 = lz * cell_world;
+            if (wz0 >= coordinate_limit || wz0 + cell_world <= -coordinate_limit) continue;
+            const double wz_c = (double(lz) + 0.5) * double(cell_world) - cz_world;
+            for (std::int64_t lx = lx0; lx < lx1; ++lx) {
+                const std::int64_t wx0 = lx * cell_world;
+                if (wx0 >= coordinate_limit || wx0 + cell_world <= -coordinate_limit) continue;
+                const double wx_c = (double(lx) + 0.5) * double(cell_world) - cx_world;
+                const double horiz_d2 = wx_c * wx_c + wz_c * wz_c;
+                if (level == layout.max_level && horiz_d2 > max_horiz_r2) continue;
+
+                const float approx_r = static_cast<float>(std::sqrt(horiz_d2));
+                for (std::int64_t ly = band_ly0; ly <= band_ly1; ++ly) {
                     const Vec3 probe{lx * g, ly * g, lz * g};
                     if (inner.contains_chunk(probe)) continue;
-                    const double wx = (double(lx) + 0.5) * double(cell_world) - cx_world;
-                    const double wy = (double(ly) + 0.5) * double(cell_world) - cy_world;
-                    const double wz = (double(lz) + 0.5) * double(cell_world) - cz_world;
-                    const double horiz_d2 = wx * wx + wz * wz;
-                    if (level == layout.max_level && horiz_d2 > max_horiz_r2) continue;
+                    const double wy_c = (double(ly) + 0.5) * double(cell_world) - cy_world;
                     const Vec3 coord{lx, ly, lz};
-                    level_items.push_back({horiz_d2 + wy * wy * 0.25, LodTarget{LodCell{level, coord}, layout.border_mask(level, coord)}});
+                    level_items.push_back({
+                        horiz_d2 + wy_c * wy_c * 0.25,
+                        LodTarget{LodCell{level, coord}, layout.border_mask(level, coord), approx_r}
+                    });
                 }
             }
         }
@@ -242,7 +287,6 @@ std::vector<LodTarget> build_lod_targets(const LodLayout& layout, TerrainVersion
                 const std::int64_t lx = floor_div_i64(e.coord.x, g);
                 const std::int64_t ly = floor_div_i64(e.coord.y, g);
                 const std::int64_t lz = floor_div_i64(e.coord.z, g);
-                if (ly >= band_ly0 && ly <= band_ly1) continue;
                 if (lx < lx0 || lx >= lx1 || ly < ly0 || ly >= ly1 || lz < lz0 || lz >= lz1) continue;
                 if (inner.contains_chunk({lx * g, ly * g, lz * g})) continue;
                 const Vec3 coord{lx, ly, lz};
@@ -253,8 +297,12 @@ std::vector<LodTarget> build_lod_targets(const LodLayout& layout, TerrainVersion
                     const double wx = (double(lx) + 0.5) * double(cell_world) - cx_world;
                     const double wy = (double(ly) + 0.5) * double(cell_world) - cy_world;
                     const double wz = (double(lz) + 0.5) * double(cell_world) - cz_world;
-                    if (level == layout.max_level && wx * wx + wz * wz > max_horiz_r2) continue;
-                    level_items.push_back({wx * wx + wz * wz + wy * wy * 0.25, LodTarget{LodCell{level, coord}, layout.border_mask(level, coord)}});
+                    const double hd2 = wx * wx + wz * wz;
+                    if (level == layout.max_level && hd2 > max_horiz_r2) continue;
+                    level_items.push_back({
+                        hd2 + wy * wy * 0.25,
+                        LodTarget{LodCell{level, coord}, layout.border_mask(level, coord), static_cast<float>(std::sqrt(hd2))}
+                    });
                 }
             }
         }
@@ -271,7 +319,7 @@ std::vector<LodTarget> build_lod_targets(const LodLayout& layout, TerrainVersion
 }
 
 std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod_coord,
-                                     std::uint8_t border_mask, const LodEditSnapshot* edits) {
+                                     std::uint16_t border_mask, const LodEditSnapshot* edits) {
     if (level < 1 || level > max_lod_level) return {};
     const std::int64_t s = std::int64_t{1} << level;
     const Vec3 origin{lod_coord.x * 16 * s, lod_coord.y * 16 * s, lod_coord.z * 16 * s};
@@ -286,17 +334,70 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
     const std::int64_t max_wy = origin.y + 17 * s;
     if (edit_sig == 0) {
         if (version == TerrainVersion::legacy) {
-            if (min_wy > 20 || max_wy < -36) return {};
+            if (min_wy > 20 || max_wy < -48) return {};
         } else {
-            if (min_wy > 168 || max_wy < -72) return {};
+            if (min_wy > 140 || max_wy < -64) return {};
         }
     }
 
+    // Pre-collect nearby tree summaries once (used for early sky/bedrock skip, geometry & skylight).
+    std::vector<std::tuple<std::int64_t, std::int64_t, DistantTreeSummary>> nearby_trees;
+    int max_tree_top_wy = -1000;
+    if (version != TerrainVersion::legacy && max_wy >= -12 && origin.y - s <= 140) {
+        const std::int64_t tx0 = floor_div_i64(origin.x - s - 48, 80);
+        const std::int64_t tx1 = floor_div_i64(origin.x + 17 * s + 48, 80);
+        const std::int64_t tz0 = floor_div_i64(origin.z - s - 48, 80);
+        const std::int64_t tz1 = floor_div_i64(origin.z + 17 * s + 48, 80);
+        nearby_trees.reserve(std::size_t((tx1 - tx0 + 1) * (tz1 - tz0 + 1)));
+        for (std::int64_t tz = tz0; tz <= tz1; ++tz) {
+            for (std::int64_t tx = tx0; tx <= tx1; ++tx) {
+                const auto t = describe_world_tree(version, tx, tz);
+                if (!t.valid) continue;
+                const double r = t.crown_radius + double(s) + 14.0;
+                if (double(t.x) + r < double(origin.x - s) || double(t.x) - r > double(origin.x + 17 * s) ||
+                    double(t.z) + r < double(origin.z - s) || double(t.z) - r > double(origin.z + 17 * s)) {
+                    continue;
+                }
+                max_tree_top_wy = std::max(max_tree_top_wy, int(t.base_y) + t.height + 26);
+                nearby_trees.emplace_back(tx, tz, t);
+            }
+        }
+    }
+
+    // Fast worker-side early exit for pure-sky or deep-bedrock cells (~1.5 us vs ~80 us).
+    if (edit_sig == 0 && level <= 3) {
+        if (min_wy > 36 && max_tree_top_wy < min_wy) return {};
+        if (max_wy < -4) {
+            const std::int64_t cw = 16 * s;
+            const int margin = int(std::min<std::int64_t>(36, 12 + cw / 2));
+            const auto sx0 = std::clamp(origin.x, -coordinate_limit, coordinate_limit - 1);
+            const auto sx1 = std::clamp(origin.x + cw - 1, -coordinate_limit, coordinate_limit - 1);
+            const auto sxc = std::clamp(origin.x + cw / 2, -coordinate_limit, coordinate_limit - 1);
+            const auto sz0 = std::clamp(origin.z, -coordinate_limit, coordinate_limit - 1);
+            const auto sz1 = std::clamp(origin.z + cw - 1, -coordinate_limit, coordinate_limit - 1);
+            const auto szc = std::clamp(origin.z + cw / 2, -coordinate_limit, coordinate_limit - 1);
+            const int min_h = std::min({
+                terrain_ground_height(version, sx0, sz0),
+                terrain_ground_height(version, sx1, sz0),
+                terrain_ground_height(version, sx0, sz1),
+                terrain_ground_height(version, sx1, sz1),
+                terrain_ground_height(version, sxc, szc)
+            });
+            if (max_wy < std::int64_t(min_h - margin) - 4 * s) return {};
+        }
+    }
+
+    const std::uint8_t inner_mask = static_cast<std::uint8_t>(border_mask & 0x3Fu);
+    const std::uint8_t any_border = static_cast<std::uint8_t>((border_mask | (border_mask >> 6)) & 0x3Fu);
+    const std::int64_t s_in = std::max<std::int64_t>(1, s / 2);
+
     std::array<Voxel, 18 * 18 * 18> padded{};
     std::array<int, 18 * 18> ground_surf_gy{};
+    std::array<int, 18 * 18> actual_ground_top_gy{};
     ground_surf_gy.fill(-1000);
+    actual_ground_top_gy.fill(-1000);
 
-    // 1. Sample deterministic terrain heightfield & biome materials with zero vertical bias.
+    // 1. Sample deterministic terrain heightfield & stitch inner-ring boundary heights watertightly.
     for (int gz = -1; gz <= 16; ++gz) {
         for (int gx = -1; gx <= 16; ++gx) {
             const std::int64_t wx0 = origin.x + std::int64_t(gx) * s;
@@ -305,36 +406,80 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
                 wz0 < -coordinate_limit || wz0 >= coordinate_limit) {
                 continue;
             }
-            const std::int64_t cx = std::clamp(wx0 + s / 2, -coordinate_limit, coordinate_limit - 1);
-            const std::int64_t cz = std::clamp(wz0 + s / 2, -coordinate_limit, coordinate_limit - 1);
             int h_world = 0;
-            if (s < 16) {
-                h_world = terrain_ground_height(version, cx, cz);
-            } else {
-                const std::int64_t q1 = s / 4, q3 = (3 * s) / 4;
-                const auto sx0 = std::clamp(wx0 + q1, -coordinate_limit, coordinate_limit - 1);
-                const auto sx1 = std::clamp(wx0 + q3, -coordinate_limit, coordinate_limit - 1);
-                const auto sz0 = std::clamp(wz0 + q1, -coordinate_limit, coordinate_limit - 1);
-                const auto sz1 = std::clamp(wz0 + q3, -coordinate_limit, coordinate_limit - 1);
-                const int sum = terrain_ground_height(version, sx0, sz0) +
-                                terrain_ground_height(version, sx1, sz0) +
-                                terrain_ground_height(version, sx0, sz1) +
-                                terrain_ground_height(version, sx1, sz1);
-                h_world = (sum >= 0) ? (sum + 2) / 4 : (sum - 2) / 4;
+            std::int64_t top_world = sample_lod_column_top(version, level, wx0, wz0, &h_world);
+            std::int64_t min_neighbor_world = top_world;
+
+            // On cells abutting a finer inner ring, raise top_world >= max(finer neighbors)
+            // so finer chunks with culled outward faces never expose a 1-voxel slit.
+            if (gx >= 0 && gx <= 15 && gz >= 0 && gz <= 15) {
+                if (gx == 0 && (inner_mask & (1u << 0))) {
+                    const auto a = sample_lod_column_top(version, level - 1, origin.x - s_in, wz0);
+                    const auto b = sample_lod_column_top(version, level - 1, origin.x - s_in, wz0 + s_in);
+                    top_world = std::max(top_world, align_up_i64(std::max(a, b), s));
+                    min_neighbor_world = std::min({min_neighbor_world, a, b});
+                }
+                if (gx == 15 && (inner_mask & (1u << 1))) {
+                    const auto a = sample_lod_column_top(version, level - 1, origin.x + 16 * s, wz0);
+                    const auto b = sample_lod_column_top(version, level - 1, origin.x + 16 * s, wz0 + s_in);
+                    top_world = std::max(top_world, align_up_i64(std::max(a, b), s));
+                    min_neighbor_world = std::min({min_neighbor_world, a, b});
+                }
+                if (gz == 0 && (inner_mask & (1u << 4))) {
+                    const auto a = sample_lod_column_top(version, level - 1, wx0, origin.z - s_in);
+                    const auto b = sample_lod_column_top(version, level - 1, wx0 + s_in, origin.z - s_in);
+                    top_world = std::max(top_world, align_up_i64(std::max(a, b), s));
+                    min_neighbor_world = std::min({min_neighbor_world, a, b});
+                }
+                if (gz == 15 && (inner_mask & (1u << 5))) {
+                    const auto a = sample_lod_column_top(version, level - 1, wx0, origin.z + 16 * s);
+                    const auto b = sample_lod_column_top(version, level - 1, wx0 + s_in, origin.z + 16 * s);
+                    top_world = std::max(top_world, align_up_i64(std::max(a, b), s));
+                    min_neighbor_world = std::min({min_neighbor_world, a, b});
+                }
             }
+
+            // For halo columns on a ring border, also sample the inner neighbor minimum so
+            // the skirt extends strictly below the adjacent ring's surface on steep slopes.
+            if (gx == -1 && (any_border & (1u << 0))) {
+                const auto a = sample_lod_column_top(version, level - 1, origin.x - s_in, wz0);
+                const auto b = sample_lod_column_top(version, level - 1, origin.x - s_in, wz0 + s_in);
+                min_neighbor_world = std::min({min_neighbor_world, a, b});
+            } else if (gx == 16 && (any_border & (1u << 1))) {
+                const auto a = sample_lod_column_top(version, level - 1, origin.x + 16 * s, wz0);
+                const auto b = sample_lod_column_top(version, level - 1, origin.x + 16 * s, wz0 + s_in);
+                min_neighbor_world = std::min({min_neighbor_world, a, b});
+            }
+            if (gz == -1 && (any_border & (1u << 4))) {
+                const auto a = sample_lod_column_top(version, level - 1, wx0, origin.z - s_in);
+                const auto b = sample_lod_column_top(version, level - 1, wx0 + s_in, origin.z - s_in);
+                min_neighbor_world = std::min({min_neighbor_world, a, b});
+            } else if (gz == 16 && (any_border & (1u << 5))) {
+                const auto a = sample_lod_column_top(version, level - 1, wx0, origin.z + 16 * s);
+                const auto b = sample_lod_column_top(version, level - 1, wx0 + s_in, origin.z + 16 * s);
+                min_neighbor_world = std::min({min_neighbor_world, a, b});
+            }
+
+            const auto cx = std::clamp(wx0 + s / 2, -coordinate_limit, coordinate_limit - 1);
+            const auto cz = std::clamp(wz0 + s / 2, -coordinate_limit, coordinate_limit - 1);
             const Biome biome = (version == TerrainVersion::biomes) ? biome_at(cx, cz) : Biome::temperate;
-            const std::int64_t q_top_global = floor_div_i64(std::int64_t(h_world) + 1 + s / 2, s);
-            const int gy_surf = static_cast<int>(q_top_global - lod_coord.y * 16 - 1);
+
+            const int gy_surf = static_cast<int>(floor_div_i64(top_world, s) - lod_coord.y * 16 - 1);
             ground_surf_gy[cidx(gx, gz)] = gy_surf;
 
             const bool skirt_halo =
-                (gx == -1 && (border_mask & (1u << 0))) ||
-                (gx == 16 && (border_mask & (1u << 1))) ||
-                (gz == -1 && (border_mask & (1u << 4))) ||
-                (gz == 16 && (border_mask & (1u << 5)));
-            const int fill_top = skirt_halo ? (gy_surf - 2) : gy_surf;
-            const int gy_hi = std::min(16, fill_top);
-            for (int gy = -1; gy <= gy_hi; ++gy) {
+                (gx == -1 && (any_border & (1u << 0))) ||
+                (gx == 16 && (any_border & (1u << 1))) ||
+                (gz == -1 && (any_border & (1u << 4))) ||
+                (gz == 16 && (any_border & (1u << 5)));
+            const int min_nb_gy = static_cast<int>(floor_div_i64(min_neighbor_world, s) - lod_coord.y * 16 - 1);
+            const int fill_top = skirt_halo ? std::min(gy_surf - 2, min_nb_gy - 2) : gy_surf;
+            actual_ground_top_gy[cidx(gx, gz)] = fill_top;
+
+            const int gy_lo = (any_border & (1u << 2)) ? 0 : -1;
+            const int gy_cap = (any_border & (1u << 3)) ? 15 : 16;
+            const int gy_hi = std::min(gy_cap, fill_top);
+            for (int gy = gy_lo; gy <= gy_hi; ++gy) {
                 const bool is_surface = (gy == gy_surf);
                 const std::int64_t wy = origin.y + std::int64_t(gy) * s + (s - 1);
                 padded[pidx(gx, gy, gz)] = terrain_ground_voxel(version, biome, h_world, wy, is_surface);
@@ -343,118 +488,146 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
     }
 
     auto is_skirt_halo = [&](int gx, int gy, int gz) noexcept {
-        return (gx == -1 && (border_mask & (1u << 0))) ||
-               (gx == 16 && (border_mask & (1u << 1))) ||
-               (gy == -1 && (border_mask & (1u << 2))) ||
-               (gy == 16 && (border_mask & (1u << 3))) ||
-               (gz == -1 && (border_mask & (1u << 4))) ||
-               (gz == 16 && (border_mask & (1u << 5)));
+        return (gx == -1 && (any_border & (1u << 0))) ||
+               (gx == 16 && (any_border & (1u << 1))) ||
+               (gy == -1 && (any_border & (1u << 2))) ||
+               (gy == 16 && (any_border & (1u << 3))) ||
+               (gz == -1 && (any_border & (1u << 4))) ||
+               (gz == 16 && (any_border & (1u << 5)));
     };
 
-    // 2. Splat deterministic trees (exact OrganicTree downsampling for LOD 1..2,
-    // zero-allocation species-accurate envelopes for LOD 3..6).
-    if (version != TerrainVersion::legacy && max_wy >= -12 && min_wy <= 168) {
-        const std::int64_t tx0 = floor_div_i64(origin.x - s - 48, 80);
-        const std::int64_t tx1 = floor_div_i64(origin.x + 17 * s + 48, 80);
-        const std::int64_t tz0 = floor_div_i64(origin.z - s - 48, 80);
-        const std::int64_t tz1 = floor_div_i64(origin.z + 17 * s + 48, 80);
-
+    // 2. Splat deterministic trees (chunk-partitioned OrganicTree for LOD 1..2,
+    // lobed/tiered species-accurate envelopes for LOD 3..6).
+    if (!nearby_trees.empty() && min_wy <= 140) {
         if (level <= 2 && version >= TerrainVersion::organic) {
-            for (std::int64_t tz = tz0; tz <= tz1; ++tz) {
-                for (std::int64_t tx = tx0; tx <= tx1; ++tx) {
-                    auto tree = cached_world_tree(version, tx, tz);
-                    if (!tree || tree->blocks.empty()) continue;
-                    for (const auto& [p, mat] : tree->blocks) {
-                        const auto gx64 = floor_div_i64(p.x - origin.x, s);
-                        const auto gy64 = floor_div_i64(p.y - origin.y, s);
-                        const auto gz64 = floor_div_i64(p.z - origin.z, s);
-                        if (gx64 < -1 || gx64 > 16 || gy64 < -1 || gy64 > 16 || gz64 < -1 || gz64 > 16) continue;
-                        const int gx = int(gx64), gy = int(gy64), gz = int(gz64);
-                        if (is_skirt_halo(gx, gy, gz)) continue;
-                        Voxel& dst = padded[pidx(gx, gy, gz)];
-                        if (gy <= ground_surf_gy[cidx(gx, gz)] && dst != air) continue;
-                        if (dst == air) {
-                            dst = mat;
-                        } else if (level == 1) {
-                            if (is_foliage(dst) && !is_foliage(mat)) dst = mat;
-                        } else {
-                            // At S = 4, preserve outer leaf canopy color in the crown
-                            // while keeping bark visible along the lower trunk.
-                            const int surf = ground_surf_gy[cidx(gx, gz)];
-                            if (gy <= surf + 4) {
-                                if (is_foliage(dst) && !is_foliage(mat)) dst = mat;
-                            } else {
-                                if (is_wood_or_bark(dst) && is_foliage(mat)) dst = mat;
+            const std::int64_t nc_x0 = floor_div_i64(origin.x - s, 16);
+            const std::int64_t nc_x1 = floor_div_i64(origin.x + 17 * s - 1, 16);
+            const std::int64_t nc_y0 = floor_div_i64(origin.y - s, 16);
+            const std::int64_t nc_y1 = floor_div_i64(origin.y + 17 * s - 1, 16);
+            const std::int64_t nc_z0 = floor_div_i64(origin.z - s, 16);
+            const std::int64_t nc_z1 = floor_div_i64(origin.z + 17 * s - 1, 16);
+
+            for (const auto& [tx, tz, summary] : nearby_trees) {
+                if (summary.base_y + summary.height + 28 < min_wy || summary.base_y - 2 > max_wy) continue;
+                auto tree = cached_world_tree(version, tx, tz);
+                if (!tree || tree->by_chunk.empty()) continue;
+                for (std::int64_t cy = nc_y0; cy <= nc_y1; ++cy) {
+                    for (std::int64_t cz = nc_z0; cz <= nc_z1; ++cz) {
+                        for (std::int64_t cx = nc_x0; cx <= nc_x1; ++cx) {
+                            auto it = tree->by_chunk.find(Vec3{cx, cy, cz});
+                            if (it == tree->by_chunk.end()) continue;
+                            const std::int64_t base_wx = cx * 16 - origin.x;
+                            const std::int64_t base_wy = cy * 16 - origin.y;
+                            const std::int64_t base_wz = cz * 16 - origin.z;
+                            for (const auto& [bidx, mat] : it->second) {
+                                const int lx = int(bidx & 15u);
+                                const int lz = int((bidx >> 4) & 15u);
+                                const int ly = int((bidx >> 8) & 15u);
+                                const auto gx64 = floor_div_i64(base_wx + lx, s);
+                                const auto gy64 = floor_div_i64(base_wy + ly, s);
+                                const auto gz64 = floor_div_i64(base_wz + lz, s);
+                                if (gx64 < -1 || gx64 > 16 || gy64 < -1 || gy64 > 16 || gz64 < -1 || gz64 > 16) continue;
+                                const int gx = int(gx64), gy = int(gy64), gz = int(gz64);
+                                if (is_skirt_halo(gx, gy, gz)) continue;
+                                Voxel& dst = padded[pidx(gx, gy, gz)];
+                                if (gy <= ground_surf_gy[cidx(gx, gz)] && dst != air) continue;
+                                if (dst == air) {
+                                    dst = mat;
+                                } else if (level == 1) {
+                                    if (is_foliage(dst) && !is_foliage(mat)) dst = mat;
+                                } else {
+                                    const int surf = ground_surf_gy[cidx(gx, gz)];
+                                    if (gy <= surf + 4) {
+                                        if (is_foliage(dst) && !is_foliage(mat)) dst = mat;
+                                    } else {
+                                        if (is_wood_or_bark(dst) && is_foliage(mat)) dst = mat;
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
         } else {
-            for (std::int64_t tz = tz0; tz <= tz1; ++tz) {
-                for (std::int64_t tx = tx0; tx <= tx1; ++tx) {
-                    const auto t = describe_world_tree(version, tx, tz);
-                    if (!t.valid) continue;
-                    if (level == 6) {
-                        const auto gx64 = floor_div_i64(t.x - origin.x, s);
-                        const auto gz64 = floor_div_i64(t.z - origin.z, s);
-                        const auto gy64 = floor_div_i64(t.base_y + t.height * 2 / 3 - origin.y, s);
-                        if (gx64 >= -1 && gx64 <= 16 && gz64 >= -1 && gz64 <= 16 && gy64 >= -1 && gy64 <= 16) {
-                            const int gx = int(gx64), gy = int(gy64), gz = int(gz64);
-                            if (!is_skirt_halo(gx, gy, gz) && padded[pidx(gx, gy, gz)] == air) {
-                                padded[pidx(gx, gy, gz)] = t.leaves;
-                            }
-                        }
-                        continue;
-                    }
-                    // Trunk cells
-                    {
-                        const auto gx64 = floor_div_i64(t.x - origin.x, s);
-                        const auto gz64 = floor_div_i64(t.z - origin.z, s);
-                        if (gx64 >= -1 && gx64 <= 16 && gz64 >= -1 && gz64 <= 16) {
-                            const int gx = int(gx64), gz = int(gz64);
-                            const int gy_lo = int(std::max<std::int64_t>(-1, floor_div_i64(t.base_y - origin.y, s)));
-                            const int gy_hi = int(std::min<std::int64_t>(16, floor_div_i64(t.base_y + t.height * 2 / 3 - origin.y, s)));
-                            for (int gy = gy_lo; gy <= gy_hi; ++gy) {
-                                if (!is_skirt_halo(gx, gy, gz) && padded[pidx(gx, gy, gz)] == air)
-                                    padded[pidx(gx, gy, gz)] = t.bark;
-                            }
+            for (const auto& [tx, tz, t] : nearby_trees) {
+                (void)tx; (void)tz;
+                if (t.base_y + t.height + 16 < min_wy || t.base_y - 2 > max_wy) continue;
+                if (level == 6) {
+                    const auto gx64 = floor_div_i64(t.x - origin.x, s);
+                    const auto gz64 = floor_div_i64(t.z - origin.z, s);
+                    const auto gy64 = floor_div_i64(t.base_y + t.height * 2 / 3 - origin.y, s);
+                    if (gx64 >= -1 && gx64 <= 16 && gz64 >= -1 && gz64 <= 16 && gy64 >= -1 && gy64 <= 16) {
+                        const int gx = int(gx64), gy = int(gy64), gz = int(gz64);
+                        if (!is_skirt_halo(gx, gy, gz) && padded[pidx(gx, gy, gz)] == air) {
+                            padded[pidx(gx, gy, gz)] = t.leaves;
                         }
                     }
-                    // Crown volume
-                    const double pad_r = t.crown_radius + 0.35 * double(s);
-                    const int gx_lo = int(std::max<std::int64_t>(-1, floor_div_i64(std::int64_t(std::floor(double(t.x) - pad_r)) - origin.x, s)));
-                    const int gx_hi = int(std::min<std::int64_t>(16, floor_div_i64(std::int64_t(std::ceil(double(t.x) + pad_r)) - origin.x, s)));
-                    const int gz_lo = int(std::max<std::int64_t>(-1, floor_div_i64(std::int64_t(std::floor(double(t.z) - pad_r)) - origin.z, s)));
-                    const int gz_hi = int(std::min<std::int64_t>(16, floor_div_i64(std::int64_t(std::ceil(double(t.z) + pad_r)) - origin.z, s)));
-                    const std::int64_t crown_y0 = t.base_y + t.crown_start;
-                    const std::int64_t crown_y1 = t.base_y + t.height + 3;
-                    const int gy_lo = int(std::max<std::int64_t>(-1, floor_div_i64(crown_y0 - origin.y, s)));
-                    const int gy_hi = int(std::min<std::int64_t>(16, floor_div_i64(crown_y1 - origin.y, s)));
-                    const double crown_span = std::max(1.0, double(crown_y1 - crown_y0));
-                    const double cy_mid = 0.5 * double(crown_y0 + crown_y1);
-                    const double ry = 0.5 * crown_span + 0.35 * double(s);
-                    for (int gy = gy_lo; gy <= gy_hi; ++gy) {
-                        const double wy = double(origin.y + std::int64_t(gy) * s) + 0.5 * double(s);
-                        for (int gz = gz_lo; gz <= gz_hi; ++gz) {
-                            const double dz = double(origin.z + std::int64_t(gz) * s) + 0.5 * double(s) - double(t.z);
-                            for (int gx = gx_lo; gx <= gx_hi; ++gx) {
-                                if (is_skirt_halo(gx, gy, gz)) continue;
-                                Voxel& dst = padded[pidx(gx, gy, gz)];
-                                if (gy <= ground_surf_gy[cidx(gx, gz)] && dst != air) continue;
-                                const double dx = double(origin.x + std::int64_t(gx) * s) + 0.5 * double(s) - double(t.x);
-                                bool inside = false;
-                                if (t.conical) {
-                                    const double frac = std::clamp((double(crown_y1) - wy) / crown_span, 0.0, 1.0);
-                                    const double rad = 2.0 + t.crown_radius * frac + 0.30 * double(s);
-                                    inside = (dx * dx + dz * dz <= rad * rad);
-                                } else {
-                                    const double dy = (wy - cy_mid) / ry;
-                                    const double nx = dx / pad_r, nz = dz / pad_r;
-                                    inside = (nx * nx + dy * dy + nz * nz <= 1.0);
+                    continue;
+                }
+                // Trunk cells
+                {
+                    const auto gx64 = floor_div_i64(t.x - origin.x, s);
+                    const auto gz64 = floor_div_i64(t.z - origin.z, s);
+                    if (gx64 >= -1 && gx64 <= 16 && gz64 >= -1 && gz64 <= 16) {
+                        const int gx = int(gx64), gz = int(gz64);
+                        const int gy_lo = int(std::max<std::int64_t>(-1, floor_div_i64(t.base_y - origin.y, s)));
+                        const int gy_hi = int(std::min<std::int64_t>(16, floor_div_i64(t.base_y + t.height * 2 / 3 - origin.y, s)));
+                        for (int gy = gy_lo; gy <= gy_hi; ++gy) {
+                            if (!is_skirt_halo(gx, gy, gz) && padded[pidx(gx, gy, gz)] == air)
+                                padded[pidx(gx, gy, gz)] = t.bark;
+                        }
+                    }
+                }
+                // Multi-lobed broadleaf / whorled conifer crown volume for natural silhouettes
+                const std::uint64_t tree_seed = mix64(static_cast<std::uint64_t>(t.x) ^ mix64(static_cast<std::uint64_t>(t.z) + 911));
+                const double phase_a = double(tree_seed & 1023u) * (6.283185307179586 / 1024.0);
+                const double phase_b = double((tree_seed >> 10) & 1023u) * (6.283185307179586 / 1024.0);
+                const double pad_r = t.crown_radius + 0.35 * double(s);
+                const double bound_r = pad_r * 1.15;
+                const int gx_lo = int(std::max<std::int64_t>(-1, floor_div_i64(std::int64_t(std::floor(double(t.x) - bound_r)) - origin.x, s)));
+                const int gx_hi = int(std::min<std::int64_t>(16, floor_div_i64(std::int64_t(std::ceil(double(t.x) + bound_r)) - origin.x, s)));
+                const int gz_lo = int(std::max<std::int64_t>(-1, floor_div_i64(std::int64_t(std::floor(double(t.z) - bound_r)) - origin.z, s)));
+                const int gz_hi = int(std::min<std::int64_t>(16, floor_div_i64(std::int64_t(std::ceil(double(t.z) + bound_r)) - origin.z, s)));
+                const std::int64_t crown_y0 = t.base_y + t.crown_start;
+                const std::int64_t crown_y1 = t.base_y + t.height + 3;
+                const int gy_lo = int(std::max<std::int64_t>(-1, floor_div_i64(crown_y0 - origin.y, s)));
+                const int gy_hi = int(std::min<std::int64_t>(16, floor_div_i64(crown_y1 - origin.y, s)));
+                const double crown_span = std::max(1.0, double(crown_y1 - crown_y0));
+                const double cy_mid = 0.5 * double(crown_y0 + crown_y1);
+                const double ry = 0.5 * crown_span + 0.35 * double(s);
+                for (int gy = gy_lo; gy <= gy_hi; ++gy) {
+                    const double wy = double(origin.y + std::int64_t(gy) * s) + 0.5 * double(s);
+                    for (int gz = gz_lo; gz <= gz_hi; ++gz) {
+                        const double dz = double(origin.z + std::int64_t(gz) * s) + 0.5 * double(s) - double(t.z);
+                        for (int gx = gx_lo; gx <= gx_hi; ++gx) {
+                            if (is_skirt_halo(gx, gy, gz)) continue;
+                            Voxel& dst = padded[pidx(gx, gy, gz)];
+                            if (gy <= ground_surf_gy[cidx(gx, gz)] && dst != air) continue;
+                            const double dx = double(origin.x + std::int64_t(gx) * s) + 0.5 * double(s) - double(t.x);
+                            bool inside = false;
+                            if (t.conical) {
+                                const double frac = std::clamp((double(crown_y1) - wy) / crown_span, 0.0, 1.0);
+                                const double whorl = (level <= 4) ? (0.92 + 0.14 * std::sin(wy * 0.45 + phase_a)) : 1.0;
+                                const double rad = (1.8 + t.crown_radius * frac * whorl) + 0.30 * double(s);
+                                inside = (dx * dx + dz * dz <= rad * rad);
+                            } else {
+                                const double dy = (wy - cy_mid) / ry;
+                                const double horiz_len = std::sqrt(dx * dx + dz * dz);
+                                double lobe = 1.0;
+                                if (level <= 4 && horiz_len > 0.5) {
+                                    const double ca = dx / horiz_len, sa = dz / horiz_len;
+                                    // Chebyshev 3-lobe + 2-lobe harmonic without atan2!
+                                    const double c3 = ca * (4.0 * ca * ca - 3.0);
+                                    const double s3 = sa * (3.0 - 4.0 * sa * sa);
+                                    const double c2 = ca * ca - sa * sa;
+                                    lobe = 0.90 + 0.14 * (c3 * std::cos(phase_a) + s3 * std::sin(phase_a))
+                                                + 0.08 * c2 * std::cos(wy * 0.18 + phase_b);
                                 }
-                                if (inside && (dst == air || is_wood_or_bark(dst))) dst = t.leaves;
+                                const double eff_r = pad_r * lobe;
+                                const double nx = dx / eff_r, nz = dz / eff_r;
+                                inside = (nx * nx + dy * dy + nz * nz <= 1.0);
                             }
+                            if (inside && (dst == air || is_wood_or_bark(dst))) dst = t.leaves;
                         }
                     }
                 }
@@ -553,15 +726,15 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
     }
     if (!any_air_in_padded) return {};
 
-    // Build column solid & foliage top indices for filtered daylight under tree crowns & overhangs.
-    // Initialize from analytical tree/ground heights above this chunk when chunk sits below canopy!
+    // Use actual_ground_top_gy (which reflects dug skirt halos!) so skirt faces receive
+    // full surface daylight (15) or filtered canopy light (9) instead of underground cave darkness!
     std::array<int, 18 * 18> solid_top{};
     std::array<int, 18 * 18> foliage_top{};
     solid_top.fill(-1000);
     foliage_top.fill(-1000);
     for (int gz = -1; gz <= 16; ++gz) {
         for (int gx = -1; gx <= 16; ++gx) {
-            int s_top = ground_surf_gy[cidx(gx, gz)];
+            int s_top = actual_ground_top_gy[cidx(gx, gz)];
             int f_top = -1000;
             for (int gy = 16; gy >= -1; --gy) {
                 const Voxel v = padded[pidx(gx, gy, gz)];
@@ -577,30 +750,24 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
             foliage_top[cidx(gx, gz)] = f_top;
         }
     }
-    // Also mark columns shaded by tree crowns situated in the LOD chunk directly above this one.
-    if (version != TerrainVersion::legacy && origin.y + 16 * s <= 168 && max_wy >= -12) {
-        const std::int64_t tx0 = floor_div_i64(origin.x - s - 48, 80);
-        const std::int64_t tx1 = floor_div_i64(origin.x + 17 * s + 48, 80);
-        const std::int64_t tz0 = floor_div_i64(origin.z - s - 48, 80);
-        const std::int64_t tz1 = floor_div_i64(origin.z + 17 * s + 48, 80);
-        for (std::int64_t tz = tz0; tz <= tz1; ++tz) {
-            for (std::int64_t tx = tx0; tx <= tx1; ++tx) {
-                const auto t = describe_world_tree(version, tx, tz);
-                if (!t.valid) continue;
-                const int crown_top_gy = int(floor_div_i64(t.base_y + t.height - origin.y, s));
-                if (crown_top_gy <= 16) continue; // already inside padded
-                const double r = t.crown_radius * 0.85;
-                const int gx_lo = int(std::max<std::int64_t>(-1, floor_div_i64(std::int64_t(std::floor(double(t.x) - r)) - origin.x, s)));
-                const int gx_hi = int(std::min<std::int64_t>(16, floor_div_i64(std::int64_t(std::ceil(double(t.x) + r)) - origin.x, s)));
-                const int gz_lo = int(std::max<std::int64_t>(-1, floor_div_i64(std::int64_t(std::floor(double(t.z) - r)) - origin.z, s)));
-                const int gz_hi = int(std::min<std::int64_t>(16, floor_div_i64(std::int64_t(std::ceil(double(t.z) + r)) - origin.z, s)));
-                for (int gz = gz_lo; gz <= gz_hi; ++gz) {
-                    const double dz = double(origin.z + std::int64_t(gz) * s) + 0.5 * double(s) - double(t.z);
-                    for (int gx = gx_lo; gx <= gx_hi; ++gx) {
-                        const double dx = double(origin.x + std::int64_t(gx) * s) + 0.5 * double(s) - double(t.x);
-                        if (dx * dx + dz * dz <= r * r)
-                            foliage_top[cidx(gx, gz)] = std::max(foliage_top[cidx(gx, gz)], crown_top_gy);
-                    }
+
+    // Mark columns shaded by tree crowns situated in the LOD chunk directly above this one.
+    if (!nearby_trees.empty() && origin.y + 16 * s <= 168) {
+        for (const auto& [tx, tz, t] : nearby_trees) {
+            (void)tx; (void)tz;
+            const int crown_top_gy = int(floor_div_i64(t.base_y + t.height - origin.y, s));
+            if (crown_top_gy <= 16) continue;
+            const double r = t.crown_radius * 0.85;
+            const int gx_lo = int(std::max<std::int64_t>(-1, floor_div_i64(std::int64_t(std::floor(double(t.x) - r)) - origin.x, s)));
+            const int gx_hi = int(std::min<std::int64_t>(16, floor_div_i64(std::int64_t(std::ceil(double(t.x) + r)) - origin.x, s)));
+            const int gz_lo = int(std::max<std::int64_t>(-1, floor_div_i64(std::int64_t(std::floor(double(t.z) - r)) - origin.z, s)));
+            const int gz_hi = int(std::min<std::int64_t>(16, floor_div_i64(std::int64_t(std::ceil(double(t.z) + r)) - origin.z, s)));
+            for (int gz = gz_lo; gz <= gz_hi; ++gz) {
+                const double dz = double(origin.z + std::int64_t(gz) * s) + 0.5 * double(s) - double(t.z);
+                for (int gx = gx_lo; gx <= gx_hi; ++gx) {
+                    const double dx = double(origin.x + std::int64_t(gx) * s) + 0.5 * double(s) - double(t.x);
+                    if (dx * dx + dz * dz <= r * r)
+                        foliage_top[cidx(gx, gz)] = std::max(foliage_top[cidx(gx, gz)], crown_top_gy);
                 }
             }
         }
@@ -620,7 +787,6 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
         const int s_top = solid_top[cidx(gx, gz)];
         const int f_top = foliage_top[cidx(gx, gz)];
         if (gy <= s_top) {
-            // Overhang / cave entrance: check if adjacent column is open to sky.
             for (auto [dx, dz] : std::array<std::pair<int, int>, 4>{{{-1, 0}, {1, 0}, {0, -1}, {0, 1}}}) {
                 const int nx = std::clamp(gx + dx, -1, 16);
                 const int nz = std::clamp(gz + dz, -1, 16);
@@ -629,7 +795,6 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
             return 6u;
         }
         if (gy <= f_top) {
-            // Filtered daylight under foliage (9/15 matches native SkyColumn filtered level).
             for (auto [dx, dz] : std::array<std::pair<int, int>, 4>{{{-1, 0}, {1, 0}, {0, -1}, {0, 1}}}) {
                 const int nx = std::clamp(gx + dx, -1, 16);
                 const int nz = std::clamp(gz + dz, -1, 16);
@@ -643,6 +808,16 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
     auto quads = mesh_chunk_fast(cells, outside, true, face_level);
     const int scale = int(s);
     for (auto& q : quads) {
+        const bool is_ring_skirt =
+            (!is_foliage(q.material) && !is_wood_or_bark(q.material)) &&
+            ((q.axis == 0 && q.direction == -1 && q.corners[0].x == 0 && (any_border & (1u << 0))) ||
+             (q.axis == 0 && q.direction == +1 && q.corners[0].x == 16 && (any_border & (1u << 1))) ||
+             (q.axis == 2 && q.direction == -1 && q.corners[0].z == 0 && (any_border & (1u << 4))) ||
+             (q.axis == 2 && q.direction == +1 && q.corners[0].z == 16 && (any_border & (1u << 5))));
+        if (is_ring_skirt) {
+            q.ambient = {3, 3, 3, 3};
+            q.light_key |= lod_seam_skirt_flag;
+        }
         for (auto& pt : q.corners) {
             pt.x *= scale;
             pt.y *= scale;

@@ -1602,7 +1602,11 @@ int main(int argc,char** argv) {
     };
     auto step_distance = [&] {
         auto it=std::find(distance_steps.begin(),distance_steps.end(),settings.distance);
-        settings.distance=(it==distance_steps.end() || ++it==distance_steps.end()) ? distance_steps.front() : *it;
+        if(it==distance_steps.end() || *it>=max_effective_distance || ++it==distance_steps.end()) {
+            settings.distance=distance_steps.front();
+        } else {
+            settings.distance=*it;
+        }
         save_config();
     };
     auto step_total_distance = [&] {
@@ -2086,9 +2090,10 @@ int main(int argc,char** argv) {
             TerrainVersion lod_terrain_ver=TerrainVersion::biomes;
             std::shared_ptr<const LodEditSnapshot> lod_edits;
             if(total_dist>native_dist)network.lod_state(lod_terrain_ver,lod_edits);
-            const double gl_maxdist=total_dist>native_dist?double(total_dist*chunk_edge):settings.distance*double(chunk_edge);
+            const double gl_maxdist=double(total_dist*chunk_edge);
+            const Vec3 stream_centre_chunk=address_of(pos).chunk;
             SDL_RenderFlush(renderer);
-            gl_scene->render(cache_snapshot,visual_entities,others,eye,yaw,pitch,gl_maxdist,selected,brush_radius,network.order_snapshot(),gl_timing_enabled?&gl_timing:nullptr,native_dist,total_dist,lod_terrain_ver,lod_edits);
+            gl_scene->render(cache_snapshot,visual_entities,others,eye,yaw,pitch,gl_maxdist,selected,brush_radius,network.order_snapshot(),gl_timing_enabled?&gl_timing:nullptr,native_dist,total_dist,lod_terrain_ver,lod_edits,stream_centre_chunk);
 #ifdef VOXGIE_HEADLESS_TEST
             if(gl_scene->entity_budget_hit()) {
                 std::cerr<<"OpenGL entity mesh limit; switching to raycast\n";

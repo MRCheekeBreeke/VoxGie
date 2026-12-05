@@ -2125,6 +2125,26 @@ int main(int argc, char** argv) {
                 if(lod_gpu.lod_drawable_count()==0 || lod_gpu.lod_gpu_bytes()==0 || lod_gpu.active_lod_levels()==0 || with_lod==sky_only) {
                     std::cerr<<"OpenGL distant LOD terrain did not render\n";return 1;
                 }
+                // Steady-state frame after full convergence must not rebuild any LOD meshes.
+                const auto settled_builds=lod_gpu.lod_mesh_builds();
+                GLSceneTiming settled_timing{};
+                SDL_RenderFlush(renderer);
+                lod_gpu.render(empty_cache,{},{},lod_eye,0.0,-0.22,double(32*chunk_edge),Hit{},0,order,&settled_timing,3,32,TerrainVersion::biomes,nullptr);
+                if(lod_gpu.lod_mesh_builds()!=settled_builds) {
+                    std::cerr<<"OpenGL steady-state LOD rebuilt already converged cells\n";return 1;
+                }
+                // High-altitude flight (eye.y = 190, stream_centre at altitude) must still keep ground LOD rings visible.
+                const Vector flight_eye{8.0,190.0,8.0};
+                const Vec3 flight_stream_centre{0,11,0};
+                for(int pass=0;pass<140;++pass) {
+                    SDL_RenderFlush(renderer);
+                    lod_gpu.render(empty_cache,{},{},flight_eye,0.0,-0.62,double(32*chunk_edge),Hit{},0,order,nullptr,3,32,TerrainVersion::biomes,nullptr,flight_stream_centre);
+                }
+                std::uint32_t flight_lod_pixel=0;
+                if(SDL_RenderReadPixels(renderer,&probe,SDL_PIXELFORMAT_ARGB8888,&flight_lod_pixel,4)!=0)return 1;
+                if(flight_lod_pixel==sky_only || lod_gpu.lod_drawable_count()==0) {
+                    std::cerr<<"OpenGL high-altitude flight LOD cut out ground terrain\n";return 1;
+                }
                 SDL_RenderFlush(renderer);
                 lod_gpu.render(empty_cache,{},{},lod_eye,0.0,-0.22,64.0,Hit{},0,order,nullptr,4,4,TerrainVersion::biomes,nullptr);
                 if(lod_gpu.lod_drawable_count()!=0 || lod_gpu.lod_gpu_bytes()!=0 || lod_gpu.active_lod_levels()!=0) {

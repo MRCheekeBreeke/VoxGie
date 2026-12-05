@@ -181,12 +181,88 @@ int main(int argc, char** argv) {
             CHECK(std::abs(max_top_y - (h + 1)) <= int(s * 8 + 32));
         }
 
-        // Border skirt must add side faces sealing ring transitions without altering top grass faces.
+        // Border skirt must add side faces sealing ring transitions without altering top grass faces,
+        // and EVERY ring-seam skirt quad must receive outdoor daylight/canopy light (>= 9, never cave-dark 6).
         const int h0 = terrain_ground_height(TerrainVersion::biomes, 16, 16);
         const std::int64_t ly_surf = fdiv_i64(h0, 32);
         const auto interior_mesh = build_lod_mesh(TerrainVersion::biomes, 1, {0, ly_surf, 0}, 0);
-        const auto border_mesh = build_lod_mesh(TerrainVersion::biomes, 1, {0, ly_surf, 0}, 0x33u); // -X,+X,-Z,+Z skirts
+        const auto border_mesh = build_lod_mesh(TerrainVersion::biomes, 1, {0, ly_surf, 0}, 0x0CF3u);
         CHECK(border_mesh.size() > interior_mesh.size());
+
+        std::size_t seam_skirt_quads = 0;
+        for (int level = 1; level <= 5; ++level) {
+            const std::int64_t s = std::int64_t{1} << level;
+            for (int cz = -2; cz <= 2; ++cz) {
+                for (int cx = -2; cx <= 2; ++cx) {
+                    const int hc = terrain_ground_height(TerrainVersion::biomes, (cx * 16 + 8) * s, (cz * 16 + 8) * s);
+                    const std::int64_t ly = fdiv_i64(hc, 16 * s);
+                    const auto quads = build_lod_mesh(TerrainVersion::biomes, level, {cx, ly, cz}, 0x0FFFu);
+                    for (const auto& q : quads) {
+                        if ((q.light_key & lod_seam_skirt_flag) != 0) {
+                            ++seam_skirt_quads;
+                            const unsigned sky_lvl = q.light_key & 15u;
+                            CHECK(sky_lvl >= 9u);
+                            CHECK(q.ambient == (std::array<unsigned char, 4>{3, 3, 3, 3}));
+                        }
+                    }
+                }
+            }
+        }
+        CHECK(seam_skirt_quads > 50);
+
+        // High-altitude flight (centre.y = +30 chunks = +480 voxels): LOD rings 1..max_level
+        // must still retain the surface/canopy Y band [-8, +16) chunks so ground terrain never cuts out,
+        // and border_mask must populate both inner (bits 0..5) and outer (bits 6..11) seam flags.
+        const auto flight_layout = LodLayout::compute({4, 30, -6}, 8, 512);
+        CHECK(flight_layout.enabled && flight_layout.max_level >= 3);
+        for (int lvl = 1; lvl <= flight_layout.max_level; ++lvl) {
+            CHECK(flight_layout.boxes[lvl].y0 <= -8);
+            CHECK(flight_layout.boxes[lvl].y1 >= 16);
+        }
+        const auto flight_targets = build_lod_targets(flight_layout, TerrainVersion::biomes);
+        bool saw_inner_mask = false, saw_outer_mask = false, saw_ground_ring1 = false;
+        for (const auto& t : flight_targets) {
+            if ((t.border_mask & 0x003Fu) != 0) saw_inner_mask = true;
+            if ((t.border_mask & 0x0FC0u) != 0) saw_outer_mask = true;
+            if (t.cell.level == 1 && t.cell.coord.y == 0) saw_ground_ring1 = true;
+        }
+        CHECK(saw_inner_mask && saw_outer_mask && saw_ground_ring1);
+
+        // Watertight inner-seam height test: along x = 32 (LOD 1 cell {1, ly, cz} with -X inner border bit 0),
+        // the quantized LOD 1 boundary top must never dip below either adjacent LOD 0 column at x = 31.
+        for (int cz = -3; cz <= 3; ++cz) {
+            const int h_mid = terrain_ground_height(TerrainVersion::biomes, 32, cz * 32 + 16);
+            const std::int64_t ly0 = fdiv_i64(h_mid - 16, 32);
+            const std::int64_t ly1 = fdiv_i64(h_mid + 16, 32);
+            std::array<int, 16> lod1_max_top{};
+            lod1_max_top.fill(-100000);
+            for (std::int64_t ly = ly0; ly <= ly1; ++ly) {
+                const auto quads = build_lod_mesh(TerrainVersion::biomes, 1, {1, ly, cz}, 0x0001u);
+                for (const auto& q : quads) {
+                    const bool ground_mat = (q.material >= grass && q.material <= gravel) || q.material == snow;
+                    if (q.axis == 1 && q.direction > 0 && ground_mat) {
+                        int x_min = 1000, z_min = 1000, z_max = -1000, y_val = 0;
+                        for (const auto& pt : q.corners) {
+                            x_min = std::min(x_min, pt.x);
+                            z_min = std::min(z_min, pt.z);
+                            z_max = std::max(z_max, pt.z);
+                            y_val = int(ly * 32) + pt.y;
+                        }
+                        if (x_min == 0) {
+                            for (int gz = std::max(0, z_min / 2); gz < std::min(16, z_max / 2); ++gz) {
+                                lod1_max_top[std::size_t(gz)] = std::max(lod1_max_top[std::size_t(gz)], y_val);
+                            }
+                        }
+                    }
+                }
+            }
+            for (int gz = 0; gz < 16; ++gz) {
+                const std::int64_t wz0 = std::int64_t(cz) * 32 + gz * 2;
+                const int finer_a = terrain_ground_height(TerrainVersion::biomes, 31, wz0) + 1;
+                const int finer_b = terrain_ground_height(TerrainVersion::biomes, 31, wz0 + 1) + 1;
+                CHECK(lod1_max_top[std::size_t(gz)] >= std::max(finer_a, finer_b));
+            }
+        }
 
         // Player edit overlay: placing a 4x4x4 red_lamp beacon in sky chunk (2, 4, 2) makes it appear in LOD 1..3.
         auto beacon = std::make_shared<CachedChunk>();
