@@ -74,9 +74,10 @@ void main() {
     if(blend>0.001) {
         color=mix(color,sample_atlas_mip(u,v,layer,min(m0+1.0,6.0)),blend);
     }
-    float dir_shade=normal.y>0.5?1.0:(normal.y<-0.5?0.62:(abs(normal.x)>0.5?0.72:0.84));
-    if(lod_scale>=2.0 && normal.y>-0.1) {
-        dir_shade=mix(dir_shade,0.93,clamp((lod_scale-1.5)/12.0,0.0,0.55));
+    float dir_shade=normal.y>0.5?1.0:(abs(normal.x)>0.5?0.72:0.84);
+    if(lod_scale>=1.5) {
+        if(normal.y<-0.5) dir_shade=0.62;
+        else if(normal.y>-0.1) dir_shade=mix(dir_shade,0.93,clamp((lod_scale-1.5)/12.0,0.0,0.55));
     }
     if(seam_blend>0.5) {
         dir_shade=0.97;

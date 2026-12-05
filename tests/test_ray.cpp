@@ -2116,29 +2116,36 @@ int main(int argc, char** argv) {
                 lod_gpu.render(empty_cache,{},{},lod_eye,0.0,-0.22,64.0,Hit{},0,order);
                 SDL_Rect probe{480,270,1,1};std::uint32_t sky_only=0;
                 if(SDL_RenderReadPixels(renderer,&probe,SDL_PIXELFORMAT_ARGB8888,&sky_only,4)!=0)return 1;
-                for(int pass=0;pass<120;++pass) {
+                bool converged=false;
+                for(int pass=0;pass<400;++pass) {
+                    const auto before_pass=lod_gpu.lod_mesh_builds();
                     SDL_RenderFlush(renderer);
                     lod_gpu.render(empty_cache,{},{},lod_eye,0.0,-0.22,double(32*chunk_edge),Hit{},0,order,nullptr,3,32,TerrainVersion::biomes,nullptr);
+                    if(pass>0 && lod_gpu.lod_mesh_builds()==before_pass) {converged=true;break;}
                 }
                 std::uint32_t with_lod=0;
                 if(SDL_RenderReadPixels(renderer,&probe,SDL_PIXELFORMAT_ARGB8888,&with_lod,4)!=0)return 1;
-                if(lod_gpu.lod_drawable_count()==0 || lod_gpu.lod_gpu_bytes()==0 || lod_gpu.active_lod_levels()==0 || with_lod==sky_only) {
+                if(!converged || lod_gpu.lod_drawable_count()==0 || lod_gpu.lod_gpu_bytes()==0 || lod_gpu.active_lod_levels()==0 || with_lod==sky_only) {
                     std::cerr<<"OpenGL distant LOD terrain did not render\n";return 1;
                 }
-                // Steady-state frame after full convergence must not rebuild any LOD meshes.
+                // Steady-state frames after full convergence must not rebuild any LOD meshes.
                 const auto settled_builds=lod_gpu.lod_mesh_builds();
                 GLSceneTiming settled_timing{};
-                SDL_RenderFlush(renderer);
-                lod_gpu.render(empty_cache,{},{},lod_eye,0.0,-0.22,double(32*chunk_edge),Hit{},0,order,&settled_timing,3,32,TerrainVersion::biomes,nullptr);
+                for(int i=0;i<3;++i) {
+                    SDL_RenderFlush(renderer);
+                    lod_gpu.render(empty_cache,{},{},lod_eye,0.0,-0.22,double(32*chunk_edge),Hit{},0,order,&settled_timing,3,32,TerrainVersion::biomes,nullptr);
+                }
                 if(lod_gpu.lod_mesh_builds()!=settled_builds) {
                     std::cerr<<"OpenGL steady-state LOD rebuilt already converged cells\n";return 1;
                 }
                 // High-altitude flight (eye.y = 190, stream_centre at altitude) must still keep ground LOD rings visible.
                 const Vector flight_eye{8.0,190.0,8.0};
                 const Vec3 flight_stream_centre{0,11,0};
-                for(int pass=0;pass<140;++pass) {
+                for(int pass=0;pass<400;++pass) {
+                    const auto before_pass=lod_gpu.lod_mesh_builds();
                     SDL_RenderFlush(renderer);
                     lod_gpu.render(empty_cache,{},{},flight_eye,0.0,-0.62,double(32*chunk_edge),Hit{},0,order,nullptr,3,32,TerrainVersion::biomes,nullptr,flight_stream_centre);
+                    if(pass>0 && lod_gpu.lod_mesh_builds()==before_pass)break;
                 }
                 std::uint32_t flight_lod_pixel=0;
                 if(SDL_RenderReadPixels(renderer,&probe,SDL_PIXELFORMAT_ARGB8888,&flight_lod_pixel,4)!=0)return 1;

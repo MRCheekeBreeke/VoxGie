@@ -531,6 +531,11 @@ public:
         if(!(eye_chunk==priority_chunk_)) {priority_chunk_=eye_chunk;++priority_generation_;}
         const Vec3 clipmap_centre=stream_centre.value_or(eye_chunk);
         const bool lod_requested=(native_chunks>0 && total_chunks>native_chunks);
+        // SDL's renderer state is restored exactly so its HUD can be queued afterward.
+        // Save state BEFORE any VBO generation/binding during mesh preparation.
+        glPushAttrib_(GL_ALL_ATTRIB_BITS); glPushClientAttrib_(GL_CLIENT_ALL_ATTRIB_BITS);
+        GLint old_program=0; glGetIntegerv_(GL_CURRENT_PROGRAM,&old_program); use_(0);
+        GLint old_matrix=0; glGetIntegerv_(GL_MATRIX_MODE,&old_matrix);
 
         auto phase_start=timing?Clock::now():Clock::time_point{};
         // At the end of the previous render, every mesh entry corresponds to
@@ -809,10 +814,6 @@ public:
         }
         const double render_maxdist=std::max(maxdist,fog_maxdist);
 
-        // SDL's renderer state is restored exactly so its HUD can be queued afterward.
-        glPushAttrib_(GL_ALL_ATTRIB_BITS); glPushClientAttrib_(GL_CLIENT_ALL_ATTRIB_BITS);
-        GLint old_program=0; glGetIntegerv_(GL_CURRENT_PROGRAM,&old_program); use_(0);
-        GLint old_matrix=0; glGetIntegerv_(GL_MATRIX_MODE,&old_matrix);
         glMatrixMode_(GL_PROJECTION); glPushMatrix_(); glLoadIdentity_();
         const double n=render_maxdist>2048.0?0.5:0.2, f=std::max(render_maxdist*1.18+96.0,256.0), aspect=960.0/540;
         glFrustum_(-aspect*.65*n,aspect*.65*n,-.65*n,.65*n,n,f);
