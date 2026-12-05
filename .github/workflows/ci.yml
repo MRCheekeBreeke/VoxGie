@@ -27,9 +27,12 @@ jobs:
           build/voxgie_ray_tests --terrain-worker-benchmark | tee terrain-bench-log.txt
           while IFS= read -r line; do echo "::notice::$line"; done < terrain-bench-log.txt
       - name: OpenGL scene on Mesa software rasterizer
+        shell: bash
         run: |
-          xvfb-run -a -s '-screen 0 1024x768x24' python3 tests/test_opengl.py build/voxgie_server build/voxgie_game
-          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1024x768x24' build/voxgie_ray_tests --gl-height
+          xvfb-run -a -s '-screen 0 1024x768x24' python3 tests/test_opengl.py build/voxgie_server build/voxgie_game >gl-smoke-log.txt 2>&1 || { cat gl-smoke-log.txt; tail -25 gl-smoke-log.txt | while IFS= read -r line; do echo "::error::$line"; done; exit 1; }
+          cat gl-smoke-log.txt
+          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1024x768x24' build/voxgie_ray_tests --gl-height >gl-height-log.txt 2>&1 || { cat gl-height-log.txt; tail -25 gl-height-log.txt | while IFS= read -r line; do echo "::error::$line"; done; exit 1; }
+          cat gl-height-log.txt
       - name: Archived Vulkan fixture on Mesa lavapipe with validation
         shell: bash
         run: |

@@ -100,7 +100,7 @@ LodColumnSample sample_lod_column_full(TerrainVersion version, int level,
     if (level <= 0) {
         const auto cx = std::clamp(wx0, -coordinate_limit, coordinate_limit - 1);
         const auto cz = std::clamp(wz0, -coordinate_limit, coordinate_limit - 1);
-        out.earth = sample_earth_column(version, cx, cz);
+        out.earth = sample_earth_column_fast(version, cx, cz);
         out.raw_h = out.earth.ground_y;
         out.top_world = std::int64_t(out.raw_h) + 1;
         if (out.earth.water_y > out.raw_h) {
@@ -114,7 +114,7 @@ LodColumnSample sample_lod_column_full(TerrainVersion version, int level,
     if (s < 8) {
         const auto cx = std::clamp(wx0 + s / 2, -coordinate_limit, coordinate_limit - 1);
         const auto cz = std::clamp(wz0 + s / 2, -coordinate_limit, coordinate_limit - 1);
-        out.earth = sample_earth_column(version, cx, cz);
+        out.earth = sample_earth_column_fast(version, cx, cz);
         out.raw_h = out.earth.ground_y;
         out.top_world = floor_div_i64(std::int64_t(out.raw_h) + 1 + s / 2, s) * s;
         if (out.earth.water_y > out.raw_h) {
@@ -133,11 +133,11 @@ LodColumnSample sample_lod_column_full(TerrainVersion version, int level,
     const auto sz0 = std::clamp(wz0 + q1, -coordinate_limit, coordinate_limit - 1);
     const auto sz1 = std::clamp(wz0 + q3, -coordinate_limit, coordinate_limit - 1);
     const std::array<EarthColumn, 5> cols = {
-        sample_earth_column(version, cx, cz),
-        sample_earth_column(version, sx0, sz0),
-        sample_earth_column(version, sx1, sz0),
-        sample_earth_column(version, sx0, sz1),
-        sample_earth_column(version, sx1, sz1)
+        sample_earth_column_fast(version, cx, cz),
+        sample_earth_column_fast(version, sx0, sz0),
+        sample_earth_column_fast(version, sx1, sz0),
+        sample_earth_column_fast(version, sx0, sz1),
+        sample_earth_column_fast(version, sx1, sz1)
     };
     int h_sum = 0, h_max = -32768, h_min = 32767;
     int wet_count = 0, best_wet_idx = -1, max_water_y = -32768;
@@ -325,14 +325,39 @@ std::uint64_t LodEditSnapshot::region_signature(const LodCell& cell) const noexc
     return it == region_hashes_.end() ? 0 : (it->second ? it->second : 1ULL);
 }
 
+void lod_column_vertical_bounds(TerrainVersion version, int level,
+                                std::int64_t lx, std::int64_t lz,
+                                std::int64_t& out_ly0, std::int64_t& out_ly1) noexcept {
+    const std::int64_t s = std::int64_t{1} << level;
+    const std::int64_t cell_world = 16 * s;
+    std::int64_t surf_min_wy = -42;
+    std::int64_t surf_max_wy = 134;
+    if (version == TerrainVersion::legacy) {
+        surf_min_wy = -38;
+        surf_max_wy = 24;
+    } else if (version == TerrainVersion::biomes) {
+        const std::int64_t wx0 = lx * cell_world;
+        const std::int64_t wz0 = lz * cell_world;
+        const double ax = double(std::max(std::abs(wx0), std::abs(wx0 + cell_world)));
+        const double az = double(std::max(std::abs(wz0), std::abs(wz0 + cell_world)));
+        if (ax * ax + az * az <= 1040.0 * 1040.0) {
+            surf_min_wy = -72;
+            surf_max_wy = 184;
+        } else {
+            surf_min_wy = -104;
+            surf_max_wy = 468;
+        }
+    }
+    out_ly0 = floor_div_i64(surf_min_wy - 3 * s, cell_world);
+    out_ly1 = floor_div_i64(surf_max_wy + s, cell_world);
+}
+
 std::vector<LodTarget> build_lod_targets(const LodLayout& layout, TerrainVersion version,
                                          const LodEditSnapshot* edits) {
     std::vector<LodTarget> result;
     if (!layout.enabled || layout.max_level <= 0) return result;
     result.reserve(8192);
 
-    const std::int64_t surf_min_wy = (version == TerrainVersion::legacy) ? -38 : (version == TerrainVersion::biomes ? -104 : -42);
-    const std::int64_t surf_max_wy = (version == TerrainVersion::legacy) ? 24 : (version == TerrainVersion::biomes ? 468 : 134);
     const double cx_world = double(layout.centre.x) * 16.0 + 8.0;
     const double cy_world = double(layout.centre.y) * 16.0 + 8.0;
     const double cz_world = double(layout.centre.z) * 16.0 + 8.0;
@@ -357,9 +382,6 @@ std::vector<LodTarget> build_lod_targets(const LodLayout& layout, TerrainVersion
         const std::int64_t ly0 = outer.y0 / g, ly1 = outer.y1 / g;
         const std::int64_t lz0 = outer.z0 / g, lz1 = outer.z1 / g;
 
-        const std::int64_t band_ly0 = std::max(ly0, floor_div_i64(surf_min_wy - 3 * s, cell_world));
-        const std::int64_t band_ly1 = std::min(ly1 - 1, floor_div_i64(surf_max_wy + s, cell_world));
-
         const double max_horiz_r = double(layout.total_radius * 16) + double(cell_world) * 1.5;
         const double max_horiz_r2 = max_horiz_r * max_horiz_r;
 
@@ -373,6 +395,11 @@ std::vector<LodTarget> build_lod_targets(const LodLayout& layout, TerrainVersion
                 const double wx_c = (double(lx) + 0.5) * double(cell_world) - cx_world;
                 const double horiz_d2 = wx_c * wx_c + wz_c * wz_c;
                 if (level == layout.max_level && horiz_d2 > max_horiz_r2) continue;
+
+                std::int64_t col_ly0 = 0, col_ly1 = -1;
+                lod_column_vertical_bounds(version, level, lx, lz, col_ly0, col_ly1);
+                const std::int64_t band_ly0 = std::max(ly0, col_ly0);
+                const std::int64_t band_ly1 = std::min(ly1 - 1, col_ly1);
 
                 const float approx_r = static_cast<float>(std::sqrt(horiz_d2));
                 for (std::int64_t ly = band_ly0; ly <= band_ly1; ++ly) {
@@ -449,8 +476,10 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
         }
     }
 
-    // Fast 9-point terrain envelope probe (~1.8 us) to skip pure-sky cells above lowlands/peaks
-    // and pure-bedrock cells deep beneath mountains BEFORE enumerating trees or allocating grids!
+    // Fast 9-point terrain envelope probe to skip pure-sky cells above lowlands/peaks
+    // and pure-bedrock cells deep beneath mountains BEFORE allocating 18x18 grids.
+    int biomes_probe_max_h = 472;
+    std::int64_t biomes_peak_pad = 96;
     if (edit_sig == 0 && version == TerrainVersion::biomes) {
         const std::int64_t cw = 16 * s;
         int probe_min_h = 32767, probe_max_h = -32768;
@@ -458,15 +487,16 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
             const auto sz = std::clamp(origin.z + (cw * pz) / 2, -coordinate_limit, coordinate_limit - 1);
             for (int px = 0; px <= 2; ++px) {
                 const auto sx = std::clamp(origin.x + (cw * px) / 2, -coordinate_limit, coordinate_limit - 1);
-                const auto c = sample_earth_column(version, sx, sz);
+                const auto c = sample_earth_column_fast(version, sx, sz);
                 probe_min_h = std::min(probe_min_h, int(c.ground_y));
                 probe_max_h = std::max({probe_max_h, int(c.ground_y), int(c.water_y)});
             }
         }
-        const std::int64_t peak_pad = std::min<std::int64_t>(96, 28 + cw / 5);
-        const std::int64_t canopy_Allowance = (probe_min_h > 255) ? 0 : 186;
-        if (min_wy > std::int64_t(probe_max_h) + peak_pad + canopy_Allowance + s) return {};
-        if (max_wy < std::int64_t(probe_min_h) - peak_pad - 4 * s) return {};
+        biomes_probe_max_h = probe_max_h;
+        biomes_peak_pad = std::min<std::int64_t>(112, 36 + cw / 3);
+        const std::int64_t canopy_Allowance = (level >= 6) ? 44 : ((probe_min_h > 255) ? 0 : 186);
+        if (min_wy > std::int64_t(probe_max_h) + biomes_peak_pad + canopy_Allowance + s) return {};
+        if (max_wy < std::int64_t(probe_min_h) - biomes_peak_pad - 4 * s) return {};
     }
 
     // Pre-collect nearby tree summaries for LOD 1..5 (LOD 6..7 synthesize canopy in O(1) per column).
@@ -491,6 +521,12 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
                 max_tree_top_wy = std::max(max_tree_top_wy, int(t.base_y) + t.height + 26);
                 nearby_trees.emplace_back(tx, tz, t);
             }
+        }
+    }
+
+    if (edit_sig == 0 && version == TerrainVersion::biomes && level <= 5) {
+        if (min_wy > std::max<std::int64_t>(std::int64_t(biomes_probe_max_h) + biomes_peak_pad + s, max_tree_top_wy)) {
+            return {};
         }
     }
 

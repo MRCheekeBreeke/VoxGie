@@ -439,10 +439,8 @@ class GLScene {
            wz0>=coordinate_limit || wz0+cell_world<=-coordinate_limit) {
             return true;
         }
-        const std::int64_t surf_min_wy=(version==TerrainVersion::legacy)?-38:(version==TerrainVersion::biomes?-104:-42);
-        const std::int64_t surf_max_wy=(version==TerrainVersion::legacy)?24:(version==TerrainVersion::biomes?468:134);
-        const std::int64_t band_ly0=floor_div_lod(surf_min_wy-3*s,cell_world);
-        const std::int64_t band_ly1=floor_div_lod(surf_max_wy+s,cell_world);
+        std::int64_t band_ly0=0, band_ly1=-1;
+        lod_column_vertical_bounds(version,cell.level,cell.coord.x,cell.coord.z,band_ly0,band_ly1);
         if((cell.coord.y<band_ly0 || cell.coord.y>band_ly1) && (!edits || edits->region_signature(cell)==0)) {
             return true;
         }
@@ -948,16 +946,16 @@ public:
                         install_lod_mesh(target.cell,sig,encode_mesh(faces));
                     }
                 };
-                const int max_lod_builds=lod_worker_?160:8;
+                const int max_lod_builds=lod_worker_?160:32;
                 for(std::size_t i=0;i<std::min<std::size_t>(160,lod_targets_.size()) && lod_built<max_lod_builds && !lod_capacity.full();++i) {
-                    if(!lod_worker_ && lod_built && Clock::now()-lod_start>=std::chrono::milliseconds(4))break;
+                    if(!lod_worker_ && lod_built && Clock::now()-lod_start>=std::chrono::milliseconds(8))break;
                     consider_lod(lod_targets_[i]);
                 }
                 std::size_t lod_scanned=0;
                 const std::size_t start_cursor=lod_cursor_;
                 bool wrapped_full=lod_targets_.empty();
                 while(!lod_targets_.empty() && lod_scanned<4096 && lod_built<max_lod_builds && !lod_capacity.full()) {
-                    if(!lod_worker_ && lod_built && Clock::now()-lod_start>=std::chrono::milliseconds(4))break;
+                    if(!lod_worker_ && lod_built && Clock::now()-lod_start>=std::chrono::milliseconds(8))break;
                     if(lod_worker_ && (lod_scanned&127u)==0 && Clock::now()-lod_start>=std::chrono::milliseconds(2))break;
                     if(lod_cursor_>=lod_targets_.size())lod_cursor_=0;
                     consider_lod(lod_targets_[lod_cursor_++]);
@@ -1324,15 +1322,15 @@ public:
             const double u_cirrus=wrap01((eye.x+cloud_time*wind_cx)*inv_cirrus);
             const double v_cirrus=wrap01((eye.z+cloud_time*wind_cz)*inv_cirrus);
 
-            float lit_r=float(0.15+(0.99-0.15)*day_f);
-            float lit_g=float(0.20+(0.99-0.20)*day_f);
-            float lit_b=float(0.32+(1.00-0.32)*day_f);
-            float shd_r=float(0.07+(0.70-0.07)*day_f);
-            float shd_g=float(0.10+(0.79-0.10)*day_f);
-            float shd_b=float(0.18+(0.89-0.18)*day_f);
+            float lit_r=float(0.085+(0.99-0.085)*day_f);
+            float lit_g=float(0.120+(0.99-0.120)*day_f);
+            float lit_b=float(0.195+(1.00-0.195)*day_f);
+            float shd_r=float(0.045+(0.70-0.045)*day_f);
+            float shd_g=float(0.068+(0.79-0.068)*day_f);
+            float shd_b=float(0.120+(0.89-0.120)*day_f);
             const float tw_cloud=float(twilight_f*0.76);
             lit_r+=(1.00f-lit_r)*tw_cloud; lit_g+=(0.70f-lit_g)*tw_cloud; lit_b+=(0.45f-lit_b)*tw_cloud;
-            shd_r+=(0.52f-shd_r)*tw_cloud; shd_g+=(0.39f-shd_g)*tw_cloud; shd_b+=(0.54f-shd_b)*tw_cloud;
+            shd_r+=(0.58f-shd_r)*tw_cloud; shd_g+=(0.38f-shd_g)*tw_cloud; shd_b+=(0.44f-shd_b)*tw_cloud;
 
             const float ex=float(rebased_eye.x), ey=float(rebased_eye.y), ez=float(rebased_eye.z);
             const float cr=float(cloud_extent);

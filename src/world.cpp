@@ -481,6 +481,35 @@ EarthColumn sample_earth_column(TerrainVersion version, std::int64_t x, std::int
     return out;
 }
 
+EarthColumn sample_earth_column_fast(TerrainVersion version, std::int64_t x, std::int64_t z) noexcept {
+    EarthColumn out{};
+    if (version == TerrainVersion::legacy) {
+        out.ground_y = height(x, z);
+        out.biome = Biome::temperate;
+        return out;
+    }
+    if (version != TerrainVersion::biomes) {
+        out.ground_y = natural_height(x, z);
+        out.biome = Biome::temperate;
+        return out;
+    }
+    const auto cf = sample_climate(x, z);
+    const auto center = eval_earth_core(x, z, cf);
+    out.ground_y = static_cast<int>(center.h);
+    out.water_y = center.water_y;
+    out.biome = classify_earth_biome(cf, out.ground_y);
+    out.flags = center.flags;
+    out.slope = (center.flags & 8u) ? 7u : ((center.flags & 4u) ? 5u : (out.ground_y > 175 ? 5u : 1u));
+    if (out.water_y > out.ground_y && out.biome == Biome::glacier && cf.temp < -0.52 &&
+        !(out.flags & 1u) && (out.water_y - out.ground_y) <= 6) {
+        out.ground_y = out.water_y;
+        out.water_y = -1024;
+        out.flags = static_cast<std::uint8_t>((out.flags & ~(2u | 32u)) | 64u);
+    }
+    out.lithology = static_cast<std::int8_t>(std::clamp(std::lround(cf.lith * 100.0), -100L, 100L));
+    return out;
+}
+
 Voxel sample_earth_voxel(const EarthColumn& col, std::int64_t x, std::int64_t y, std::int64_t z, bool surface_hint) noexcept {
     if (y > col.ground_y) {
         if (col.water_y > col.ground_y && y <= col.water_y) {

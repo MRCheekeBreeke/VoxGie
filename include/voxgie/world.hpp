@@ -89,6 +89,7 @@ struct EarthColumn {
     std::int8_t lithology = 0;// rock province selector
 };
 EarthColumn sample_earth_column(TerrainVersion version, std::int64_t x, std::int64_t z) noexcept;
+EarthColumn sample_earth_column_fast(TerrainVersion version, std::int64_t x, std::int64_t z) noexcept;
 Voxel sample_earth_voxel(const EarthColumn& col, std::int64_t x, std::int64_t y, std::int64_t z, bool surface_hint = false) noexcept;
 Biome biome_at(std::int64_t x,std::int64_t z) noexcept;
 std::array<float,3> biome_grass_tint(TerrainVersion version, std::int64_t x, std::int64_t z) noexcept;

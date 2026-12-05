@@ -102,6 +102,10 @@ public:
     std::uint64_t region_signature(const LodCell& cell) const noexcept;
 };
 
+void lod_column_vertical_bounds(TerrainVersion version, int level,
+                                std::int64_t lx, std::int64_t lz,
+                                std::int64_t& out_ly0, std::int64_t& out_ly1) noexcept;
+
 std::vector<LodTarget> build_lod_targets(const LodLayout& layout, TerrainVersion version,
                                          const LodEditSnapshot* edits = nullptr);
 
