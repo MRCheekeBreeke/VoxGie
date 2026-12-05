@@ -2111,15 +2111,14 @@ int main(int argc, char** argv) {
             {
                 GLScene lod_gpu(win);if(!lod_gpu.init())return 1;
                 auto empty_cache=std::make_shared<Cache>();
-                const int ground_y=terrain_ground_height(TerrainVersion::biomes,8,160);
-                const Vector lod_eye{8.0,double(ground_y)+28.0,-24.0};
+                const Vector lod_eye{8.0,60.0,8.0};
                 SDL_RenderFlush(renderer);
-                lod_gpu.render(empty_cache,{},{},lod_eye,0.0,-0.32,64.0,Hit{},0,order);
-                SDL_Rect probe{480,360,1,1};std::uint32_t sky_only=0;
+                lod_gpu.render(empty_cache,{},{},lod_eye,0.0,-0.22,64.0,Hit{},0,order);
+                SDL_Rect probe{480,270,1,1};std::uint32_t sky_only=0;
                 if(SDL_RenderReadPixels(renderer,&probe,SDL_PIXELFORMAT_ARGB8888,&sky_only,4)!=0)return 1;
-                for(int pass=0;pass<40;++pass) {
+                for(int pass=0;pass<120;++pass) {
                     SDL_RenderFlush(renderer);
-                    lod_gpu.render(empty_cache,{},{},lod_eye,0.0,-0.32,double(32*chunk_edge),Hit{},0,order,nullptr,3,32,TerrainVersion::biomes,nullptr);
+                    lod_gpu.render(empty_cache,{},{},lod_eye,0.0,-0.22,double(32*chunk_edge),Hit{},0,order,nullptr,3,32,TerrainVersion::biomes,nullptr);
                 }
                 std::uint32_t with_lod=0;
                 if(SDL_RenderReadPixels(renderer,&probe,SDL_PIXELFORMAT_ARGB8888,&with_lod,4)!=0)return 1;
@@ -2127,7 +2126,7 @@ int main(int argc, char** argv) {
                     std::cerr<<"OpenGL distant LOD terrain did not render\n";return 1;
                 }
                 SDL_RenderFlush(renderer);
-                lod_gpu.render(empty_cache,{},{},lod_eye,0.0,-0.32,64.0,Hit{},0,order,nullptr,4,4,TerrainVersion::biomes,nullptr);
+                lod_gpu.render(empty_cache,{},{},lod_eye,0.0,-0.22,64.0,Hit{},0,order,nullptr,4,4,TerrainVersion::biomes,nullptr);
                 if(lod_gpu.lod_drawable_count()!=0 || lod_gpu.lod_gpu_bytes()!=0 || lod_gpu.active_lod_levels()!=0) {
                     std::cerr<<"OpenGL LOD buffers were not released when disabled\n";return 1;
                 }
