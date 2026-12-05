@@ -2309,8 +2309,10 @@ int main(int argc, char** argv) {
                     }
 
                     auto lamp_cache=std::make_shared<Cache>(*cyc_cache);
-                    auto lamp_pad=std::make_shared<CachedChunk>(*pad);
-                    lamp_pad->blocks[index(9,6,10)]=red_lamp;lamp_pad->index_lamps();
+                    auto lamp_pad=std::make_shared<CachedChunk>();
+                    lamp_pad->empty=false;
+                    lamp_pad->blocks=pad->blocks;
+                    lamp_pad->blocks[index(9,6,9)]=red_lamp;lamp_pad->index_lamps();
                     lamp_cache->set({0,0,0},lamp_pad);
                     SDL_RenderFlush(renderer);
                     cycle_gpu.render(lamp_cache,{},{},c_eye,0.0,-0.32,64.0,Hit{},0,cyc_order,nullptr,4,4,TerrainVersion::biomes,nullptr,std::nullopt,0.75,0.0);
