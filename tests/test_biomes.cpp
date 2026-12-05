@@ -66,5 +66,45 @@ int main() {
         if(desert && tundra) break;
     }
     CHECK(desert && tundra);
+    // Biome grass turf tint: legacy neutral, distinct across biomes, and C1-smooth across borders.
+    {
+        const auto leg=biome_grass_tint(TerrainVersion::legacy,0,0);
+        CHECK(leg[0]==1.0f && leg[1]==1.0f && leg[2]==1.0f);
+        std::array<bool,5> have_sample{};
+        std::array<std::array<float,3>,5> sample_tint{};
+        for(int z=-15000;z<=15000;z+=250) {
+            for(int x=-15000;x<=15000;x+=250) {
+                const auto b=biome_at(x,z);
+                // Pick interior points where a +-160 neighborhood stays in the same biome.
+                if(biome_at(x-160,z)==b && biome_at(x+160,z)==b &&
+                   biome_at(x,z-160)==b && biome_at(x,z+160)==b) {
+                    const int bi=static_cast<int>(b);
+                    if(!have_sample[bi]) {
+                        have_sample[bi]=true;
+                        sample_tint[bi]=biome_grass_tint(TerrainVersion::biomes,x,z);
+                    }
+                }
+            }
+        }
+        for(bool ok:have_sample)CHECK(ok);
+        const auto& t_temp=sample_tint[static_cast<int>(Biome::temperate)];
+        const auto& t_for =sample_tint[static_cast<int>(Biome::forest)];
+        const auto& t_tai =sample_tint[static_cast<int>(Biome::taiga)];
+        const auto& t_tun =sample_tint[static_cast<int>(Biome::tundra)];
+        const auto& t_des =sample_tint[static_cast<int>(Biome::desert)];
+        CHECK(t_for[1]/t_for[0] > t_temp[1]/t_temp[0] + 0.25f);
+        CHECK(t_des[0]/t_des[2] > t_temp[0]/t_temp[2] + 0.50f);
+        CHECK(t_tai[2]/t_tai[0] > t_for[2]/t_for[0] + 0.40f);
+        CHECK(std::abs(t_tun[0]-t_tai[0]) > 0.15f);
+        for(int i=0;i<500;++i) {
+            const std::int64_t x=i*17-4200, z=i*11-2700;
+            const auto a=biome_grass_tint(TerrainVersion::biomes,x,z);
+            const auto b=biome_grass_tint(TerrainVersion::biomes,x+1,z);
+            for(int c=0;c<3;++c) {
+                CHECK(a[c]>0.4f && a[c]<1.8f);
+                CHECK(std::abs(a[c]-b[c])<0.01f);
+            }
+        }
+    }
     std::cout<<"Biomes, tree species, connectivity and chunk consistency verified\n";
 }

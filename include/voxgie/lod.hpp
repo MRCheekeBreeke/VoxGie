@@ -198,6 +198,7 @@ public:
         wake_.notify_all();
         for (auto& t : threads_) if (t.joinable()) t.join();
     }
+    std::size_t worker_count() const noexcept { return threads_.size(); }
     bool submit(LodCell cell, Signature sig, std::shared_ptr<const LodEditSnapshot> edits, bool* full_out = nullptr) {
         {
             std::lock_guard lock(mutex_);

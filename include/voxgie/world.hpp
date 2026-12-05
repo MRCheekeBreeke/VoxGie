@@ -59,6 +59,7 @@ Voxel generated_voxel(Vec3 p) noexcept;
 enum class TerrainVersion { legacy = 1, natural = 2, leafy = 3, organic = 4, expanded = 5, canopy = 6, biomes = 7 };
 enum class Biome { temperate, forest, taiga, tundra, desert };
 Biome biome_at(std::int64_t x,std::int64_t z) noexcept;
+std::array<float,3> biome_grass_tint(TerrainVersion version, std::int64_t x, std::int64_t z) noexcept;
 // Deterministic, unedited geometry of a tree in one 80-voxel world grid cell.
 struct OrganicTree {
     std::unordered_map<Vec3,Voxel,Vec3Hash> blocks;

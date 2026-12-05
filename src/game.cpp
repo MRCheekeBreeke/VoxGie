@@ -156,7 +156,7 @@ class Cache {
         return *p;
     }
     struct SkyEntry {std::array<std::uint64_t,36> signature{};std::shared_ptr<const SkyField> value;};
-    struct SkyMemo {std::mutex mutex;std::unordered_map<Vec3,SkyEntry,Vec3Hash> chunks;};
+    struct SkyMemo {std::mutex mutex;std::condition_variable cv;std::unordered_set<Vec3,Vec3Hash> inflight;std::unordered_map<Vec3,SkyEntry,Vec3Hash> chunks;};
     std::shared_ptr<SkyMemo> sky_memo_=std::make_shared<SkyMemo>();
     static constexpr int page_edge=8;
     struct Page { std::array<std::shared_ptr<const CachedChunk>,page_edge*page_edge> chunks{}; std::size_t used=0; };
@@ -325,10 +325,29 @@ public:
         const auto local=precomputed?*precomputed:neighborhood(c);
         if(!local.sky[4])return {};
         auto sig=mesh_signature_from(local);
-        // A field is shared across the CPU render workers. Computing it under
-        // this lock avoids four identical expensive rebuilds on the same frame.
-        std::unique_lock sky_lock(sky_memo_->mutex);auto cached=sky_memo_->chunks.find(c);
-        if(cached!=sky_memo_->chunks.end() && cached->second.signature==sig)return cached->second.value;
+        // Deduplicate concurrent requests for the exact same chunk while allowing
+        // distinct chunks on worker threads to propagate sky light in parallel.
+        {
+            std::unique_lock sky_lock(sky_memo_->mutex);
+            for(;;) {
+                auto cached=sky_memo_->chunks.find(c);
+                if(cached!=sky_memo_->chunks.end() && cached->second.signature==sig)return cached->second.value;
+                if(!sky_memo_->inflight.contains(c)) {
+                    sky_memo_->inflight.insert(c);
+                    break;
+                }
+                sky_memo_->cv.wait(sky_lock);
+            }
+        }
+        struct InflightGuard {
+            SkyMemo* memo; Vec3 coord;
+            ~InflightGuard() {
+                if(memo) {
+                    {std::lock_guard g(memo->mutex); memo->inflight.erase(coord);}
+                    memo->cv.notify_all();
+                }
+            }
+        } guard{sky_memo_.get(),c};
         Vec3 base{c.x*16,c.y*16,c.z*16};
         Vec3 lo{std::max(-coordinate_limit,base.x-15),std::max(-vertical_coordinate_limit,base.y-15),std::max(-coordinate_limit,base.z-15)};
         Vec3 hi{std::min(coordinate_limit-1,base.x+30),std::min(vertical_coordinate_limit-1,base.y+30),std::min(coordinate_limit-1,base.z+30)};
@@ -364,8 +383,14 @@ public:
             });
         if(!field)return {};
         auto result=std::make_shared<const SkyField>(std::move(*field));
-        if(sky_memo_->chunks.size()>=128 && !sky_memo_->chunks.contains(c))sky_memo_->chunks.erase(sky_memo_->chunks.begin());
-        sky_memo_->chunks[c]={sig,result};
+        {
+            std::lock_guard sky_lock(sky_memo_->mutex);
+            if(sky_memo_->chunks.size()>=256 && !sky_memo_->chunks.contains(c))sky_memo_->chunks.erase(sky_memo_->chunks.begin());
+            sky_memo_->chunks[c]={sig,result};
+            sky_memo_->inflight.erase(c);
+        }
+        guard.memo=nullptr;
+        sky_memo_->cv.notify_all();
         return result;
     }
     // Cache per-surface-chunk colored light. All emitters and blockers which
@@ -1091,12 +1116,18 @@ template<class Vertex> class TerrainMeshWorker {
 public:
     using Signature=std::array<std::uint64_t,36>;
     struct Result {Vec3 coord;Signature signature;std::vector<Vertex> vertices;std::exception_ptr error;};
+    static constexpr std::size_t default_limit=8;
+    static std::size_t recommended_threads() noexcept {
+        const unsigned hc=std::thread::hardware_concurrency();
+        return std::clamp<unsigned>(hc>2 ? hc/2 : 2u, 2u, 4u);
+    }
 private:
     struct Job {Vec3 coord;Signature signature;std::shared_ptr<const Cache> snapshot;};
-    static constexpr std::size_t limit=8;
+    std::size_t limit_=default_limit;
     std::mutex mutex_;std::condition_variable wake_;std::deque<Job> jobs_;std::deque<Result> ready_;
     std::unordered_set<Vec3,Vec3Hash> pending_;bool stopping_=false;
-    std::function<std::vector<Vertex>(const std::vector<MeshQuad>&)> encode_;std::thread thread_;
+    std::function<std::vector<Vertex>(const std::vector<MeshQuad>&)> encode_;
+    std::vector<std::thread> threads_;
     void run() {
         for(;;) {
             Job job;
@@ -1108,23 +1139,43 @@ private:
         }
     }
 public:
-    explicit TerrainMeshWorker(std::function<std::vector<Vertex>(const std::vector<MeshQuad>&)> encode):encode_(std::move(encode)),thread_(&TerrainMeshWorker::run,this) {}
-    ~TerrainMeshWorker() {{std::lock_guard lock(mutex_);stopping_=true;jobs_.clear();}wake_.notify_one();thread_.join();}
+    explicit TerrainMeshWorker(std::function<std::vector<Vertex>(const std::vector<MeshQuad>&)> encode,
+                               std::size_t thread_count=1,
+                               std::size_t queue_limit=default_limit)
+        : limit_(std::max<std::size_t>(1,queue_limit)), encode_(std::move(encode)) {
+        const std::size_t n=std::max<std::size_t>(1,thread_count);
+        threads_.reserve(n);
+        try {
+            for(std::size_t i=0;i<n;++i) threads_.emplace_back(&TerrainMeshWorker::run,this);
+        } catch(...) {
+            {std::lock_guard lock(mutex_);stopping_=true;jobs_.clear();}
+            wake_.notify_all();
+            for(auto& t:threads_) if(t.joinable()) t.join();
+            throw;
+        }
+    }
+    ~TerrainMeshWorker() {
+        {std::lock_guard lock(mutex_);stopping_=true;jobs_.clear();}
+        wake_.notify_all();
+        for(auto& t:threads_) if(t.joinable()) t.join();
+    }
+    std::size_t worker_count() const noexcept { return threads_.size(); }
+    std::size_t queue_limit() const noexcept { return limit_; }
     bool submit(Vec3 c,Signature sig,std::shared_ptr<const Cache> snapshot,bool* full_out=nullptr) {
         {
             std::lock_guard lock(mutex_);
-            if(pending_.size()>=limit || pending_.contains(c)) {
-                if(full_out)*full_out=pending_.size()>=limit;
+            if(pending_.size()>=limit_ || pending_.contains(c)) {
+                if(full_out)*full_out=pending_.size()>=limit_;
                 return false;
             }
             auto [it,inserted]=pending_.insert(c);(void)inserted;
             try {jobs_.push_back({c,sig,std::move(snapshot)});}
-            catch(...) {pending_.erase(it);if(full_out)*full_out=pending_.size()>=limit;throw;}
-            if(full_out)*full_out=pending_.size()>=limit;
+            catch(...) {pending_.erase(it);if(full_out)*full_out=pending_.size()>=limit_;throw;}
+            if(full_out)*full_out=pending_.size()>=limit_;
         }
         wake_.notify_one();return true;
     }
-    bool full() {std::lock_guard lock(mutex_);return pending_.size()>=limit;}
+    bool full() {std::lock_guard lock(mutex_);return pending_.size()>=limit_;}
     // Drop obsolete queued/completed work promptly. An in-flight build cannot
     // be cancelled; the render thread validates its signature on completion.
     void discard_stale(const Cache& current) {
@@ -1854,6 +1905,20 @@ int main(int argc,char** argv) {
     std::string chat_input, chat_notice;
     bool loading=screenshot.empty() || loading_smoke;
     bool have_spawn=false; int loading_count=0,loading_total=0;
+    double day_phase=0.23, cloud_time=0.0;
+    auto step_time_of_day=[&]() noexcept {
+        day_phase+=0.125;
+        day_phase-=std::floor(day_phase);
+    };
+    auto time_of_day_label=[](double phase) {
+        const double p=phase-std::floor(phase);
+        const int total_minutes=static_cast<int>(std::lround(p*24.0*60.0)+6*60)%(24*60);
+        const int hh=total_minutes/60, mm=total_minutes%60;
+        const char* period=(hh>=21 || hh<5)?"NIGHT":(hh<8?"DAWN":(hh<17?"DAY":"SUNSET"));
+        char buf[32];
+        std::snprintf(buf,sizeof(buf),"%02d:%02d (%s)",hh,mm,period);
+        return std::string(buf);
+    };
     if (exercise || fly_smoke || brush_smoke || gl_smoke) { SDL_Event key{}; key.type=SDL_KEYDOWN; key.key.keysym.sym=SDLK_f; SDL_PushEvent(&key); }
     if (debug_smoke) { SDL_Event key{}; key.type=SDL_KEYDOWN; key.key.keysym.sym=SDLK_F3; SDL_PushEvent(&key); }
     while(running) {
@@ -1976,8 +2041,10 @@ int main(int argc,char** argv) {
 #endif
                     else if(key==SDLK_f) set_fullscreen();
                     else if(key==SDLK_t) set_vsync();
+                    else if(key==SDLK_n) step_time_of_day();
                     continue;
                 }
+                if(!paused && key==SDLK_n) { step_time_of_day(); continue; }
                 if(!paused && key>=SDLK_1 && key<=SDLK_4) { selected_lamp=static_cast<Voxel>(red_lamp+(key-SDLK_1)); continue; }
                 if(!paused && key==SDLK_SPACE && !player.flying) { jump_requested=true; continue; }
                 if(!paused && key==SDLK_f) { player.flying=!player.flying; player.velocity_y=0; }
@@ -2077,6 +2144,12 @@ int main(int argc,char** argv) {
             if(sprint) vertical*=2.0;
             move_player(player,(std::sin(yaw)*forward+std::cos(yaw)*strafe)*speed,(std::cos(yaw)*forward-std::sin(yaw)*strafe)*speed,vertical,dt,[&](Vec3 p){auto v=sample(cache,p,true);return (v!=air && v!=water) || entity_solid(*entities,p) || entity_solid(visual_entities,p);});
         }
+        if(!paused && !loading && dt>0) {
+            const double sim_dt=std::min(dt,0.1);
+            day_phase+=sim_dt/600.0;
+            day_phase-=std::floor(day_phase);
+            cloud_time+=sim_dt;
+        }
         jump_requested=false;
         if(jump_stage) jump_peak=std::max(jump_peak,player.feet.y);
         Vector eye{player.feet.x,player.feet.y+16.2,player.feet.z};
@@ -2088,12 +2161,13 @@ int main(int argc,char** argv) {
         SDL_SetRenderDrawColor(renderer,0,0,0,255); SDL_RenderClear(renderer);
         if(gl_scene) {
             TerrainVersion lod_terrain_ver=TerrainVersion::biomes;
-            std::shared_ptr<const LodEditSnapshot> lod_edits;
-            if(total_dist>native_dist)network.lod_state(lod_terrain_ver,lod_edits);
+            std::shared_ptr<const LodEditSnapshot> all_edits, lod_edits;
+            network.lod_state(lod_terrain_ver,all_edits);
+            if(total_dist>native_dist)lod_edits=std::move(all_edits);
             const double gl_maxdist=double(total_dist*chunk_edge);
             const Vec3 stream_centre_chunk=address_of(pos).chunk;
             SDL_RenderFlush(renderer);
-            gl_scene->render(cache_snapshot,visual_entities,others,eye,yaw,pitch,gl_maxdist,selected,brush_radius,network.order_snapshot(),gl_timing_enabled?&gl_timing:nullptr,native_dist,total_dist,lod_terrain_ver,lod_edits,stream_centre_chunk);
+            gl_scene->render(cache_snapshot,visual_entities,others,eye,yaw,pitch,gl_maxdist,selected,brush_radius,network.order_snapshot(),gl_timing_enabled?&gl_timing:nullptr,native_dist,total_dist,lod_terrain_ver,lod_edits,stream_centre_chunk,day_phase,cloud_time);
 #ifdef VOXGIE_HEADLESS_TEST
             if(gl_scene->entity_budget_hit()) {
                 std::cerr<<"OpenGL entity mesh limit; switching to raycast\n";
@@ -2113,8 +2187,8 @@ int main(int argc,char** argv) {
         rect(renderer,0,0,960,38,{13,27,31,210});
         text(renderer,15,12,"VOXGIE / TEST WORLD",2,{220,240,226,255});
         text(renderer,650,12,player.flying?"MODE FLIGHT":"MODE WALK",2,{160,235,194,255});
-        rect(renderer,8,490,825,42,{13,27,31,190});
-        text(renderer,18,502,"WASD MOVE / T CHAT / TAB PLAYERS / F FLY / SPACE JUMP / LMB BREAK / ESC PAUSE / F3",1,{225,239,230,255});
+        rect(renderer,8,490,855,42,{13,27,31,190});
+        text(renderer,18,502,"WASD MOVE / T CHAT / TAB PLAYERS / F FLY / N TIME / SPACE JUMP / LMB BREAK / ESC / F3",1,{225,239,230,255});
         text(renderer,18,516,status + "  /  BRUSH RADIUS " + std::to_string(brush_radius) + " BLOCKS" + " / PLACE " + (selected_lamp==red_lamp?"RED LAMP":selected_lamp==green_lamp?"GREEN LAMP":selected_lamp==blue_lamp?"BLUE LAMP":"WATER") + " [1-4]" + (gl_scene && gl_scene->budget_hit() ? " / OPENGL MESH LIMIT":""),1,{175,220,190,255});
         rect(renderer,477,261,6,18,{255,255,255,220}); rect(renderer,471,267,18,6,{255,255,255,220});
         if(!loading && !paused) {
@@ -2140,19 +2214,20 @@ int main(int argc,char** argv) {
             std::string driver=info.name?info.name:"UNKNOWN";
             for(auto& c:driver) c=static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
             auto fmt=[](double d) { char b[48]; std::snprintf(b,sizeof(b),"%.1f",d); return std::string(b); };
-            rect(renderer,8,45,480,238,{8,19,24,210});
+            rect(renderer,8,45,490,256,{8,19,24,210});
             text(renderer,18,56,"F3 / VOXGIE DEBUG",2,{160,235,194,255});
             text(renderer,18,84,"FPS " + fmt(fps) + "  FRAME " + fmt(frame_ms) + " MS  SCENE " + fmt(render_ms) + " MS",1,{235,244,236,255});
             text(renderer,18,102,"XYZ VOXELS " + fmt(player.feet.x) + " / " + fmt(player.feet.y) + " / " + fmt(player.feet.z),1,{235,244,236,255});
             auto cp=address_of(pos).chunk;
             text(renderer,18,120,"CHUNK " + std::to_string(cp.x) + " / " + std::to_string(cp.y) + " / " + std::to_string(cp.z),1,{235,244,236,255});
             text(renderer,18,138,"DIST NATIVE " + std::to_string(native_dist) + " / TOTAL " + std::to_string(total_dist) + " / LOADED " + std::to_string(cache.size()),1,{235,244,236,255});
-            text(renderer,18,156,"PLAYERS " + std::to_string(others.size()+1),1,{235,244,236,255});
+            text(renderer,18,156,"PLAYERS " + std::to_string(others.size()+1) + (gl_scene ? "  WORKERS " + std::to_string(gl_scene->native_worker_threads()) + "+" + std::to_string(gl_scene->lod_worker_threads()) : ""),1,{235,244,236,255});
             text(renderer,18,174,(gl_scene ? "OPENGL MESHES " + std::to_string(gl_scene->mesh_count()) + "  LOD " + std::to_string(gl_scene->lod_drawable_count()) + " (L" + std::to_string(gl_scene->active_lod_levels()) + ")" : "TEST FIXTURE") + "  SDL " + driver,1,{235,244,236,255});
             text(renderer,18,192,external?"SERVER " + host : "SERVER EMBEDDED LOCALHOST",1,{235,244,236,255});
             text(renderer,18,210,gl_scene && gl_scene->budget_hit()?"OPENGL MESH BUDGET HIT":"NETWORK " + status,1,{235,244,236,255});
             text(renderer,18,228,"REV CHECKS " + std::to_string(net_stats.revision_checks) + " / FULL " + std::to_string(net_stats.full_chunks) + " / SAME " + std::to_string(net_stats.unchanged_chunks),1,{235,244,236,255});
-            text(renderer,18,246,"BIOME " + biome_label(network.terrain_version(),pos),1,{235,244,236,255});
+            text(renderer,18,246,"BIOME " + biome_label(network.terrain_version(),pos) + "  TIME " + time_of_day_label(day_phase),1,{235,244,236,255});
+            text(renderer,18,264,"PRESS N TO STEP TIME OF DAY",1,{180,215,195,255});
         }
         if(loading) {
             rect(renderer,0,0,960,540,{7,22,25,255});

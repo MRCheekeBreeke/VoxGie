@@ -193,6 +193,38 @@ Biome biome_at(std::int64_t x,std::int64_t z) noexcept {
     if(moisture > .12) return Biome::forest;
     return Biome::temperate;
 }
+std::array<float,3> biome_grass_tint(TerrainVersion version, std::int64_t x, std::int64_t z) noexcept {
+    if(version != TerrainVersion::biomes) return {1.0f, 1.0f, 1.0f};
+    const double temperature=field(x,z,2500,811), moisture=field(x,z,1900,1309);
+    auto sstep=[](double e0, double e1, double v) noexcept {
+        const double t=std::clamp((v-e0)/(e1-e0), 0.0, 1.0);
+        return t*t*(3.0-2.0*t);
+    };
+    auto blend3=[](const std::array<float,3>& a, const std::array<float,3>& b, double w) noexcept {
+        const float wf=static_cast<float>(w);
+        return std::array<float,3>{
+            a[0]+(b[0]-a[0])*wf,
+            a[1]+(b[1]-a[1])*wf,
+            a[2]+(b[2]-a[2])*wf
+        };
+    };
+    constexpr std::array<float,3> c_temperate{1.06f, 1.08f, 0.88f};
+    constexpr std::array<float,3> c_forest   {0.70f, 1.14f, 0.68f};
+    constexpr std::array<float,3> c_desert   {1.42f, 1.00f, 0.62f};
+    constexpr std::array<float,3> c_taiga    {0.68f, 0.88f, 1.18f};
+    constexpr std::array<float,3> c_tundra   {0.96f, 0.86f, 1.12f};
+
+    const double w_forest = sstep(0.075, 0.165, moisture);
+    const double w_desert = sstep(0.235, 0.325, temperature) * (1.0 - sstep(-0.145, -0.055, moisture));
+    const double w_taiga  = 1.0 - sstep(-0.095, -0.005, temperature);
+    const double w_tundra = 1.0 - sstep(-0.385, -0.295, temperature);
+
+    auto c = blend3(c_temperate, c_forest, w_forest);
+    c = blend3(c, c_desert, w_desert);
+    c = blend3(c, c_taiga, w_taiga);
+    c = blend3(c, c_tundra, w_tundra);
+    return c;
+}
 int terrain_ground_height(TerrainVersion version, std::int64_t x, std::int64_t z) noexcept {
     return version==TerrainVersion::legacy ? height(x,z) : natural_height(x,z);
 }

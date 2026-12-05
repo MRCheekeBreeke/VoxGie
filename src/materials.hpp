@@ -9,8 +9,9 @@ inline constexpr std::array<std::uint32_t,texture_size*texture_size*texture_laye
 #include "material_pixels.inc"
 };
 inline int material_layer(Voxel material, int axis, int direction) noexcept {
+    (void)axis; (void)direction;
     switch(material) {
-    case grass: return axis==1 && direction>0 ? 0 : 1;
+    case grass: return 0;
     case dirt: return 1; case stone: return 2; case sand: return 3;
     case gravel: return 4; case oak_bark: return 5; case oak_wood: return 6;
     case oak_leaves: return 7;

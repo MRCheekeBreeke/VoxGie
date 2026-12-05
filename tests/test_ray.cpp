@@ -1601,6 +1601,41 @@ int main(int argc, char** argv) {
             }
             if(count!=2 || !saw_new)return 25;
         }
+        // Multi-threaded TerrainMeshWorker pool + parallel SkyField memoization safety.
+        {
+            auto pool_cache=std::make_shared<Cache>();
+            auto sky_col=std::make_shared<SkyColumn>();sky_col->heights.fill(4);sky_col->solid.fill(4);sky_col->filtered=true;
+            for(int z=-1;z<=9;++z)for(int x=-1;x<=9;++x)pool_cache->set_sky({x,0,z},sky_col);
+            for(int i=0;i<24;++i) {
+                auto ch=std::make_shared<CachedChunk>();ch->empty=false;
+                ch->blocks[index(4+(i%7),4,4+(i/7))]=grass;
+                pool_cache->set({i%8,0,i/8},ch);
+            }
+            std::atomic<int> active{0},peak_active{0};
+            TerrainMeshWorker<MeshQuad> pool([&](const std::vector<MeshQuad>& faces) {
+                const int cur=++active;
+                int prev=peak_active.load();
+                while(cur>prev && !peak_active.compare_exchange_weak(prev,cur)) {}
+                std::this_thread::sleep_for(std::chrono::milliseconds(3));
+                --active;
+                return faces;
+            }, 4, 24);
+            if(pool.worker_count()!=4 || pool.queue_limit()!=24)return 26;
+            for(int i=0;i<24;++i) {
+                const Vec3 c{i%8,0,i/8};
+                if(!pool.submit(c,pool_cache->mesh_signature(c),pool_cache))return 27;
+            }
+            if(!pool.full())return 28;
+            int done=0;
+            const auto deadline=Clock::now()+std::chrono::seconds(10);
+            while(done<24 && Clock::now()<deadline) {
+                TerrainMeshWorker<MeshQuad>::Result r;
+                if(!pool.pop(r)) {std::this_thread::sleep_for(std::chrono::milliseconds(1));continue;}
+                if(r.error || r.vertices.size()!=6)return 29;
+                ++done;
+            }
+            if(done!=24 || peak_active.load()<2)return 30;
+        }
         std::cout<<"Bounded asynchronous terrain jobs preserve snapshots, deduplicate and retry changed chunks\n";return 0;
     }
     if(argc==2 && std::string(argv[1])=="--entity-render") {
@@ -2168,6 +2203,138 @@ int main(int argc, char** argv) {
                 }
                 if(async_lod.lod_mesh_builds()!=settled_builds) {
                     std::cerr<<"OpenGL steady-state async LOD rebuilt already converged cells\n";return 1;
+                }
+                if(async_lod.native_worker_threads()<2) {
+                    std::cerr<<"OpenGL native worker pool did not spawn multiple threads\n";return 1;
+                }
+
+                auto unpack_rgb=[](std::uint32_t argb)->std::array<int,3> {
+                    return {int((argb>>16)&255u),int((argb>>8)&255u),int(argb&255u)};
+                };
+                auto read_px=[&](int px,int py)->std::array<int,3> {
+                    SDL_Rect rc{px,py,1,1};std::uint32_t v=0;
+                    if(SDL_RenderReadPixels(renderer,&rc,SDL_PIXELFORMAT_ARGB8888,&v,4)!=0)return {-1,-1,-1};
+                    return unpack_rgb(v);
+                };
+
+                // 1) Grass turf voxel must render green texture on all 6 faces (including sides and bottom).
+                {
+                    GLScene turf_gpu(win);if(!turf_gpu.init())return 1;
+                    auto turf_cache=std::make_shared<Cache>();
+                    auto ch=std::make_shared<CachedChunk>();ch->empty=false;
+                    for(int z=9;z<=12;++z)for(int y=7;y<=10;++y)for(int x=6;x<=10;++x)
+                        ch->blocks[index(x,y,z)]=grass;
+                    turf_cache->set({0,0,0},ch);
+                    auto turf_order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,0}});
+                    SDL_RenderFlush(renderer);
+                    turf_gpu.render(turf_cache,{},{},Vector{8.0,8.5,4.0},0.0,0.0,64.0,Hit{},0,turf_order);
+                    const auto side_rgb=read_px(480,270);
+                    SDL_RenderFlush(renderer);
+                    turf_gpu.render(turf_cache,{},{},Vector{8.0,3.0,10.5},0.0,1.5707963,64.0,Hit{},0,turf_order);
+                    const auto bottom_rgb=read_px(480,270);
+                    if(side_rgb[1]<=side_rgb[0]+12 || side_rgb[1]<=side_rgb[2]+18 ||
+                       bottom_rgb[1]<=bottom_rgb[0]+10 || bottom_rgb[1]<=bottom_rgb[2]+15) {
+                        std::cerr<<"OpenGL grass side/bottom face not green: side=("<<side_rgb[0]<<","<<side_rgb[1]<<","<<side_rgb[2]
+                                 <<") bottom=("<<bottom_rgb[0]<<","<<bottom_rgb[1]<<","<<bottom_rgb[2]<<")\n";
+                        return 1;
+                    }
+                }
+
+                // 2) Biome-specific grass turf colors on GPU (forest vs desert).
+                {
+                    std::int64_t fx=0,fz=0,dx=0,dz=0;
+                    bool found_f=false,found_d=false;
+                    for(std::int64_t z=-14080;z<=14080 && (!found_f || !found_d);z+=320) {
+                        for(std::int64_t x=-14080;x<=14080 && (!found_f || !found_d);x+=320) {
+                            const auto b=biome_at(x,z);
+                            if(biome_at(x-512,z)==b && biome_at(x+512,z)==b &&
+                               biome_at(x,z-512)==b && biome_at(x,z+512)==b) {
+                                if(b==Biome::forest && !found_f) {fx=x/16;fz=z/16;found_f=true;}
+                                if(b==Biome::desert && !found_d) {dx=x/16;dz=z/16;found_d=true;}
+                            }
+                        }
+                    }
+                    if(!found_f || !found_d)return 1;
+                    GLScene biome_gpu(win);if(!biome_gpu.init())return 1;
+                    auto sample_biome_turf=[&](std::int64_t cx,std::int64_t cz)->std::array<int,3> {
+                        auto bc=std::make_shared<Cache>();
+                        auto pad=std::make_shared<CachedChunk>();pad->empty=false;
+                        for(int z=3;z<=12;++z)for(int x=3;x<=12;++x)pad->blocks[index(x,6,z)]=grass;
+                        bc->set({cx,0,cz},pad);
+                        auto ord=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{cx,0,cz}});
+                        SDL_RenderFlush(renderer);
+                        biome_gpu.render(bc,{},{},Vector{double(cx*16)+8.0,12.0,double(cz*16)+8.0},0.0,-1.5707963,64.0,Hit{},0,ord,nullptr,4,4,TerrainVersion::biomes,nullptr);
+                        return read_px(480,270);
+                    };
+                    const auto forest_rgb=sample_biome_turf(fx,fz);
+                    const auto desert_rgb=sample_biome_turf(dx,dz);
+                    if(forest_rgb[1]<=forest_rgb[0]+35 || desert_rgb[0]<=forest_rgb[0]+25) {
+                        std::cerr<<"OpenGL biome grass tint mismatch: forest=("<<forest_rgb[0]<<","<<forest_rgb[1]<<","<<forest_rgb[2]
+                                 <<") desert=("<<desert_rgb[0]<<","<<desert_rgb[1]<<","<<desert_rgb[2]<<")\n";
+                        return 1;
+                    }
+                }
+
+                // 3) Day / Sunset / Night GPU cycle + night lamp contrast with zero CPU remeshing.
+                {
+                    GLScene cycle_gpu(win);if(!cycle_gpu.init())return 1;
+                    auto cyc_cache=std::make_shared<Cache>();
+                    auto pad=std::make_shared<CachedChunk>();pad->empty=false;
+                    for(int z=6;z<=14;++z)for(int x=3;x<=12;++x)pad->blocks[index(x,5,z)]=stone;
+                    cyc_cache->set({0,0,0},pad);
+                    auto sky_open=std::make_shared<SkyColumn>();sky_open->heights.fill(-100);sky_open->solid.fill(-100);sky_open->filtered=true;
+                    for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x)cyc_cache->set_sky({x,0,z},sky_open);
+                    auto cyc_order=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,0}});
+                    const Vector c_eye{8.0,9.5,3.0};
+                    SDL_RenderFlush(renderer);
+                    cycle_gpu.render(cyc_cache,{},{},c_eye,0.0,-0.32,64.0,Hit{},0,cyc_order,nullptr,4,4,TerrainVersion::biomes,nullptr,std::nullopt,0.25,0.0);
+                    const auto noon_sky=read_px(480,40);
+                    const auto noon_gnd=read_px(480,360);
+                    const auto builds_after_noon=cycle_gpu.mesh_builds();
+
+                    SDL_RenderFlush(renderer);
+                    cycle_gpu.render(cyc_cache,{},{},c_eye,0.0,-0.32,64.0,Hit{},0,cyc_order,nullptr,4,4,TerrainVersion::biomes,nullptr,std::nullopt,0.50,0.0);
+                    const auto sunset_sky=read_px(480,40);
+
+                    SDL_RenderFlush(renderer);
+                    cycle_gpu.render(cyc_cache,{},{},c_eye,0.0,-0.32,64.0,Hit{},0,cyc_order,nullptr,4,4,TerrainVersion::biomes,nullptr,std::nullopt,0.75,0.0);
+                    const auto night_sky=read_px(480,40);
+                    const auto night_gnd=read_px(480,360);
+
+                    if(cycle_gpu.mesh_builds()!=builds_after_noon) {
+                        std::cerr<<"OpenGL day/night cycle triggered unnecessary CPU chunk remeshing\n";return 1;
+                    }
+                    if(noon_sky[2]<=170 || sunset_sky[0]<=sunset_sky[2] || night_sky[2]>=65 || noon_gnd[1]<=night_gnd[1]+45) {
+                        std::cerr<<"OpenGL day/sunset/night atmosphere mismatch\n";return 1;
+                    }
+
+                    auto lamp_cache=std::make_shared<Cache>(*cyc_cache);
+                    auto lamp_pad=std::make_shared<CachedChunk>(*pad);
+                    lamp_pad->blocks[index(9,6,10)]=red_lamp;lamp_pad->index_lamps();
+                    lamp_cache->set({0,0,0},lamp_pad);
+                    SDL_RenderFlush(renderer);
+                    cycle_gpu.render(lamp_cache,{},{},c_eye,0.0,-0.32,64.0,Hit{},0,cyc_order,nullptr,4,4,TerrainVersion::biomes,nullptr,std::nullopt,0.75,0.0);
+                    const auto night_lit=read_px(480,360);
+                    if(night_lit[0]<=night_gnd[0]+35) {
+                        std::cerr<<"OpenGL night lamp illumination did not stand out\n";return 1;
+                    }
+                }
+
+                // 4) High-altitude 2D clouds drift across the sky dome over time.
+                {
+                    GLScene sky_gpu(win);if(!sky_gpu.init())return 1;
+                    int min_r=255,max_r=0;
+                    for(int step=0;step<12;++step) {
+                        SDL_RenderFlush(renderer);
+                        sky_gpu.render(empty_cache,{},{},Vector{8.0,70.0,8.0},0.0,0.65,256.0,Hit{},0,order,nullptr,4,16,TerrainVersion::biomes,nullptr,std::nullopt,0.25,double(step)*80.0);
+                        const auto p=read_px(480,270);
+                        min_r=std::min(min_r,p[0]);
+                        max_r=std::max(max_r,p[0]);
+                    }
+                    if(min_r>170 || max_r<200 || max_r-min_r<40) {
+                        std::cerr<<"OpenGL drifting 2D clouds did not alternate sky/cloud: min_r="<<min_r<<" max_r="<<max_r<<"\n";
+                        return 1;
+                    }
                 }
             }
         }
@@ -2742,7 +2909,9 @@ int main(int argc, char** argv) {
         auto original=material_pixel(Voxel(id),{-1,-65,-129},axis,1);
         if(original!=material_pixel(Voxel(id),{63,-1,-65},axis,1)) {std::cerr<<"Texture wrap mismatch\n";return 1;}
     }
-    if(material_layer(grass,1,1)==material_layer(grass,0,1)) return 1;
+    if(material_layer(grass,1,1)!=0 || material_layer(grass,1,-1)!=0 ||
+       material_layer(grass,0,1)!=0 || material_layer(grass,2,-1)!=0 ||
+       material_layer(dirt,1,1)!=1) return 1;
     Cache cache; std::mt19937 rng(723);
     for(int cy=-3;cy<=3;++cy) for(int cz=-3;cz<=3;++cz) for(int cx=-3;cx<=3;++cx) {
         auto chunk=std::make_shared<CachedChunk>();
