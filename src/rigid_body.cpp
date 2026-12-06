@@ -8,7 +8,7 @@
 
 namespace voxgie {
 namespace {
-constexpr std::array<Vec3,6> directions={Vec3{1,0,0},Vec3{-1,0,0},Vec3{0,1,0},Vec3{0,-1,0},Vec3{0,0,1},Vec3{0,0,-1}};
+constexpr std::array<Vec3,6> directions={Vec3{0,-1,0},Vec3{1,0,0},Vec3{-1,0,0},Vec3{0,0,1},Vec3{0,0,-1},Vec3{0,1,0}};
 bool less(Vec3 a,Vec3 b) {if(a.y!=b.y)return a.y<b.y;if(a.z!=b.z)return a.z<b.z;return a.x<b.x;}
 bool fits(Vec3 origin,Vec3 p) {
     return valid_voxel_position(origin) &&
@@ -50,7 +50,9 @@ StructureComponent find_structure(Vec3 seed,const StructureQuery& query,std::siz
             if(value==StructureCell::unknown){unknown=true;continue;}
             if(value!=StructureCell::rigid)continue;
             if(seen.size()>=max_cells)return {StructureStatus::limit,{}};
-            seen.insert(q);pending.push_back(q);
+            seen.insert(q);
+            if(d.y<0)pending.push_front(q);
+            else pending.push_back(q);
         }
     }
     if(unknown)return {StructureStatus::unknown,{}};

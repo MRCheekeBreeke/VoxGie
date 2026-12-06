@@ -2079,7 +2079,7 @@ bool World::is_ground_anchor(Vec3 p,Voxel current) const noexcept {
     }
     if(terrain_==TerrainVersion::realistic) {
         if(p.y>realistic_sky_top)return false;
-        const auto col=sample_realistic_column(p.x,p.z,seed_);
+        const auto col=cached_realistic_column(p.x,p.z,seed_);
         if(p.y>std::int64_t(col.ground_y)-4)return false;
         return current==sample_realistic_voxel(col,p.x,p.y,p.z,false,seed_);
     }
@@ -2140,9 +2140,23 @@ Chunk World::view_chunk(Vec3 c) const {
     if(it != overlay_chunks_.end()) for(auto [n, v] : it->second) out[n] = v;
     return out;
 }
-std::optional<SkyOccluders> World::sky_layers(std::int64_t x,std::int64_t z) const {
+std::optional<SkyOccluders> World::cached_sky_layers(std::int64_t x,std::int64_t z) const noexcept {
     if(!valid_chunk_position({x,0,z}))return std::nullopt;
-    const Vec3 key{x,0,z};auto cached=sky_cache_.find(key);if(cached!=sky_cache_.end())return cached->second;
+    auto cached=sky_cache_.find(Vec3{x,0,z});
+    if(cached==sky_cache_.end())return std::nullopt;
+    return cached->second;
+}
+bool World::has_sky_column_overrides(std::int64_t x,std::int64_t z) const noexcept {
+    const Vec3 key{x,0,z};
+    return modified_columns_.contains(key) || overlay_columns_.contains(key);
+}
+void World::store_sky_layers(std::int64_t x,std::int64_t z,const SkyOccluders& sky) const {
+    if(!valid_chunk_position({x,0,z}))return;
+    const Vec3 key{x,0,z};
+    if(sky_cache_.size()>=16384 && !sky_cache_.contains(key))sky_cache_.erase(sky_cache_.begin());
+    sky_cache_[key]=sky;
+}
+SkyOccluders World::compute_procedural_sky_layers(std::int64_t x,std::int64_t z) const {
     std::int64_t bottom_cy =
         (terrain_ == TerrainVersion::flat)    ? -2 :
         (terrain_ == TerrainVersion::islands) ? floor_div(islands_min_world_y, chunk_edge) :
@@ -2157,7 +2171,123 @@ std::optional<SkyOccluders> World::sky_layers(std::int64_t x,std::int64_t z) con
         const int min_gy = realistic_chunk_min_ground_y(x, z, seed_);
         const int max_sy = realistic_chunk_max_surf_y(x, z, seed_);
         bottom_cy = floor_div(min_gy, chunk_edge) - 2;
-        max_unmod_cy = floor_div(max_sy + (min_gy < 13500 ? 96 : 0), chunk_edge);
+        max_unmod_cy = floor_div(max_sy, chunk_edge);
+        if(min_gy < 13500) {
+            const std::int64_t gx0 = floor_div(x * chunk_edge + 8, 80);
+            const std::int64_t gz0 = floor_div(z * chunk_edge + 8, 80);
+            for(std::int64_t dz = -1; dz <= 1; ++dz) {
+                for(std::int64_t dx = -1; dx <= 1; ++dx) {
+                    const auto tree = cached_world_tree(TerrainVersion::realistic, gx0 + dx, gz0 + dz, seed_);
+                    if(!tree || tree->blocks.empty()) continue;
+                    for(const auto& [tc, vec] : tree->by_chunk) {
+                        if(tc.x == x && tc.z == z && !vec.empty()) max_unmod_cy = std::max(max_unmod_cy, tc.y);
+                    }
+                }
+            }
+        }
+        top_cy = max_unmod_cy;
+    } else if(terrain_ == TerrainVersion::biomes) {
+        const auto cec = cached_chunk_earth_columns(x, z);
+        bottom_cy = std::max<std::int64_t>(-11, floor_div(cec->min_ground_y, chunk_edge) - 2);
+        max_unmod_cy = floor_div(cec->max_surf_y, chunk_edge);
+        for(const auto& tree : organic_near(x * chunk_edge + 8, z * chunk_edge + 8, true, false, true)) {
+            for(const auto& [tc, vec] : tree->by_chunk) {
+                if(tc.x == x && tc.z == z && !vec.empty()) max_unmod_cy = std::max(max_unmod_cy, tc.y);
+            }
+        }
+        top_cy = max_unmod_cy;
+    } else if(terrain_ == TerrainVersion::islands) {
+        const auto cic = cached_chunk_island_columns(x, z, seed_);
+        if(cic->any_valid) {
+            min_unmod_cy = floor_div(cic->min_bot_y, chunk_edge);
+            max_unmod_cy = floor_div(cic->max_top_y, chunk_edge);
+        } else {
+            min_unmod_cy = top_cy + 1;
+            max_unmod_cy = bottom_cy - 1;
+        }
+        const std::int64_t gx0 = floor_div(x * chunk_edge + 8, 80);
+        const std::int64_t gz0 = floor_div(z * chunk_edge + 8, 80);
+        for(std::int64_t dz = -1; dz <= 1; ++dz) for(std::int64_t dx = -1; dx <= 1; ++dx) {
+            const auto tree = cached_island_tree(gx0 + dx, gz0 + dz, seed_);
+            if(!tree || tree->blocks.empty()) continue;
+            for(const auto& [tc, vec] : tree->by_chunk) {
+                if(tc.x == x && tc.z == z && !vec.empty()) {
+                    min_unmod_cy = std::min(min_unmod_cy, tc.y);
+                    max_unmod_cy = std::max(max_unmod_cy, tc.y);
+                }
+            }
+        }
+        top_cy = max_unmod_cy;
+        bottom_cy = std::max(bottom_cy, min_unmod_cy);
+    }
+    SkyOccluders result;
+    result.all.fill(-vertical_coordinate_limit - 1);
+    result.solid.fill(-vertical_coordinate_limit - 1);
+    std::size_t remaining = 256;
+    auto scan_chunk_y = [&](std::int64_t cy) {
+        auto cells = generate_procedural_chunk({x, cy, z});
+        for(int lz = 0; lz < 16; ++lz) for(int lx = 0; lx < 16; ++lx) {
+            auto n = std::size_t(lx + 16 * lz);
+            if(result.solid[n] != -vertical_coordinate_limit - 1) continue;
+            for(int ly = 15; ly >= 0; --ly) {
+                auto v = cells[index(lx, ly, lz)];
+                if(v == air) continue;
+                if(result.all[n] == -vertical_coordinate_limit - 1) result.all[n] = cy * 16 + ly;
+                if(!is_sky_translucent(v)) { result.solid[n] = cy * 16 + ly; --remaining; break; }
+            }
+        }
+    };
+    for(std::int64_t cy = top_cy; cy >= bottom_cy && remaining; --cy) {
+        if((terrain_ == TerrainVersion::biomes || terrain_ == TerrainVersion::realistic || terrain_ == TerrainVersion::islands) &&
+           (cy > max_unmod_cy || cy < min_unmod_cy)) {
+            continue;
+        }
+        scan_chunk_y(cy);
+    }
+    if(remaining && terrain_ == TerrainVersion::realistic) {
+        const std::int64_t floor_cy = floor_div(realistic_stone_floor, chunk_edge) - 1;
+        for(std::int64_t cy = bottom_cy - 1; remaining && cy >= floor_cy; --cy) {
+            scan_chunk_y(cy);
+        }
+    }
+    return result;
+}
+std::optional<SkyOccluders> World::sky_layers(std::int64_t x,std::int64_t z) const {
+    if(!valid_chunk_position({x,0,z}))return std::nullopt;
+    const Vec3 key{x,0,z};auto cached=sky_cache_.find(key);if(cached!=sky_cache_.end())return cached->second;
+    if(!has_sky_column_overrides(x,z)) {
+        auto result=compute_procedural_sky_layers(x,z);
+        store_sky_layers(x,z,result);
+        return result;
+    }
+    std::int64_t bottom_cy =
+        (terrain_ == TerrainVersion::flat)    ? -2 :
+        (terrain_ == TerrainVersion::islands) ? floor_div(islands_min_world_y, chunk_edge) :
+        (terrain_ == TerrainVersion::biomes)  ? -11 : -5;
+    std::int64_t top_cy =
+        (terrain_ == TerrainVersion::flat)    ? 0 :
+        (terrain_ == TerrainVersion::islands) ? floor_div(islands_max_world_y + 40, chunk_edge) :
+        (terrain_ == TerrainVersion::biomes)  ? 29 : 10;
+    std::int64_t max_unmod_cy = top_cy;
+    std::int64_t min_unmod_cy = -vertical_chunk_limit - 1;
+    if(terrain_ == TerrainVersion::realistic) {
+        const int min_gy = realistic_chunk_min_ground_y(x, z, seed_);
+        const int max_sy = realistic_chunk_max_surf_y(x, z, seed_);
+        bottom_cy = floor_div(min_gy, chunk_edge) - 2;
+        max_unmod_cy = floor_div(max_sy, chunk_edge);
+        if(min_gy < 13500) {
+            const std::int64_t gx0 = floor_div(x * chunk_edge + 8, 80);
+            const std::int64_t gz0 = floor_div(z * chunk_edge + 8, 80);
+            for(std::int64_t dz = -1; dz <= 1; ++dz) {
+                for(std::int64_t dx = -1; dx <= 1; ++dx) {
+                    const auto tree = cached_world_tree(TerrainVersion::realistic, gx0 + dx, gz0 + dz, seed_);
+                    if(!tree || tree->blocks.empty()) continue;
+                    for(const auto& [tc, vec] : tree->by_chunk) {
+                        if(tc.x == x && tc.z == z && !vec.empty()) max_unmod_cy = std::max(max_unmod_cy, tc.y);
+                    }
+                }
+            }
+        }
         top_cy = max_unmod_cy;
     } else if(terrain_ == TerrainVersion::biomes) {
         const auto cec = cached_chunk_earth_columns(x, z);

@@ -155,13 +155,10 @@ void main() {
 )GLSL";
 static constexpr const char* gl_cloud_frag=R"GLSL(
 #version 120
-uniform sampler2D cloud_tex;
 uniform int cloud_layer;
+uniform vec3 cloud_anchor;
+uniform vec3 cloud_morph;
 uniform vec3 cloud_slab;
-uniform vec3 cloud_uv_main;
-uniform vec3 cloud_uv_morph;
-uniform vec3 cloud_uv_cirrus;
-uniform vec3 cloud_uv_synoptic;
 uniform vec3 cloud_sun_dir;
 uniform float cloud_opacity;
 uniform vec3 cloud_lit_color;
@@ -169,83 +166,100 @@ uniform vec3 cloud_shade_color;
 uniform vec3 cloud_fog_color;
 varying vec3 cloud_ray;
 
-// Layer 0 (680-980 m): Synoptic blend of Fair-Weather Cumulus humilis, Towering Cumulus congestus, & Stratocumulus rolls
-float eval_low_deck(vec2 rel_xz, float h_frac) {
-    vec2 uv_syn=cloud_uv_synoptic.xy+rel_xz*cloud_uv_synoptic.z;
-    vec4 syn=texture2D(cloud_tex,uv_syn);
-    // Regional weather regimes: stratocumulus streets vs puffy fair-weather cumulus vs tall congestus domes
-    float strato_reg=smoothstep(0.62,0.88,syn.b);
-    float congestus_reg=smoothstep(0.56,0.84,syn.r);
-
-    vec2 uv1=cloud_uv_main.xy+rel_xz*cloud_uv_main.z+vec2(h_frac*0.020,h_frac*0.012);
-    vec4 s1=texture2D(cloud_tex,uv1);
-    vec2 uv2=cloud_uv_morph.xy+rel_xz*cloud_uv_morph.z-vec2(h_frac*0.028,-h_frac*0.021);
-    vec4 s2=texture2D(cloud_tex,uv2);
-
-    // Stratocumulus roll modulation (elongated cloud streets in strato_reg sectors):
-    vec2 uv_roll=vec2(uv1.x*0.65+uv1.y*0.25,uv1.y*2.10);
-    float roll_band=texture2D(cloud_tex,uv_roll).r;
-    float macro_field=mix(s1.r,mix(s1.r,roll_band,0.58),strato_reg);
-
-    float thresh_lo=mix(0.44,0.38,strato_reg*0.65);
-    float base_cov=smoothstep(thresh_lo,0.74,macro_field);
-    if(base_cov<=0.002) return 0.0;
-
-    float billow=0.62*s1.g+0.38*s2.b;
-    // Fair-weather humilis caps at ~0.52 of slab; congestus towers billow all the way to 1.0; stratocumulus stays flatter (~0.42):
-    float max_cap=mix(mix(0.56,1.00,congestus_reg),0.44,strato_reg*0.75);
-    float tower_cap=clamp(0.24+max_cap*smoothstep(0.44,0.86,macro_field*0.78+s2.g*0.22),0.24,1.0);
-    float v_bot=smoothstep(0.0,0.15,h_frac);
-    float v_top=1.0-smoothstep(tower_cap*0.56,tower_cap,h_frac);
-    float env=v_bot*v_top;
-    if(env<=0.002) return 0.0;
-    float raw=base_cov*env*(0.64+0.58*billow)-0.12*(1.0-s2.b)*h_frac;
-    return clamp(raw*1.68,0.0,1.0);
+// Seamless period-289 32-bit float value noise (zero 8-bit quantization, zero UV seams):
+float hash12(vec2 p) {
+    vec2 q=mod(p,289.0);
+    return fract(sin(dot(q,vec2(127.1,311.7)))*43758.5453123);
 }
 
-// Layer 1 (1,680-1,920 m): Dappled cellular Altocumulus ("mackerel sky") flocks & translucent Altostratus veils
-float eval_mid_altocumulus(vec2 rel_xz, float h_frac) {
-    vec2 uv_syn=cloud_uv_synoptic.xy+rel_xz*cloud_uv_synoptic.z+vec2(0.37,0.61);
-    vec4 syn=texture2D(cloud_tex,uv_syn);
-    float patch_mask=smoothstep(0.50,0.76,syn.r);
+float hash13(vec3 p) {
+    vec3 q=mod(p,289.0);
+    return fract(sin(dot(q,vec3(127.1,311.7,74.7)))*43758.5453123);
+}
+
+float vnoise2(vec2 p) {
+    vec2 i=floor(p);
+    vec2 f=p-i;
+    vec2 u=f*f*(3.0-2.0*f);
+    float a=hash12(i);
+    float b=hash12(i+vec2(1.0,0.0));
+    float c=hash12(i+vec2(0.0,1.0));
+    float d=hash12(i+vec2(1.0,1.0));
+    return mix(mix(a,b,u.x),mix(c,d,u.x),u.y);
+}
+
+float vnoise3(vec3 p) {
+    vec3 i=floor(p);
+    vec3 f=p-i;
+    vec3 u=f*f*(3.0-2.0*f);
+    float n000=hash13(i);
+    float n100=hash13(i+vec3(1.0,0.0,0.0));
+    float n010=hash13(i+vec3(0.0,1.0,0.0));
+    float n110=hash13(i+vec3(1.0,1.0,0.0));
+    float n001=hash13(i+vec3(0.0,0.0,1.0));
+    float n101=hash13(i+vec3(1.0,0.0,1.0));
+    float n011=hash13(i+vec3(0.0,1.0,1.0));
+    float n111=hash13(i+vec3(1.0,1.0,1.0));
+    float nx00=mix(n000,n100,u.x);
+    float nx10=mix(n010,n110,u.x);
+    float nx01=mix(n001,n101,u.x);
+    float nx11=mix(n011,n111,u.x);
+    return mix(mix(nx00,nx10,u.y),mix(nx01,nx11,u.y),u.z);
+}
+
+// Layer 0 (760-1,100 m): True 3D Volumetric Cumulus (broad 1.5-4 km cumulus clusters with 3D cauliflower domes)
+float eval_cumulus_3d(vec3 p3, float h_frac, bool detail_octaves) {
+    vec2 qxz=p3.xz;
+    // Broad synoptic weather systems (~9-19 km) + individual cumulus cloud bodies (~2.4-4.8 km):
+    float syn=vnoise2(qxz*0.25+vec2(17.0,41.0))*0.56+vnoise2(qxz*0.50+vec2(103.0,67.0))*0.44;
+    float macro=vnoise2(qxz*1.0+vec2(53.0,19.0))*0.58+vnoise2(qxz*2.0+cloud_morph.xy*0.5)*0.42;
+    float cov=smoothstep(0.43,0.72,syn*0.54+macro*0.46);
+    if(cov<=0.002) return 0.0;
+
+    // Crisp flat Lifting Condensation Level (LCL) base + multi-tiered rounded cumulus turrets:
+    float turret=vnoise2(qxz*4.0+vec2(29.0,83.0));
+    float top_h=clamp(mix(0.28,0.96,smoothstep(0.08,0.82,cov))*(0.76+0.34*turret),0.22,1.0);
+    if(h_frac>=top_h) return 0.0;
+    float base_cut=smoothstep(0.0,0.14,h_frac);
+    float top_cut=1.0-smoothstep(top_h*0.44,top_h,h_frac);
+    float env=cov*base_cut*top_cut;
+    if(env<=0.002) return 0.0;
+
+    // 4-octave isotropic 3D FBM (240 m -> 120 m -> 60 m -> 30 m fluffy cauliflower puffs):
+    float puff=vnoise3(p3*2.0+vec3(11.0,7.0,29.0))*0.44+vnoise3(p3*4.0+cloud_morph)*0.28;
+    if(detail_octaves) {
+        puff+=vnoise3(p3*8.0-cloud_morph*0.5+vec3(71.0,37.0,83.0))*0.18+
+              vnoise3(p3*16.0+vec3(19.0,113.0,59.0))*0.10;
+    } else {
+        puff+=0.14;
+    }
+
+    float erode=mix(0.18,0.46,h_frac)*(1.0-puff);
+    return smoothstep(0.03,0.32,env-erode);
+}
+
+// Layer 1 (2,650-2,880 m): Sparse high-troposphere Altocumulus flocks & delicate Cirrus wisps
+float eval_high_deck_3d(vec3 p3, float h_frac) {
+    vec2 qxz=p3.xz;
+    float syn=vnoise2(qxz*0.25+vec2(149.0,97.0));
+    float patch_mask=smoothstep(0.55,0.78,syn);
     if(patch_mask<=0.003) return 0.0;
 
-    vec2 uv_ac=cloud_uv_main.xy+rel_xz*cloud_uv_main.z;
-    vec4 ac=texture2D(cloud_tex,uv_ac);
-    vec2 uv_det=cloud_uv_morph.xy+rel_xz*cloud_uv_morph.z;
-    vec4 det=texture2D(cloud_tex,uv_det);
+    float v_env=smoothstep(0.0,0.30,h_frac)*(1.0-smoothstep(0.55,1.0,h_frac));
+    if(v_env<=0.003) return 0.0;
 
-    // Cellular mackerel-sky cloudlets vs smooth altostratus sheet:
-    float stratus_blend=smoothstep(0.64,0.88,syn.g);
-    float cell_flocks=smoothstep(0.46,0.74,ac.g)*smoothstep(0.34,0.72,det.g);
-    float sheet_veil=smoothstep(0.48,0.78,ac.r)*0.58;
-    float cov=patch_mask*mix(cell_flocks,sheet_veil,stratus_blend);
-    float v_env=smoothstep(0.0,0.28,h_frac)*(1.0-smoothstep(0.55,1.0,h_frac));
-    return clamp(cov*v_env*1.45,0.0,0.88);
+    vec2 shear_xz=qxz+vec2(h_frac*0.32,-h_frac*0.12);
+    float flocks=vnoise2(shear_xz*1.0+vec2(31.0,157.0))*0.48+
+                 vnoise2(shear_xz*2.0+cloud_morph.xy*0.5)*0.32+
+                 vnoise2(shear_xz*4.0+vec2(89.0,43.0))*0.20;
+    float wisps=smoothstep(0.46,0.76,flocks);
+    return clamp(patch_mask*wisps*v_env*0.62,0.0,0.48);
 }
 
-// Layer 2 (3,200-3,460 m): Wind-sheared feathery Cirrus fibratus / uncinus & thin ice Cirrostratus
-float eval_high_cirrus(vec2 rel_xz, float h_frac) {
-    vec2 uv_syn=cloud_uv_synoptic.xy+rel_xz*cloud_uv_synoptic.z+vec2(0.71,0.19);
-    float region=smoothstep(0.36,0.72,texture2D(cloud_tex,uv_syn).a);
-    if(region<=0.003) return 0.0;
-
-    // Mare's-tail wind shear curl across upper troposphere:
-    vec2 shear=vec2(h_frac*0.038,-h_frac*0.014);
-    vec2 cuv=cloud_uv_cirrus.xy+rel_xz*cloud_uv_cirrus.z+shear;
-    vec4 cs=texture2D(cloud_tex,cuv);
-    vec2 fuv=cuv*vec2(1.85,0.75)+vec2(cs.g*0.05,-cs.b*0.04);
-    vec4 cf=texture2D(cloud_tex,fuv);
-
-    float wisps=smoothstep(0.50,0.84,cs.a)*(0.45+0.55*cf.a);
-    float v_env=smoothstep(0.0,0.25,h_frac)*(1.0-smoothstep(0.62,1.0,h_frac));
-    return clamp(region*wisps*v_env*0.85,0.0,0.55);
-}
-
-float eval_layer_density(vec2 rel_xz, float h_frac) {
-    if(cloud_layer==0) return eval_low_deck(rel_xz,h_frac);
-    if(cloud_layer==1) return eval_mid_altocumulus(rel_xz,h_frac);
-    return eval_high_cirrus(rel_xz,h_frac);
+float hg_phase(float cos_theta, float g) {
+    float g2=g*g;
+    float denom=max(1.0+g2-2.0*g*cos_theta,1e-3);
+    return (1.0-g2)/(4.0*3.14159265*pow(denom,1.5));
 }
 
 void main() {
@@ -257,76 +271,95 @@ void main() {
     float slab_h=max(dy_top-dy_bot,1.0);
     float max_ext=max(cloud_slab.z,1000.0);
 
+    // Exact ray-slab intersection so every step's height matches [dy_bot, dy_top] with zero slice ghosting:
     float t0=0.0;
     float t1=0.0;
-    bool hit_slab=true;
     if(dy_bot>0.0) {
-        if(rd.y<=0.010) hit_slab=false;
-        else {
-            float ry=max(rd.y,0.075);
-            t0=dy_bot/rd.y;
-            t1=t0+slab_h/ry;
-        }
+        if(rd.y<=0.008) discard;
+        t0=dy_bot/rd.y;
+        t1=dy_top/rd.y;
     } else if(dy_top<0.0) {
-        if(rd.y>=-0.010) hit_slab=false;
-        else {
-            float ry=min(rd.y,-0.075);
-            t0=dy_top/rd.y;
-            t1=t0-slab_h/ry;
-        }
+        if(rd.y>=-0.008) discard;
+        t0=dy_top/rd.y;
+        t1=dy_bot/rd.y;
     } else {
         t0=0.0;
-        float inside_cap=slab_h*5.5;
-        if(rd.y>0.03) t1=min(dy_top/rd.y,inside_cap);
-        else if(rd.y<-0.03) t1=min(dy_bot/rd.y,inside_cap);
-        else t1=slab_h*3.8;
+        if(rd.y>0.004) t1=dy_top/rd.y;
+        else if(rd.y<-0.004) t1=dy_bot/rd.y;
+        else t1=slab_h*7.0;
     }
 
-    if(!hit_slab || t0>=max_ext*1.16) discard;
-    vec2 mid_xz=rd.xz*(0.5*(t0+t1));
-    if(length(mid_xz)>=max_ext*1.16) discard;
+    t0=max(t0,0.0);
+    if(t0>=max_ext*1.12) discard;
+    float march_cap=slab_h*((cloud_layer==0)?7.5:5.0);
+    t1=min(t1,min(t0+march_cap,max_ext*1.18));
+    float span=t1-t0;
+    if(span<=1.0) discard;
+
+    // Isotropic 2D hash jitter scaled to half-step prevents both banding and directional dither lines:
+    float jitter=0.25+0.50*hash12(floor(gl_FragCoord.xy));
+
+    int steps=(cloud_layer==0)?20:6;
+    float dt=span/float(steps);
+    float cos_sun=dot(rd,cloud_sun_dir);
+    // Dual-lobe Henyey-Greenstein forward silver-lining + soft back-scatter:
+    float phase=mix(hg_phase(cos_sun,0.55),hg_phase(cos_sun,-0.25),0.34);
+    float silver=clamp(phase*1.50,0.0,1.30);
 
     vec3 accum_rgb=vec3(0.0);
     float trans=1.0;
     float avg_horiz=0.0;
     float weight_sum=0.0;
-    float cos_sun=dot(rd,cloud_sun_dir);
-    float mie_lining=pow(clamp(cos_sun*0.5+0.5,0.0,1.0),6.0)*0.28;
 
-    // Layer-specific raymarch count (6 steps for volumetric cumulus, 4 for altocumulus, 3 for thin ice cirrus):
-    int steps=(cloud_layer==0)?6:((cloud_layer==1)?4:3);
-    float inv_steps=1.0/float(steps);
-    float dt=(t1-t0)*inv_steps;
-    float opt_norm=max(slab_h*0.125,1.0);
-    float ext_k=(cloud_layer==0)?0.60:((cloud_layer==1)?0.46:0.32);
-    vec2 sun_step_xz=cloud_sun_dir.xz*(slab_h*0.28);
-    float sun_step_h=clamp(cloud_sun_dir.y*0.28,-0.25,0.35);
+    float sigma_k=(cloud_layer==0)?0.00110:0.00075;
+    const float inv_scale=1.0/4800.0;
+    vec3 sun_step1=cloud_sun_dir*(slab_h*0.22);
+    vec3 sun_step2=cloud_sun_dir*(slab_h*0.65);
+    vec3 sun_q1=sun_step1*inv_scale;
+    vec3 sun_q2=sun_step2*inv_scale;
 
-    for(int i=0;i<6;++i) {
-        if(i>=steps || trans<0.025) break;
-        float fi=(float(i)+0.5)*inv_steps;
-        float t=t0+(t1-t0)*fi;
-        vec2 rxz=rd.xz*t;
-        float ry_rel=rd.y*t;
-        float h_frac=clamp((ry_rel-dy_bot)/slab_h,0.0,1.0);
-        float dens=eval_layer_density(rxz,h_frac);
-        if(dens>0.004) {
-            float sun_occ=0.0;
-            if(cloud_layer<2) {
-                sun_occ=eval_layer_density(rxz+sun_step_xz,clamp(h_frac+sun_step_h,0.0,1.0));
+    for(int i=0;i<20;++i) {
+        if(i>=steps || trans<0.018) break;
+        float t=t0+(float(i)+jitter)*dt;
+        vec3 rel=rd*t;
+        float h_frac=clamp((rel.y-dy_bot)/slab_h,0.0,1.0);
+        vec3 p3=cloud_anchor+rel*inv_scale;
+
+        float dens=(cloud_layer==0)
+            ? eval_cumulus_3d(p3,h_frac,true)
+            : eval_high_deck_3d(p3,h_frac);
+
+        if(dens>0.003) {
+            vec3 c_step;
+            if(cloud_layer==0) {
+                // Two-step 3D solar shadow ray for crisp volumetric depth & sunlit tops vs blue-slate undersides:
+                float h_s1=(rel.y+sun_step1.y-dy_bot)/slab_h;
+                float d_s1=(h_s1>0.0 && h_s1<1.0)?eval_cumulus_3d(p3+sun_q1,h_s1,true):0.0;
+                float h_s2=(rel.y+sun_step2.y-dy_bot)/slab_h;
+                float d_s2=(h_s2>0.0 && h_s2<1.0)?eval_cumulus_3d(p3+sun_q2,h_s2,false):0.0;
+                float tau_sun=d_s1*1.45+d_s2*2.15;
+
+                // Dual-scattering Beer-Lambert + Beer-Powder self-shadowing:
+                float sun_trans=0.74*exp(-tau_sun*1.90)+0.26*exp(-tau_sun*0.45);
+                float powder=0.74+0.26*(1.0-exp(-dens*4.6));
+
+                // Vertical ambient gradient (deep cool blue-grey shadow base -> bright sky-lit crown):
+                float height_amb=smoothstep(0.0,0.78,h_frac);
+                vec3 amb_col=mix(cloud_shade_color*0.90,mix(cloud_shade_color,cloud_lit_color,0.60),height_amb);
+                vec3 direct_col=cloud_lit_color*(0.76+0.32*silver)*sun_trans*powder;
+                c_step=mix(amb_col,cloud_lit_color,clamp(sun_trans*0.68+height_amb*0.22,0.0,1.0))+direct_col*0.22;
+            } else {
+                float lit_hi=clamp(0.70+0.28*h_frac+0.16*silver,0.0,1.05);
+                c_step=mix(cloud_shade_color,cloud_lit_color,clamp(lit_hi,0.0,1.0));
             }
-            float base_lit=(cloud_layer==2)?0.76:0.28;
-            float shadow_k=(cloud_layer==0)?2.35:1.65;
-            float lit_f=clamp(base_lit+(1.0-base_lit)*exp(-sun_occ*shadow_k)+0.24*h_frac+mie_lining*(1.0-dens*0.40),0.0,1.08);
-            vec3 c_step=mix(cloud_shade_color,cloud_lit_color,clamp(lit_f,0.0,1.0));
-            if(lit_f>1.0) c_step+=cloud_lit_color*(lit_f-1.0)*0.38;
-            float step_a=1.0-exp(-dens*ext_k*(dt/opt_norm));
-            step_a=clamp(step_a,0.0,(cloud_layer==2)?0.42:0.96);
+
+            float step_T=exp(-dens*sigma_k*dt);
+            float step_a=1.0-step_T;
             float w=trans*step_a;
             accum_rgb+=c_step*w;
-            avg_horiz+=length(rxz)*w;
+            avg_horiz+=length(rel.xz)*w;
             weight_sum+=w;
-            trans*=1.0-step_a;
+            trans*=step_T;
         }
     }
 
@@ -334,10 +367,10 @@ void main() {
     if(raw_alpha<0.004 || weight_sum<=1e-5) discard;
     vec3 body=accum_rgb/weight_sum;
     float mean_d=clamp((avg_horiz/weight_sum)/max_ext,0.0,1.0);
-    float horizon_fade=1.0-smoothstep(0.56,0.98,mean_d);
+    float horizon_fade=1.0-smoothstep(0.55,0.98,mean_d);
     float final_alpha=raw_alpha*horizon_fade;
     if(final_alpha<0.004) discard;
-    float aerial=smoothstep(0.24,0.94,mean_d)*((cloud_layer==2)?0.52:0.70);
+    float aerial=smoothstep(0.22,0.95,mean_d)*((cloud_layer==0)?0.68:0.50);
     gl_FragColor=vec4(mix(body,cloud_fog_color,aerial),final_alpha);
 }
 )GLSL";

@@ -1340,6 +1340,15 @@ void generate_realistic_chunk(Vec3 c, std::uint64_t seed, Chunk& out) {
     }
 }
 
+EarthColumn cached_realistic_column(std::int64_t x, std::int64_t z, std::uint64_t seed) noexcept {
+    const std::int64_t cx = fdiv(x, chunk_edge);
+    const std::int64_t cz = fdiv(z, chunk_edge);
+    const auto crc = cached_chunk_realistic_columns(cx, cz, seed);
+    const int lx = int(x - cx * chunk_edge);
+    const int lz = int(z - cz * chunk_edge);
+    return crc->cols[std::size_t(lz * chunk_edge + lx)];
+}
+
 Voxel sample_realistic_world_voxel(Vec3 p, std::uint64_t seed) {
     if (p.y <= realistic_stone_floor) return stone;
     if (p.y > realistic_sky_top) return air;

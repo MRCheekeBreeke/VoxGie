@@ -27,12 +27,21 @@
 
 namespace {
 class BatchGenPool {
+public:
+    struct SkyJob {
+        voxgie::Vec3 key{};
+        std::shared_ptr<const voxgie::SkyOccluders> result;
+        std::vector<std::size_t> waiters;
+    };
+private:
     std::mutex m_;
     std::condition_variable cv_work_, cv_done_;
     const voxgie::World* world_ = nullptr;
     const std::vector<voxgie::LocalChunkRequest>* reqs_ = nullptr;
     const std::vector<std::size_t>* indices_ = nullptr;
     std::vector<voxgie::LocalChunkBatchItemReply>* reps_ = nullptr;
+    std::vector<SkyJob>* sky_jobs_ = nullptr;
+    std::atomic<std::size_t> next_sky_{0};
     std::atomic<std::size_t> next_{0};
     std::size_t remaining_ = 0;
     std::uint64_t job_id_ = 0;
@@ -48,21 +57,32 @@ class BatchGenPool {
                 if (stop_) return;
                 seen_job = job_id_;
             }
-            for (;;) {
-                const std::size_t k = next_.fetch_add(1, std::memory_order_relaxed);
-                if (k >= indices_->size()) break;
-                const std::size_t idx = (*indices_)[k];
-                const auto coord = (*reqs_)[idx].coord;
-                auto& rep = (*reps_)[idx];
-                auto blocks = world_->generate_procedural_chunk(coord);
-                if (std::all_of(blocks.begin() + 1, blocks.end(), [&](voxgie::Voxel v) { return v == blocks[0]; })) {
-                    rep.uniform = blocks[0];
-                } else {
-                    auto chunk = std::make_shared<voxgie::CachedChunk>();
-                    chunk->blocks = std::move(blocks);
-                    chunk->empty = false;
-                    chunk->index_lamps();
-                    rep.chunk = std::move(chunk);
+            if (sky_jobs_) {
+                for (;;) {
+                    const std::size_t sk = next_sky_.fetch_add(1, std::memory_order_relaxed);
+                    if (sk >= sky_jobs_->size()) break;
+                    auto& sj = (*sky_jobs_)[sk];
+                    sj.result = std::make_shared<const voxgie::SkyOccluders>(
+                        world_->compute_procedural_sky_layers(sj.key.x, sj.key.z));
+                }
+            }
+            if (indices_) {
+                for (;;) {
+                    const std::size_t k = next_.fetch_add(1, std::memory_order_relaxed);
+                    if (k >= indices_->size()) break;
+                    const std::size_t idx = (*indices_)[k];
+                    const auto coord = (*reqs_)[idx].coord;
+                    auto& rep = (*reps_)[idx];
+                    auto blocks = world_->generate_procedural_chunk(coord);
+                    if (std::all_of(blocks.begin() + 1, blocks.end(), [&](voxgie::Voxel v) { return v == blocks[0]; })) {
+                        rep.uniform = blocks[0];
+                    } else {
+                        auto chunk = std::make_shared<voxgie::CachedChunk>();
+                        chunk->blocks = std::move(blocks);
+                        chunk->empty = false;
+                        chunk->index_lamps();
+                        rep.chunk = std::move(chunk);
+                    }
                 }
             }
             {
@@ -73,7 +93,7 @@ class BatchGenPool {
     }
 public:
     explicit BatchGenPool(int nthreads) {
-        nthreads = std::clamp(nthreads, 1, 6);
+        nthreads = std::clamp(nthreads, 1, 8);
         threads_.reserve(static_cast<std::size_t>(nthreads));
         for (int i = 0; i < nthreads; ++i) threads_.emplace_back([this] { worker_loop(); });
     }
@@ -85,13 +105,16 @@ public:
     void run(const voxgie::World& world,
              const std::vector<voxgie::LocalChunkRequest>& reqs,
              const std::vector<std::size_t>& indices,
-             std::vector<voxgie::LocalChunkBatchItemReply>& reps) {
-        if (indices.empty()) return;
+             std::vector<voxgie::LocalChunkBatchItemReply>& reps,
+             std::vector<SkyJob>& sky_jobs) {
+        if (indices.empty() && sky_jobs.empty()) return;
         std::unique_lock lock(m_);
         world_ = &world;
         reqs_ = &reqs;
         indices_ = &indices;
         reps_ = &reps;
+        sky_jobs_ = &sky_jobs;
+        next_sky_.store(0, std::memory_order_relaxed);
         next_.store(0, std::memory_order_relaxed);
         remaining_ = threads_.size();
         ++job_id_;
@@ -458,7 +481,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
     std::unique_ptr<BatchGenPool> batch_gen_pool;
     if(local) {
         const int hw=static_cast<int>(std::thread::hardware_concurrency());
-        batch_gen_pool=std::make_unique<BatchGenPool>(std::clamp(hw>0?hw/2:3,2,4));
+        batch_gen_pool=std::make_unique<BatchGenPool>(std::clamp(hw>1?hw-1:3,3,8));
     }
     auto local_chunk_batch=[&](Client& c,const LocalChunkBatchRequest& batch) {
         LocalChunkBatchReply out;
@@ -475,6 +498,10 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         out.items.resize(batch.items.size());
         std::unordered_map<Vec3,std::shared_ptr<const SkyOccluders>,Vec3Hash> batch_sky;
         batch_sky.reserve(batch.items.size());
+        std::unordered_map<Vec3,std::size_t,Vec3Hash> pending_sky_idx;
+        pending_sky_idx.reserve(batch.items.size());
+        std::vector<BatchGenPool::SkyJob> sky_jobs;
+        sky_jobs.reserve(batch.items.size());
         std::vector<std::size_t> proc_indices;
         proc_indices.reserve(batch.items.size());
 
@@ -490,14 +517,25 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                     rep.revision=static_cast<std::int64_t>(revision);
                     if(req.sky) {
                         const Vec3 skey{req.coord.x,0,req.coord.z};
-                        auto sit=batch_sky.find(skey);
-                        if(sit!=batch_sky.end()) {
+                        if(auto sit=batch_sky.find(skey); sit!=batch_sky.end()) {
                             rep.sky=sit->second;
-                        } else if(auto sky=world.sky_layers(req.coord.x,req.coord.z)) {
-                            rep.sky=std::make_shared<const SkyOccluders>(std::move(*sky));
+                        } else if(auto cached_sky=world.cached_sky_layers(req.coord.x,req.coord.z)) {
+                            rep.sky=std::make_shared<const SkyOccluders>(std::move(*cached_sky));
                             batch_sky.emplace(skey,rep.sky);
-                        } else {
+                        } else if(!batch_gen_pool || world.has_sky_column_overrides(req.coord.x,req.coord.z)) {
+                            if(auto sky=world.sky_layers(req.coord.x,req.coord.z)) {
+                                rep.sky=std::make_shared<const SkyOccluders>(std::move(*sky));
+                                batch_sky.emplace(skey,rep.sky);
+                            } else {
+                                rep.error="ERR range";
+                            }
+                        } else if(!valid_chunk_position(skey)) {
                             rep.error="ERR range";
+                        } else if(auto pit=pending_sky_idx.find(skey); pit!=pending_sky_idx.end()) {
+                            sky_jobs[pit->second].waiters.push_back(i);
+                        } else {
+                            pending_sky_idx.emplace(skey,sky_jobs.size());
+                            sky_jobs.push_back(BatchGenPool::SkyJob{skey,{},{i}});
                         }
                     }
                     rep.same=req.known>=0 && req.known==rep.revision;
@@ -519,8 +557,13 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             }
         }
 
-        if(proc_indices.size()>=3 && batch_gen_pool) {
-            batch_gen_pool->run(world,batch.items,proc_indices,out.items);
+        if(batch_gen_pool && (!sky_jobs.empty() || proc_indices.size()>=2)) {
+            batch_gen_pool->run(world,batch.items,proc_indices,out.items,sky_jobs);
+            for(const auto& sj:sky_jobs) {
+                if(!sj.result) continue;
+                world.store_sky_layers(sj.key.x,sj.key.z,*sj.result);
+                for(std::size_t idx:sj.waiters) out.items[idx].sky=sj.result;
+            }
         } else {
             for(std::size_t idx:proc_indices) {
                 const auto& req=batch.items[idx];

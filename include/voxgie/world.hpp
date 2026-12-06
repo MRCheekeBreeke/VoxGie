@@ -156,6 +156,11 @@ public:
     std::optional<std::array<std::int64_t,256>> sky_occluders(std::int64_t chunk_x,std::int64_t chunk_z) const;
     // Also distinguishes foliage from fully opaque blocks for filtered daylight.
     std::optional<SkyOccluders> sky_layers(std::int64_t chunk_x,std::int64_t chunk_z) const;
+    std::optional<SkyOccluders> cached_sky_layers(std::int64_t chunk_x,std::int64_t chunk_z) const noexcept;
+    bool has_sky_column_overrides(std::int64_t chunk_x,std::int64_t chunk_z) const noexcept;
+    // Thread-safe procedural sky computation when !has_sky_column_overrides(chunk_x, chunk_z).
+    SkyOccluders compute_procedural_sky_layers(std::int64_t chunk_x,std::int64_t chunk_z) const;
+    void store_sky_layers(std::int64_t chunk_x,std::int64_t chunk_z,const SkyOccluders& sky) const;
     void set_body_overlay(const std::unordered_map<Vec3,Voxel,Vec3Hash>& cells,const std::unordered_set<Vec3,Vec3Hash>& occupancy);
     bool has_body_voxel(Vec3 p) const { return body_occupancy_.contains(p); }
     const std::unordered_set<Vec3,Vec3Hash>& grains() const noexcept {return grains_;}

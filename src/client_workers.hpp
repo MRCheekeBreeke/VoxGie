@@ -106,7 +106,7 @@ public:
     static constexpr std::size_t default_limit=8;
     static std::size_t recommended_threads() noexcept {
         const unsigned hc=std::thread::hardware_concurrency();
-        return std::clamp<unsigned>(hc>2 ? hc/2 : 2u, 2u, 6u);
+        return std::clamp<unsigned>(hc>1 ? hc-1 : 2u, 3u, 8u);
     }
 private:
     struct Job {Vec3 coord;Signature signature;std::shared_ptr<const Cache> snapshot;};
