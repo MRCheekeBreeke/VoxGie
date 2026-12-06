@@ -233,7 +233,7 @@ int main(int argc, char** argv) {
         tex=SDL_CreateTexture(renderer,SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_STREAMING,rw,rh);
         if(!tex) return false;
         if(settings.renderer==1) {
-            auto candidate=std::make_unique<GLScene>(win);
+            auto candidate=std::make_unique<GLScene>(win,512u*1024u*1024u,true);
             if(candidate->init()) {
                 candidate->reload_material_pixels(material_atlas.packed_pixels().data());
                 gl_scene=std::move(candidate);

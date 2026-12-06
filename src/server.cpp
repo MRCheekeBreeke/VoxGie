@@ -22,9 +22,83 @@
 #include <limits>
 #include <iomanip>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
+class BatchGenPool {
+    std::mutex m_;
+    std::condition_variable cv_work_, cv_done_;
+    const voxgie::World* world_ = nullptr;
+    const std::vector<voxgie::LocalChunkRequest>* reqs_ = nullptr;
+    const std::vector<std::size_t>* indices_ = nullptr;
+    std::vector<voxgie::LocalChunkBatchItemReply>* reps_ = nullptr;
+    std::atomic<std::size_t> next_{0};
+    std::size_t remaining_ = 0;
+    std::uint64_t job_id_ = 0;
+    bool stop_ = false;
+    std::vector<std::thread> threads_;
+
+    void worker_loop() {
+        std::uint64_t seen_job = 0;
+        for (;;) {
+            {
+                std::unique_lock lock(m_);
+                cv_work_.wait(lock, [&] { return stop_ || job_id_ != seen_job; });
+                if (stop_) return;
+                seen_job = job_id_;
+            }
+            for (;;) {
+                const std::size_t k = next_.fetch_add(1, std::memory_order_relaxed);
+                if (k >= indices_->size()) break;
+                const std::size_t idx = (*indices_)[k];
+                const auto coord = (*reqs_)[idx].coord;
+                auto& rep = (*reps_)[idx];
+                auto blocks = world_->generate_procedural_chunk(coord);
+                if (std::all_of(blocks.begin() + 1, blocks.end(), [&](voxgie::Voxel v) { return v == blocks[0]; })) {
+                    rep.uniform = blocks[0];
+                } else {
+                    auto chunk = std::make_shared<voxgie::CachedChunk>();
+                    chunk->blocks = std::move(blocks);
+                    chunk->empty = false;
+                    chunk->index_lamps();
+                    rep.chunk = std::move(chunk);
+                }
+            }
+            {
+                std::lock_guard lock(m_);
+                if (--remaining_ == 0) cv_done_.notify_one();
+            }
+        }
+    }
+public:
+    explicit BatchGenPool(int nthreads) {
+        nthreads = std::clamp(nthreads, 1, 6);
+        threads_.reserve(static_cast<std::size_t>(nthreads));
+        for (int i = 0; i < nthreads; ++i) threads_.emplace_back([this] { worker_loop(); });
+    }
+    ~BatchGenPool() {
+        { std::lock_guard lock(m_); stop_ = true; }
+        cv_work_.notify_all();
+        for (auto& t : threads_) if (t.joinable()) t.join();
+    }
+    void run(const voxgie::World& world,
+             const std::vector<voxgie::LocalChunkRequest>& reqs,
+             const std::vector<std::size_t>& indices,
+             std::vector<voxgie::LocalChunkBatchItemReply>& reps) {
+        if (indices.empty()) return;
+        std::unique_lock lock(m_);
+        world_ = &world;
+        reqs_ = &reqs;
+        indices_ = &indices;
+        reps_ = &reps;
+        next_.store(0, std::memory_order_relaxed);
+        remaining_ = threads_.size();
+        ++job_id_;
+        cv_work_.notify_all();
+        cv_done_.wait(lock, [&] { return remaining_ == 0; });
+    }
+};
 // Simulation remains available to dedicated test binaries, never in the game or release server.
 #ifdef VOXGIE_TEST_PHYSICS
 constexpr bool physics_enabled=true;
@@ -67,7 +141,7 @@ std::string player_request(Client& client, const std::vector<Client>& clients, c
                 int y_hi = 472, y_lo = -96;
                 if(world.terrain_version()==voxgie::TerrainVersion::realistic) {
                     const auto col = voxgie::sample_earth_column_fast(voxgie::TerrainVersion::realistic, x, z, world.seed());
-                    y_hi = std::max(472, col.ground_y + 196);
+                    y_hi = (world.modified_chunks() == 0) ? (col.ground_y + 96) : std::max(472, col.ground_y + 196);
                     y_lo = std::min(-96, col.ground_y - 32);
                 }
                 for(int y=y_hi;y>=y_lo;--y) {
@@ -381,13 +455,18 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         if(log.active())log.local_chunk_snapshot("server",request.coord.x,request.coord.y,request.coord.z,request.known,reply.revision,reply.error.empty()?(reply.same?"same":"ok"):reply.error,request.sky);
         return reply;
     };
+    std::unique_ptr<BatchGenPool> batch_gen_pool;
+    if(local) {
+        const int hw=static_cast<int>(std::thread::hardware_concurrency());
+        batch_gen_pool=std::make_unique<BatchGenPool>(std::clamp(hw>0?hw/2:3,2,4));
+    }
     auto local_chunk_batch=[&](Client& c,const LocalChunkBatchRequest& batch) {
         LocalChunkBatchReply out;
         if((scene->has_rotation() && !c.angular_mode) || (scene->has_rotation_over(4096) && !c.large_angular)) {
             c.read_closed=true;out.error="ERR protocol";return out;
         }
         if(!c.entity_mode) {out.error="ERR protocol";return out;}
-        if(batch.items.empty() || batch.items.size()>64) {out.error="ERR arguments";return out;}
+        if(batch.items.empty() || batch.items.size()>128) {out.error="ERR arguments";return out;}
         out.entities=entity_request(*scene,"ENTITY_LIST",true,c.angular_mode);
         if(out.entities.empty() || out.entities.back()!='\n') {out.error="ERR internal";return out;}
         if(out.entities.starts_with("ERR ")) {out.entities.pop_back();out.error=std::move(out.entities);return out;}
@@ -396,6 +475,8 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         out.items.resize(batch.items.size());
         std::unordered_map<Vec3,std::shared_ptr<const SkyOccluders>,Vec3Hash> batch_sky;
         batch_sky.reserve(batch.items.size());
+        std::vector<std::size_t> proc_indices;
+        proc_indices.reserve(batch.items.size());
 
         for(std::size_t i=0;i<batch.items.size();++i) {
             const auto& req=batch.items[i];
@@ -422,19 +503,43 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                     rep.same=req.known>=0 && req.known==rep.revision;
                     if(rep.error.empty() && !rep.same) {
                         if(auto uniform=world.known_uniform_chunk(req.coord,false))rep.uniform=*uniform;
-                        else {
+                        else if(world.has_chunk(req.coord)) {
                             auto blocks=world.chunk(req.coord);
-                            if(world.has_chunk(req.coord))for(auto& voxel:blocks)voxel=material_of(voxel);
+                            for(auto& voxel:blocks)voxel=material_of(voxel);
                             if(std::all_of(blocks.begin()+1,blocks.end(),[&](Voxel v){return v==blocks[0];}))rep.uniform=blocks[0];
                             else {
                                 auto chunk=std::make_shared<CachedChunk>();chunk->blocks=std::move(blocks);
                                 chunk->empty=false;chunk->index_lamps();rep.chunk=std::move(chunk);
                             }
+                        } else {
+                            proc_indices.push_back(i);
                         }
                     }
                 }
             }
-            if(log.active())log.local_chunk_snapshot("server",req.coord.x,req.coord.y,req.coord.z,req.known,rep.revision,rep.error.empty()?(rep.same?"same":"ok"):rep.error,req.sky);
+        }
+
+        if(proc_indices.size()>=3 && batch_gen_pool) {
+            batch_gen_pool->run(world,batch.items,proc_indices,out.items);
+        } else {
+            for(std::size_t idx:proc_indices) {
+                const auto& req=batch.items[idx];
+                auto& rep=out.items[idx];
+                auto blocks=world.chunk(req.coord);
+                if(std::all_of(blocks.begin()+1,blocks.end(),[&](Voxel v){return v==blocks[0];}))rep.uniform=blocks[0];
+                else {
+                    auto chunk=std::make_shared<CachedChunk>();chunk->blocks=std::move(blocks);
+                    chunk->empty=false;chunk->index_lamps();rep.chunk=std::move(chunk);
+                }
+            }
+        }
+
+        if(log.active()) {
+            for(std::size_t i=0;i<batch.items.size();++i) {
+                const auto& req=batch.items[i];
+                const auto& rep=out.items[i];
+                log.local_chunk_snapshot("server",req.coord.x,req.coord.y,req.coord.z,req.known,rep.revision,rep.error.empty()?(rep.same?"same":"ok"):rep.error,req.sky);
+            }
         }
         return out;
     };
@@ -507,6 +612,9 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             }
         }
         const bool local_active=local && !clients.empty() && clients[0].fd==invalid_socket && clients[0].alive;
+        if(local_active && !buffered_tls && !buffered_work && fds.size()<=1) {
+            local->wait_for_request(std::chrono::milliseconds(throttled_work?1:2));
+        }
         int ready = net_poll(fds.data(), fds.size(), (local_active || buffered_tls || buffered_work)?0:throttled_work?10:(physics_enabled && scene->has_activity())?50:250);
         if (ready < 0) { if (net_retry(net_error())) continue; log.write("error",{{"message","poll failed"},{"code",std::to_string(net_error())}}); std::perror("poll"); result=1; break; }
         const auto existing = clients.size();

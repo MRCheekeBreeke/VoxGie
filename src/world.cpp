@@ -893,7 +893,7 @@ BiomeTreePlan plan_biome_tree(std::int64_t gx, std::int64_t gz,
     const auto x = std::int64_t(std::floor(xx)), z = std::int64_t(std::floor(zz));
     const auto col = sample_earth_column(version, x, z, wseed);
     const int ground_y = col.ground_y;
-    const int max_tree_elev = is_real ? 18500 : 240;
+    const int max_tree_elev = is_real ? 11800 : 240;
     const int max_tree_slope = is_real ? 8 : 5;
     // Never spawn underwater, above alpine treeline, or on sheer cliffs / water edges.
     if (col.water_y > ground_y || ground_y < -48 || ground_y > max_tree_elev || int(col.slope) >= max_tree_slope) return out;
@@ -917,7 +917,7 @@ BiomeTreePlan plan_biome_tree(std::int64_t gx, std::int64_t gz,
     if (biome == Biome::desert || biome == Biome::glacier) return out;
     if (biome == Biome::badlands && choice % 16 != 0) return out;
     if (biome == Biome::tundra && choice % 5 != 0) return out;
-    if (biome == Biome::alpine && (ground_y > (is_real ? 18500 : 220) || choice % 3 != 0)) return out;
+    if (biome == Biome::alpine && (ground_y > (is_real ? 11200 : 220) || choice % 3 != 0)) return out;
     if (biome == Biome::steppe && choice % 6 != 0) return out;
     if (biome == Biome::wetland && choice % 3 == 0) return out;
 
@@ -1977,7 +1977,7 @@ std::optional<Voxel> World::known_uniform_chunk(Vec3 c,bool include_body_view) c
         if(base > realistic_sky_top)return air;
         const int min_gy = realistic_chunk_min_ground_y(c.x, c.z, seed_);
         const int max_sy = realistic_chunk_max_surf_y(c.x, c.z, seed_);
-        const int tree_pad = (min_gy >= 19500) ? 0 : 96;
+        const int tree_pad = (min_gy >= 13500) ? 0 : 96;
         if(base > std::int64_t(max_sy) + tree_pad)return air;
     } else if(terrain_==TerrainVersion::biomes) {
         if(base>464)return air;
@@ -2157,7 +2157,7 @@ std::optional<SkyOccluders> World::sky_layers(std::int64_t x,std::int64_t z) con
         const int min_gy = realistic_chunk_min_ground_y(x, z, seed_);
         const int max_sy = realistic_chunk_max_surf_y(x, z, seed_);
         bottom_cy = floor_div(min_gy, chunk_edge) - 2;
-        max_unmod_cy = floor_div(max_sy + (min_gy < 19500 ? 96 : 0), chunk_edge);
+        max_unmod_cy = floor_div(max_sy + (min_gy < 13500 ? 96 : 0), chunk_edge);
         top_cy = max_unmod_cy;
     } else if(terrain_ == TerrainVersion::biomes) {
         const auto cec = cached_chunk_earth_columns(x, z);
@@ -2313,6 +2313,9 @@ bool World::changes_since(std::uint64_t since, std::vector<Vec3>& out) const {
 }
 std::uint64_t World::revision(Vec3 c) const noexcept {
     auto it=revisions_.find(c); return it==revisions_.end() ? 0 : it->second;
+}
+Chunk World::generate_procedural_chunk(Vec3 c) const {
+    return generate_chunk(c);
 }
 Chunk World::chunk(Vec3 c) const {
     auto it = chunks_.find(c);

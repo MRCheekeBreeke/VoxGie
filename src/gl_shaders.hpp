@@ -156,10 +156,12 @@ void main() {
 static constexpr const char* gl_cloud_frag=R"GLSL(
 #version 120
 uniform sampler2D cloud_tex;
+uniform int cloud_layer;
 uniform vec3 cloud_slab;
 uniform vec3 cloud_uv_main;
 uniform vec3 cloud_uv_morph;
 uniform vec3 cloud_uv_cirrus;
+uniform vec3 cloud_uv_synoptic;
 uniform vec3 cloud_sun_dir;
 uniform float cloud_opacity;
 uniform vec3 cloud_lit_color;
@@ -167,21 +169,83 @@ uniform vec3 cloud_shade_color;
 uniform vec3 cloud_fog_color;
 varying vec3 cloud_ray;
 
-float eval_cumulus(vec2 rel_xz, float h_frac) {
-    vec2 uv1=cloud_uv_main.xy+rel_xz*cloud_uv_main.z+vec2(h_frac*0.022,h_frac*0.013);
+// Layer 0 (680-980 m): Synoptic blend of Fair-Weather Cumulus humilis, Towering Cumulus congestus, & Stratocumulus rolls
+float eval_low_deck(vec2 rel_xz, float h_frac) {
+    vec2 uv_syn=cloud_uv_synoptic.xy+rel_xz*cloud_uv_synoptic.z;
+    vec4 syn=texture2D(cloud_tex,uv_syn);
+    // Regional weather regimes: stratocumulus streets vs puffy fair-weather cumulus vs tall congestus domes
+    float strato_reg=smoothstep(0.62,0.88,syn.b);
+    float congestus_reg=smoothstep(0.56,0.84,syn.r);
+
+    vec2 uv1=cloud_uv_main.xy+rel_xz*cloud_uv_main.z+vec2(h_frac*0.020,h_frac*0.012);
     vec4 s1=texture2D(cloud_tex,uv1);
-    float base_cov=smoothstep(0.43,0.74,s1.r);
-    if(base_cov<=0.002) return 0.0;
-    vec2 uv2=cloud_uv_morph.xy+rel_xz*cloud_uv_morph.z-vec2(h_frac*0.031,-h_frac*0.024);
+    vec2 uv2=cloud_uv_morph.xy+rel_xz*cloud_uv_morph.z-vec2(h_frac*0.028,-h_frac*0.021);
     vec4 s2=texture2D(cloud_tex,uv2);
+
+    // Stratocumulus roll modulation (elongated cloud streets in strato_reg sectors):
+    vec2 uv_roll=vec2(uv1.x*0.65+uv1.y*0.25,uv1.y*2.10);
+    float roll_band=texture2D(cloud_tex,uv_roll).r;
+    float macro_field=mix(s1.r,mix(s1.r,roll_band,0.58),strato_reg);
+
+    float thresh_lo=mix(0.44,0.38,strato_reg*0.65);
+    float base_cov=smoothstep(thresh_lo,0.74,macro_field);
+    if(base_cov<=0.002) return 0.0;
+
     float billow=0.62*s1.g+0.38*s2.b;
-    float tower_cap=clamp(0.30+0.70*smoothstep(0.46,0.86,s1.r*0.78+s2.g*0.22),0.28,1.0);
-    float v_bot=smoothstep(0.0,0.16,h_frac);
-    float v_top=1.0-smoothstep(tower_cap*0.58,tower_cap,h_frac);
+    // Fair-weather humilis caps at ~0.52 of slab; congestus towers billow all the way to 1.0; stratocumulus stays flatter (~0.42):
+    float max_cap=mix(mix(0.56,1.00,congestus_reg),0.44,strato_reg*0.75);
+    float tower_cap=clamp(0.24+max_cap*smoothstep(0.44,0.86,macro_field*0.78+s2.g*0.22),0.24,1.0);
+    float v_bot=smoothstep(0.0,0.15,h_frac);
+    float v_top=1.0-smoothstep(tower_cap*0.56,tower_cap,h_frac);
     float env=v_bot*v_top;
     if(env<=0.002) return 0.0;
-    float raw=base_cov*env*(0.64+0.56*billow)-0.13*(1.0-s2.b)*h_frac;
-    return clamp(raw*1.65,0.0,1.0);
+    float raw=base_cov*env*(0.64+0.58*billow)-0.12*(1.0-s2.b)*h_frac;
+    return clamp(raw*1.68,0.0,1.0);
+}
+
+// Layer 1 (1,680-1,920 m): Dappled cellular Altocumulus ("mackerel sky") flocks & translucent Altostratus veils
+float eval_mid_altocumulus(vec2 rel_xz, float h_frac) {
+    vec2 uv_syn=cloud_uv_synoptic.xy+rel_xz*cloud_uv_synoptic.z+vec2(0.37,0.61);
+    vec4 syn=texture2D(cloud_tex,uv_syn);
+    float patch_mask=smoothstep(0.50,0.76,syn.r);
+    if(patch_mask<=0.003) return 0.0;
+
+    vec2 uv_ac=cloud_uv_main.xy+rel_xz*cloud_uv_main.z;
+    vec4 ac=texture2D(cloud_tex,uv_ac);
+    vec2 uv_det=cloud_uv_morph.xy+rel_xz*cloud_uv_morph.z;
+    vec4 det=texture2D(cloud_tex,uv_det);
+
+    // Cellular mackerel-sky cloudlets vs smooth altostratus sheet:
+    float stratus_blend=smoothstep(0.64,0.88,syn.g);
+    float cell_flocks=smoothstep(0.46,0.74,ac.g)*smoothstep(0.34,0.72,det.g);
+    float sheet_veil=smoothstep(0.48,0.78,ac.r)*0.58;
+    float cov=patch_mask*mix(cell_flocks,sheet_veil,stratus_blend);
+    float v_env=smoothstep(0.0,0.28,h_frac)*(1.0-smoothstep(0.55,1.0,h_frac));
+    return clamp(cov*v_env*1.45,0.0,0.88);
+}
+
+// Layer 2 (3,200-3,460 m): Wind-sheared feathery Cirrus fibratus / uncinus & thin ice Cirrostratus
+float eval_high_cirrus(vec2 rel_xz, float h_frac) {
+    vec2 uv_syn=cloud_uv_synoptic.xy+rel_xz*cloud_uv_synoptic.z+vec2(0.71,0.19);
+    float region=smoothstep(0.36,0.72,texture2D(cloud_tex,uv_syn).a);
+    if(region<=0.003) return 0.0;
+
+    // Mare's-tail wind shear curl across upper troposphere:
+    vec2 shear=vec2(h_frac*0.038,-h_frac*0.014);
+    vec2 cuv=cloud_uv_cirrus.xy+rel_xz*cloud_uv_cirrus.z+shear;
+    vec4 cs=texture2D(cloud_tex,cuv);
+    vec2 fuv=cuv*vec2(1.85,0.75)+vec2(cs.g*0.05,-cs.b*0.04);
+    vec4 cf=texture2D(cloud_tex,fuv);
+
+    float wisps=smoothstep(0.50,0.84,cs.a)*(0.45+0.55*cf.a);
+    float v_env=smoothstep(0.0,0.25,h_frac)*(1.0-smoothstep(0.62,1.0,h_frac));
+    return clamp(region*wisps*v_env*0.85,0.0,0.55);
+}
+
+float eval_layer_density(vec2 rel_xz, float h_frac) {
+    if(cloud_layer==0) return eval_low_deck(rel_xz,h_frac);
+    if(cloud_layer==1) return eval_mid_altocumulus(rel_xz,h_frac);
+    return eval_high_cirrus(rel_xz,h_frac);
 }
 
 void main() {
@@ -190,97 +254,79 @@ void main() {
     vec3 rd=cloud_ray/rlen;
     float dy_bot=cloud_slab.x;
     float dy_top=cloud_slab.y;
+    float slab_h=max(dy_top-dy_bot,1.0);
     float max_ext=max(cloud_slab.z,1000.0);
 
     float t0=0.0;
     float t1=0.0;
-    bool hit_cumulus=true;
+    bool hit_slab=true;
     if(dy_bot>0.0) {
-        if(rd.y<=0.012) hit_cumulus=false;
+        if(rd.y<=0.010) hit_slab=false;
         else {
-            float ry=max(rd.y,0.085);
+            float ry=max(rd.y,0.075);
             t0=dy_bot/rd.y;
-            t1=t0+(dy_top-dy_bot)/ry;
+            t1=t0+slab_h/ry;
         }
     } else if(dy_top<0.0) {
-        if(rd.y>=-0.012) hit_cumulus=false;
+        if(rd.y>=-0.010) hit_slab=false;
         else {
-            float ry=min(rd.y,-0.085);
+            float ry=min(rd.y,-0.075);
             t0=dy_top/rd.y;
-            t1=t0+(dy_bot-dy_top)/ry;
+            t1=t0-slab_h/ry;
         }
     } else {
         t0=0.0;
-        if(rd.y>0.03) t1=min(dy_top/rd.y,2600.0);
-        else if(rd.y<-0.03) t1=min(dy_bot/rd.y,2600.0);
-        else t1=1800.0;
+        float inside_cap=slab_h*5.5;
+        if(rd.y>0.03) t1=min(dy_top/rd.y,inside_cap);
+        else if(rd.y<-0.03) t1=min(dy_bot/rd.y,inside_cap);
+        else t1=slab_h*3.8;
     }
+
+    if(!hit_slab || t0>=max_ext*1.16) discard;
+    vec2 mid_xz=rd.xz*(0.5*(t0+t1));
+    if(length(mid_xz)>=max_ext*1.16) discard;
 
     vec3 accum_rgb=vec3(0.0);
     float trans=1.0;
     float avg_horiz=0.0;
     float weight_sum=0.0;
     float cos_sun=dot(rd,cloud_sun_dir);
-    float mie_lining=pow( clamp(cos_sun*0.5+0.5,0.0,1.0), 6.0 )*0.24;
+    float mie_lining=pow(clamp(cos_sun*0.5+0.5,0.0,1.0),6.0)*0.28;
 
-    if(hit_cumulus && t0<max_ext*1.18) {
-        vec2 mid_xz=rd.xz*(0.5*(t0+t1));
-        if(length(mid_xz)<max_ext*1.18) {
-            bool skip_clear=false;
-            if(abs(rd.y)>0.28) {
-                float mid_r=texture2D(cloud_tex,cloud_uv_main.xy+mid_xz*cloud_uv_main.z+vec2(0.011,0.0065)).r;
-                if(mid_r<0.33) skip_clear=true;
-            }
-            if(!skip_clear) {
-                float dt=(t1-t0)*0.1666667;
-                float slab_h=max(dy_top-dy_bot,1.0);
-                vec2 sun_step_xz=cloud_sun_dir.xz*115.0;
-                float sun_step_h=clamp(cloud_sun_dir.y*115.0/slab_h,-0.25,0.35);
-                for(int i=0;i<6;++i) {
-                    if(trans<0.025) break;
-                    float fi=(float(i)+0.5)*0.1666667;
-                    float t=t0+(t1-t0)*fi;
-                    vec2 rxz=rd.xz*t;
-                    float ry_rel=rd.y*t;
-                    float h_frac=clamp((ry_rel-dy_bot)/slab_h,0.0,1.0);
-                    float dens=eval_cumulus(rxz,h_frac);
-                    if(dens>0.004) {
-                        float sun_occ=eval_cumulus(rxz+sun_step_xz,clamp(h_frac+sun_step_h,0.0,1.0));
-                        float lit_f=clamp(0.28+0.64*exp(-sun_occ*2.4)+0.26*h_frac+mie_lining*(1.0-dens*0.45),0.0,1.05);
-                        vec3 c_step=mix(cloud_shade_color,cloud_lit_color,clamp(lit_f,0.0,1.0));
-                        if(lit_f>1.0) c_step+=cloud_lit_color*(lit_f-1.0)*0.35;
-                        float step_a=1.0-exp(-dens*0.58*(dt/52.0));
-                        step_a=clamp(step_a,0.0,0.96);
-                        float w=trans*step_a;
-                        accum_rgb+=c_step*w;
-                        avg_horiz+=length(rxz)*w;
-                        weight_sum+=w;
-                        trans*=1.0-step_a;
-                    }
-                }
-            }
-        }
-    }
+    // Layer-specific raymarch count (6 steps for volumetric cumulus, 4 for altocumulus, 3 for thin ice cirrus):
+    int steps=(cloud_layer==0)?6:((cloud_layer==1)?4:3);
+    float inv_steps=1.0/float(steps);
+    float dt=(t1-t0)*inv_steps;
+    float opt_norm=max(slab_h*0.125,1.0);
+    float ext_k=(cloud_layer==0)?0.60:((cloud_layer==1)?0.46:0.32);
+    vec2 sun_step_xz=cloud_sun_dir.xz*(slab_h*0.28);
+    float sun_step_h=clamp(cloud_sun_dir.y*0.28,-0.25,0.35);
 
-    // High-altitude mare's-tail cirrus veil above cumulus towers (y ~ dy_top + 740)
-    float dy_cirrus=dy_top+740.0;
-    if(trans>0.04 && ((dy_cirrus>0.0 && rd.y>0.025) || (dy_cirrus<0.0 && rd.y<-0.025))) {
-        float tc=dy_cirrus/rd.y;
-        vec2 cxz=rd.xz*tc;
-        float cd=length(cxz);
-        if(cd<max_ext*1.12) {
-            vec2 cuv=cloud_uv_cirrus.xy+cxz*cloud_uv_cirrus.z;
-            vec4 cs=texture2D(cloud_tex,cuv);
-            float streak=smoothstep(0.57,0.88,cs.a)*cs.b;
-            float ca=clamp(streak*0.42,0.0,0.34)*(1.0-smoothstep(0.55,0.98,cd/max_ext));
-            if(ca>0.003) {
-                vec3 c_col=mix(cloud_shade_color,cloud_lit_color,0.86);
-                float w=trans*ca;
-                accum_rgb+=c_col*w;
-                avg_horiz+=cd*w;
-                weight_sum+=w;
-                trans*=1.0-ca;
+    for(int i=0;i<6;++i) {
+        if(i>=steps || trans<0.025) break;
+        float fi=(float(i)+0.5)*inv_steps;
+        float t=t0+(t1-t0)*fi;
+        vec2 rxz=rd.xz*t;
+        float ry_rel=rd.y*t;
+        float h_frac=clamp((ry_rel-dy_bot)/slab_h,0.0,1.0);
+        float dens=eval_layer_density(rxz,h_frac);
+        if(dens>0.004) {
+            float sun_occ=0.0;
+            if(cloud_layer<2) {
+                sun_occ=eval_layer_density(rxz+sun_step_xz,clamp(h_frac+sun_step_h,0.0,1.0));
             }
+            float base_lit=(cloud_layer==2)?0.76:0.28;
+            float shadow_k=(cloud_layer==0)?2.35:1.65;
+            float lit_f=clamp(base_lit+(1.0-base_lit)*exp(-sun_occ*shadow_k)+0.24*h_frac+mie_lining*(1.0-dens*0.40),0.0,1.08);
+            vec3 c_step=mix(cloud_shade_color,cloud_lit_color,clamp(lit_f,0.0,1.0));
+            if(lit_f>1.0) c_step+=cloud_lit_color*(lit_f-1.0)*0.38;
+            float step_a=1.0-exp(-dens*ext_k*(dt/opt_norm));
+            step_a=clamp(step_a,0.0,(cloud_layer==2)?0.42:0.96);
+            float w=trans*step_a;
+            accum_rgb+=c_step*w;
+            avg_horiz+=length(rxz)*w;
+            weight_sum+=w;
+            trans*=1.0-step_a;
         }
     }
 
@@ -288,10 +334,10 @@ void main() {
     if(raw_alpha<0.004 || weight_sum<=1e-5) discard;
     vec3 body=accum_rgb/weight_sum;
     float mean_d=clamp((avg_horiz/weight_sum)/max_ext,0.0,1.0);
-    float horizon_fade=1.0-smoothstep(0.58,0.98,mean_d);
+    float horizon_fade=1.0-smoothstep(0.56,0.98,mean_d);
     float final_alpha=raw_alpha*horizon_fade;
     if(final_alpha<0.004) discard;
-    float aerial=smoothstep(0.22,0.92,mean_d)*0.72;
+    float aerial=smoothstep(0.24,0.94,mean_d)*((cloud_layer==2)?0.52:0.70);
     gl_FragColor=vec4(mix(body,cloud_fog_color,aerial),final_alpha);
 }
 )GLSL";

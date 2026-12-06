@@ -277,7 +277,7 @@ class Network {
         };
         std::uint64_t world_revision=0; bool revision_seen=false;
         Vec3 scan_centre{10000,10000,10000}; int scan_radius=-1; std::shared_ptr<const ChunkOrderView> order;
-        std::size_t cursor=0; std::deque<Vec3> refresh;
+        std::size_t cursor=0, near_cursor=0; std::deque<Vec3> refresh;
         std::array<std::shared_ptr<const CachedChunk>,max_material+1> uniform;
         for (int i=0;i<=max_material;++i) { auto c=std::make_shared<CachedChunk>(); c->blocks.fill(static_cast<Voxel>(i)); c->empty=(i==0); c->uniform=i; if(i>=red_lamp) c->index_lamps(); uniform[i]=c; }
         while (running_) {
@@ -386,27 +386,50 @@ class Network {
             if (!(scan_centre==current_centre) || scan_radius!=current_radius) {
                 auto old_centre=scan_centre; int old_radius=scan_radius;
                 scan_centre=current_centre; scan_radius=current_radius;
-                order=std::make_shared<const ChunkOrderView>(scan_centre,scan_radius); cursor=0;
+                order=std::make_shared<const ChunkOrderView>(scan_centre,scan_radius,true);
+                near_cursor=0;
+                const auto step_manhattan = std::abs(scan_centre.x-old_centre.x) +
+                                            std::abs(scan_centre.y-old_centre.y) +
+                                            std::abs(scan_centre.z-old_centre.z);
+                if(old_radius!=scan_radius || step_manhattan>6 || cursor>order->size()) {
+                    cursor=0;
+                } else {
+                    cursor=(cursor>512)?(cursor-512):0;
+                }
                 { std::lock_guard lock(mutex_); order_snapshot_=order; }
                 prune_cached_chunks(chunks,old_centre,old_radius,scan_centre,scan_radius,[&](Vec3 c) {live_cache.set(c,{});pending_chunks.erase(c);auto sky=pending_sky.find({c.x,0,c.z});if(sky!=pending_sky.end() && sky->second.chunk==c)pending_sky.erase(sky);++cache_generation;});
                 publish_cache_snapshot(false);
             }
+            const int scan_budget = local_ ? 32768 : 4096;
+            auto pull_next_missing = [&](Vec3& out_t) -> bool {
+                while (!refresh.empty()) {
+                    out_t=refresh.front(); refresh.pop_front();
+                    auto it=chunks.find(out_t);
+                    if(it!=chunks.end() && it->second.updated==Clock::time_point{}) return true;
+                }
+                const std::size_t near_limit=std::min<std::size_t>(order->size(),1024u);
+                int scanned=0;
+                while (near_cursor<near_limit && scanned++<scan_budget) {
+                    out_t=(*order)[near_cursor++];
+                    auto it=chunks.find(out_t);
+                    if(it==chunks.end() || it->second.updated==Clock::time_point{}) return true;
+                }
+                if(cursor<near_cursor) cursor=near_cursor;
+                while (cursor<order->size() && scanned++<scan_budget) {
+                    out_t=(*order)[cursor++];
+                    auto it=chunks.find(out_t);
+                    if(it==chunks.end() || it->second.updated==Clock::time_point{}) return true;
+                }
+                return false;
+            };
             Vec3 target{}; int edit_radius=0; Voxel edit_material=air; std::uint64_t edit_entity=0,edit_revision=0; bool have=false, editing=false, scan_pending=false;
             {
                 std::lock_guard lock(mutex_);
                 if (!edits_.empty()) { target=edits_.front().position; edit_radius=edits_.front().radius; edit_material=edits_.front().material; edit_entity=edits_.front().entity_id; edit_revision=edits_.front().entity_revision; edits_.pop_front(); have=true; editing=true; }
             }
             if (!editing) {
-                while (!refresh.empty() && !have) {
-                    target=refresh.front(); refresh.pop_front();
-                    auto it=chunks.find(target); have=it!=chunks.end() && it->second.updated==Clock::time_point{};
-                }
-                int scanned=0;
-                while (!have && cursor<order->size() && scanned++<4096) {
-                    target=(*order)[cursor++]; auto it=chunks.find(target);
-                    have=it==chunks.end() || it->second.updated==Clock::time_point{};
-                }
-                scan_pending=cursor<order->size();
+                have=pull_next_missing(target);
+                scan_pending=(near_cursor<std::min<std::size_t>(order->size(),1024u)) || (cursor<order->size());
             }
             if (!have) {
                 publish_cache_snapshot(!scan_pending);
@@ -438,12 +461,12 @@ class Network {
                 target=address_of(target).chunk;
             }
 
-            // Fast batched in-process chunk streaming (up to 64 chunks per server roundtrip):
+            // Fast batched in-process chunk streaming (up to 128 chunks per server roundtrip):
             if (!editing && local_ && entity_mode && local_->batch_supported()) {
                 LocalChunkBatchRequest batch_req;
-                batch_req.items.reserve(64);
+                batch_req.items.reserve(128);
                 std::unordered_set<Vec3,Vec3Hash> batch_sky_cols;
-                batch_sky_cols.reserve(64);
+                batch_sky_cols.reserve(128);
                 auto push_batch_item=[&](Vec3 t) {
                     const Vec3 skey{t.x,0,t.z};
                     const bool need_sky=sky_supported && !live_cache.sky_column(t) &&
@@ -453,26 +476,18 @@ class Network {
                     batch_req.items.push_back({t,kn,need_sky});
                 };
                 push_batch_item(target);
-                while(batch_req.items.size()<64) {
-                    bool edits_waiting=false;
+                while(batch_req.items.size()<128) {
+                    bool urgent_interrupt=false;
                     {
                         std::lock_guard lock(mutex_);
-                        edits_waiting=!edits_.empty() || !(centre_==scan_centre) || radius_!=scan_radius;
+                        const auto jump = std::abs(centre_.x-scan_centre.x) +
+                                          std::abs(centre_.y-scan_centre.y) +
+                                          std::abs(centre_.z-scan_centre.z);
+                        urgent_interrupt=!edits_.empty() || radius_!=scan_radius || jump>4;
                     }
-                    if(edits_waiting) break;
+                    if(urgent_interrupt) break;
                     Vec3 next_t{};
-                    bool next_ok=false;
-                    while(!refresh.empty() && !next_ok) {
-                        next_t=refresh.front(); refresh.pop_front();
-                        auto it=chunks.find(next_t); next_ok=it!=chunks.end() && it->second.updated==Clock::time_point{};
-                    }
-                    int scanned_more=0;
-                    while(!next_ok && cursor<order->size() && scanned_more++<4096) {
-                        next_t=(*order)[cursor++];
-                        auto it=chunks.find(next_t);
-                        next_ok=it==chunks.end() || it->second.updated==Clock::time_point{};
-                    }
-                    if(!next_ok) break;
+                    if(!pull_next_missing(next_t)) break;
                     push_batch_item(next_t);
                 }
 

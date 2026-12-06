@@ -359,9 +359,9 @@ int main() {
         {
             LodEditSnapshot snap;
             const std::int64_t s = 1 << 4; // LOD 4 (256-voxel cells)
-            const std::int64_t lx = peak_x / (16 * s);
-            const std::int64_t lz = peak_z / (16 * s);
-            const std::int64_t ly = max_peak_y / (16 * s);
+            const std::int64_t lx = static_cast<std::int64_t>(std::floor(double(peak_x) / double(16 * s)));
+            const std::int64_t lz = static_cast<std::int64_t>(std::floor(double(peak_z) / double(16 * s)));
+            const std::int64_t ly = static_cast<std::int64_t>(std::floor(double(max_peak_y) / double(16 * s)));
             bool any_peak_lod = false;
             for (std::int64_t dy = -1; dy <= 1; ++dy) {
                 if (!build_lod_mesh(TerrainVersion::realistic, 4, {lx, ly + dy, lz}, 0, &snap, 777777ULL).empty()) {

@@ -78,8 +78,8 @@ class GLScene {
     GLint biome_map_loc_=-1, biome_tint_strength_=-1, biome_uv_transform_=-1;
     GLint sky_fog_color_=-1, sun_light_color_=-1, ambient_floor_=-1;
     GLint eye_rel_origin_=-1, sun_world_dir_=-1, water_time_=-1;
-    GLint cloud_tex_loc_=-1, cloud_eye_rel_=-1, cloud_slab_=-1, cloud_opacity_=-1;
-    GLint cloud_uv_main_=-1, cloud_uv_morph_=-1, cloud_uv_cirrus_=-1, cloud_sun_dir_=-1;
+    GLint cloud_tex_loc_=-1, cloud_layer_loc_=-1, cloud_eye_rel_=-1, cloud_slab_=-1, cloud_opacity_=-1;
+    GLint cloud_uv_main_=-1, cloud_uv_morph_=-1, cloud_uv_cirrus_=-1, cloud_uv_synoptic_=-1, cloud_sun_dir_=-1;
     GLint cloud_lit_color_=-1, cloud_shade_color_=-1, cloud_fog_color_=-1;
     static constexpr int biome_tex_size=256;
     static constexpr std::int64_t biome_tex_step=512;
@@ -100,6 +100,9 @@ class GLScene {
     std::unordered_map<LodCell,LodMesh,LodCellHash> lod_meshes_;
     std::vector<LodDrawable> lod_draw_meshes_;
     LodLayout lod_layout_{};
+    Vec3 lod_anchor_{1000000,1000000,1000000};
+    int lod_prev_native_=-1, lod_prev_total_=-1;
+    Vec3 order_centre_{1000000,1000000,1000000};
     TerrainVersion lod_version_=TerrainVersion::biomes;
     std::uint64_t lod_seed_=0;
     std::shared_ptr<const LodEditSnapshot> lod_edits_prev_;
@@ -339,6 +342,9 @@ class GLScene {
         lod_frontier_idx_=0;
         lod_scan_complete_=false;
         lod_layout_={};
+        lod_anchor_={1000000,1000000,1000000};
+        lod_prev_native_=-1;
+        lod_prev_total_=-1;
         lod_edits_prev_.reset();
         held_lod1_cells_.clear();
         suppressed_lod_cells_.clear();
@@ -600,7 +606,7 @@ class GLScene {
 public:
     explicit GLScene(SDL_Window* window,std::size_t budget=256u*1024u*1024u,bool async_mesh=false)
         : window_(window),
-          worker_(async_mesh?std::make_unique<TerrainMeshWorker<Vertex>>(encode_mesh,TerrainMeshWorker<Vertex>::recommended_threads(),96):nullptr),
+          worker_(async_mesh?std::make_unique<TerrainMeshWorker<Vertex>>(encode_mesh,TerrainMeshWorker<Vertex>::recommended_threads(),192):nullptr),
           entity_worker_(async_mesh?std::make_unique<EntityMeshWorker<Vertex>>(encode_entity):nullptr),
           lod_worker_(async_mesh?std::make_unique<LodMeshWorker<Vertex>>(encode_mesh):nullptr),
           budget_(budget) {}
@@ -661,11 +667,13 @@ public:
         GLint clinked=0;if(cloud_program_) get_program_(cloud_program_,GL_LINK_STATUS,&clinked);
         if(!clinked) {char log[2048]{};if(cloud_program_)program_log_(cloud_program_,sizeof(log),nullptr,log);std::cerr<<"OpenGL cloud shader link: "<<log<<'\n';return false;}
         cloud_tex_loc_=uniform_location_(cloud_program_,"cloud_tex");
+        cloud_layer_loc_=uniform_location_(cloud_program_,"cloud_layer");
         cloud_eye_rel_=uniform_location_(cloud_program_,"cloud_eye_rel");
         cloud_slab_=uniform_location_(cloud_program_,"cloud_slab");
         cloud_uv_main_=uniform_location_(cloud_program_,"cloud_uv_main");
         cloud_uv_morph_=uniform_location_(cloud_program_,"cloud_uv_morph");
         cloud_uv_cirrus_=uniform_location_(cloud_program_,"cloud_uv_cirrus");
+        cloud_uv_synoptic_=uniform_location_(cloud_program_,"cloud_uv_synoptic");
         cloud_sun_dir_=uniform_location_(cloud_program_,"cloud_sun_dir");
         cloud_opacity_=uniform_location_(cloud_program_,"cloud_opacity");
         cloud_lit_color_=uniform_location_(cloud_program_,"cloud_lit_color");
@@ -764,47 +772,69 @@ public:
         // installing new worker results and all remaining entries stay valid.
         if(previous_cache_!=cache_snapshot) {
             ++cache_epoch_;
-            if(worker_)worker_->discard_stale(cache);
-            if(previous_cache_ && !cache.retains_mesh_chunks(*previous_cache_)) {
-                if(cache.lost_mesh_chunks_since(*previous_cache_,lost_coords_,meshes_.size())) {
-                    doomed_buffers_.reserve(doomed_buffers_.size()+std::min(lost_coords_.size(),draw_meshes_.size()));
-                    for(Vec3 c:lost_coords_) {
-                        auto it=meshes_.find(c);
-                        if(it!=meshes_.end()) {
-                            auto chunk=cache.get(c);
-                            if(!chunk || chunk->empty)erase_defer_delete(it);
+            const bool pure_streaming = previous_cache_ && cache.retains_mesh_chunks(*previous_cache_);
+            if(!pure_streaming) {
+                if(worker_)worker_->discard_stale(cache);
+                if(previous_cache_) {
+                    if(cache.lost_mesh_chunks_since(*previous_cache_,lost_coords_,meshes_.size())) {
+                        doomed_buffers_.reserve(doomed_buffers_.size()+std::min(lost_coords_.size(),draw_meshes_.size()));
+                        for(Vec3 c:lost_coords_) {
+                            auto it=meshes_.find(c);
+                            if(it!=meshes_.end()) {
+                                auto chunk=cache.get(c);
+                                if(!chunk || chunk->empty)erase_defer_delete(it);
+                            }
+                        }
+                    } else {
+                        doomed_buffers_.reserve(doomed_buffers_.size()+draw_meshes_.size());
+                        for(auto it=meshes_.begin();it!=meshes_.end();) {
+                            auto c=it->first;auto chunk=cache.get(c);
+                            if(!chunk || chunk->empty) {auto doomed=it++;erase_defer_delete(doomed);}
+                            else ++it;
                         }
                     }
-                } else {
-                    doomed_buffers_.reserve(doomed_buffers_.size()+draw_meshes_.size());
-                    for(auto it=meshes_.begin();it!=meshes_.end();) {
-                        auto c=it->first;auto chunk=cache.get(c);
-                        if(!chunk || chunk->empty) {auto doomed=it++;erase_defer_delete(doomed);}
-                        else ++it;
-                    }
+                    flush_doomed_buffers();
                 }
-                flush_doomed_buffers();
             }
             previous_cache_=cache_snapshot;
         }
         if(timing) {auto now=Clock::now();timing->prune_ms=std::chrono::duration<double,std::milli>(now-phase_start).count();phase_start=now;}
-        if(order_!=order) { order_=order; cursor_=0; }
+        if(order_!=order) {
+            const Vec3 new_c = (order && !order->empty()) ? (*order)[0] : Vec3{};
+            const auto step_m = std::abs(new_c.x-order_centre_.x) +
+                                std::abs(new_c.y-order_centre_.y) +
+                                std::abs(new_c.z-order_centre_.z);
+            order_=order;
+            order_centre_=new_c;
+            if(!order_ || step_m>6 || cursor_>=order_->size()) cursor_=0;
+            else cursor_=(cursor_>256)?(cursor_-256):0;
+        }
         static const ChunkOrderView empty_order;
         const auto& ordered=order_ ? *order_ : empty_order;
-        // Bounded work per frame; near chunks are reconsidered every frame for edits.
+        // Bounded VBO upload + decoupled worker submission per frame so worker threads never starve!
         auto start=Clock::now(); int built=0,installed=0;
-        const int max_native_builds=(native_chunks>0 && worker_)?static_cast<int>(std::min<std::size_t>(48,worker_->worker_count()*12)):8;
+        const int max_native_builds=(native_chunks>0 && worker_)?static_cast<int>(std::min<std::size_t>(96,worker_->worker_count()*20)):8;
         if(worker_) {
             TerrainMeshWorker<Vertex>::Result result;
-            while(installed<64 && Clock::now()-start<std::chrono::milliseconds(4) && worker_->pop(result)) {
+            while(installed<96 && Clock::now()-start<std::chrono::milliseconds(4) && worker_->pop(result)) {
                 if(result.error)std::rethrow_exception(result.error);
                 auto chunk=cache.get(result.coord);
-                if(chunk && !chunk->empty && signature(cache,result.coord)==result.signature) {
+                if(!chunk || chunk->empty) continue;
+                const auto cur_sig=signature(cache,result.coord);
+                if(cur_sig==result.signature) {
                     install_mesh(result.coord,result.signature,result.vertices);
+                    ++installed;
+                } else if(chunk->identity==result.signature[13] && meshes_.find(result.coord)==meshes_.end()) {
+                    // Progressive first-frame appearance: draw newly arrived chunk immediately
+                    // instead of leaving a hole while neighbors stream in, then refine seam AO!
+                    install_mesh(result.coord,result.signature,result.vertices);
+                    if(auto mit=meshes_.find(result.coord); mit!=meshes_.end()) mit->second.checked_epoch=0;
                     ++installed;
                 }
             }
         }
+        const auto submit_start=Clock::now();
+        const auto submit_budget=worker_?std::chrono::milliseconds(3):std::chrono::milliseconds(4);
         TerrainScanCapacity capacity(worker_.get());
         ScanClockBudget scan_budget;
         auto is_enclosed_opaque_uniform=[&](Vec3 c,const CachedChunk* cur) noexcept {
@@ -856,18 +886,14 @@ public:
             }
         };
         for(std::size_t i=0;i<std::min<std::size_t>(343,ordered.size()) && built<max_native_builds && !capacity.full();++i) {
-            // A single mesh can exceed the budget, but do not start another
-            // expensive build in the same frame after that happens.
-            if((built || installed) && Clock::now()-start>=std::chrono::milliseconds(4))break;
+            if(built && Clock::now()-submit_start>=submit_budget)break;
             consider(ordered[i]);
         }
         std::size_t scanned=0;
-        if(!(installed && Clock::now()-start>=std::chrono::milliseconds(4))) {
-            while(!ordered.empty() && scanned<4096 && built<max_native_builds && !capacity.full() &&
-                  scan_budget.allow_step([&]{return Clock::now()-start>=std::chrono::milliseconds(4);})) {
-                if(cursor_>=ordered.size())cursor_=0;
-                consider(ordered[cursor_++]);++scanned;
-            }
+        while(!ordered.empty() && scanned<8192 && built<max_native_builds && !capacity.full() &&
+              scan_budget.allow_step([&]{return Clock::now()-submit_start>=submit_budget;})) {
+            if(cursor_>=ordered.size())cursor_=0;
+            consider(ordered[cursor_++]);++scanned;
         }
         if(timing) {auto now=Clock::now();timing->prepare_ms=std::chrono::duration<double,std::milli>(now-phase_start).count();timing->mesh_entries=meshes_.size();phase_start=now;}
 
@@ -889,7 +915,21 @@ public:
                 fog_dist_initialized_=false;
                 smooth_fog_dist_=0.0;
             }
-            const LodLayout desired_layout=LodLayout::compute(clipmap_centre,native_chunks,total_chunks);
+            const bool anchor_shifted =
+                !lod_layout_.enabled ||
+                lod_prev_native_!=native_chunks ||
+                lod_prev_total_!=total_chunks ||
+                std::abs(clipmap_centre.x-lod_anchor_.x)>=4 ||
+                std::abs(clipmap_centre.y-lod_anchor_.y)>=4 ||
+                std::abs(clipmap_centre.z-lod_anchor_.z)>=4;
+            if(anchor_shifted) {
+                lod_anchor_=clipmap_centre;
+                lod_prev_native_=native_chunks;
+                lod_prev_total_=total_chunks;
+            }
+            const LodLayout desired_layout=anchor_shifted
+                ? LodLayout::compute(lod_anchor_,native_chunks,total_chunks)
+                : lod_layout_;
             const bool layout_changed=(desired_layout.enabled!=lod_layout_.enabled ||
                                        desired_layout.max_level!=lod_layout_.max_level ||
                                        desired_layout.total_radius!=lod_layout_.total_radius ||
@@ -1122,7 +1162,7 @@ public:
 
         glMatrixMode_(GL_PROJECTION); glPushMatrix_(); glLoadIdentity_();
         const double n=render_maxdist>32768.0?0.85:(render_maxdist>2048.0?0.5:0.2);
-        const double f=std::max(render_maxdist*1.40+512.0,use_unified_fog?135000.0:256.0);
+        const double f=std::max(render_maxdist*1.45+512.0,use_unified_fog?240000.0:256.0);
         const double aspect=960.0/540;
         glFrustum_(-aspect*.65*n,aspect*.65*n,-.65*n,.65*n,n,f);
         Vector forward=look(yaw,pitch),right{std::cos(yaw),0,-std::sin(yaw)};
@@ -1358,69 +1398,102 @@ public:
             temp_draw(extra);extra.clear();
         }
         if(use_unified_fog && cloud_program_ && cloud_texture_ && !eye_underwater) {
-            constexpr double cloud_y_bot=1140.0;
-            constexpr double cloud_y_top=1560.0;
-            constexpr double main_period=7200.0;
-            constexpr double morph_period=4400.0;
-            constexpr double cirrus_period=12800.0;
-            constexpr double wind_mx=6.2, wind_mz=8.6;
-            constexpr double wind_ex=-2.8, wind_ez=4.4;
-            constexpr double wind_cx=11.5, wind_cz=5.2;
-            const double cloud_extent=std::max(render_maxdist*1.32,11500.0);
-            auto wrap01=[](double v) noexcept { double m=std::fmod(v,1.0); return m<0.0?m+1.0:m; };
-            const double inv_main=1.0/main_period;
-            const double inv_morph=1.0/morph_period;
-            const double inv_cirrus=1.0/cirrus_period;
-            const double u_main=wrap01((eye.x+cloud_time*wind_mx)*inv_main);
-            const double v_main=wrap01((eye.z+cloud_time*wind_mz)*inv_main);
-            const double u_morph=wrap01((eye.x+cloud_time*wind_ex)*inv_morph);
-            const double v_morph=wrap01((eye.z+cloud_time*wind_ez)*inv_morph);
-            const double u_cirrus=wrap01((eye.x+cloud_time*wind_cx)*inv_cirrus);
-            const double v_cirrus=wrap01((eye.z+cloud_time*wind_cz)*inv_cirrus);
+            // Three physically stratified atmospheric cloud decks (1 voxel = 0.1 m):
+            //   Layer 0 (680-980 m):     Fair-weather Cumulus humilis, Towering Cumulus congestus & Stratocumulus rolls
+            //   Layer 1 (1,680-1,920 m): Dappled cellular Altocumulus ("mackerel sky") & Altostratus veils
+            //   Layer 2 (3,200-3,460 m): High wind-sheared Cirrus fibratus / uncinus & ice Cirrostratus
+            struct CloudDeckSpec {
+                int layer_id;
+                double y_bot, y_top;
+                double main_p, morph_p, cirrus_p;
+                double wmx, wmz, wex, wez, wcx, wcz;
+                float opacity;
+                double min_extent;
+            };
+            static constexpr std::array<CloudDeckSpec,3> decks={{
+                {0,  6800.0,  9800.0, 24000.0, 11800.0, 32000.0,  18.0, 24.5,  -7.5, 11.5, 18.0, 24.5, 0.96f,  72000.0},
+                {1, 16800.0, 19200.0, 16400.0,  6200.0, 32000.0, -13.5, 19.5,   9.2, -6.4, 15.0,  8.0, 0.88f,  96000.0},
+                {2, 32000.0, 34600.0, 36000.0, 18000.0, 38000.0,  34.0, 13.5,  22.0,  8.5, 34.0, 13.5, 0.82f, 132000.0}
+            }};
+            // Sort back-to-front by vertical distance from camera so high decks blend cleanly behind lower decks,
+            // AND hardware depth test naturally occludes lower clouds behind tall snow-capped mountain peaks!
+            std::array<int,3> order_idx={2,1,0};
+            std::sort(order_idx.begin(),order_idx.end(),[&](int a,int b) {
+                const double ma=0.5*(decks[std::size_t(a)].y_bot+decks[std::size_t(a)].y_top);
+                const double mb=0.5*(decks[std::size_t(b)].y_bot+decks[std::size_t(b)].y_top);
+                return std::abs(ma-eye.y)>std::abs(mb-eye.y);
+            });
 
-            float lit_r=float(0.085+(0.99-0.085)*day_f);
-            float lit_g=float(0.120+(0.99-0.120)*day_f);
-            float lit_b=float(0.195+(1.00-0.195)*day_f);
-            float shd_r=float(0.045+(0.70-0.045)*day_f);
-            float shd_g=float(0.068+(0.79-0.068)*day_f);
-            float shd_b=float(0.120+(0.89-0.120)*day_f);
-            const float tw_cloud=float(twilight_f*0.76);
-            lit_r+=(1.00f-lit_r)*tw_cloud; lit_g+=(0.70f-lit_g)*tw_cloud; lit_b+=(0.45f-lit_b)*tw_cloud;
-            shd_r+=(0.58f-shd_r)*tw_cloud; shd_g+=(0.38f-shd_g)*tw_cloud; shd_b+=(0.44f-shd_b)*tw_cloud;
+            auto wrap01=[](double v) noexcept { double m=std::fmod(v,1.0); return m<0.0?m+1.0:m; };
+            constexpr double synoptic_period=76000.0;
+            const double inv_syn=1.0/synoptic_period;
+            const double u_syn=wrap01((eye.x+cloud_time*4.2+double(world_seed&0xFFFFu)*11.0)*inv_syn);
+            const double v_syn=wrap01((eye.z+cloud_time*3.1+double((world_seed>>16)&0xFFFFu)*17.0)*inv_syn);
 
             const float ex=float(rebased_eye.x), ey=float(rebased_eye.y), ez=float(rebased_eye.z);
-            const float cr=float(cloud_extent);
-            if(eye.y<cloud_y_bot-4.0 || eye.y>cloud_y_top+4.0) {
-                const double proxy_wy=(eye.y<cloud_y_bot)?cloud_y_bot:cloud_y_top;
-                const float cy=float(proxy_wy-y_origin);
-                const float cp[4][3]={{ex-cr,cy,ez-cr},{ex+cr,cy,ez-cr},{ex+cr,cy,ez+cr},{ex-cr,cy,ez+cr}};
-                for(int i:{0,1,2,0,2,3})extra.push_back({cp[i][0],cp[i][1],cp[i][2],1,1,1,1,0,0,0});
-            } else {
-                // Inside the 3D cloud deck: enclose camera in a small proxy cube so all directions raymarch cleanly!
-                const float r=1.5f;
-                const float p[8][3]={
-                    {ex-r,ey-r,ez-r},{ex+r,ey-r,ez-r},{ex+r,ey+r,ez-r},{ex-r,ey+r,ez-r},
-                    {ex-r,ey-r,ez+r},{ex+r,ey-r,ez+r},{ex+r,ey+r,ez+r},{ex-r,ey+r,ez+r}
-                };
-                for(int i:{0,1,2,0,2,3,4,6,5,4,7,6,0,4,5,0,5,1,3,2,6,3,6,7,0,3,7,0,7,4,1,5,6,1,6,2})
-                    extra.push_back({p[i][0],p[i][1],p[i][2],1,1,1,1,0,0,0});
-            }
 
             active_texture_(GL_TEXTURE0);glBindTexture_(GL_TEXTURE_2D,cloud_texture_);
             use_(cloud_program_);
             if(cloud_tex_loc_>=0)uniform1i_(cloud_tex_loc_,0);
             if(cloud_eye_rel_>=0)uniform3f_(cloud_eye_rel_,ex,ey,ez);
-            if(cloud_slab_>=0)uniform3f_(cloud_slab_,float(cloud_y_bot-eye.y),float(cloud_y_top-eye.y),cr);
-            if(cloud_uv_main_>=0)uniform3f_(cloud_uv_main_,float(u_main),float(v_main),float(inv_main));
-            if(cloud_uv_morph_>=0)uniform3f_(cloud_uv_morph_,float(u_morph),float(v_morph),float(inv_morph));
-            if(cloud_uv_cirrus_>=0)uniform3f_(cloud_uv_cirrus_,float(u_cirrus),float(v_cirrus),float(inv_cirrus));
+            if(cloud_uv_synoptic_>=0)uniform3f_(cloud_uv_synoptic_,float(u_syn),float(v_syn),float(inv_syn));
             if(cloud_sun_dir_>=0)uniform3f_(cloud_sun_dir_,float(sun_dir.x),float(sun_dir.y),float(sun_dir.z));
-            if(cloud_opacity_>=0)uniform1f_(cloud_opacity_,0.96f);
-            if(cloud_lit_color_>=0)uniform3f_(cloud_lit_color_,lit_r,lit_g,lit_b);
-            if(cloud_shade_color_>=0)uniform3f_(cloud_shade_color_,shd_r,shd_g,shd_b);
             if(cloud_fog_color_>=0)uniform3f_(cloud_fog_color_,sky_r,sky_g,sky_b);
             glEnable_(GL_BLEND);glBlendFunc_(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
-            temp_draw(extra);extra.clear();
+
+            for(int li:order_idx) {
+                const auto& d=decks[std::size_t(li)];
+                const double cloud_extent=std::max(render_maxdist*2.1,d.min_extent);
+                const float cr=float(cloud_extent);
+                const double inv_main=1.0/d.main_p;
+                const double inv_morph=1.0/d.morph_p;
+                const double inv_cirrus=1.0/d.cirrus_p;
+                const double u_main=wrap01((eye.x+cloud_time*d.wmx)*inv_main);
+                const double v_main=wrap01((eye.z+cloud_time*d.wmz)*inv_main);
+                const double u_morph=wrap01((eye.x+cloud_time*d.wex)*inv_morph);
+                const double v_morph=wrap01((eye.z+cloud_time*d.wez)*inv_morph);
+                const double u_cirrus=wrap01((eye.x+cloud_time*d.wcx)*inv_cirrus);
+                const double v_cirrus=wrap01((eye.z+cloud_time*d.wcz)*inv_cirrus);
+
+                // High-altitude ice cirrus catches warm sunset/sunrise glow slightly longer than lower clouds:
+                const double high_tw=(d.layer_id==2)?std::min(1.0,twilight_f*1.18):twilight_f;
+                float lit_r=float(0.085+(0.99-0.085)*day_f);
+                float lit_g=float(0.120+(0.99-0.120)*day_f);
+                float lit_b=float(0.195+(1.00-0.195)*day_f);
+                float shd_r=float(0.045+(0.69-0.045)*day_f);
+                float shd_g=float(0.068+(0.78-0.068)*day_f);
+                float shd_b=float(0.120+(0.89-0.120)*day_f);
+                const float tw_cloud=float(high_tw*0.78);
+                lit_r+=(1.00f-lit_r)*tw_cloud; lit_g+=(0.70f-lit_g)*tw_cloud; lit_b+=(0.45f-lit_b)*tw_cloud;
+                shd_r+=(0.58f-shd_r)*tw_cloud; shd_g+=(0.38f-shd_g)*tw_cloud; shd_b+=(0.44f-shd_b)*tw_cloud;
+
+                extra.clear();
+                if(eye.y<d.y_bot-6.0 || eye.y>d.y_top+6.0) {
+                    const double proxy_wy=(eye.y<d.y_bot)?d.y_bot:d.y_top;
+                    const float cy=float(proxy_wy-y_origin);
+                    const float cp[4][3]={{ex-cr,cy,ez-cr},{ex+cr,cy,ez-cr},{ex+cr,cy,ez+cr},{ex-cr,cy,ez+cr}};
+                    for(int i:{0,1,2,0,2,3})extra.push_back({cp[i][0],cp[i][1],cp[i][2],1,1,1,1,0,0,0});
+                } else {
+                    const float r=1.8f;
+                    const float p[8][3]={
+                        {ex-r,ey-r,ez-r},{ex+r,ey-r,ez-r},{ex+r,ey+r,ez-r},{ex-r,ey+r,ez-r},
+                        {ex-r,ey-r,ez+r},{ex+r,ey-r,ez+r},{ex+r,ey+r,ez+r},{ex-r,ey+r,ez+r}
+                    };
+                    for(int i:{0,1,2,0,2,3,4,6,5,4,7,6,0,4,5,0,5,1,3,2,6,3,6,7,0,3,7,0,7,4,1,5,6,1,6,2})
+                        extra.push_back({p[i][0],p[i][1],p[i][2],1,1,1,1,0,0,0});
+                }
+
+                if(cloud_layer_loc_>=0)uniform1i_(cloud_layer_loc_,d.layer_id);
+                if(cloud_slab_>=0)uniform3f_(cloud_slab_,float(d.y_bot-eye.y),float(d.y_top-eye.y),cr);
+                if(cloud_uv_main_>=0)uniform3f_(cloud_uv_main_,float(u_main),float(v_main),float(inv_main));
+                if(cloud_uv_morph_>=0)uniform3f_(cloud_uv_morph_,float(u_morph),float(v_morph),float(inv_morph));
+                if(cloud_uv_cirrus_>=0)uniform3f_(cloud_uv_cirrus_,float(u_cirrus),float(v_cirrus),float(inv_cirrus));
+                if(cloud_opacity_>=0)uniform1f_(cloud_opacity_,d.opacity);
+                if(cloud_lit_color_>=0)uniform3f_(cloud_lit_color_,lit_r,lit_g,lit_b);
+                if(cloud_shade_color_>=0)uniform3f_(cloud_shade_color_,shd_r,shd_g,shd_b);
+                temp_draw(extra);
+            }
+            extra.clear();
             glDisable_(GL_BLEND);
             use_(0);
             glBindTexture_(GL_TEXTURE_2D,0);

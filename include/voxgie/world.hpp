@@ -169,6 +169,9 @@ public:
     // False means invalid coordinates/material or the edited-chunk budget was reached.
     bool set(Vec3 p, Voxel value);
     Chunk chunk(Vec3 c) const;
+    // Thread-safe pure procedural chunk synthesis (bypasses mutable gen_cache_).
+    // Caller must verify !has_chunk(c) on the World-owning thread first.
+    Chunk generate_procedural_chunk(Vec3 c) const;
     // Conservative proof for unedited generator extremes; nullopt means unknown,
     // not necessarily non-uniform. Respect visible body overlays when requested.
     std::optional<Voxel> known_uniform_chunk(Vec3 c, bool include_body_view) const noexcept;
