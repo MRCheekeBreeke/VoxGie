@@ -134,7 +134,8 @@ struct MacroNode {
     float cont = 0.0f;
     float plain_calm = 0.0f;
     float hill_prov = 0.0f;
-    float plate_seam = 0.0f;
+    float belt = 0.0f;
+    float horizon_arc = 0.0f;
     float super_node_noise = 0.0f;
     float lithology_f = 0.0f;
 };
@@ -163,14 +164,34 @@ RealisticClimate sample_macro_climate_uncached(double x, double z, std::uint64_t
 MacroNode eval_macro_node_at(double x, double z, std::uint64_t sm) noexcept {
     const RealisticClimate c = sample_macro_climate_uncached(x, z, sm);
 
-    const double cont = fbm2(x, z, 22000.0, 3, sm ^ 0xE101ULL);
-    const double plain_calm = smoothstep(-0.15, 0.38, vnoise2(x, z, 3400.0, sm ^ 0xE102ULL));
-    const double hill_prov = std::max(0.0, vnoise2(x, z, 2600.0, sm ^ 0xE105ULL) - 0.18) / 0.82;
+    const double cont = fbm2(x, z, 26000.0, 3, sm ^ 0xE101ULL);
+    const double plain_calm = smoothstep(-0.15, 0.38, vnoise2(x, z, 3600.0, sm ^ 0xE102ULL));
+    const double hill_prov = smoothstep(0.02, 0.56, vnoise2(x, z, 2600.0, sm ^ 0xE105ULL));
 
-    const double mw_x = x + fbm2(x, z, 9200.0, 2, sm ^ 0xE201ULL) * 5400.0;
-    const double mw_z = z + fbm2(x - 4100.0, z + 3700.0, 9200.0, 2, sm ^ 0xE202ULL) * 5400.0;
-    const double plate_seam = 1.0 - std::abs(fbm2(mw_x, mw_z, 26000.0, 2, sm ^ 0xE203ULL));
-    const double super_node_noise = smoothstep(0.05, 0.62, vnoise2(mw_x, mw_z, 19000.0, sm ^ 0xE307ULL));
+    // Tectonic convergence chains: narrow finite mountain ranges (~13% of world), leaving ~87% open plains/hills!
+    const double mw_x = x + fbm2(x, z, 13000.0, 2, sm ^ 0xE201ULL) * 6800.0;
+    const double mw_z = z + fbm2(x - 4100.0, z + 3700.0, 13000.0, 2, sm ^ 0xE202ULL) * 6800.0;
+    const double plate_wave = std::abs(fbm2(mw_x, mw_z, 44000.0, 2, sm ^ 0xE203ULL));
+    const double seam_core = std::clamp(1.0 - plate_wave / 0.115, 0.0, 1.0);
+    // Break closed zero-crossing loops into finite mountain arcs separated by wide open passes & basins:
+    const double range_gate = smoothstep(-0.04, 0.22, fbm2(mw_x + 19300.0, mw_z - 14700.0, 36000.0, 2, sm ^ 0xE204ULL));
+    // Gentle multi-kilometer spawn basin fade (0.75 km .. 2.2 km) so no tectonic ridge ever cuts across (0,0) or forms walls:
+    const double dist_origin = std::hypot(x, z);
+    const double origin_tectonic = smoothstep(7500.0, 22000.0, dist_origin);
+    const double tectonic_belt = seam_core * range_gate * origin_tectonic;
+
+    // One distant showcase massif ~2.6 km away in a single ~30-degree compass sector on the far horizon:
+    const double az = double(sm & 0xFFFFu) * (6.283185307179586 / 65536.0);
+    const double cos_az = std::cos(az), sin_az = std::sin(az);
+    const double hx = cos_az * 26000.0;
+    const double hz = sin_az * 26000.0;
+    const double dx_h = (x - hx) * cos_az + (z - hz) * sin_az;
+    const double dz_h = -(x - hx) * sin_az + (z - hz) * cos_az;
+    const double horizon_arc = std::exp(-(dx_h * dx_h) / (7800.0 * 7800.0) - (dz_h * dz_h) / (9200.0 * 9200.0));
+    const double horizon_belt = std::clamp((horizon_arc - 0.12) / 0.88, 0.0, 1.0) * origin_tectonic;
+
+    const double belt = std::max(tectonic_belt, horizon_belt);
+    const double super_node_noise = smoothstep(0.18, 0.68, vnoise2(mw_x, mw_z, 24000.0, sm ^ 0xE307ULL));
     const double lith_f = vnoise2(x, z, 2800.0, sm ^ 0xF201ULL) * 4.0;
 
     MacroNode out{};
@@ -182,7 +203,8 @@ MacroNode eval_macro_node_at(double x, double z, std::uint64_t sm) noexcept {
     out.cont = static_cast<float>(cont);
     out.plain_calm = static_cast<float>(plain_calm);
     out.hill_prov = static_cast<float>(hill_prov);
-    out.plate_seam = static_cast<float>(plate_seam);
+    out.belt = static_cast<float>(belt);
+    out.horizon_arc = static_cast<float>(horizon_arc);
     out.super_node_noise = static_cast<float>(super_node_noise);
     out.lithology_f = static_cast<float>(lith_f);
     return out;
@@ -286,7 +308,8 @@ MacroNode sample_macro_fields(std::int64_t ix, std::int64_t iz, std::uint64_t sm
     out.cont             = bilerp(n00.cont,             n10.cont,             n01.cont,             n11.cont);
     out.plain_calm       = bilerp(n00.plain_calm,       n10.plain_calm,       n01.plain_calm,       n11.plain_calm);
     out.hill_prov        = bilerp(n00.hill_prov,        n10.hill_prov,        n01.hill_prov,        n11.hill_prov);
-    out.plate_seam       = bilerp(n00.plate_seam,       n10.plate_seam,       n01.plate_seam,       n11.plate_seam);
+    out.belt             = bilerp(n00.belt,             n10.belt,             n01.belt,             n11.belt);
+    out.horizon_arc      = bilerp(n00.horizon_arc,      n10.horizon_arc,      n01.horizon_arc,      n11.horizon_arc);
     out.super_node_noise = bilerp(n00.super_node_noise, n10.super_node_noise, n01.super_node_noise, n11.super_node_noise);
     out.lithology_f      = bilerp(n00.lithology_f,      n10.lithology_f,      n01.lithology_f,      n11.lithology_f);
     return out;
@@ -374,84 +397,80 @@ RawRealisticHeight eval_realistic_height(std::int64_t ix, std::int64_t iz, bool 
         double(mf.birch_prov)
     };
 
-    // Spawn sanctuary factor: keeps r < 140 around (0,0) as an open scenic valley/meadow,
-    // smoothly releasing full tectonic & canyon relief by r = 460 voxels (46 m).
     const double dist_origin = std::hypot(x, z);
-    const double spawn_open = smoothstep(140.0, 480.0, dist_origin);
+    // Gentle rolling relief right from spawn (0.35 at origin -> 1.0 by 160 m) — zero artificial pit!
+    const double hill_open = 0.35 + 0.65 * smoothstep(140.0, 1600.0, dist_origin);
+    const double canyon_open = smoothstep(1200.0, 4800.0, dist_origin);
 
-    // 1. Continental base & open plains / broad valleys (~62% of world has orogeny == 0!):
+    // 1. Continental base & open plains / broad valleys (~86% of world has belt == 0!):
     const double cont = double(mf.cont);
     const double plain_calm = double(mf.plain_calm);
-    const double gentle_undulation = fbm2(x, z, 680.0, 3, sm ^ 0xE103ULL) * (28.0 - 17.0 * plain_calm);
+    const double broad_swell = fbm2(x, z, 2400.0, 2, sm ^ 0xE109ULL) * (95.0 - 55.0 * plain_calm);
+    const double gentle_undulation = fbm2(x, z, 760.0, 3, sm ^ 0xE103ULL) * (34.0 - 20.0 * plain_calm);
     const double micro_relief = fast ? 0.0
-        : vnoise2(x, z, 52.0, sm ^ 0xE104ULL) * (3.6 - 2.6 * plain_calm);
+        : vnoise2(x, z, 56.0, sm ^ 0xE104ULL) * (3.2 - 2.3 * plain_calm);
 
-    double h = 14.0 + cont * 95.0 + gentle_undulation + micro_relief;
+    // Keep exact spawn patch gently above sea level while preserving natural seed elevation variety:
+    const double sea_guard = 1.0 - smoothstep(160.0, 1200.0, dist_origin);
+    const double base_cont = (cont < 0.0) ? (cont * (1.0 - 0.88 * sea_guard) + 0.06 * sea_guard) : cont;
+    double h = 24.0 + base_cont * 210.0 + broad_swell * (0.45 + 0.55 * hill_open) + gentle_undulation + micro_relief;
 
     // Scenic rolling hills / sopki / karst towers / badlands mesas outside flattest plains:
     const double hill_prov = double(mf.hill_prov);
     if (hill_prov > 0.001) {
-        const double sopka = std::pow(hill_prov, 1.5) * (240.0 + 460.0 * std::max(0.0, fbm2(x, z, 480.0, 3, sm ^ 0xE106ULL)));
-        h += sopka * spawn_open;
+        const double hill_wave = 0.35 + 0.65 * std::clamp(fbm2(x, z, 820.0, 3, sm ^ 0xE106ULL) * 1.4 + 0.5, 0.0, 1.0);
+        const double sopka = std::pow(hill_prov, 1.25) * 860.0 * hill_wave;
+        h += sopka * hill_open;
     }
-    if (clim.karst_prov > 0.28 && clim.moisture > 0.0) {
-        const double kw = smoothstep(0.28, 0.56, clim.karst_prov) * spawn_open;
-        const double tower = std::pow(std::max(0.0, ridged2(x, z, 340.0, 3, sm ^ 0xE107ULL) - 0.35) / 0.65, 1.6);
-        h += kw * tower * 1450.0;
+    if (clim.karst_prov > 0.30 && clim.moisture > 0.04) {
+        const double kw = smoothstep(0.30, 0.58, clim.karst_prov) * canyon_open;
+        const double tower = std::pow(std::max(0.0, ridged2(x, z, 520.0, 3, sm ^ 0xE107ULL) - 0.38) / 0.62, 1.6);
+        h += kw * tower * 1050.0;
     }
-    if (clim.mesa_prov > 0.20 && clim.temp > 0.32 && clim.moisture < 0.05) {
-        const double mw = smoothstep(0.20, 0.50, clim.mesa_prov) * spawn_open;
-        const double raw_mesa = std::clamp(fbm2(x, z, 540.0, 3, sm ^ 0xE108ULL) * 1.6, -0.4, 1.0);
+    if (clim.mesa_prov > 0.22 && clim.temp > 0.32 && clim.moisture < 0.05) {
+        const double mw = smoothstep(0.22, 0.52, clim.mesa_prov) * canyon_open;
+        const double raw_mesa = std::clamp(fbm2(x, z, 760.0, 3, sm ^ 0xE108ULL) * 1.55, -0.4, 1.0);
         if (raw_mesa > 0.05) {
             // Stratified flat-topped canyonlands terraces!
             const double stepped = std::floor(raw_mesa * 5.0) / 5.0 +
-                                   smoothstep(0.75, 0.98, std::fmod(raw_mesa * 5.0, 1.0)) * 0.2;
-            h += mw * stepped * 1650.0;
+                                   smoothstep(0.72, 0.98, std::fmod(raw_mesa * 5.0, 1.0)) * 0.2;
+            h += mw * stepped * 1250.0;
         }
     }
 
-    // 2. Tectonic Orogenic Belts: Foothills -> 1-3.8 km Cordilleras -> 4.5-8.85 km Everest Massifs!
-    const double plate_seam = double(mf.plate_seam);
-    const double az = double(sm & 0xFFFFu) * (6.283185307179586 / 65536.0);
-    const double cos_az = std::cos(az), sin_az = std::sin(az);
-    const double hx = cos_az * 21500.0;
-    const double hz = sin_az * 21500.0;
-    const double dx_h = (x - hx) * cos_az + (z - hz) * sin_az;
-    const double dz_h = -(x - hx) * sin_az + (z - hz) * cos_az;
-    const double horizon_arc = std::exp(-(dx_h * dx_h) / (5600.0 * 5600.0) - (dz_h * dz_h) / (15500.0 * 15500.0));
-
-    const double belt_raw = std::max(plate_seam, 0.56 + 0.43 * horizon_arc);
-    const double belt = std::clamp((belt_raw - 0.57) / 0.43, 0.0, 1.0) * smoothstep(220.0, 1100.0, dist_origin);
+    // 2. Tectonic Orogenic Belts: Foothills -> 1-3.2 km Cordilleras -> 4.8-8.85 km Everest Massifs!
+    const double belt = double(mf.belt);
+    const double horizon_arc = double(mf.horizon_arc);
 
     if (belt > 0.0) {
-        // Multi-scale ridged alpine relief with glacial U-valley carving between peaks!
-        const double rw_x = x + fbm2(x, z, 1800.0, 2, sm ^ 0xE301ULL) * 720.0;
-        const double rw_z = z + fbm2(x + 930.0, z - 710.0, 1800.0, 2, sm ^ 0xE302ULL) * 720.0;
-        const double macro_ridge = ridged2(rw_x, rw_z, 5400.0, 3, sm ^ 0xE303ULL);
-        const double meso_ridge = ridged2(rw_x, rw_z, 1450.0, 3, sm ^ 0xE304ULL);
+        // Multi-scale ridged alpine relief with broad glacial U-valley passes between peaks!
+        const double rw_x = x + fbm2(x, z, 2400.0, 2, sm ^ 0xE301ULL) * 850.0;
+        const double rw_z = z + fbm2(x + 930.0, z - 710.0, 2400.0, 2, sm ^ 0xE302ULL) * 850.0;
+        const double macro_ridge = ridged2(rw_x, rw_z, 6400.0, 3, sm ^ 0xE303ULL);
+        const double meso_ridge = ridged2(rw_x, rw_z, 1800.0, 3, sm ^ 0xE304ULL);
         const double horn_spur = fast
-            ? ridged2(x, z, 420.0, 2, sm ^ 0xE305ULL)
-            : ridged2(x, z, 420.0, 4, sm ^ 0xE305ULL);
+            ? ridged2(x, z, 520.0, 2, sm ^ 0xE305ULL)
+            : ridged2(x, z, 520.0, 4, sm ^ 0xE305ULL);
 
         // Glacial valley carving: carves broad, walkable U-shaped alpine valleys & mountain passes
-        // right between towering kilometer-high peaks!
-        const double valley_pass = std::abs(vnoise2(rw_x, rw_z, 3100.0, sm ^ 0xE306ULL));
-        const double valley_keep = 0.28 + 0.72 * smoothstep(0.05, 0.42, valley_pass);
+        // right between kilometer-high peaks!
+        const double valley_pass = std::abs(vnoise2(rw_x, rw_z, 3600.0, sm ^ 0xE306ULL));
+        const double valley_keep = 0.24 + 0.76 * smoothstep(0.06, 0.44, valley_pass);
 
         // Smooth piedmont ramp -> kilometer cordilleras -> Himalayan / Everest culminations:
-        const double piedmont = std::pow(belt, 1.85) * 6800.0;
-        const double cordillera = std::pow(std::max(0.0, (belt - 0.24) / 0.76), 1.55) *
-                                  (14000.0 + 26000.0 * macro_ridge) * valley_keep;
+        const double piedmont = std::pow(belt, 1.85) * 4800.0;
+        const double cordillera = std::pow(std::max(0.0, (belt - 0.24) / 0.76), 1.50) *
+                                  (10500.0 + 21500.0 * macro_ridge) * valley_keep;
 
         // Everest-class super-massif culmination nodes (peaks up to 88,480 voxels = 8,848.0 m!):
-        const double super_node = std::max(double(mf.super_node_noise), horizon_arc * 0.96);
-        const double himalaya_env = std::pow(std::max(0.0, (belt - 0.44) / 0.56), 1.28) * super_node;
-        const double horn_peak = std::pow(std::clamp(0.48 * macro_ridge + 0.34 * meso_ridge + 0.18 * horn_spur, 0.0, 1.0), 1.12);
-        const double everest_lift = himalaya_env * (26000.0 + 46000.0 * horn_peak) * (0.50 + 0.50 * valley_keep);
+        const double super_node = std::max(double(mf.super_node_noise), horizon_arc * 0.98);
+        const double himalaya_env = std::pow(std::max(0.0, (belt - 0.42) / 0.58), 1.25) * super_node;
+        const double horn_peak = std::pow(std::clamp(0.48 * macro_ridge + 0.34 * meso_ridge + 0.18 * horn_spur, 0.0, 1.0), 1.10);
+        const double everest_lift = himalaya_env * (28000.0 + 50000.0 * horn_peak) * (0.52 + 0.48 * valley_keep);
 
         // Fine crag & couloir detail scaled by mountain height:
-        const double crag_detail = (meso_ridge - 0.45) * 2200.0 * belt +
-                                   (horn_spur - 0.45) * 950.0 * belt;
+        const double crag_detail = (meso_ridge - 0.45) * 1800.0 * belt +
+                                   (horn_spur - 0.45) * 780.0 * belt;
 
         h += piedmont + cordillera + everest_lift + crag_detail;
     }
@@ -495,14 +514,14 @@ RawRealisticHeight eval_realistic_height(std::int64_t ix, std::int64_t iz, bool 
         }
     }
 
-    // Gentle spawn comfort clamp right around (0, 0) so spawn is always dry & pleasant:
-    if (dist_origin < 140.0) {
-        const double k = 1.0 - smoothstep(45.0, 140.0, dist_origin);
-        h = h * (1.0 - k) + (11.0 + 4.0 * vnoise2(x, z, 48.0, sm ^ 0xF109ULL)) * k;
-        if (dist_origin < 96.0) {
-            water_y = -1000;
-            flags &= ~std::uint8_t(3u);
-        }
+    // Keep exact spawn dry if (0,0) happens to fall in a shallow pond/sea — NEVER pull hills down into a pit!
+    if (dist_origin < 220.0 && h < 10.0) {
+        const double k = 1.0 - smoothstep(60.0, 220.0, dist_origin);
+        h = h * (1.0 - k) + 10.0 * k;
+    }
+    if (dist_origin < 96.0) {
+        water_y = -1000;
+        flags &= ~std::uint8_t(3u);
     }
 
     const int ground_y = std::clamp(int(std::lround(h)), realistic_stone_floor + 512, realistic_max_summit_y);
@@ -714,7 +733,7 @@ Biome eval_subterranean_biome_fast(int ground_y, std::int64_t x, std::int64_t y,
                                    std::uint64_t sm) noexcept {
     const std::int64_t depth = std::int64_t(ground_y) - y;
     const MacroNode mf = sample_macro_fields(x, z, sm);
-    if (depth > 28) {
+    if (depth > 48) {
         const double w3 = vnoise3(double(x), double(y), double(z), 180.0, sm ^ 0x3DB1ULL);
         if (double(y) < -1450.0 + w3 * 240.0) {
             return Biome::basalt_depths;
@@ -959,8 +978,8 @@ Biome sample_realistic_biome_3d(Vec3 pos, std::uint64_t seed) noexcept {
     const auto raw = eval_realistic_height(pos.x, pos.z, true, seed);
     const std::int64_t depth = std::int64_t(raw.ground_y) - pos.y;
 
-    // Subterranean 3D biomes when > 28 voxels (2.8 m) underground:
-    if (depth > 28) {
+    // Subterranean 3D biomes when > 48 voxels (4.8 m) underground:
+    if (depth > 48) {
         const double w3 = vnoise3(double(pos.x), double(pos.y), double(pos.z), 180.0, sm ^ 0x3DB1ULL);
         if (double(pos.y) < -1450.0 + w3 * 240.0) {
             return Biome::basalt_depths;
@@ -1137,11 +1156,6 @@ void realistic_region_vertical_bounds(std::int64_t min_x, std::int64_t min_z, in
 
     // 3x3 probe with non-populating macro lookup + terrain-aware envelope padding:
     // avoids computing 81-node MacroTiles on sparse horizon queries while keeping flat plains tight!
-    const std::uint64_t sm = world_seed_mix(seed);
-    const double az = double(sm & 0xFFFFu) * (6.283185307179586 / 65536.0);
-    const double cos_az = std::cos(az), sin_az = std::sin(az);
-    const double hx = cos_az * 21500.0, hz = sin_az * 21500.0;
-
     int lo = realistic_max_summit_y;
     int hi = realistic_stone_floor;
     double max_belt = 0.0;
@@ -1158,25 +1172,20 @@ void realistic_region_vertical_bounds(std::int64_t min_x, std::int64_t min_z, in
             lo = std::min(lo, r.ground_y);
             hi = std::max(hi, std::max(r.ground_y, r.water_y));
 
-            if (mf.hill_prov > 0.02f || mf.karst_prov > 0.24f || mf.mesa_prov > 0.16f) {
+            if (mf.hill_prov > 0.01f || mf.karst_prov > 0.20f || mf.mesa_prov > 0.14f) {
                 has_upland_feature = true;
             }
-            const double dx_h = (double(sx) - hx) * cos_az + (double(sz) - hz) * sin_az;
-            const double dz_h = -(double(sx) - hx) * sin_az + (double(sz) - hz) * cos_az;
-            const double horizon_arc = std::exp(-(dx_h * dx_h) / (5600.0 * 5600.0) - (dz_h * dz_h) / (15500.0 * 15500.0));
-            const double belt_raw = std::max(double(mf.plate_seam) + 0.035, 0.56 + 0.43 * horizon_arc);
-            const double belt = std::clamp((belt_raw - 0.57) / 0.43, 0.0, 1.0);
-            max_belt = std::max(max_belt, belt);
+            max_belt = std::max(max_belt, std::max(double(mf.belt), double(mf.horizon_arc)));
         }
     }
 
-    int pad = 48;
+    int pad = 128;
     if (max_belt > 0.0) {
-        pad = std::min(3600, int(double(half) * (1.20 + 2.80 * max_belt)) + 96);
-    } else if (has_upland_feature || (hi - lo) > 90) {
-        pad = std::min(960, int(double(half) * 1.50) + 64);
+        pad = std::min(6400, int(double(half) * (2.25 + 10.50 * max_belt)) + 280);
+    } else if (has_upland_feature || (hi - lo) > 60) {
+        pad = std::min(1600, int(double(half) * 2.75) + 280);
     } else {
-        pad = std::min(128, 36 + half / 12);
+        pad = std::min(384, 160 + half);
     }
 
     out_min_y = std::max(realistic_stone_floor, lo - pad);

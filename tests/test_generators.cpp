@@ -3,6 +3,7 @@
 #include "voxgie/world_catalog.hpp"
 #include "voxgie/storage.hpp"
 #include "voxgie/lod.hpp"
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -249,6 +250,54 @@ int main() {
         CHECK(open_plain_cols >= 250);  // Abundant open, gentle, buildable plains/valleys!
         CHECK(max_peak_y >= 45000);     // Everest-class massifs (> 4.5 km up to 8.85 km)!
         CHECK(max_peak_y <= realistic_max_summit_y);
+
+        // Regression guard across 25 seeds: spawn at (0,0) must NEVER sit at the bottom of an
+        // artificial crater/pit or be enclosed by towering above-cloud walls on every seed!
+        for (std::uint64_t s = 1; s <= 25; ++s) {
+            const std::uint64_t test_seed = s * 0x9E3779B97F4A7C15ULL;
+            const auto c0 = sample_earth_column_fast(TerrainVersion::realistic, 0, 0, test_seed);
+            CHECK(c0.ground_y >= 8);
+            CHECK(c0.water_y <= c0.ground_y);
+
+            double sum_r20 = 0.0;
+            int open_r500_dirs = 0;
+            for (int a = 0; a < 8; ++a) {
+                const double ang = double(a) * (6.283185307179586 / 8.0);
+                const double ca = std::cos(ang), sa = std::sin(ang);
+                const int y_r20 = sample_earth_column_fast(
+                    TerrainVersion::realistic, std::llround(ca * 200.0), std::llround(sa * 200.0), test_seed).ground_y;
+                const int y_r110 = sample_earth_column_fast(
+                    TerrainVersion::realistic, std::llround(ca * 1100.0), std::llround(sa * 1100.0), test_seed).ground_y;
+                const int y_r500 = sample_earth_column_fast(
+                    TerrainVersion::realistic, std::llround(ca * 5000.0), std::llround(sa * 5000.0), test_seed).ground_y;
+                sum_r20 += double(y_r20);
+                // No multi-kilometer cliff ring at r = 110 m (stay below cloud base 1140 voxels):
+                CHECK(y_r110 < 1140);
+                if (y_r500 < 1600) ++open_r500_dirs;
+            }
+            // No local sinkhole right at (0,0) relative to r = 20 m ring:
+            CHECK((sum_r20 / 8.0) - double(c0.ground_y) < 120.0);
+            // Wide open lowland/hill horizons in almost all directions at r = 500 m:
+            CHECK(open_r500_dirs >= 6);
+        }
+
+        // Verify realistic_region_vertical_bounds conservatively envelopes actual surface heights across LOD spans:
+        for (int span : {32, 64, 128, 256, 512}) {
+            for (std::int64_t rz = -12000; rz <= 12000; rz += 6000) {
+                for (std::int64_t rx = -12000; rx <= 12000; rx += 6000) {
+                    int bmin = 0, bmax = 0;
+                    realistic_region_vertical_bounds(rx, rz, span, 777777ULL, bmin, bmax);
+                    const int step = span / 4;
+                    for (int dz = 0; dz <= span; dz += step) {
+                        for (int dx = 0; dx <= span; dx += step) {
+                            const auto c = sample_earth_column(TerrainVersion::realistic, rx + dx, rz + dz, 777777ULL);
+                            CHECK(c.ground_y >= bmin);
+                            CHECK(std::max(c.ground_y, c.water_y) <= bmax);
+                        }
+                    }
+                }
+            }
+        }
 
         // Verify 3D vertical biome zonation on lowland, high mountain summit, & underground caverns
         const Biome lowland_b = biome_at_3d(TerrainVersion::realistic, 777777ULL, {0, 30, 0});

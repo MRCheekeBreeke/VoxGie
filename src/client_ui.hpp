@@ -87,9 +87,9 @@ bool valid_world_title_input(std::string_view s) noexcept {
 }
 
 std::string translate_status_label(const Localization& i18n, std::string_view raw) {
-    if (raw == "CONNECTING") return i18n.str("status.connecting");
-    if (raw == "CONNECTED") return i18n.str("status.connected");
-    if (raw == "SYNCING ENTITIES") return i18n.str("status.syncing_entities");
+    if (raw == "CONNECTING") return i18n.str("hud.connecting");
+    if (raw == "CONNECTED") return i18n.str("hud.connected");
+    if (raw == "SYNCING ENTITIES") return i18n.str("hud.syncing_entities");
     if (raw == "SERVER UNAVAILABLE") return i18n.str("status.server_unavailable");
     if (raw == "INVALID IPV4 ADDRESS") return i18n.str("status.invalid_ipv4");
     if (raw == "SOCKET ERROR") return i18n.str("status.socket_error");

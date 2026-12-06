@@ -410,7 +410,7 @@ int main(int argc, char** argv) {
             unsigned p=27022; in_addr parsed{};
             if(colon==std::string::npos) ip=value;
             else {auto [end,ec]=std::from_chars(value.data()+colon+1,value.data()+value.size(),p);if(ec!=std::errc{} || end!=value.data()+value.size()) p=0;}
-            if(inet_pton(AF_INET,ip.c_str(),&parsed)!=1 || p==0 || p>65535) {menu_message=i18n.str("servers.invalid");return;}
+            if(inet_pton(AF_INET,ip.c_str(),&parsed)!=1 || p==0 || p>65535) {menu_message=i18n.str("servers.bad_addr");return;}
             host=ip;port=p;external=true;chosen=true;
             std::cout<<"CONNECTING TO "<<host<<":"<<port<<std::endl;
         };
@@ -730,7 +730,7 @@ int main(int argc, char** argv) {
                         const std::string seed_badge = (w.seed != 0)
                             ? ("  /  " + i18n.str("worlds.seed") + " " + format_world_seed(w.seed))
                             : "";
-                        const std::string meta = gen_badge + seed_badge + "  /  " + i18n.str("worlds.chunks") + " " + std::to_string(w.modified_chunks) + "  /  " + w.folder_id;
+                        const std::string meta = gen_badge + seed_badge + "  /  " + i18n.str("worlds.chunks_edited") + " " + std::to_string(w.modified_chunks) + "  /  " + w.folder_id;
                         text_fit(renderer,174,ry+31,610,meta,1,{195,228,206,255});
                     }
                     if(saved_worlds.size() > 5) {
@@ -745,7 +745,7 @@ int main(int argc, char** argv) {
                 rect(renderer,410,406,255,40,{53,95,77,255});
                 text_centered(renderer,410,255,419,i18n.str("worlds.create"),2,{235,245,237,255});
                 rect(renderer,680,406,120,40,saved_worlds.empty()?SDL_Color{32,48,48,255}:(delete_confirm?SDL_Color{168,64,58,255}:SDL_Color{82,52,54,255}));
-                text_centered(renderer,680,120,419,i18n.str(delete_confirm?"worlds.delete_confirm":"worlds.delete"),2,{245,235,235,255});
+                text_centered(renderer,680,120,419,i18n.str(delete_confirm?"worlds.confirm_delete":"worlds.delete"),2,{245,235,235,255});
                 rect(renderer,300,458,360,40,{53,95,77,255});
                 text_centered(renderer,300,360,471,i18n.str("menu.back"),2,{235,245,237,255});
                 if(!menu_message.empty()) text_centered(renderer,160,640,504,menu_message,1,{255,190,170,255});
@@ -767,7 +767,7 @@ int main(int argc, char** argv) {
                 rect(renderer,708,124,92,38,{53,95,77,255});
                 text_centered(renderer,708,92,138,i18n.str("create.seed_reroll"),1,{215,242,226,255});
 
-                text(renderer,160,171,i18n.str("create.generator_label"),1,{190,220,200,255});
+                text(renderer,160,171,i18n.str("create.generator"),1,{190,220,200,255});
 
                 for(std::size_t gi=0; gi<4; ++gi) {
                     const auto preset = all_generator_presets[gi];
@@ -841,20 +841,20 @@ int main(int argc, char** argv) {
                 rect(renderer,260,185,440,40,settings.lod_distant_x2?SDL_Color{83,150,110,255}:SDL_Color{53,95,77,255});
                 text_fit(renderer,275,197,415,i18n.str(settings.lod_distant_x2?"exp.lod_x2_on":"exp.lod_x2_off"),2,{235,245,237,255});
                 text_fit(renderer,260,242,480,i18n.str("exp.desc1"),1,{190,220,200,255});
-                text_fit(renderer,260,260,480,i18n.str("exp.effective")+" "+std::to_string(eff_total)+" "+i18n.str("settings.chunks")+" ("+std::to_string((eff_total*16+5)/10)+" M)",1,{190,220,200,255});
+                text_fit(renderer,260,260,480,i18n.str("exp.effective_view")+" "+std::to_string(eff_total)+" "+i18n.str("settings.chunks")+" ("+std::to_string((eff_total*16+5)/10)+" M)",1,{190,220,200,255});
                 rect(renderer,260,430,440,40,{53,95,77,255});
                 text_centered(renderer,260,440,442,i18n.str("exp.back_graphics"),2,{235,245,237,255});
             } else {
                 text_fit(renderer,220,116,520,i18n.str("servers.prompt"),1,{190,220,200,255});
                 rect(renderer,220,143,520,40,{40,68,61,255});text(renderer,232,155,address,2,{235,245,237,255});
                 rect(renderer,220,195,520,40,{83,150,110,255});text_centered(renderer,220,520,207,i18n.str("servers.connect"),2,{12,35,25,255});
-                text_fit(renderer,220,245,520,i18n.str("servers.local"),1,{190,220,200,255});
+                text_fit(renderer,220,245,520,i18n.str("servers.local_title"),1,{190,220,200,255});
                 for(std::size_t i=0;i<found.size();++i) text(renderer,230,260+int(i)*24,found[i].ip+":"+std::to_string(found[i].port),2,{235,245,237,255});
                 if(found.empty()) text_fit(renderer,230,275,500,i18n.str("servers.searching"),1,{170,195,180,255});
                 rect(renderer,220,430,520,40,{53,95,77,255});text_centered(renderer,220,520,442,i18n.str("menu.back"),2,{235,245,237,255});
                 if(!menu_message.empty()) text_fit(renderer,220,490,520,menu_message,1,{255,190,170,255});
             }
-            text_centered(renderer,20,920,520,session_log.active()?i18n.str("log.privacy"):session_logging?i18n.str("log.unavail"):i18n.str("log.disabled"),1,{255,190,170,255});
+            text_centered(renderer,20,920,520,session_log.active()?i18n.str("hud.session_log_active"):session_logging?i18n.str("hud.session_log_unavail"):i18n.str("hud.session_log_off"),1,{255,190,170,255});
             SDL_RenderPresent(renderer);SDL_Delay(16);
         }
         SDL_StopTextInput();if(scan!=invalid_socket) net_close(scan);
@@ -880,7 +880,7 @@ int main(int argc, char** argv) {
                 SDL_Event event;while(SDL_PollEvent(&event)) if(event.type==SDL_QUIT || (event.type==SDL_KEYDOWN && event.key.keysym.sym==SDLK_ESCAPE)) {running=false;server_running=false;}
                 SDL_SetRenderDrawColor(renderer,12,28,31,255);SDL_RenderClear(renderer);
                 text_centered(renderer,0,960,210,i18n.str("loading.title"),4,{160,235,194,255});
-                text_centered(renderer,0,960,285,i18n.str("loading.opening"),2,{225,240,226,255});
+                text_centered(renderer,0,960,285,i18n.str("loading.starting_server"),2,{225,240,226,255});
                 text_centered(renderer,0,960,320,i18n.str("loading.esc_cancel"),1,{180,205,190,255});
                 SDL_RenderPresent(renderer);
             }
@@ -893,10 +893,10 @@ int main(int argc, char** argv) {
                     while(waiting) {
                         SDL_Event event;while(SDL_PollEvent(&event)) if(event.type==SDL_QUIT || event.type==SDL_KEYDOWN || event.type==SDL_MOUSEBUTTONDOWN) waiting=false;
                         SDL_SetRenderDrawColor(renderer,25,17,18,255);SDL_RenderClear(renderer);
-                        text_centered(renderer,0,960,190,i18n.str("error.world_start"),3,{255,185,165,255});
+                        text_centered(renderer,0,960,190,i18n.str("loading.failed"),3,{255,185,165,255});
                         std::string error=started.error;for(char& c:error)c=static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
                         text_centered(renderer,40,880,265,error.substr(0,115),1,{240,220,210,255});
-                        text_centered(renderer,40,880,315,i18n.str("error.check_lock"),1,{220,195,180,255});
+                        text_centered(renderer,40,880,315,i18n.str("loading.failed_hint"),1,{220,195,180,255});
                         SDL_RenderPresent(renderer);SDL_Delay(16);
                     }
                 }
@@ -1269,12 +1269,12 @@ int main(int argc, char** argv) {
             if(!chat_notice.empty())text(renderer,18,474,chat_notice,1,{255,190,170,255});
             if(chat_active) {rect(renderer,10,455,750,28,{8,19,24,235});text_fit(renderer,20,464,730,"> "+chat_input+"_",1,{235,245,237,255});}
             if(show_players) {
-                rect(renderer,180,56,600,382,{8,19,24,235});text_fit(renderer,200,70,560,i18n.str("social.players_header"),2,{160,235,194,255});
-                if(social_status!=1)text_fit(renderer,200,104,560,social_status==0?i18n.str("social.unsupported"):i18n.str("status.connecting"),1,{255,190,170,255});
+                rect(renderer,180,56,600,382,{8,19,24,235});text_fit(renderer,200,70,560,i18n.str("hud.players_header"),2,{160,235,194,255});
+                if(social_status!=1)text_fit(renderer,200,104,560,social_status==0?i18n.str("hud.no_player_list"):i18n.str("hud.connecting"),1,{255,190,170,255});
                 if(!social_notice.empty())text_fit(renderer,200,420,560,translate_status_label(i18n,social_notice),1,{255,190,170,255});
                 for(std::size_t i=0;i<social_players.size() && i<32;++i) {
                     const auto& p=social_players[i];int x=200+int(i/16)*285,y=104+int(i%16)*19;
-                    text_fit(renderer,x,y,275,p.nickname+(p.id==self_id?(" "+i18n.str("social.you")):"")+"  "+(p.ping<0?"--":std::to_string(p.ping)+" MS"),1,{230,245,232,255});
+                    text_fit(renderer,x,y,275,p.nickname+(p.id==self_id?(" "+i18n.str("hud.you")):"")+"  "+(p.ping<0?"--":std::to_string(p.ping)+" MS"),1,{230,245,232,255});
                 }
             }
         }
@@ -1287,7 +1287,7 @@ int main(int argc, char** argv) {
                 ? (i18n.block_name(selected.voxel) + " (#" + std::to_string(unsigned(selected.voxel)) + ")")
                 : i18n.str("debug.none");
             rect(renderer,8,45,540,274,{8,19,24,210});
-            text_fit(renderer,18,56,520,i18n.str("debug.title"),2,{160,235,194,255});
+            text_fit(renderer,18,56,520,i18n.str("debug.header"),2,{160,235,194,255});
             text(renderer,18,84,"FPS " + fmt(fps) + "  FRAME " + fmt(frame_ms) + " MS  SCENE " + fmt(render_ms) + " MS",1,{235,244,236,255});
             text(renderer,18,102,"XYZ VOXELS " + fmt(player.feet.x) + " / " + fmt(player.feet.y) + " / " + fmt(player.feet.z),1,{235,244,236,255});
             auto cp=address_of(pos).chunk;
@@ -1308,7 +1308,7 @@ int main(int argc, char** argv) {
         if(loading) {
             rect(renderer,0,0,960,540,{7,22,25,255});
             text_centered(renderer,0,960,155,i18n.str("loading.title"),4,{160,235,194,255});
-            text_centered(renderer,0,960,235,i18n.str(have_spawn?"loading.nearby_chunks":"loading.joining"),2,{225,240,226,255});
+            text_centered(renderer,0,960,235,i18n.str(have_spawn?"loading.nearby_chunks":"loading.connecting"),2,{225,240,226,255});
             text_centered(renderer,0,960,280,i18n.str("loading.chunks") + " " + std::to_string(loading_count) + " / " + std::to_string(loading_total),2,{225,240,226,255});
             rect(renderer,265,320,430,18,{40,68,61,255});
             if(loading_total) rect(renderer,265,320,430*loading_count/loading_total,18,{93,166,127,255});
@@ -1318,14 +1318,14 @@ int main(int argc, char** argv) {
             rect(renderer,0,0,960,540,{4,12,15,170});
             if(experimental) {
                 rect(renderer,225,85,510,440,{20,39,40,245});
-                text_fit(renderer,255,104,450,i18n.str("exp.title_short"),3,{210,238,255,255});
+                text_fit(renderer,255,104,450,i18n.str("exp.title"),3,{210,238,255,255});
                 text_fit(renderer,255,146,450,i18n.str("exp.warning"),1,{255,205,165,255});
                 text_fit(renderer,255,166,450,i18n.str("exp.toggle_hint"),1,{180,205,190,255});
                 rect(renderer,255,195,450,40,settings.lod_distant_x2?SDL_Color{83,150,110,255}:SDL_Color{47,72,67,255});
                 text_fit(renderer,270,209,420,i18n.str(settings.lod_distant_x2?"exp.lod_x2_on":"exp.lod_x2_off"),2,{230,244,233,255});
                 text_fit(renderer,255,252,450,i18n.str("exp.desc1"),1,{190,220,200,255});
                 text_fit(renderer,255,270,450,i18n.str("exp.desc2"),1,{190,220,200,255});
-                text_fit(renderer,255,296,450,i18n.str("exp.effective") + " " + std::to_string(total_dist) + " " + i18n.str("settings.chunks") + " (" + std::to_string((total_dist*16+5)/10) + " M)",1,{160,235,194,255});
+                text_fit(renderer,255,296,450,i18n.str("exp.effective_view") + " " + std::to_string(total_dist) + " " + i18n.str("settings.chunks") + " (" + std::to_string((total_dist*16+5)/10) + " M)",1,{160,235,194,255});
                 rect(renderer,255,455,450,40,{93,166,127,255});
                 text_centered(renderer,255,450,469,i18n.str("exp.back_graphics"),2,{12,35,25,255});
                 if(!graphics_message.empty()) text_fit(renderer,260,506,440,graphics_message,1,{255,190,170,255});
@@ -1355,7 +1355,7 @@ int main(int argc, char** argv) {
                 auto tot_index=tot_it==total_distance_steps.end()?std::ptrdiff_t(total_distance_steps.size()-1):std::distance(total_distance_steps.begin(),tot_it);
                 int tot_knob=300+int(tot_index*380/(total_distance_steps.size()-1));
                 rect(renderer,tot_knob-5,346,10,20,{155,232,184,255});
-                text_fit(renderer,260,384,445,i18n.str("settings.slider_hint"),1,{180,195,185,255});
+                text_fit(renderer,260,384,445,i18n.str("settings.sliders_hint"),1,{180,195,185,255});
                 rect(renderer,255,405,450,40,{47,72,67,255});
                 text_fit(renderer,270,419,420,i18n.str(settings.vsync?"settings.vsync_on":"settings.vsync_off"),2,{230,244,233,255});
                 rect(renderer,255,455,450,40,{93,166,127,255});
@@ -1368,14 +1368,14 @@ int main(int argc, char** argv) {
 
                 rect(renderer,310,125,340,390,{20,39,40,245});
                 text_centered(renderer,310,340,185,i18n.str("pause.title"),3,{237,248,239,255});
-                text_centered(renderer,310,340,228,i18n.str("pause.subtitle"),1,{164,199,181,255});
+                text_centered(renderer,310,340,228,i18n.str("pause.server_running"),1,{164,199,181,255});
                 rect(renderer,350,260,260,40,{93,166,127,255}); text_centered(renderer,350,260,273,i18n.str("pause.resume"),2,{12,35,25,255});
                 rect(renderer,350,316,260,40,{47,72,67,255}); text_centered(renderer,350,260,329,i18n.str("pause.graphics"),2,{230,244,233,255});
                 rect(renderer,350,372,260,40,{47,72,67,255}); text_centered(renderer,350,260,385,i18n.str("pause.quit"),2,{230,244,233,255});
                 if(!external) {
                     rect(renderer,350,422,260,40,{47,72,67,255});
                     text_centered(renderer,350,260,435,i18n.str(lan.status==1?"pause.close_lan":lan_confirm?"pause.confirm_lan":"pause.open_lan"),2,{230,244,233,255});
-                    text_centered(renderer,314,332,478,i18n.str(lan.status==-1?"pause.lan_busy":lan.status==1?"pause.lan_active":"pause.lan_warn"),1,{255,190,170,255});
+                    text_centered(renderer,314,332,478,i18n.str(lan.status==-1?"pause.lan_busy":lan.status==1?"pause.lan_open_info":"pause.lan_warn"),1,{255,190,170,255});
                 } else {
                     text_centered(renderer,314,332,478,i18n.str("pause.esc_hint"),1,{180,205,190,255});
                 }
