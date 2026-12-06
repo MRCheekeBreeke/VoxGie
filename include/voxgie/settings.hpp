@@ -17,6 +17,8 @@ inline int effective_total_distance(int native_distance, int total_distance, boo
 }
 struct GraphicsSettings {
     std::string nickname; // empty: server assigns a unique name
+    std::string language = "en"; // UI language code: en, ru, de, es, zh, zoomer
+    std::string resource_pack; // empty = default assets/; otherwise folder under resourcepacks/
     int distance = 4; // native-detail chunk radius around player (capped at max_effective_distance)
     int total_distance = 4; // overall render distance in chunks (extended beyond native radius via LOD)
     bool lod_distant_x2 = false; // experimental 2x distant LOD horizon multiplier

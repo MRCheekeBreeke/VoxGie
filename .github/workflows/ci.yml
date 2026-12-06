@@ -88,6 +88,8 @@ jobs:
           New-Item -ItemType Directory -Path package | Out-Null
           Copy-Item build/Release/voxgie_game.exe,build/Release/voxgie_server.exe,build/Release/voxgie_client.exe,build/Release/voxgie_viewer.exe -Destination package/
           Copy-Item PLAY.bat,SERVER.bat,WINDOWS.txt,README.md -Destination package/
+          Copy-Item assets -Destination package/assets -Recurse
+          Copy-Item resourcepacks -Destination package/resourcepacks -Recurse
           Copy-Item docs -Destination package/docs -Recurse
           Copy-Item licenses -Destination package/licenses -Recurse
           Compress-Archive -Path package/* -DestinationPath VoxGie-dev-windows-x64.zip

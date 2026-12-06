@@ -1,7 +1,12 @@
 VoxGie 0.0.6 development build (prototype, Windows x64)
 
 1. Extract the ENTIRE archive to a folder you can write to (not Program Files).
-2. Run PLAY.bat and choose Singleplayer, Servers, Settings or Quit.
+2. Run PLAY.bat and choose Singleplayer, Servers, Settings, Language or Quit.
+   Singleplayer opens the Unlimited Worlds browser: create as many worlds as
+   you want, name them in any supported language, and pick one of 4 generators:
+   Realistic (biomes-7), Classic (canopy-6), Flat (flat-8) or Islands (islands-9).
+   Switch between 6 UI languages (English, Russian, German, Spanish, Simplified
+   Chinese and Zoomer) and custom resourcepacks/ live without restarting.
    Singleplayer runs a local server inside the game process.
 3. In a singleplayer world press Esc, click Open to LAN twice to confirm.
    Other players choose Servers; local games are discovered automatically, or
@@ -10,7 +15,8 @@ VoxGie 0.0.6 development build (prototype, Windows x64)
    LAN HAS NO PASSWORD, AUTHENTICATION OR ENCRYPTION. Any client can edit the
    world. Use trusted networks only, restrict firewall access, and do not expose
    these ports to the internet. There is no public server directory.
-4. To run a separate local server use SERVER.bat, then PLAY.bat --port 27020.
+4. To run a separate local server use SERVER.bat (or voxgie_server.exe 27020
+   worlds\my_world --generator islands), then PLAY.bat --port 27020.
    Do not open the same save simultaneously in singleplayer and a server.
 
 Controls:

@@ -1,4 +1,5 @@
 #include "voxgie/storage.hpp"
+#include "voxgie/generators.hpp"
 #include <algorithm>
 #include <bit>
 #include <unordered_set>
@@ -203,13 +204,7 @@ void Storage::load(World& world) {
         if(water_format_ && !grain_format_)throw std::runtime_error("Water format without grain marker");
         if(rotation_format_ && !body_format_)throw std::runtime_error("Rotation format without body marker");
         if(grain_format_ && !body_format_)throw std::runtime_error("Grain format without body marker");
-        if(version=="legacy-1") world.set_terrain_version(TerrainVersion::legacy);
-        else if(version=="natural-2") world.set_terrain_version(TerrainVersion::natural);
-        else if(version=="leafy-3") world.set_terrain_version(TerrainVersion::leafy);
-        else if(version=="organic-4") world.set_terrain_version(TerrainVersion::organic);
-        else if(version=="expanded-5") world.set_terrain_version(TerrainVersion::expanded);
-        else if(version=="canopy-6") world.set_terrain_version(TerrainVersion::canopy);
-        else if(version=="biomes-7") world.set_terrain_version(TerrainVersion::biomes);
+        if(const auto tv = parse_terrain_version_tag(version)) world.set_terrain_version(*tv);
         else throw std::runtime_error("Unknown generator version: "+version);
     } else {
         bool old=preexisting_world_;

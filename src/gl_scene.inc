@@ -135,7 +135,8 @@ class GLScene {
     static std::int64_t floor_div_lod(std::int64_t n,std::int64_t d) noexcept {
         const auto q=n/d,r=n%d;return q-(r<0?1:0);
     }
-    static std::vector<std::uint32_t> build_mip_atlas() {
+    static std::vector<std::uint32_t> build_mip_atlas(const std::uint32_t* src_pixels = nullptr) {
+        if(!src_pixels) src_pixels = material_pixels.data();
         constexpr int atlas_w=128,atlas_h=texture_size*texture_layers;
         std::vector<std::uint32_t> atlas(std::size_t(atlas_w)*std::size_t(atlas_h),0u);
         for(int layer=0;layer<texture_layers;++layer) {
@@ -143,7 +144,7 @@ class GLScene {
             const std::size_t src_base=std::size_t(layer)*texture_size*texture_size;
             for(int y=0;y<texture_size;++y) {
                 for(int x=0;x<texture_size;++x) {
-                    atlas[std::size_t(y0+y)*atlas_w+std::size_t(x)]=material_pixels[src_base+std::size_t(y)*texture_size+std::size_t(x)];
+                    atlas[std::size_t(y0+y)*atlas_w+std::size_t(x)]=src_pixels[src_base+std::size_t(y)*texture_size+std::size_t(x)];
                 }
             }
             for(int m=1;m<=6;++m) {
@@ -693,6 +694,14 @@ public:
         if(program_ && delete_program_) delete_program_(program_);
         if(cloud_program_ && delete_program_) delete_program_(cloud_program_);
     }
+    void reload_material_pixels(const std::uint32_t* src_pixels) {
+        if(!material_texture_ || !glBindTexture_ || !glTexImage2D_ || !active_texture_) return;
+        const auto mip_atlas = build_mip_atlas(src_pixels);
+        active_texture_(GL_TEXTURE0);
+        glBindTexture_(GL_TEXTURE_2D, material_texture_);
+        glTexImage2D_(GL_TEXTURE_2D, 0, GL_RGBA, 128, texture_size * texture_layers, 0, GL_RGBA, GL_UNSIGNED_BYTE, mip_atlas.data());
+        glBindTexture_(GL_TEXTURE_2D, 0);
+    }
     std::size_t native_worker_threads() const noexcept { return worker_ ? worker_->worker_count() : 0; }
     std::size_t lod_worker_threads() const noexcept { return lod_worker_ ? lod_worker_->worker_count() : 0; }
     std::size_t mesh_count() const { return meshes_.size(); }
@@ -1062,7 +1071,7 @@ public:
             fog_maxdist=std::min(fog_maxdist,420.0);
         }
 
-        const bool enable_biome_tint=(use_unified_fog && terrain_version==TerrainVersion::biomes && biome_texture_!=0);
+        const bool enable_biome_tint=(use_unified_fog && (terrain_version==TerrainVersion::biomes || terrain_version==TerrainVersion::islands) && biome_texture_!=0);
         if(enable_biome_tint)ensure_biome_map(eye.x,eye.z,terrain_version);
 
         glMatrixMode_(GL_PROJECTION); glPushMatrix_(); glLoadIdentity_();

@@ -1,4 +1,5 @@
 #include "voxgie/settings.hpp"
+#include "voxgie/i18n.hpp"
 #include "voxgie/social.hpp"
 #include <sstream>
 #include <fstream>
@@ -21,6 +22,12 @@ GraphicsSettings load_settings(const std::filesystem::path& path) {
         std::istringstream row(line);std::string key,raw,extra;
         if(!(row>>key>>raw) || (row>>extra))continue;
         if(key=="nickname_hex") {std::string nick;if(social_unhex(raw,nick,social_nick_bytes) && valid_nickname(nick))s.nickname=std::move(nick);continue;}
+        if(key=="language") {if(valid_language_code(raw))s.language=raw;continue;}
+        if(key=="resource_pack") {
+            if(raw=="default" || raw=="-") s.resource_pack.clear();
+            else if(raw.size()<=64 && raw!="." && raw!=".." && raw.find_first_of("/\\:")==std::string::npos) s.resource_pack=raw;
+            continue;
+        }
         int value=0;std::istringstream number(raw);if(!(number>>value) || !number.eof())continue;
         if (key=="distance" && valid_distance(value)) { s.distance=value; saw_distance=true; }
         else if (key=="total_distance" && valid_total_distance(value)) { s.total_distance=value; saw_total_distance=true; }
@@ -58,6 +65,8 @@ bool save_settings(const std::filesystem::path& path, const GraphicsSettings& s,
             << 1
 #endif
             << '\n';
+        if(!s.language.empty() && valid_language_code(s.language))out << "language " << s.language << '\n';
+        if(!s.resource_pack.empty() && s.resource_pack.find_first_of(" \t/\\:")==std::string::npos)out << "resource_pack " << s.resource_pack << '\n';
         if(!s.nickname.empty() && valid_nickname(s.nickname))out << "nickname_hex " << social_hex(s.nickname) << '\n';
         out.close();
         if (!out) { std::error_code ignored; std::filesystem::remove(tmp,ignored); error="Cannot write settings"; return false; }

@@ -64,7 +64,18 @@ bool valid_chunk_position(Vec3 p) noexcept;
 using Chunk = std::array<Voxel, chunk_volume>;
 std::size_t index(int x, int y, int z) noexcept;
 Voxel generated_voxel(Vec3 p) noexcept;
-enum class TerrainVersion { legacy = 1, natural = 2, leafy = 3, organic = 4, expanded = 5, canopy = 6, biomes = 7 };
+enum class TerrainVersion {
+    legacy = 1,
+    natural = 2,
+    leafy = 3,
+    organic = 4,
+    expanded = 5,
+    canopy = 6,
+    biomes = 7,
+    flat = 8,
+    islands = 9
+};
+inline constexpr int max_terrain_version_id = static_cast<int>(TerrainVersion::islands);
 enum class Biome {
     temperate = 0,
     forest = 1,

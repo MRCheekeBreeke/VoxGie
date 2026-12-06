@@ -1,0 +1,545 @@
+// Asynchronous client network thread, chunk/entity streaming, and social state.
+struct Vector { double x,y,z; };
+Vector operator+(Vector a, Vector b) { return {a.x+b.x,a.y+b.y,a.z+b.z}; }
+Vector operator*(Vector a, double k) { return {a.x*k,a.y*k,a.z*k}; }
+Vector normalize(Vector a) { auto l=std::sqrt(a.x*a.x+a.y*a.y+a.z*a.z); return a*(1.0/l); }
+Vector look(double yaw, double pitch) { return {std::sin(yaw)*std::cos(pitch),std::sin(pitch),std::cos(yaw)*std::cos(pitch)}; }
+class Network {
+    struct Entry { std::shared_ptr<const CachedChunk> chunk; Clock::time_point updated; std::int64_t revision; };
+    std::mutex mutex_;
+    std::shared_ptr<const ChunkOrderView> order_snapshot_;
+    std::shared_ptr<const Cache> snapshot_ = std::make_shared<Cache>();
+    struct Edit { Vec3 position; int radius; Voxel material; std::uint64_t entity_id=0,entity_revision=0; };
+    std::deque<Edit> edits_;
+    Vec3 centre_{0,2,0};
+    int radius_=4;
+    Point position_{8,40,8}, spawn_{};
+    bool spawn_ready_=false;
+    int terrain_version_=0; // zero means the server did not provide world metadata
+    std::shared_ptr<const LodEditSnapshot> lod_edits_;
+    std::vector<RemotePlayer> players_;
+    std::vector<SocialPlayer> social_players_;
+    std::deque<SocialMessage> social_messages_;
+    std::deque<std::string> outgoing_chat_;
+    int social_status_=-1; // -1 detecting, 0 unsupported, 1 available
+    std::string social_notice_;std::uint64_t player_id_=0;
+    std::string nickname_;
+    std::shared_ptr<const EntitySnapshot> entities_=std::make_shared<EntitySnapshot>();
+    bool entities_ready_=false;
+    NetworkStats stats_;
+    std::atomic<bool> running_{true}, connected_{false};
+    std::thread thread_;
+    unsigned port_;
+    std::string host_;
+    std::shared_ptr<LocalTransport> local_;
+    std::shared_ptr<SecureConfig> secure_;
+    SessionLog* log_;
+    std::string message_ = "CONNECTING";
+    void fail(const std::string& m) { if(log_)log_->write("network_error",{{"message",m}}); std::lock_guard lock(mutex_); message_=m; connected_=false; }
+    void run() {
+        Socket fd=invalid_socket;
+        if(!local_) {
+            fd=socket(AF_INET,SOCK_STREAM,0);
+            if (fd == invalid_socket) { fail("SOCKET ERROR"); return; }
+            net_timeout(fd,2000);
+            (void)net_low_latency(fd);
+            sockaddr_in a{}; a.sin_family=AF_INET; a.sin_port=htons(static_cast<uint16_t>(port_));
+            if(inet_pton(AF_INET,host_.c_str(),&a.sin_addr)!=1 || !net_nonblocking(fd)) {net_close(fd);fail("INVALID IPV4 ADDRESS");return;}
+            int rc=connect(fd,reinterpret_cast<sockaddr*>(&a),sizeof(a));
+            if(rc!=0 && net_connect_pending(net_error())) {
+                auto deadline=Clock::now()+std::chrono::seconds(5); rc=-1;
+                while(running_ && Clock::now()<deadline) {
+                    NetPoll pollfd{fd,POLLOUT,0}; int n=net_poll(&pollfd,1,100);
+                    if(n>0) {int error=0;NetSockLen len=sizeof(error); if(getsockopt(fd,SOL_SOCKET,SO_ERROR,reinterpret_cast<char*>(&error),&len)==0 && error==0) rc=0; break;}
+                    if(n<0 && !net_retry(net_error())) break;
+                }
+            }
+            if(rc!=0 || (!secure_ && !net_blocking(fd))) { net_close(fd); fail("SERVER UNAVAILABLE"); return; }
+        }
+        auto close_fd=[&] {if(local_) local_->close(); if(fd!=invalid_socket) {net_close(fd);fd=invalid_socket;}};
+        std::unique_ptr<SecureStream> tls;
+        if(secure_) {
+            tls=std::make_unique<SecureStream>(secure_,fd);
+            if(!tls->valid()) {close_fd();fail("SECURE SETUP FAILED");return;}
+            auto deadline=Clock::now()+std::chrono::seconds(8);bool ready=false;
+            while(running_ && Clock::now()<deadline) {
+                int rc=tls->handshake();if(rc==1){ready=true;break;}
+                if((rc!=secure_want_read && rc!=secure_want_write) || !secure_wait(fd,rc,100))break;
+            }
+            if(!ready) {close_fd();fail("SECURE HANDSHAKE FAILED");return;}
+            if(log_)log_->write("secure_connected",{{"peer",host_},{"protocol",tls->protocol()}});
+        }
+        auto secure_io=[&](auto operation) {
+            auto deadline=Clock::now()+std::chrono::seconds(5);
+            while(running_ && Clock::now()<deadline) {
+                int n=operation();if(n>=0)return n;
+                if((n!=secure_want_read && n!=secure_want_write) || !secure_wait(fd,n,100))return secure_error;
+            }
+            return secure_error;
+        };
+        std::string pending;
+        auto raw_request=[&](const std::string& cmd, std::string& response) {
+            if(local_) return local_->request(cmd,response);
+            std::string s=cmd+"\n"; std::size_t sent=0;
+            while (sent<s.size()) { auto n=tls?secure_io([&]{return tls->write(s.data()+sent,s.size()-sent);}):static_cast<int>(send(fd,s.data()+sent,s.size()-sent,0)); if (n<=0) return false; sent+=static_cast<std::size_t>(n); }
+            while (pending.find('\n')==std::string::npos) {
+                char buf[4096]; auto n=tls?secure_io([&]{return tls->read(buf,sizeof(buf));}):static_cast<int>(recv(fd,buf,sizeof(buf),0)); if(n<=0) return false;
+                pending.append(buf,static_cast<std::size_t>(n)); if (pending.size()>65536) return false;
+            }
+            auto end=pending.find('\n'); response=pending.substr(0,end); pending.erase(0,end+1); return true;
+        };
+        auto request=[&](const std::string& cmd,std::string& response) {
+            response.clear();bool ok=raw_request(cmd,response);
+            if(log_)log_->request("client",local_?"local":host_,cmd,ok?response:std::string{});
+            return ok;
+        };
+        std::string response;
+        if (!request("HELLO 11",response)) { close_fd(); fail("PROTOCOL ERROR"); return; }
+        if(response!="OK VOXGIE 11" && response!="OK VOXGIE 10" && response!="OK VOXGIE 9" && response!="OK VOXGIE 8")
+            if(!request("HELLO 10",response)) { close_fd(); fail("PROTOCOL ERROR"); return; }
+        bool angular_mode=response=="OK VOXGIE 11" || response=="OK VOXGIE 10";
+        if(!angular_mode && response!="OK VOXGIE 9" && response!="OK VOXGIE 8")
+            if(!request("HELLO 9",response)) {close_fd();fail("PROTOCOL ERROR");return;}
+        const bool entity_mode=angular_mode || response=="OK VOXGIE 9";
+        if(!entity_mode && response!="OK VOXGIE 8") {
+            if(!request("HELLO",response) || response!="OK VOXGIE 8") { close_fd(); fail("PROTOCOL ERROR"); return; }
+        }
+        {std::lock_guard lock(mutex_); entities_ready_=!entity_mode;}
+        if(!request("WORLD_INFO",response)) {close_fd();fail("WORLD INFO ERROR");return;}
+        if(response.starts_with("OK ")) {
+            int version=0;auto [end,error]=std::from_chars(response.data()+3,response.data()+response.size(),version);
+            if(error!=std::errc{} || end!=response.data()+response.size() || version<1 || version>max_terrain_version_id) {close_fd();fail("WORLD INFO ERROR");return;}
+            std::lock_guard lock(mutex_);terrain_version_=version;
+        } else if(response!="ERR command") {close_fd();fail("WORLD INFO ERROR");return;}
+        if (!request("JOIN",response)) { close_fd(); fail("JOIN FAILED"); return; }
+        std::uint64_t id=0; Point spawn;
+        if (!parse_player_join(response,id,spawn)) { close_fd(); fail("JOIN FAILED"); return; }
+        { std::lock_guard lock(mutex_); spawn_=position_=spawn; player_id_=id; spawn_ready_=true; connected_=true; message_="CONNECTED"; }
+        bool social_available=true;
+        if(!nickname_.empty()) {
+            if(!request("SOCIAL_NICK "+social_hex(nickname_),response)) {close_fd();fail("CONNECTION LOST");return;}
+            if(response=="ERR command")social_available=false;
+            else if(response!="OK") {std::lock_guard lock(mutex_);social_notice_="NICKNAME REJECTED - USING DEFAULT";message_=social_notice_;}
+        }
+        if(!social_available) {std::lock_guard lock(mutex_);social_status_=0;}
+        std::uint64_t social_cursor=0;int social_ping=-1;std::vector<SocialPlayer> logged_social_players;
+        auto last_social=Clock::time_point{},last_chat_send=Clock::time_point{};
+        auto last_state=Clock::time_point{}, last_revision_check=Clock::time_point{},last_entities=Clock::time_point{};
+        EntityStream entity_stream(angular_mode);
+        bool chunk_entity_supported=entity_mode,chunk_sky_supported=entity_mode,state_entity_supported=entity_mode;
+        std::unordered_map<Vec3,Entry,Vec3Hash> chunks;
+        std::unordered_map<Vec3,std::pair<std::shared_ptr<const CachedChunk>,std::uint64_t>,Vec3Hash> edited_chunks;
+        bool lod_edits_dirty=false;
+        auto build_lod_edits=[&]() -> std::shared_ptr<const LodEditSnapshot> {
+            if(edited_chunks.empty())return {};
+            std::vector<LodEditSnapshot::Entry> items;
+            items.reserve(edited_chunks.size());
+            for(const auto& [coord,val]:edited_chunks)items.push_back({coord,val.first,val.second});
+            return std::make_shared<const LodEditSnapshot>(std::move(items));
+        };
+        Cache live_cache;
+        std::uint64_t cache_generation=0, snapshot_generation=0;
+        Clock::time_point last_snapshot{};
+        bool snapshot_published=false;
+        auto publish_cache_snapshot=[&](bool force) {
+            if(cache_generation==snapshot_generation && !lod_edits_dirty)return;
+            const auto now=Clock::now();
+            if(!force && snapshot_published && now-last_snapshot<std::chrono::milliseconds(100))return;
+            std::shared_ptr<const Cache> next;
+            if(cache_generation!=snapshot_generation) {
+                next=std::make_shared<const Cache>(live_cache);
+                snapshot_generation=cache_generation;
+                snapshot_published=!next->empty();
+            }
+            std::shared_ptr<const LodEditSnapshot> next_edits;
+            const bool update_edits=lod_edits_dirty;
+            if(update_edits) {next_edits=build_lod_edits();lod_edits_dirty=false;}
+            last_snapshot=now;
+            std::lock_guard lock(mutex_);
+            if(next)snapshot_=std::move(next);
+            if(update_edits)lod_edits_=std::move(next_edits);
+        };
+        std::unordered_map<Vec3,std::shared_ptr<const CachedChunk>,Vec3Hash> pending_chunks;
+        struct PendingSky {Vec3 chunk;std::shared_ptr<const SkyColumn> column;bool dirty=false;};
+        std::unordered_map<Vec3,PendingSky,Vec3Hash> pending_sky;
+        bool sky_supported=true,sky2_supported=true;
+        std::deque<Vec3> sky_refresh;
+        std::unordered_set<Vec3,Vec3Hash> sky_queued;
+        auto queue_sky=[&](Vec3 c) {c.y=0;if(sky_queued.insert(c).second)sky_refresh.push_back(c);};
+        auto parse_sky=[&](const std::string& data,bool filtered) -> std::shared_ptr<const SkyColumn> {
+            std::istringstream in(data);std::string tag,extra;auto column=std::make_shared<SkyColumn>();
+            if(!(in>>tag) || tag!="OK")return {};
+            auto read_heights=[&](auto& values) {for(auto& h:values)if(!(in>>h) || h < -vertical_coordinate_limit-1 || h>=vertical_coordinate_limit)return false;return true;};
+            if(!read_heights(column->heights))return {};
+            if(filtered) {
+                if(!read_heights(column->solid))return {};
+                for(std::size_t i=0;i<256;++i)if(column->solid[i]>column->heights[i])return {};
+                column->filtered=true;
+            }
+            if(in>>extra)return {};
+            return column;
+        };
+        auto refresh_sky=[&](Vec3 c) {
+            if(!sky_supported)return true;
+            auto args=" "+std::to_string(c.x)+" "+std::to_string(c.z);
+            if(!request(std::string(sky2_supported?"SKY2":"SKY")+args,response))return false;
+            if(sky2_supported && response=="ERR command") {
+                sky2_supported=false;if(!request("SKY"+args,response))return false;
+            }
+            if(response=="ERR command") {sky_supported=false;sky_refresh.clear();sky_queued.clear();return true;}
+            auto column=parse_sky(response,sky2_supported);if(!column)return false;
+            live_cache.set_sky(c,std::move(column));++cache_generation;
+            publish_cache_snapshot(false);
+            return true;
+        };
+        static const auto empty_entities=std::make_shared<const EntitySnapshot>();
+        std::shared_ptr<const EntitySnapshot> published_entities=empty_entities;
+        auto publish_entities=[&] {
+            const bool complete=entity_stream.complete();
+            if(!complete) {
+                std::lock_guard lock(mutex_);
+                entities_ready_=false;
+                return; // Retain the previous visible objects until replacement is complete.
+            }
+            auto snap=entity_stream.snapshot();
+            std::shared_ptr<const EntitySnapshot> objects=snap.empty()?empty_entities:std::make_shared<const EntitySnapshot>(std::move(snap));
+            bool geometry_changed=objects->size()!=published_entities->size();
+            if(!geometry_changed)for(std::size_t i=0;i<objects->size();++i) {
+                if((*objects)[i]->id()!=(*published_entities)[i]->id() || (*objects)[i]->revision()!=(*published_entities)[i]->revision()) {geometry_changed=true;break;}
+            }
+            if(geometry_changed && sky_supported)for(auto c:live_cache.sky_keys())queue_sky(c);
+            for(const auto& [coord,chunk]:pending_chunks) if(chunks.contains(coord)) {live_cache.set(coord,chunk);++cache_generation;}
+            for(const auto& [coord,sky]:pending_sky) if(chunks.contains(sky.chunk)) {
+                live_cache.set_sky(coord,sky.column);++cache_generation;
+                if(sky_supported && (geometry_changed || sky.dirty))queue_sky(coord);
+            }
+            const bool had_pending=!pending_chunks.empty() || !pending_sky.empty();
+            if(had_pending) {pending_chunks.clear();pending_sky.clear();}
+            std::shared_ptr<const Cache> next_cache;
+            const auto now=Clock::now();
+            const bool due=(had_pending && geometry_changed) || !snapshot_published || now-last_snapshot>=std::chrono::milliseconds(100);
+            if(cache_generation!=snapshot_generation && due) {
+                next_cache=std::make_shared<const Cache>(live_cache);
+                snapshot_generation=cache_generation;
+                last_snapshot=now;
+                snapshot_published=!next_cache->empty();
+            }
+            std::shared_ptr<const LodEditSnapshot> next_edits;
+            const bool update_edits=(lod_edits_dirty && due);
+            if(update_edits) {next_edits=build_lod_edits();lod_edits_dirty=false;last_snapshot=now;}
+            published_entities=objects;
+            std::lock_guard lock(mutex_);
+            entities_ready_=true;
+            if(next_cache)snapshot_=std::move(next_cache);
+            if(update_edits)lod_edits_=std::move(next_edits);
+            entities_=std::move(objects);
+        };
+        std::uint64_t world_revision=0; bool revision_seen=false;
+        Vec3 scan_centre{10000,10000,10000}; int scan_radius=-1; std::shared_ptr<const ChunkOrderView> order;
+        std::size_t cursor=0; std::deque<Vec3> refresh;
+        std::array<std::shared_ptr<const CachedChunk>,max_material+1> uniform;
+        for (int i=0;i<=max_material;++i) { auto c=std::make_shared<CachedChunk>(); c->blocks.fill(static_cast<Voxel>(i)); c->empty=(i==0); c->uniform=i; if(i>=red_lamp) c->index_lamps(); uniform[i]=c; }
+        while (running_) {
+            publish_cache_snapshot(false);
+            if(social_available && Clock::now()-last_social>=std::chrono::milliseconds(500)) {
+                auto begin=Clock::now();
+                if(!request("SOCIAL_POLL "+std::to_string(social_cursor)+" "+std::to_string(social_ping),response)) {fail("CONNECTION LOST");break;}
+                if(response=="ERR command") {social_available=false;std::lock_guard lock(mutex_);social_status_=0;outgoing_chat_.clear();}
+                else {
+                    SocialSnapshot social;
+                    if(!parse_social_poll(response,social_cursor,social)) {fail("SOCIAL PROTOCOL ERROR");break;}
+                    bool list_changed=logged_social_players.size()!=social.players.size();
+                    if(!list_changed)for(std::size_t i=0;i<social.players.size();++i)if(logged_social_players[i].id!=social.players[i].id || logged_social_players[i].nickname!=social.players[i].nickname) {list_changed=true;break;}
+                    if(list_changed && log_) {
+                        log_->write("player_list_changed",{{"count",std::to_string(social.players.size())}});
+                        for(const auto& p:social.players)log_->write("player_present",{{"id",std::to_string(p.id)},{"nickname",p.nickname},{"ping_ms",std::to_string(p.ping)}});
+                    }
+                    logged_social_players=social.players;
+                    if(log_)for(const auto& msg:social.messages)log_->write("chat_received",{{"player_id",std::to_string(msg.id)},{"nickname",msg.nickname},{"text",msg.text},{"sequence",std::to_string(msg.sequence)}});
+                    social_cursor=social.cursor;
+                    social_ping=local_?0:static_cast<int>(std::clamp<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-begin).count(),0,60000));
+                    std::lock_guard lock(mutex_);social_status_=1;social_players_=std::move(social.players);
+                    if(social.reset) {social_messages_.clear();message_="CHAT HISTORY MISSED MESSAGES";}
+                    for(auto& msg:social.messages) {social_messages_.push_back(std::move(msg));if(social_messages_.size()>social_history)social_messages_.pop_front();}
+                }
+                last_social=Clock::now();
+            }
+            if(social_available && Clock::now()-last_chat_send>=std::chrono::milliseconds(550)) {
+                std::string text;{std::lock_guard lock(mutex_);if(!outgoing_chat_.empty()) {text=std::move(outgoing_chat_.front());outgoing_chat_.pop_front();}}
+                if(!text.empty()) {
+                    if(!request("SOCIAL_CHAT "+social_hex(text),response)) {fail("CONNECTION LOST");break;}
+                    if(!response.starts_with("OK ")) {std::lock_guard lock(mutex_);message_="CHAT SEND FAILED";}
+                    last_chat_send=Clock::now();last_social=Clock::time_point{};
+                }
+            }
+            // Align staggered periodic polls without waiting: one may run up to
+            // 50 ms early, but neither an entity refresh nor a page is delayed.
+            const auto now=Clock::now();
+            const bool entity_due=entity_stream.refresh_needed() || now-last_entities>=std::chrono::milliseconds(100);
+            const bool state_due=now-last_state>=std::chrono::milliseconds(100);
+            if(state_entity_supported && ((entity_due && now-last_state>=std::chrono::milliseconds(50)) ||
+                                          (state_due && now-last_entities>=std::chrono::milliseconds(50)))) {
+                Point pos; {std::lock_guard lock(mutex_);pos=position_;}
+                auto args=" "+std::to_string(pos.x)+" "+std::to_string(pos.y)+" "+std::to_string(pos.z);
+                if(!request("STATE_ENTITY"+args,response)) {fail("CONNECTION LOST");break;}
+                if(response=="ERR command" || response=="ERR capacity")state_entity_supported=false;
+                else {
+                    auto separator=response.find(" | ");std::vector<RemotePlayer> others;
+                    if(!response.starts_with("P ") || separator==std::string::npos || response.find(" | ",separator+3)!=std::string::npos ||
+                       !parse_player_state(response.substr(2,separator-2),id,others) ||
+                       !entity_stream.apply_list(response.substr(separator+3))) {fail("STATE ENTITY ERROR");break;}
+                    {std::lock_guard lock(mutex_);players_=std::move(others);}
+                    publish_entities();last_state=last_entities=Clock::now();
+                }
+            }
+            if(entity_mode && (entity_stream.refresh_needed() || Clock::now()-last_entities>=std::chrono::milliseconds(100))) {
+                if(!request("ENTITY_LIST",response) || !entity_stream.apply_list(response)) {fail("ENTITY LIST ERROR");break;}
+                publish_entities();last_entities=Clock::now();
+            }
+            if(entity_mode) if(auto cmd=entity_stream.next_page()) {
+                if(!request(*cmd,response) || !entity_stream.apply_page(response)) {fail("ENTITY PAGE ERROR");break;}
+                publish_entities();
+            }
+            if (Clock::now()-last_revision_check >= std::chrono::milliseconds(500)) {
+                if (!revision_seen) {
+                    if (!request("REVISION",response) || !response.starts_with("OK ")) { fail("REVISION ERROR"); break; }
+                    auto [end,ec]=std::from_chars(response.data()+3,response.data()+response.size(),world_revision);
+                    if(ec!=std::errc{} || end!=response.data()+response.size()) { fail("REVISION ERROR"); break; }
+                    revision_seen=true;
+                } else {
+                    if (!request("CHANGES "+std::to_string(world_revision),response)) { fail("REVISION ERROR"); break; }
+                    std::istringstream changes(response); std::string tag,extra; std::uint64_t next=0;
+                    if (!(changes>>tag>>next) || next<world_revision) { fail("REVISION ERROR"); break; }
+                    if(tag=="RESET") {
+                        if(changes>>extra) { fail("REVISION ERROR"); break; }
+                        if(sky_supported)for(auto c:live_cache.sky_keys())queue_sky(c);
+                        for(auto& [coord,sky]:pending_sky)sky.dirty=true;
+                        for(auto& [coord,entry]:chunks) if(entry.updated!=Clock::time_point{}) { entry.updated=Clock::time_point{}; refresh.push_back(coord); }
+                    } else if(tag=="OK") {
+                        unsigned count=0; if(!(changes>>count) || count>change_history_limit) { fail("REVISION ERROR"); break; }
+                        std::vector<Vec3> changed; changed.reserve(count); bool valid=true;
+                        for(unsigned i=0;i<count;++i) { Vec3 c; if(!(changes>>c.x>>c.y>>c.z) || !valid_chunk_position(c)) { valid=false; break; } changed.push_back(c); }
+                        if(!valid || (changes>>extra)) { fail("REVISION ERROR"); break; }
+                        for(auto c:changed) { if(sky_supported && live_cache.sky_column(c))queue_sky(c); auto sky=pending_sky.find({c.x,0,c.z});if(sky!=pending_sky.end())sky->second.dirty=true; auto it=chunks.find(c); if(it!=chunks.end() && it->second.updated!=Clock::time_point{}) { it->second.updated=Clock::time_point{}; refresh.push_back(c); } }
+                    } else { fail("REVISION ERROR"); break; }
+                    world_revision=next;
+                }
+                last_revision_check=Clock::now();
+                { std::lock_guard lock(mutex_); ++stats_.revision_checks; }
+            }
+            if (Clock::now()-last_state >= std::chrono::milliseconds(100)) {
+                Point pos; { std::lock_guard lock(mutex_); pos=position_; }
+                auto state="STATE "+std::to_string(pos.x)+" "+std::to_string(pos.y)+" "+std::to_string(pos.z);
+                if (!request(state,response)) { fail("CONNECTION LOST"); break; }
+                std::vector<RemotePlayer> others;
+                if(!parse_player_state(response,id,others)) {fail("STATE ERROR");break;}
+                { std::lock_guard lock(mutex_); players_=std::move(others); }
+                last_state=Clock::now();
+            }
+            if(!sky_refresh.empty()) {
+                auto c=sky_refresh.front();sky_refresh.pop_front();sky_queued.erase(c);
+                if(!refresh_sky(c)) {fail("SKY ERROR");break;}
+            }
+            Vec3 current_centre; int current_radius;
+            { std::lock_guard lock(mutex_); current_centre=centre_; current_radius=radius_; }
+            if (!(scan_centre==current_centre) || scan_radius!=current_radius) {
+                auto old_centre=scan_centre; int old_radius=scan_radius;
+                scan_centre=current_centre; scan_radius=current_radius;
+                order=std::make_shared<const ChunkOrderView>(scan_centre,scan_radius); cursor=0;
+                { std::lock_guard lock(mutex_); order_snapshot_=order; }
+                prune_cached_chunks(chunks,old_centre,old_radius,scan_centre,scan_radius,[&](Vec3 c) {live_cache.set(c,{});pending_chunks.erase(c);auto sky=pending_sky.find({c.x,0,c.z});if(sky!=pending_sky.end() && sky->second.chunk==c)pending_sky.erase(sky);++cache_generation;});
+                publish_cache_snapshot(false);
+            }
+            Vec3 target{}; int edit_radius=0; Voxel edit_material=air; std::uint64_t edit_entity=0,edit_revision=0; bool have=false, editing=false, scan_pending=false;
+            {
+                std::lock_guard lock(mutex_);
+                if (!edits_.empty()) { target=edits_.front().position; edit_radius=edits_.front().radius; edit_material=edits_.front().material; edit_entity=edits_.front().entity_id; edit_revision=edits_.front().entity_revision; edits_.pop_front(); have=true; editing=true; }
+            }
+            if (!editing) {
+                while (!refresh.empty() && !have) {
+                    target=refresh.front(); refresh.pop_front();
+                    auto it=chunks.find(target); have=it!=chunks.end() && it->second.updated==Clock::time_point{};
+                }
+                int scanned=0;
+                while (!have && cursor<order->size() && scanned++<4096) {
+                    target=(*order)[cursor++]; auto it=chunks.find(target);
+                    have=it==chunks.end() || it->second.updated==Clock::time_point{};
+                }
+                scan_pending=cursor<order->size();
+            }
+            if (!have) {
+                publish_cache_snapshot(false);
+                if(!scan_pending) {
+                    auto wait=std::chrono::milliseconds(20);
+                    if(cache_generation!=snapshot_generation) {
+                        auto rem=std::chrono::duration_cast<std::chrono::milliseconds>(last_snapshot+std::chrono::milliseconds(100)-Clock::now());
+                        if(rem<wait)wait=std::max(std::chrono::milliseconds(1),rem);
+                    }
+                    std::this_thread::sleep_for(wait);
+                }
+                continue;
+            }
+            if (editing) {
+                auto cmd=edit_entity ? "ENTITY_BREAK "+std::to_string(edit_entity)+" "+std::to_string(edit_revision)+" "+std::to_string(target.x)+" "+std::to_string(target.y)+" "+std::to_string(target.z)+" "+std::to_string(edit_radius) : std::string(edit_material==air?"BREAK ":"PLACE ")+std::to_string(target.x)+" "+std::to_string(target.y)+" "+std::to_string(target.z)+" "+std::to_string(edit_material==air?edit_radius:int(edit_material));
+                if (!request(cmd,response)) { fail("CONNECTION LOST"); break; }
+                if(entity_mode) last_entities=Clock::time_point{};
+                if (response!="OK" && !response.starts_with("OK ")) {
+                    std::lock_guard lock(mutex_);
+                    if(response=="ERR forbidden") message_="READ ONLY - EDIT DENIED";
+                    else if(response=="ERR rate") message_="EDIT RATE LIMITED - TRY AGAIN";
+                    else if(response=="ERR capacity") message_="EDIT BLOCKED - WORLD OR BODY LIMIT";
+                    else if(response=="ERR moving") message_="EDIT BLOCKED - ROTATED BODY";
+                    else message_="EDIT FAILED - SERVER ERROR";
+                    continue;
+                }
+                { std::lock_guard lock(mutex_); message_="CONNECTED"; }
+                if(edit_entity)continue;
+                target=address_of(target).chunk;
+            }
+            const bool missing_sky=sky_supported && !live_cache.sky_column(target);
+            std::int64_t known=-1;
+            if (auto it=chunks.find(target); it!=chunks.end()) known=it->second.revision;
+            std::string args;
+            if(!local_ || !entity_mode)args=" "+std::to_string(target.x)+" "+std::to_string(target.y)+" "+std::to_string(target.z)+" "+std::to_string(known);
+            bool bundled=false,direct=false;std::shared_ptr<const SkyColumn> bundled_sky;
+            LocalChunkReply local_reply;
+            if(local_ && entity_mode) {
+                if(!local_->request_chunk({target,known,missing_sky},local_reply)) {fail("CHUNK ERROR");break;}
+                if(log_ && log_->active())log_->local_chunk_snapshot("client",target.x,target.y,target.z,known,local_reply.revision,local_reply.error.empty()?(local_reply.same?"same":"ok"):local_reply.error,missing_sky);
+                if(!local_reply.error.empty() || local_reply.revision<0 || (local_reply.same && (known<0 || local_reply.revision!=known)) ||
+                   (!local_reply.same && ((local_reply.uniform<0 && !local_reply.chunk) || local_reply.uniform>max_material || (local_reply.uniform>=0 && local_reply.chunk))) ||
+                   (missing_sky && !local_reply.sky) || !entity_stream.apply_list(local_reply.entities)) {fail("CHUNK ERROR");break;}
+                if(local_reply.sky) {
+                    auto column=std::make_shared<SkyColumn>();column->heights=local_reply.sky->all;column->solid=local_reply.sky->solid;column->filtered=true;bundled_sky=std::move(column);
+                }
+                response=local_reply.same?"SAME":"";last_entities=Clock::now();bundled=true;direct=true;
+            }
+            if(!direct && missing_sky && sky2_supported && chunk_sky_supported && chunk_entity_supported) {
+                if(!request("CHUNK_SKY_ENTITY"+args,response)) {fail("CHUNK ERROR");break;}
+                if(response=="ERR command" || response=="ERR capacity")chunk_sky_supported=false;
+                else {
+                    auto first=response.find(" | ");auto second=first==std::string::npos?std::string::npos:response.find(" | ",first+3);
+                    if(!response.starts_with("B ") || first==std::string::npos || second==std::string::npos || response.find(" | ",second+3)!=std::string::npos) {fail("CHUNK BUNDLE ERROR");break;}
+                    bundled_sky=parse_sky(response.substr(first+3,second-first-3),true);
+                    if(!bundled_sky || !entity_stream.apply_list(response.substr(second+3))) {fail("CHUNK BUNDLE ERROR");break;}
+                    response=response.substr(2,first-2);last_entities=Clock::now();bundled=true;
+                }
+            }
+            if(!bundled) {
+                if(missing_sky && !refresh_sky(target)) {fail("SKY ERROR");break;}
+                if(!request(std::string(chunk_entity_supported?"CHUNK_ENTITY":"CHUNK_PACK")+args,response)) {fail("CHUNK ERROR");break;}
+                if(chunk_entity_supported && response=="ERR command") {
+                    chunk_entity_supported=false;
+                    if(!request("CHUNK_PACK"+args,response)) {fail("CHUNK ERROR");break;}
+                }
+                if(chunk_entity_supported) {
+                    auto separator=response.find(" | ");
+                    if(!response.starts_with("C ") || separator==std::string::npos || !entity_stream.apply_list(response.substr(separator+3))) {fail("ENTITY LIST ERROR");break;}
+                    response=response.substr(2,separator-2);last_entities=Clock::now();
+                }
+            }
+            if (response=="SAME") {
+                if(known<0) {fail("CHUNK ERROR");break;}
+                if(bundled_sky)pending_sky[{target.x,0,target.z}]={target,bundled_sky};
+                if (auto it=chunks.find(target); it!=chunks.end()) it->second.updated=Clock::now();
+                {std::lock_guard lock(mutex_); ++stats_.unchanged_chunks;}
+                if(chunk_entity_supported)publish_entities();
+                continue;
+            }
+            std::int64_t revision=-1;
+            std::shared_ptr<const CachedChunk> chunk;
+            if(direct) {
+                revision=local_reply.revision;
+                chunk=local_reply.uniform>=0?uniform[static_cast<std::size_t>(local_reply.uniform)]:std::move(local_reply.chunk);
+            } else {
+                auto sep=response.find(' ',3);
+                if (response.substr(0,3)!="OK " || sep==std::string::npos) { fail("CHUNK ERROR"); break; }
+                auto [end,ec]=std::from_chars(response.data()+3,response.data()+sep,revision);
+                if(ec!=std::errc{} || end!=response.data()+sep || revision<0) { fail("CHUNK ERROR"); break; }
+                auto payload=response.substr(sep+1);
+                if(payload.starts_with("U ")) {
+                    int material=-1;
+                    auto [end_material,error]=std::from_chars(payload.data()+2,payload.data()+payload.size(),material);
+                    if(error!=std::errc{} || end_material!=payload.data()+payload.size() || material<0 || material>max_material) {fail("INVALID CHUNK");break;}
+                    chunk=uniform[static_cast<std::size_t>(material)];
+                } else {
+                    if(payload.size()!=chunk_volume*2) { fail("CHUNK ERROR"); break; }
+                    auto dense=std::make_shared<CachedChunk>(); bool valid=true;
+                    auto hex=[](char c)->int {if(c>='0' && c<='9')return c-'0';if(c>='a' && c<='f')return c-'a'+10;return -1;};
+                    for (std::size_t i=0;i<chunk_volume;++i) {
+                        int hi=hex(payload[i*2]),lo=hex(payload[i*2+1]);int value=hi*16+lo;
+                        if(hi<0 || lo<0 || value>max_material) {valid=false;break;}
+                        dense->blocks[i]=static_cast<Voxel>(value);
+                        if(value!=0) dense->empty=false;
+                    }
+                    if (!valid) { fail("INVALID CHUNK"); break; }
+                    dense->index_lamps();chunk=dense;
+                }
+            }
+            if(revision>0) {
+                auto& slot=edited_chunks[target];
+                if(slot.second!=static_cast<std::uint64_t>(revision) || slot.first!=chunk) {
+                    slot={chunk,static_cast<std::uint64_t>(revision)};
+                    lod_edits_dirty=true;
+                }
+                if(edited_chunks.size()>4096) {
+                    auto farthest=edited_chunks.begin();
+                    std::int64_t best_d2=-1;
+                    for(auto it=edited_chunks.begin();it!=edited_chunks.end();++it) {
+                        const auto dx=it->first.x-scan_centre.x,dy=it->first.y-scan_centre.y,dz=it->first.z-scan_centre.z;
+                        const auto d2=dx*dx+dy*dy+dz*dz;
+                        if(d2>best_d2) {best_d2=d2;farthest=it;}
+                    }
+                    edited_chunks.erase(farthest);
+                }
+            } else if(edited_chunks.erase(target)>0) {
+                lod_edits_dirty=true;
+            }
+            // CHUNK_ENTITY reads both in one server operation; on older v9
+            // servers, query the list after the chunk. A tree may detach between
+            // the previous list and this read. Retain old terrain until all
+            // corresponding geometry is ready, then publish both under one lock.
+            if(entity_mode) {
+                if(!chunk_entity_supported) {
+                    if(!request("ENTITY_LIST",response) || !entity_stream.apply_list(response)) {fail("ENTITY LIST ERROR");break;}
+                    last_entities=Clock::now();
+                }
+                if(bundled_sky)pending_sky[{target.x,0,target.z}]={target,bundled_sky};
+                chunks[target]={chunk,Clock::now(),revision};
+                pending_chunks[target]=chunk;
+                {std::lock_guard lock(mutex_); ++stats_.full_chunks;}
+                publish_entities();
+            } else {
+                chunks[target]={chunk,Clock::now(),revision};
+                live_cache.set(target,chunk);
+                ++cache_generation;
+                {std::lock_guard lock(mutex_); ++stats_.full_chunks;}
+                publish_cache_snapshot(false);
+            }
+        }
+        close_fd(); connected_=false;
+    }
+public:
+    explicit Network(unsigned port,std::string host="127.0.0.1",std::shared_ptr<LocalTransport> local={},SessionLog* log=nullptr,std::string nickname={},std::shared_ptr<SecureConfig> secure={}) : nickname_(std::move(nickname)),port_(port),host_(std::move(host)),local_(std::move(local)),secure_(std::move(secure)),log_(log) { thread_=std::thread(&Network::run,this); }
+    ~Network() { running_=false; if(local_) local_->close(); if (thread_.joinable()) thread_.join(); }
+    void update(Vec3 c, Point p, int radius) { std::lock_guard lock(mutex_); centre_=c; position_=p; radius_=radius; }
+    bool take_spawn(Point& p) { std::lock_guard lock(mutex_); if(!spawn_ready_) return false; p=spawn_; spawn_ready_=false; return true; }
+    std::shared_ptr<const Cache> snapshot(std::string& message, std::vector<RemotePlayer>* players=nullptr, NetworkStats* stats=nullptr, std::shared_ptr<const EntitySnapshot>* entities=nullptr, bool* ready=nullptr) {
+        std::lock_guard lock(mutex_);
+        message=message_; if(players) *players=players_; if(stats) *stats=stats_; if(entities)*entities=entities_;if(ready)*ready=entities_ready_;return snapshot_;
+    }
+    std::shared_ptr<const EntitySnapshot> entity_snapshot(bool& ready) {std::lock_guard lock(mutex_);ready=entities_ready_;return entities_;}
+    void remove_entity(std::uint64_t id,std::uint64_t revision,Vec3 p,int radius) {std::lock_guard lock(mutex_);if(edits_.size()<16)edits_.push_back({p,radius,air,id,revision});else message_="EDIT QUEUE FULL";}
+    std::shared_ptr<const ChunkOrderView> order_snapshot() { std::lock_guard lock(mutex_); return order_snapshot_; }
+    void remove(Vec3 p, int radius) { std::lock_guard lock(mutex_); if (edits_.size()<16) edits_.push_back({p,radius,air}); else message_="EDIT QUEUE FULL"; }
+    void place(Vec3 p,Voxel material) { std::lock_guard lock(mutex_); if(edits_.size()<16) edits_.push_back({p,0,material}); else message_="EDIT QUEUE FULL"; }
+    int terrain_version() {std::lock_guard lock(mutex_);return terrain_version_;}
+    void lod_state(TerrainVersion& version,std::shared_ptr<const LodEditSnapshot>& edits) {
+        std::lock_guard lock(mutex_);
+        version=(terrain_version_>=1 && terrain_version_<=max_terrain_version_id)?static_cast<TerrainVersion>(terrain_version_):TerrainVersion::biomes;
+        edits=lod_edits_;
+    }
+    void social_snapshot(std::vector<SocialPlayer>& players,std::vector<SocialMessage>& messages,int& status,std::uint64_t* self=nullptr,std::string* notice=nullptr) {std::lock_guard lock(mutex_);players=social_players_;messages.assign(social_messages_.begin(),social_messages_.end());status=social_status_;if(self)*self=player_id_;if(notice)*notice=social_notice_;}
+    bool send_chat(std::string text) {std::lock_guard lock(mutex_);if(social_status_!=1 || !valid_chat(text) || outgoing_chat_.size()>=8)return false;outgoing_chat_.push_back(std::move(text));return true;}
+    bool connected() const { return connected_; }
+};

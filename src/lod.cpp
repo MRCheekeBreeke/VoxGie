@@ -1,4 +1,5 @@
 #include "voxgie/lod.hpp"
+#include "voxgie/generators.hpp"
 #include "voxgie/settings.hpp"
 #include <algorithm>
 #include <cmath>
@@ -64,6 +65,12 @@ struct LodColumnSample {
 LodColumnSample sample_lod_column_full(TerrainVersion version, int level,
                                        std::int64_t wx0, std::int64_t wz0) noexcept {
     LodColumnSample out{};
+    if (version == TerrainVersion::flat) {
+        out.raw_h = flat_ground_y;
+        out.earth.ground_y = flat_ground_y;
+        out.top_world = (level <= 0) ? 1 : 0;
+        return out;
+    }
     if (version != TerrainVersion::biomes) {
         if (level <= 0) {
             const auto cx = std::clamp(wx0, -coordinate_limit, coordinate_limit - 1);
@@ -335,6 +342,12 @@ void lod_column_vertical_bounds(TerrainVersion version, int level,
     if (version == TerrainVersion::legacy) {
         surf_min_wy = -38;
         surf_max_wy = 24;
+    } else if (version == TerrainVersion::flat) {
+        surf_min_wy = -24;
+        surf_max_wy = 4;
+    } else if (version == TerrainVersion::islands) {
+        surf_min_wy = islands_min_world_y;
+        surf_max_wy = islands_max_world_y + 32;
     } else if (version == TerrainVersion::biomes) {
         const std::int64_t wx0 = lx * cell_world;
         const std::int64_t wz0 = lz * cell_world;
@@ -466,8 +479,14 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
     const std::uint64_t edit_sig = edits ? edits->region_signature(LodCell{level, lod_coord}) : 0;
     const std::int64_t min_wy = origin.y - s;
     const std::int64_t max_wy = origin.y + 17 * s;
-    const std::int64_t top_sky = (version == TerrainVersion::biomes) ? 472 : 140;
-    const std::int64_t deep_stone = (version == TerrainVersion::biomes) ? -152 : -64;
+    const std::int64_t top_sky =
+        (version == TerrainVersion::biomes)  ? 472 :
+        (version == TerrainVersion::islands) ? (islands_max_world_y + 44) :
+        (version == TerrainVersion::flat)    ? 8 : 140;
+    const std::int64_t deep_stone =
+        (version == TerrainVersion::biomes)  ? -152 :
+        (version == TerrainVersion::islands) ? (islands_min_world_y - 8) :
+        (version == TerrainVersion::flat)    ? -32 : -64;
     if (edit_sig == 0) {
         if (version == TerrainVersion::legacy) {
             if (min_wy > 20 || max_wy < -48) return {};
@@ -502,7 +521,7 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
     // Pre-collect nearby tree summaries for LOD 1..5 (LOD 6..7 synthesize canopy in O(1) per column).
     std::vector<std::tuple<std::int64_t, std::int64_t, DistantTreeSummary>> nearby_trees;
     int max_tree_top_wy = -1000;
-    if (version != TerrainVersion::legacy && level <= 5 && max_wy >= -48 && origin.y - s <= top_sky) {
+    if (version != TerrainVersion::legacy && version != TerrainVersion::flat && level <= 5 && max_wy >= -48 && origin.y - s <= top_sky) {
         const std::int64_t tree_reach = (version == TerrainVersion::biomes) ? 68 : 48;
         const std::int64_t tx0 = floor_div_i64(origin.x - s - tree_reach, 80);
         const std::int64_t tx1 = floor_div_i64(origin.x + 17 * s + tree_reach, 80);
@@ -531,7 +550,7 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
     }
 
     // Fast worker-side early exit for non-biomes pure-sky or deep-bedrock cells.
-    if (edit_sig == 0 && version != TerrainVersion::biomes && level <= 3) {
+    if (edit_sig == 0 && version != TerrainVersion::biomes && version != TerrainVersion::islands && level <= 3) {
         if (min_wy > 36 && max_tree_top_wy < min_wy) return {};
         if (max_wy < -4) {
             const std::int64_t cw = 16 * s;
@@ -563,6 +582,59 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
     ground_surf_gy.fill(-1000);
     actual_ground_top_gy.fill(-1000);
 
+    if (version == TerrainVersion::islands) {
+        const int gy_lo = (any_border & (1u << 2)) ? 0 : -1;
+        const int gy_cap = (any_border & (1u << 3)) ? 15 : 16;
+        for (int gz = -1; gz <= 16; ++gz) {
+            for (int gx = -1; gx <= 16; ++gx) {
+                const std::int64_t wx0 = origin.x + std::int64_t(gx) * s;
+                const std::int64_t wz0 = origin.z + std::int64_t(gz) * s;
+                if (wx0 < -coordinate_limit || wx0 >= coordinate_limit ||
+                    wz0 < -coordinate_limit || wz0 >= coordinate_limit) {
+                    continue;
+                }
+                const bool skirt_halo =
+                    (gx == -1 && (any_border & (1u << 0))) ||
+                    (gx == 16 && (any_border & (1u << 1))) ||
+                    (gz == -1 && (any_border & (1u << 4))) ||
+                    (gz == 16 && (any_border & (1u << 5)));
+                if (skirt_halo) continue;
+                const auto cx = std::clamp(wx0 + s / 2, -coordinate_limit, coordinate_limit - 1);
+                const auto cz = std::clamp(wz0 + s / 2, -coordinate_limit, coordinate_limit - 1);
+                const IslandColumn ic = sample_island_column(cx, cz);
+                if (!ic.any()) continue;
+
+                auto fill_span = [&](const IslandSpan& sp) {
+                    if (!sp.valid()) return;
+                    const int s_lo = static_cast<int>(floor_div_i64(std::int64_t(sp.bot_y) - origin.y, s));
+                    const int s_hi = static_cast<int>(floor_div_i64(std::int64_t(sp.top_y) - origin.y, s));
+                    ground_surf_gy[cidx(gx, gz)] = std::max(ground_surf_gy[cidx(gx, gz)], s_hi);
+                    actual_ground_top_gy[cidx(gx, gz)] = std::max(actual_ground_top_gy[cidx(gx, gz)], s_hi);
+                    const int lo = std::max(gy_lo, s_lo);
+                    const int hi = std::min(gy_cap, s_hi);
+                    IslandColumn single{};
+                    single.lower = sp;
+                    for (int gy = lo; gy <= hi; ++gy) {
+                        const std::int64_t wy = (gy == s_hi)
+                            ? std::int64_t(sp.top_y)
+                            : ((gy == s_lo) ? std::int64_t(sp.bot_y)
+                                            : std::clamp<std::int64_t>(origin.y + std::int64_t(gy) * s + s / 2,
+                                                                       sp.bot_y, sp.top_y));
+                        padded[pidx(gx, gy, gz)] = sample_island_voxel(single, cx, wy, cz);
+                    }
+                    if (level >= 6 && (sp.top_y - sp.bot_y) >= 10 && sp.style != 3 && sp.slope < 6) {
+                        const auto hc = mix64(static_cast<std::uint64_t>(wx0 >> 6) ^ mix64(static_cast<std::uint64_t>(wz0 >> 6) + 0x9931u));
+                        if ((hc % 100u) < 34u && s_hi + 1 >= gy_lo && s_hi + 1 <= gy_cap && padded[pidx(gx, s_hi + 1, gz)] == air) {
+                            padded[pidx(gx, s_hi + 1, gz)] = (sp.style == 2) ? spruce_leaves :
+                                                             (sp.style == 1) ? maple_leaves : oak_leaves;
+                        }
+                    }
+                };
+                fill_span(ic.lower);
+                fill_span(ic.upper);
+            }
+        }
+    } else {
     std::array<LodColumnSample, 18 * 18> col_grid{};
     std::array<bool, 18 * 18> col_valid{};
     for (int gz = -1; gz <= 16; ++gz) {
@@ -767,6 +839,7 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
             }
         }
     }
+    } // end else (version != TerrainVersion::islands)
 
     auto is_skirt_halo = [&](int gx, int gy, int gz) noexcept {
         return (gx == -1 && (any_border & (1u << 0))) ||

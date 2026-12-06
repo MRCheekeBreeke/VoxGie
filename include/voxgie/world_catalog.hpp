@@ -1,0 +1,41 @@
+#pragma once
+#include "voxgie/generators.hpp"
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace voxgie {
+
+struct WorldEntry {
+    std::string folder_id;          // directory name inside worlds_root
+    std::string display_name;       // UTF-8 user-visible title
+    std::filesystem::path path;     // worlds_root / folder_id
+    TerrainVersion terrain_version = TerrainVersion::biomes;
+    WorldGeneratorPreset preset = WorldGeneratorPreset::realistic;
+    std::size_t modified_chunks = 0;
+    std::uint64_t created_utc = 0;
+    std::uint64_t last_played_utc = 0;
+};
+
+// List all saved worlds inside worlds_root, sorted by most recently played/created first.
+std::vector<WorldEntry> list_saved_worlds(const std::filesystem::path& worlds_root);
+
+// Create a new world directory with pinned generator.txt and world.cfg metadata.
+std::optional<WorldEntry> create_new_world(const std::filesystem::path& worlds_root,
+                                           std::string_view display_name,
+                                           WorldGeneratorPreset preset,
+                                           std::string& error);
+
+// Update last_played_utc in world_dir/world.cfg (creates world.cfg if absent).
+void touch_world_last_played(const std::filesystem::path& world_dir,
+                             std::string_view fallback_display_name = {});
+
+// Safely delete a world subdirectory inside worlds_root.
+bool delete_saved_world(const std::filesystem::path& worlds_root,
+                        std::string_view folder_id,
+                        std::string& error);
+
+} // namespace voxgie
