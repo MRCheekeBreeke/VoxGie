@@ -389,6 +389,15 @@ int main(int argc, char** argv) {
         CHECK(saw_water_lod);
         CHECK(saw_new_strata_lod);
         CHECK(saw_far_canopy_l7);
+
+        // Verify early-out on deep stone & high sky cells and cached column determinism:
+        CHECK(build_lod_mesh(TerrainVersion::biomes, 2, {0, -40, 0}, 0, nullptr).empty());
+        CHECK(build_lod_mesh(TerrainVersion::biomes, 2, {0, 40, 0}, 0, nullptr).empty());
+        CHECK(build_lod_mesh(TerrainVersion::realistic, 2, {0, -80, 0}, 0, nullptr, 12345ULL).empty());
+        CHECK(build_lod_mesh(TerrainVersion::realistic, 2, {0, 1600, 0}, 0, nullptr, 12345ULL).empty());
+        const auto m_first = build_lod_mesh(TerrainVersion::realistic, 2, {1, 0, -1}, 0x0CF3u, nullptr, 12345ULL);
+        const auto m_second = build_lod_mesh(TerrainVersion::realistic, 2, {1, 0, -1}, 0x0CF3u, nullptr, 12345ULL);
+        CHECK(m_first.size() == m_second.size());
     }
 
     std::cout << "LOD clipmap layout (including X2 L7), tree summaries, meshes, skirts, edits and worker verified\n";

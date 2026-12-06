@@ -242,14 +242,32 @@ class GLScene {
         biome_pixels_.resize(std::size_t(biome_tex_size)*std::size_t(biome_tex_size));
         const std::int64_t half_span=(std::int64_t(biome_tex_size)*biome_tex_step)/2;
         const std::int64_t x0=cx-half_span, z0=cz-half_span;
+        constexpr int sub_stride=4;
+        constexpr int grid_n=biome_tex_size/sub_stride+1; // 65x65 coarse samples -> 15.5x fewer evaluations!
+        std::array<std::array<float,3>,std::size_t(grid_n*grid_n)> coarse{};
+        for(int gz=0;gz<grid_n;++gz) {
+            const std::int64_t wz=z0+std::int64_t(gz*sub_stride)*biome_tex_step+biome_tex_step/2;
+            for(int gx=0;gx<grid_n;++gx) {
+                const std::int64_t wx=x0+std::int64_t(gx*sub_stride)*biome_tex_step+biome_tex_step/2;
+                coarse[std::size_t(gz*grid_n+gx)]=biome_grass_tint(version,wx,wz,world_seed);
+            }
+        }
         for(int iz=0;iz<biome_tex_size;++iz) {
-            const std::int64_t wz=z0+std::int64_t(iz)*biome_tex_step+biome_tex_step/2;
+            const int gz=iz/sub_stride;
+            const float fz=float(iz-gz*sub_stride)*(1.0f/float(sub_stride));
             for(int ix=0;ix<biome_tex_size;++ix) {
-                const std::int64_t wx=x0+std::int64_t(ix)*biome_tex_step+biome_tex_step/2;
-                const auto tint=biome_grass_tint(version,wx,wz,world_seed);
-                const auto r=static_cast<std::uint32_t>(std::lround(std::clamp(tint[0]*0.5f,0.0f,1.0f)*255.0f));
-                const auto g=static_cast<std::uint32_t>(std::lround(std::clamp(tint[1]*0.5f,0.0f,1.0f)*255.0f));
-                const auto b=static_cast<std::uint32_t>(std::lround(std::clamp(tint[2]*0.5f,0.0f,1.0f)*255.0f));
+                const int gx=ix/sub_stride;
+                const float fx=float(ix-gx*sub_stride)*(1.0f/float(sub_stride));
+                const auto& c00=coarse[std::size_t(gz*grid_n+gx)];
+                const auto& c10=coarse[std::size_t(gz*grid_n+(gx+1))];
+                const auto& c01=coarse[std::size_t((gz+1)*grid_n+gx)];
+                const auto& c11=coarse[std::size_t((gz+1)*grid_n+(gx+1))];
+                const float t0=(c00[0]+(c10[0]-c00[0])*fx)*(1.0f-fz)+(c01[0]+(c11[0]-c01[0])*fx)*fz;
+                const float t1=(c00[1]+(c10[1]-c00[1])*fx)*(1.0f-fz)+(c01[1]+(c11[1]-c01[1])*fx)*fz;
+                const float t2=(c00[2]+(c10[2]-c00[2])*fx)*(1.0f-fz)+(c01[2]+(c11[2]-c01[2])*fx)*fz;
+                const auto r=static_cast<std::uint32_t>(std::lround(std::clamp(t0*0.5f,0.0f,1.0f)*255.0f));
+                const auto g=static_cast<std::uint32_t>(std::lround(std::clamp(t1*0.5f,0.0f,1.0f)*255.0f));
+                const auto b=static_cast<std::uint32_t>(std::lround(std::clamp(t2*0.5f,0.0f,1.0f)*255.0f));
                 biome_pixels_[std::size_t(iz)*biome_tex_size+std::size_t(ix)]=r|(g<<8)|(b<<16)|0xff000000u;
             }
         }
@@ -411,15 +429,13 @@ class GLScene {
             ++lod_rejected_count_;
             return;
         }
-        for(int i=0;i<16 && glGetError_()!=GL_NO_ERROR;++i) {}
         GLuint buffer=0; gen_(1,&buffer); bind_(GL_ARRAY_BUFFER,buffer);
-        data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(bytes),vertices.data(),GL_STATIC_DRAW);
-        if(!buffer || glGetError_()!=GL_NO_ERROR) {
-            if(buffer)del_(1,&buffer);
+        if(!buffer) {
             lod_meshes_.emplace(cell,LodMesh{0,0,sig,false,true,lod_memory_generation_,bytes,no_drawable_mesh});
             ++lod_rejected_count_;
             return;
         }
+        data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(bytes),vertices.data(),GL_STATIC_DRAW);
         const int count=static_cast<int>(vertices.size());
         const int wcount=count_trailing_water_vertices(vertices);
         const std::size_t draw_idx=lod_draw_meshes_.size();
@@ -527,11 +543,11 @@ class GLScene {
         const auto bytes=vertices.size()*sizeof(Vertex);EntityGpu gpu{revision,anchor,0,0};
         if(bytes<=budget_-gpu_bytes_) {
             if(bytes) {
-                for(int i=0;i<16 && glGetError_()!=GL_NO_ERROR;++i) {}
                 gen_(1,&gpu.buffer);bind_(GL_ARRAY_BUFFER,gpu.buffer);
-                data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(bytes),vertices.data(),GL_STATIC_DRAW);
-                if(gpu.buffer && glGetError_()==GL_NO_ERROR) {gpu.count=static_cast<int>(vertices.size());gpu_bytes_+=bytes;}
-                else {if(gpu.buffer)del_(1,&gpu.buffer);gpu.buffer=0;gpu.rejected=true;}
+                if(gpu.buffer) {
+                    data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(bytes),vertices.data(),GL_STATIC_DRAW);
+                    gpu.count=static_cast<int>(vertices.size());gpu_bytes_+=bytes;
+                } else {gpu.rejected=true;}
             }
         } else gpu.rejected=true;
         if(gpu.rejected) {gpu.memory_generation=memory_generation_;++rejected_entities_;}
@@ -543,14 +559,13 @@ class GLScene {
         std::size_t bytes=vertices.size()*sizeof(Vertex);
         evict_farther(c,bytes);
         if(bytes>budget_-gpu_bytes_) {meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_,true,memory_generation_,priority_generation_,bytes});++rejected_meshes_;return;}
-        for(int i=0;i<16 && glGetError_()!=GL_NO_ERROR;++i) {} // Discard pre-existing SDL errors.
         GLuint buffer=0; gen_(1,&buffer); bind_(GL_ARRAY_BUFFER,buffer);
+        if(!buffer) {meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_,true,memory_generation_,priority_generation_,bytes});++rejected_meshes_;return;}
         data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(bytes),vertices.data(),GL_STATIC_DRAW);
-        if(!buffer || glGetError_()!=GL_NO_ERROR) {if(buffer)del_(1,&buffer);meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_,true,memory_generation_,priority_generation_,bytes});++rejected_meshes_;return;}
         const int count=static_cast<int>(vertices.size());
-        const int wcount=count_trailing_water_vertices(vertices);
+        const int count_w=count_trailing_water_vertices(vertices);
         const auto draw_index=draw_meshes_.insert(c,buffer,count);
-        native_water_counts_.push_back(wcount);
+        native_water_counts_.push_back(count_w);
         try {meshes_.emplace(c,Mesh{buffer,count,sig,cache_epoch_,false,0,0,0,draw_index});}
         catch(...) {native_water_counts_.pop_back();draw_meshes_.pop_back();del_(1,&buffer);throw;}
         gpu_bytes_+=bytes;farthest_valid_=false;
@@ -585,7 +600,7 @@ class GLScene {
 public:
     explicit GLScene(SDL_Window* window,std::size_t budget=256u*1024u*1024u,bool async_mesh=false)
         : window_(window),
-          worker_(async_mesh?std::make_unique<TerrainMeshWorker<Vertex>>(encode_mesh,TerrainMeshWorker<Vertex>::recommended_threads(),24):nullptr),
+          worker_(async_mesh?std::make_unique<TerrainMeshWorker<Vertex>>(encode_mesh,TerrainMeshWorker<Vertex>::recommended_threads(),96):nullptr),
           entity_worker_(async_mesh?std::make_unique<EntityMeshWorker<Vertex>>(encode_entity):nullptr),
           lod_worker_(async_mesh?std::make_unique<LodMeshWorker<Vertex>>(encode_mesh):nullptr),
           budget_(budget) {}
@@ -778,10 +793,10 @@ public:
         const auto& ordered=order_ ? *order_ : empty_order;
         // Bounded work per frame; near chunks are reconsidered every frame for edits.
         auto start=Clock::now(); int built=0,installed=0;
-        const int max_native_builds=(native_chunks>0 && worker_)?static_cast<int>(std::min<std::size_t>(16,worker_->worker_count()*4)):8;
+        const int max_native_builds=(native_chunks>0 && worker_)?static_cast<int>(std::min<std::size_t>(48,worker_->worker_count()*12)):8;
         if(worker_) {
             TerrainMeshWorker<Vertex>::Result result;
-            while(installed<24 && Clock::now()-start<std::chrono::milliseconds(4) && worker_->pop(result)) {
+            while(installed<64 && Clock::now()-start<std::chrono::milliseconds(4) && worker_->pop(result)) {
                 if(result.error)std::rethrow_exception(result.error);
                 auto chunk=cache.get(result.coord);
                 if(chunk && !chunk->empty && signature(cache,result.coord)==result.signature) {
@@ -792,6 +807,17 @@ public:
         }
         TerrainScanCapacity capacity(worker_.get());
         ScanClockBudget scan_budget;
+        auto is_enclosed_opaque_uniform=[&](Vec3 c,const CachedChunk* cur) noexcept {
+            if(native_chunks<=0 || !cur || cur->uniform<=0 || cur->uniform==int(water))return false;
+            static constexpr std::array<Vec3,6> dirs={
+                Vec3{-1,0,0},Vec3{1,0,0},Vec3{0,-1,0},Vec3{0,1,0},Vec3{0,0,-1},Vec3{0,0,1}
+            };
+            for(const auto& d:dirs) {
+                auto n=cache.get({c.x+d.x,c.y+d.y,c.z+d.z});
+                if(!n || n->uniform<=0 || n->uniform==int(water))return false;
+            }
+            return true;
+        };
         auto request=[&](Vec3 c) {
             scan_budget.note_heavy_step();
             if(!worker_)return update_one(cache,c);
@@ -801,7 +827,15 @@ public:
             auto current=cache.get(pos);const bool nonempty=current && !current->empty;
             auto it=find_candidate_mesh(meshes_,pos,nonempty,true);
             if(!nonempty) {if(it!=meshes_.end()) {scan_budget.note_heavy_step();erase(it);}return;}
-            if(it==meshes_.end()) {built+=request(pos);return;}
+            if(it==meshes_.end()) {
+                if(is_enclosed_opaque_uniform(pos,current)) {
+                    scan_budget.note_heavy_step();
+                    install_mesh(pos,signature(cache,pos),{});
+                    return;
+                }
+                built+=request(pos);
+                return;
+            }
             if(it->second.rejected && (it->second.memory_generation!=memory_generation_ || it->second.priority_generation!=priority_generation_)) {
                 scan_budget.note_heavy_step();
                 if(it->second.signature!=signature(cache,pos) || may_fit(pos,it->second.required_bytes))built+=request(pos);
@@ -810,8 +844,16 @@ public:
             }
             if(it->second.checked_epoch==cache_epoch_)return;
             scan_budget.note_heavy_step();
-            if(it->second.signature!=signature(cache,pos))built+=request(pos);
-            else it->second.checked_epoch=cache_epoch_;
+            const auto sig=signature(cache,pos);
+            if(it->second.signature!=sig) {
+                if(is_enclosed_opaque_uniform(pos,current)) {
+                    install_mesh(pos,sig,{});
+                } else {
+                    built+=request(pos);
+                }
+            } else {
+                it->second.checked_epoch=cache_epoch_;
+            }
         };
         for(std::size_t i=0;i<std::min<std::size_t>(343,ordered.size()) && built<max_native_builds && !capacity.full();++i) {
             // A single mesh can exceed the budget, but do not start another
@@ -873,7 +915,7 @@ public:
             int lod_installed=0;
             if(lod_worker_ && (!lod_scan_complete_ || !lod_worker_->idle())) {
                 typename LodMeshWorker<Vertex>::Result result;
-                while(lod_installed<128 && Clock::now()-lod_start<std::chrono::milliseconds(3) && lod_worker_->pop(result)) {
+                while(lod_installed<256 && Clock::now()-lod_start<std::chrono::milliseconds(3) && lod_worker_->pop(result)) {
                     if(result.error)std::rethrow_exception(result.error);
                     if(!lod_layout_.contains_lod_cell(result.cell))continue;
                     const std::uint16_t bmask=lod_layout_.border_mask(result.cell.level,result.cell.coord);
@@ -959,8 +1001,8 @@ public:
                         install_lod_mesh(target.cell,sig,encode_mesh(faces));
                     }
                 };
-                const int max_lod_builds=lod_worker_?160:32;
-                for(std::size_t i=0;i<std::min<std::size_t>(160,lod_targets_.size()) && lod_built<max_lod_builds && !lod_capacity.full();++i) {
+                const int max_lod_builds=lod_worker_?256:32;
+                for(std::size_t i=0;i<std::min<std::size_t>(256,lod_targets_.size()) && lod_built<max_lod_builds && !lod_capacity.full();++i) {
                     if(!lod_worker_ && lod_built && Clock::now()-lod_start>=std::chrono::milliseconds(8))break;
                     consider_lod(lod_targets_[i]);
                 }
@@ -1145,6 +1187,9 @@ public:
         for(std::size_t di=0;di<native_items.size();++di) {
             const auto& m=native_items[di];
             const Vec3 c=m.coord;
+            Vector offset{c.x*16.0+8-eye.x,c.y*16.0+8-eye.y,c.z*16.0+8-eye.z};
+            double z=dot(offset,forward),x=dot(offset,right),y=dot(offset,up);
+            if(!frustum.visible(x,y,z))continue;
             if(lod_layout_.enabled) {
                 if(lod_layout_.boxes[0].contains_chunk(c)) {
                     if(!held_lod1_cells_.empty() && held_lod1_cells_.contains(Vec3{floor_div_lod(c.x,2),floor_div_lod(c.y,2),floor_div_lod(c.z,2)}))continue;
@@ -1156,9 +1201,6 @@ public:
                     if(is_lod_cell_ready(cov_cell,terrain_version,lod_edits.get(),world_seed))continue;
                 }
             }
-            Vector offset{c.x*16.0+8-eye.x,c.y*16.0+8-eye.y,c.z*16.0+8-eye.z};
-            double z=dot(offset,forward),x=dot(offset,right),y=dot(offset,up);
-            if(!frustum.visible(x,y,z))continue;
             const float px=float(static_cast<std::uint64_t>(c.x*16)&63u);
             const float py=float(static_cast<std::uint64_t>(c.y*16)&63u);
             const float pz=float(static_cast<std::uint64_t>(c.z*16)&63u);
@@ -1186,10 +1228,10 @@ public:
             float last_lod_scale=0.0f;
             const bool check_suppressed=!suppressed_lod_cells_.empty();
             for(const auto& m:lod_draw_meshes_) {
-                if(check_suppressed && suppressed_lod_cells_.contains(m.cell))continue;
                 Vector offset{m.wx0+8.0*m.scale-eye.x,m.wy0+8.0*m.scale-eye.y,m.wz0+8.0*m.scale-eye.z};
                 double z=dot(offset,forward),x=dot(offset,right),y=dot(offset,up);
                 if(!frustum.visible_scaled(x,y,z,m.scale))continue;
+                if(check_suppressed && suppressed_lod_cells_.contains(m.cell))continue;
                 const float ox=float(m.wx0-x_origin);
                 const float oy=float(m.wy0-y_origin);
                 const float oz=float(m.wz0-z_origin);

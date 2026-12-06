@@ -204,6 +204,105 @@ std::int64_t sample_lod_column_top(TerrainVersion version, int level,
     return s.top_world;
 }
 
+struct CachedLodColumnGrid {
+    std::array<LodColumnSample, 18 * 18> col_grid{};
+    std::array<bool, 18 * 18> col_valid{};
+    bool all_valid = true;
+    std::int64_t min_top_world = 0x7fffffffffffffffLL;
+    std::int64_t max_surf_world = -0x7fffffffffffffffLL;
+};
+
+std::shared_ptr<const CachedLodColumnGrid> get_cached_lod_column_grid(
+    TerrainVersion version, int level, std::int64_t lx, std::int64_t lz, std::uint64_t world_seed) {
+    struct Entry {
+        std::int64_t lx = 0x7fffffffffffffffLL;
+        std::int64_t lz = 0x7fffffffffffffffLL;
+        int key_ver_lvl = -1;
+        std::uint64_t seed = 0;
+        std::shared_ptr<const CachedLodColumnGrid> val;
+    };
+    const int key_vl = (static_cast<int>(version) << 8) | level;
+
+    thread_local std::array<Entry, 4> tls_entries{};
+    thread_local unsigned tls_hand = 0;
+    for (const auto& e : tls_entries) {
+        if (e.val && e.key_ver_lvl == key_vl && e.lx == lx && e.lz == lz && e.seed == world_seed) {
+            return e.val;
+        }
+    }
+
+    struct Shard {
+        std::mutex m;
+        std::array<Entry, 32> slots{};
+    };
+    static std::array<Shard, 32> shards;
+    const std::uint64_t h = mix64(static_cast<std::uint64_t>(lx) ^
+                                  mix64(static_cast<std::uint64_t>(lz) + static_cast<std::uint64_t>(key_vl) * 0x9E3779B1u) ^
+                                  world_seed);
+    auto& shard = shards[h & 31u];
+    const std::size_t idx = static_cast<std::size_t>((h >> 5) & 31u);
+    {
+        std::lock_guard lock(shard.m);
+        const auto& s = shard.slots[idx];
+        if (s.val && s.key_ver_lvl == key_vl && s.lx == lx && s.lz == lz && s.seed == world_seed) {
+            tls_entries[tls_hand++ & 3u] = s;
+            return s.val;
+        }
+    }
+
+    const std::int64_t s = std::int64_t{1} << level;
+    const std::int64_t origin_x = lx * 16 * s;
+    const std::int64_t origin_z = lz * 16 * s;
+    const bool earth_like = (version == TerrainVersion::biomes || version == TerrainVersion::realistic);
+
+    auto built = std::make_shared<CachedLodColumnGrid>();
+    for (int gz = -1; gz <= 16; ++gz) {
+        for (int gx = -1; gx <= 16; ++gx) {
+            const std::int64_t wx0 = origin_x + std::int64_t(gx) * s;
+            const std::int64_t wz0 = origin_z + std::int64_t(gz) * s;
+            if (wx0 < -coordinate_limit || wx0 >= coordinate_limit ||
+                wz0 < -coordinate_limit || wz0 >= coordinate_limit) {
+                built->all_valid = false;
+                continue;
+            }
+            const auto samp = sample_lod_column_full(version, level, wx0, wz0, world_seed);
+            built->col_grid[cidx(gx, gz)] = samp;
+            built->col_valid[cidx(gx, gz)] = true;
+            built->min_top_world = std::min(built->min_top_world, samp.top_world);
+            built->max_surf_world = std::max(built->max_surf_world,
+                                             std::max(samp.top_world, samp.water_top_world));
+        }
+    }
+
+    if (earth_like) {
+        for (int gz = -1; gz <= 16; ++gz) {
+            const int gz0 = std::max(-1, gz - 1), gz1 = std::min(16, gz + 1);
+            for (int gx = -1; gx <= 16; ++gx) {
+                if (!built->col_valid[cidx(gx, gz)]) continue;
+                const int gx0 = std::max(-1, gx - 1), gx1 = std::min(16, gx + 1);
+                if (!built->col_valid[cidx(gx0, gz)] || !built->col_valid[cidx(gx1, gz)] ||
+                    !built->col_valid[cidx(gx, gz0)] || !built->col_valid[cidx(gx, gz1)]) continue;
+                const double dx_span = double(std::max(1, gx1 - gx0) * s);
+                const double dz_span = double(std::max(1, gz1 - gz0) * s);
+                const double dhx = double(built->col_grid[cidx(gx1, gz)].raw_h - built->col_grid[cidx(gx0, gz)].raw_h) / dx_span;
+                const double dhz = double(built->col_grid[cidx(gx, gz1)].raw_h - built->col_grid[cidx(gx, gz0)].raw_h) / dz_span;
+                const double grad = std::hypot(dhx, dhz);
+                auto& ec = built->col_grid[cidx(gx, gz)].earth;
+                ec.slope = std::max(ec.slope, static_cast<std::uint8_t>(std::clamp(std::lround(grad * 4.0), 0L, 255L)));
+                if (grad >= 1.25) ec.flags |= 8u;
+            }
+        }
+    }
+
+    const Entry entry{lx, lz, key_vl, world_seed, built};
+    {
+        std::lock_guard lock(shard.m);
+        shard.slots[idx] = entry;
+    }
+    tls_entries[tls_hand++ & 3u] = entry;
+    return built;
+}
+
 } // namespace
 
 LodLayout LodLayout::compute(Vec3 centre_chunk, int native_radius, int total_radius) noexcept {
@@ -358,8 +457,9 @@ void lod_column_vertical_bounds(TerrainVersion version, int level,
         realistic_region_vertical_bounds(lx * cell_world, lz * cell_world,
                                          static_cast<int>(std::min<std::int64_t>(cell_world, 65536)),
                                          world_seed, r_min, r_max);
-        surf_min_wy = std::int64_t(r_min) - 32;
-        surf_max_wy = std::int64_t(r_max) + (r_min < 19500 ? 196 : 32);
+        surf_min_wy = std::int64_t(r_min) - 24;
+        const std::int64_t canopy_pad = (level >= 6) ? (2 * s) : (r_min < 19500 ? 96 : 24);
+        surf_max_wy = std::int64_t(r_max) + canopy_pad;
     } else if (version == TerrainVersion::biomes) {
         const std::int64_t wx0 = lx * cell_world;
         const std::int64_t wz0 = lz * cell_world;
@@ -512,26 +612,32 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
 
     const bool earth_like = (version == TerrainVersion::biomes || version == TerrainVersion::realistic);
 
-    // Fast 9-point terrain envelope probe to skip pure-sky cells above lowlands/peaks
+    // Fast terrain envelope probe to skip pure-sky cells above lowlands/peaks
     // and pure-bedrock cells deep beneath mountains BEFORE allocating 18x18 grids.
     int biomes_probe_max_h = (version == TerrainVersion::realistic) ? realistic_sky_top : 472;
     std::int64_t biomes_peak_pad = 96;
     if (edit_sig == 0 && earth_like) {
         const std::int64_t cw = 16 * s;
         int probe_min_h = 2000000, probe_max_h = -2000000;
-        for (int pz = 0; pz <= 2; ++pz) {
-            const auto sz = std::clamp(origin.z + (cw * pz) / 2, -coordinate_limit, coordinate_limit - 1);
-            for (int px = 0; px <= 2; ++px) {
-                const auto sx = std::clamp(origin.x + (cw * px) / 2, -coordinate_limit, coordinate_limit - 1);
-                const auto c = sample_earth_column_fast(version, sx, sz, world_seed);
-                probe_min_h = std::min(probe_min_h, int(c.ground_y));
-                probe_max_h = std::max({probe_max_h, int(c.ground_y), int(c.water_y)});
+        if (version == TerrainVersion::realistic) {
+            realistic_region_vertical_bounds(origin.x, origin.z,
+                                             static_cast<int>(std::min<std::int64_t>(cw, 65536)),
+                                             world_seed, probe_min_h, probe_max_h);
+            biomes_probe_max_h = probe_max_h;
+            biomes_peak_pad = 32;
+        } else {
+            for (int pz = 0; pz <= 2; ++pz) {
+                const auto sz = std::clamp(origin.z + (cw * pz) / 2, -coordinate_limit, coordinate_limit - 1);
+                for (int px = 0; px <= 2; ++px) {
+                    const auto sx = std::clamp(origin.x + (cw * px) / 2, -coordinate_limit, coordinate_limit - 1);
+                    const auto c = sample_earth_column_fast(version, sx, sz, world_seed);
+                    probe_min_h = std::min(probe_min_h, int(c.ground_y));
+                    probe_max_h = std::max({probe_max_h, int(c.ground_y), int(c.water_y)});
+                }
             }
+            biomes_probe_max_h = probe_max_h;
+            biomes_peak_pad = std::min<std::int64_t>(112, 36 + cw / 3);
         }
-        biomes_probe_max_h = probe_max_h;
-        biomes_peak_pad = (version == TerrainVersion::realistic)
-            ? std::min<std::int64_t>(4800, 64 + std::int64_t(double(cw) * 1.45))
-            : std::min<std::int64_t>(112, 36 + cw / 3);
         const int treeline_h = (version == TerrainVersion::realistic) ? 19000 : 255;
         const std::int64_t canopy_Allowance = (level >= 6) ? 44 : ((probe_min_h > treeline_h) ? 0 : 192);
         if (min_wy > std::int64_t(probe_max_h) + biomes_peak_pad + canopy_Allowance + s) return {};
@@ -658,42 +764,19 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
             }
         }
     } else {
-    std::array<LodColumnSample, 18 * 18> col_grid{};
-    std::array<bool, 18 * 18> col_valid{};
-    for (int gz = -1; gz <= 16; ++gz) {
-        for (int gx = -1; gx <= 16; ++gx) {
-            const std::int64_t wx0 = origin.x + std::int64_t(gx) * s;
-            const std::int64_t wz0 = origin.z + std::int64_t(gz) * s;
-            if (wx0 < -coordinate_limit || wx0 >= coordinate_limit ||
-                wz0 < -coordinate_limit || wz0 >= coordinate_limit) {
-                continue;
-            }
-            col_grid[cidx(gx, gz)] = sample_lod_column_full(version, level, wx0, wz0, world_seed);
-            col_valid[cidx(gx, gz)] = true;
+    const auto cached_grid = get_cached_lod_column_grid(version, level, lod_coord.x, lod_coord.z, world_seed);
+    if (edit_sig == 0) {
+        if (any_border == 0 && cached_grid->all_valid && max_wy <= cached_grid->min_top_world) {
+            return {};
+        }
+        const std::int64_t canopy_margin = (level >= 6) ? (2 * s) : s;
+        if (min_wy > std::max<std::int64_t>(cached_grid->max_surf_world + canopy_margin,
+                                            std::int64_t(max_tree_top_wy) + s)) {
+            return {};
         }
     }
-
-    // Refine geological slope & sheer-cliff flags in O(1) from neighboring grid columns
-    // so distant alpine peaks, mesas, and canyons expose authentic rock strata.
-    if (earth_like) {
-        for (int gz = -1; gz <= 16; ++gz) {
-            const int gz0 = std::max(-1, gz - 1), gz1 = std::min(16, gz + 1);
-            for (int gx = -1; gx <= 16; ++gx) {
-                if (!col_valid[cidx(gx, gz)]) continue;
-                const int gx0 = std::max(-1, gx - 1), gx1 = std::min(16, gx + 1);
-                if (!col_valid[cidx(gx0, gz)] || !col_valid[cidx(gx1, gz)] ||
-                    !col_valid[cidx(gx, gz0)] || !col_valid[cidx(gx, gz1)]) continue;
-                const double dx_span = double(std::max(1, gx1 - gx0) * s);
-                const double dz_span = double(std::max(1, gz1 - gz0) * s);
-                const double dhx = double(col_grid[cidx(gx1, gz)].raw_h - col_grid[cidx(gx0, gz)].raw_h) / dx_span;
-                const double dhz = double(col_grid[cidx(gx, gz1)].raw_h - col_grid[cidx(gx, gz0)].raw_h) / dz_span;
-                const double grad = std::hypot(dhx, dhz);
-                auto& ec = col_grid[cidx(gx, gz)].earth;
-                ec.slope = std::max(ec.slope, static_cast<std::uint8_t>(std::clamp(std::lround(grad * 4.0), 0L, 255L)));
-                if (grad >= 1.25) ec.flags |= 8u;
-            }
-        }
-    }
+    const auto& col_grid = cached_grid->col_grid;
+    const auto& col_valid = cached_grid->col_valid;
 
     // 1. Sample deterministic terrain heightfield & stitch inner-ring boundary heights watertightly.
     for (int gz = -1; gz <= 16; ++gz) {

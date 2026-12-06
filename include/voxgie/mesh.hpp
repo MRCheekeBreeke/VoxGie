@@ -45,6 +45,7 @@ std::vector<MeshQuad> mesh_chunk_fast(const Chunk& chunk, Outside&& outside, boo
                 }
             }
             if(!any_face) continue;
+            if(result.empty()) result.reserve(256);
             for(int b=0;b<chunk_edge;++b) for(int a=0;a<chunk_edge;++a) {
                 const int base=a+chunk_edge*b;
                 auto material=mask[base]; if(material==air) continue;

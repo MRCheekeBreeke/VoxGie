@@ -94,6 +94,37 @@ class Network {
             if(log_)log_->request("client",local_?"local":host_,cmd,ok?response:std::string{});
             return ok;
         };
+        auto request_pipeline=[&](const std::vector<std::string>& cmds,std::vector<std::string>& responses) {
+            responses.clear();
+            if(cmds.empty() || local_ || tls) return false;
+            std::string wire;
+            wire.reserve(cmds.size()*40);
+            for(const auto& cmd:cmds) {wire+=cmd;wire.push_back('\n');}
+            std::size_t sent=0;
+            while(sent<wire.size()) {
+                auto n=static_cast<int>(send(fd,wire.data()+sent,wire.size()-sent,0));
+                if(n<=0) return false;
+                sent+=static_cast<std::size_t>(n);
+            }
+            responses.resize(cmds.size());
+            for(std::size_t i=0;i<cmds.size();++i) {
+                while(pending.find('\n')==std::string::npos) {
+                    char buf[8192];
+                    auto n=static_cast<int>(recv(fd,buf,sizeof(buf),0));
+                    if(n<=0) {
+                        if(log_)log_->request("client",host_,cmds[i],std::string{});
+                        return false;
+                    }
+                    pending.append(buf,static_cast<std::size_t>(n));
+                    if(pending.size()>131072) return false;
+                }
+                auto end=pending.find('\n');
+                responses[i]=pending.substr(0,end);
+                pending.erase(0,end+1);
+                if(log_)log_->request("client",host_,cmds[i],responses[i]);
+            }
+            return true;
+        };
         std::string response;
         if (!request("HELLO 11",response)) { close_fd(); fail("PROTOCOL ERROR"); return; }
         if(response!="OK VOXGIE 11" && response!="OK VOXGIE 10" && response!="OK VOXGIE 9" && response!="OK VOXGIE 8")
@@ -136,6 +167,7 @@ class Network {
         auto last_state=Clock::time_point{}, last_revision_check=Clock::time_point{},last_entities=Clock::time_point{};
         EntityStream entity_stream(angular_mode);
         bool chunk_entity_supported=entity_mode,chunk_sky_supported=entity_mode,state_entity_supported=entity_mode;
+        bool chunk_entity_confirmed=false;
         std::unordered_map<Vec3,Entry,Vec3Hash> chunks;
         std::unordered_map<Vec3,std::pair<std::shared_ptr<const CachedChunk>,std::uint64_t>,Vec3Hash> edited_chunks;
         bool lod_edits_dirty=false;
@@ -153,7 +185,7 @@ class Network {
         auto publish_cache_snapshot=[&](bool force) {
             if(cache_generation==snapshot_generation && !lod_edits_dirty)return;
             const auto now=Clock::now();
-            if(!force && snapshot_published && now-last_snapshot<std::chrono::milliseconds(100))return;
+            if(!force && snapshot_published && now-last_snapshot<std::chrono::milliseconds(25))return;
             std::shared_ptr<const Cache> next;
             if(cache_generation!=snapshot_generation) {
                 next=std::make_shared<const Cache>(live_cache);
@@ -226,7 +258,7 @@ class Network {
             if(had_pending) {pending_chunks.clear();pending_sky.clear();}
             std::shared_ptr<const Cache> next_cache;
             const auto now=Clock::now();
-            const bool due=(had_pending && geometry_changed) || !snapshot_published || now-last_snapshot>=std::chrono::milliseconds(100);
+            const bool due=(had_pending && geometry_changed) || !snapshot_published || now-last_snapshot>=std::chrono::milliseconds(25);
             if(cache_generation!=snapshot_generation && due) {
                 next_cache=std::make_shared<const Cache>(live_cache);
                 snapshot_generation=cache_generation;
@@ -377,11 +409,11 @@ class Network {
                 scan_pending=cursor<order->size();
             }
             if (!have) {
-                publish_cache_snapshot(false);
+                publish_cache_snapshot(!scan_pending);
                 if(!scan_pending) {
                     auto wait=std::chrono::milliseconds(20);
                     if(cache_generation!=snapshot_generation) {
-                        auto rem=std::chrono::duration_cast<std::chrono::milliseconds>(last_snapshot+std::chrono::milliseconds(100)-Clock::now());
+                        auto rem=std::chrono::duration_cast<std::chrono::milliseconds>(last_snapshot+std::chrono::milliseconds(25)-Clock::now());
                         if(rem<wait)wait=std::max(std::chrono::milliseconds(1),rem);
                     }
                     std::this_thread::sleep_for(wait);
@@ -405,7 +437,215 @@ class Network {
                 if(edit_entity)continue;
                 target=address_of(target).chunk;
             }
+
+            // Fast batched in-process chunk streaming (up to 64 chunks per server roundtrip):
+            if (!editing && local_ && entity_mode && local_->batch_supported()) {
+                LocalChunkBatchRequest batch_req;
+                batch_req.items.reserve(64);
+                std::unordered_set<Vec3,Vec3Hash> batch_sky_cols;
+                batch_sky_cols.reserve(64);
+                auto push_batch_item=[&](Vec3 t) {
+                    const Vec3 skey{t.x,0,t.z};
+                    const bool need_sky=sky_supported && !live_cache.sky_column(t) &&
+                                        !pending_sky.contains(skey) && batch_sky_cols.insert(skey).second;
+                    std::int64_t kn=-1;
+                    if(auto it=chunks.find(t); it!=chunks.end()) kn=it->second.revision;
+                    batch_req.items.push_back({t,kn,need_sky});
+                };
+                push_batch_item(target);
+                while(batch_req.items.size()<64) {
+                    bool edits_waiting=false;
+                    {
+                        std::lock_guard lock(mutex_);
+                        edits_waiting=!edits_.empty() || !(centre_==scan_centre) || radius_!=scan_radius;
+                    }
+                    if(edits_waiting) break;
+                    Vec3 next_t{};
+                    bool next_ok=false;
+                    while(!refresh.empty() && !next_ok) {
+                        next_t=refresh.front(); refresh.pop_front();
+                        auto it=chunks.find(next_t); next_ok=it!=chunks.end() && it->second.updated==Clock::time_point{};
+                    }
+                    int scanned_more=0;
+                    while(!next_ok && cursor<order->size() && scanned_more++<4096) {
+                        next_t=(*order)[cursor++];
+                        auto it=chunks.find(next_t);
+                        next_ok=it==chunks.end() || it->second.updated==Clock::time_point{};
+                    }
+                    if(!next_ok) break;
+                    push_batch_item(next_t);
+                }
+
+                LocalChunkBatchReply batch_rep;
+                if(!local_->request_chunks_batch(batch_req,batch_rep)) {fail("CHUNK ERROR");break;}
+                if(!batch_rep.error.empty() || batch_rep.items.size()!=batch_req.items.size() ||
+                   !entity_stream.apply_list(batch_rep.entities)) {fail("CHUNK ERROR");break;}
+                last_entities=Clock::now();
+
+                const auto batch_now=Clock::now();
+                std::size_t batch_same=0, batch_full=0;
+                bool batch_bad=false;
+                for(std::size_t bi=0; bi<batch_req.items.size(); ++bi) {
+                    const auto& req_i=batch_req.items[bi];
+                    auto& rep_i=batch_rep.items[bi];
+                    if(log_ && log_->active()) {
+                        log_->local_chunk_snapshot("client",req_i.coord.x,req_i.coord.y,req_i.coord.z,
+                            req_i.known,rep_i.revision,
+                            rep_i.error.empty()?(rep_i.same?"same":"ok"):rep_i.error,req_i.sky);
+                    }
+                    if(!rep_i.error.empty() || rep_i.revision<0 ||
+                       (rep_i.same && (req_i.known<0 || rep_i.revision!=req_i.known)) ||
+                       (!rep_i.same && ((rep_i.uniform<0 && !rep_i.chunk) || rep_i.uniform>max_material || (rep_i.uniform>=0 && rep_i.chunk))) ||
+                       (req_i.sky && !rep_i.sky)) {
+                        batch_bad=true; break;
+                    }
+                    if(rep_i.sky) {
+                        auto column=std::make_shared<SkyColumn>();
+                        column->heights=rep_i.sky->all; column->solid=rep_i.sky->solid; column->filtered=true;
+                        pending_sky[{req_i.coord.x,0,req_i.coord.z}]={req_i.coord,std::move(column)};
+                    }
+                    if(rep_i.same) {
+                        if(auto it=chunks.find(req_i.coord); it!=chunks.end()) it->second.updated=batch_now;
+                        ++batch_same;
+                        continue;
+                    }
+                    std::shared_ptr<const CachedChunk> cptr = rep_i.uniform>=0
+                        ? uniform[static_cast<std::size_t>(rep_i.uniform)]
+                        : std::move(rep_i.chunk);
+                    if(rep_i.revision>0) {
+                        auto& slot=edited_chunks[req_i.coord];
+                        if(slot.second!=static_cast<std::uint64_t>(rep_i.revision) || slot.first!=cptr) {
+                            slot={cptr,static_cast<std::uint64_t>(rep_i.revision)};
+                            lod_edits_dirty=true;
+                        }
+                        if(edited_chunks.size()>4096) {
+                            auto farthest=edited_chunks.begin();
+                            std::int64_t best_d2=-1;
+                            for(auto it=edited_chunks.begin();it!=edited_chunks.end();++it) {
+                                const auto dx=it->first.x-scan_centre.x,dy=it->first.y-scan_centre.y,dz=it->first.z-scan_centre.z;
+                                const auto d2=dx*dx+dy*dy+dz*dz;
+                                if(d2>best_d2) {best_d2=d2;farthest=it;}
+                            }
+                            edited_chunks.erase(farthest);
+                        }
+                    } else if(edited_chunks.erase(req_i.coord)>0) {
+                        lod_edits_dirty=true;
+                    }
+                    chunks[req_i.coord]={cptr,batch_now,rep_i.revision};
+                    pending_chunks[req_i.coord]=std::move(cptr);
+                    ++batch_full;
+                }
+                if(batch_bad) {fail("CHUNK ERROR");break;}
+                if(batch_same || batch_full) {
+                    std::lock_guard lock(mutex_);
+                    stats_.unchanged_chunks += batch_same;
+                    stats_.full_chunks += batch_full;
+                }
+                publish_entities();
+                continue;
+            }
+
             const bool missing_sky=sky_supported && !live_cache.sky_column(target);
+
+            // Fast 4-way TCP pipelining for non-TLS remote CHUNK_ENTITY once protocol support is confirmed:
+            if (!editing && !local_ && !tls && entity_mode && chunk_entity_confirmed && !missing_sky) {
+                struct PipeItem { Vec3 coord; std::int64_t known; };
+                std::vector<PipeItem> pipe_items;
+                std::vector<std::string> pipe_cmds;
+                pipe_items.reserve(4);
+                pipe_cmds.reserve(4);
+                auto add_pipe=[&](Vec3 t) {
+                    std::int64_t kn=-1;
+                    if(auto it=chunks.find(t); it!=chunks.end()) kn=it->second.revision;
+                    pipe_items.push_back({t,kn});
+                    pipe_cmds.push_back("CHUNK_ENTITY "+std::to_string(t.x)+" "+std::to_string(t.y)+" "+std::to_string(t.z)+" "+std::to_string(kn));
+                };
+                add_pipe(target);
+                while(pipe_items.size()<4) {
+                    bool edits_waiting=false;
+                    {
+                        std::lock_guard lock(mutex_);
+                        edits_waiting=!edits_.empty() || !(centre_==scan_centre) || radius_!=scan_radius;
+                    }
+                    if(edits_waiting || !refresh.empty() || cursor>=order->size()) break;
+                    const Vec3 cand=(*order)[cursor];
+                    if(sky_supported && !live_cache.sky_column(cand)) break;
+                    ++cursor;
+                    auto it=chunks.find(cand);
+                    if(it!=chunks.end() && it->second.updated!=Clock::time_point{}) continue;
+                    add_pipe(cand);
+                }
+                if(pipe_items.size()>=2) {
+                    std::vector<std::string> pipe_reps;
+                    if(!request_pipeline(pipe_cmds,pipe_reps)) {fail("CHUNK ERROR");break;}
+                    const auto pipe_now=Clock::now();
+                    std::size_t pipe_same=0, pipe_full=0;
+                    bool pipe_bad=false;
+                    for(std::size_t pi=0; pi<pipe_items.size(); ++pi) {
+                        const auto& pitem=pipe_items[pi];
+                        const std::string& rep_line=pipe_reps[pi];
+                        auto separator=rep_line.find(" | ");
+                        if(!rep_line.starts_with("C ") || separator==std::string::npos ||
+                           !entity_stream.apply_list(rep_line.substr(separator+3))) {
+                            pipe_bad=true; break;
+                        }
+                        last_entities=pipe_now;
+                        std::string body=rep_line.substr(2,separator-2);
+                        if(body=="SAME") {
+                            if(pitem.known<0) {pipe_bad=true;break;}
+                            if(auto it=chunks.find(pitem.coord); it!=chunks.end()) it->second.updated=pipe_now;
+                            ++pipe_same;
+                            continue;
+                        }
+                        auto sep=body.find(' ',3);
+                        std::int64_t rev=-1;
+                        if(body.substr(0,3)!="OK " || sep==std::string::npos) {pipe_bad=true;break;}
+                        auto [end,ec]=std::from_chars(body.data()+3,body.data()+sep,rev);
+                        if(ec!=std::errc{} || end!=body.data()+sep || rev<0) {pipe_bad=true;break;}
+                        auto payload=body.substr(sep+1);
+                        std::shared_ptr<const CachedChunk> cptr;
+                        if(payload.starts_with("U ")) {
+                            int mat=-1;
+                            auto [em,err]=std::from_chars(payload.data()+2,payload.data()+payload.size(),mat);
+                            if(err!=std::errc{} || em!=payload.data()+payload.size() || mat<0 || mat>max_material) {pipe_bad=true;break;}
+                            cptr=uniform[static_cast<std::size_t>(mat)];
+                        } else {
+                            if(payload.size()!=chunk_volume*2) {pipe_bad=true;break;}
+                            auto dense=std::make_shared<CachedChunk>(); bool valid=true;
+                            auto hex=[](char ch)->int {if(ch>='0'&&ch<='9')return ch-'0';if(ch>='a'&&ch<='f')return ch-'a'+10;return -1;};
+                            for(std::size_t i=0;i<chunk_volume;++i) {
+                                int hi=hex(payload[i*2]),lo=hex(payload[i*2+1]),val=hi*16+lo;
+                                if(hi<0||lo<0||val>max_material) {valid=false;break;}
+                                dense->blocks[i]=static_cast<Voxel>(val);
+                                if(val!=0) dense->empty=false;
+                            }
+                            if(!valid) {pipe_bad=true;break;}
+                            dense->index_lamps(); cptr=std::move(dense);
+                        }
+                        if(rev>0) {
+                            auto& slot=edited_chunks[pitem.coord];
+                            if(slot.second!=static_cast<std::uint64_t>(rev) || slot.first!=cptr) {
+                                slot={cptr,static_cast<std::uint64_t>(rev)};
+                                lod_edits_dirty=true;
+                            }
+                        } else if(edited_chunks.erase(pitem.coord)>0) {
+                            lod_edits_dirty=true;
+                        }
+                        chunks[pitem.coord]={cptr,pipe_now,rev};
+                        pending_chunks[pitem.coord]=std::move(cptr);
+                        ++pipe_full;
+                    }
+                    if(pipe_bad) {fail("CHUNK ERROR");break;}
+                    if(pipe_same || pipe_full) {
+                        std::lock_guard lock(mutex_);
+                        stats_.unchanged_chunks += pipe_same;
+                        stats_.full_chunks += pipe_full;
+                    }
+                    publish_entities();
+                    continue;
+                }
+            }
+
             std::int64_t known=-1;
             if (auto it=chunks.find(target); it!=chunks.end()) known=it->second.revision;
             std::string args;
@@ -439,12 +679,14 @@ class Network {
                 if(!request(std::string(chunk_entity_supported?"CHUNK_ENTITY":"CHUNK_PACK")+args,response)) {fail("CHUNK ERROR");break;}
                 if(chunk_entity_supported && response=="ERR command") {
                     chunk_entity_supported=false;
+                    chunk_entity_confirmed=false;
                     if(!request("CHUNK_PACK"+args,response)) {fail("CHUNK ERROR");break;}
                 }
                 if(chunk_entity_supported) {
                     auto separator=response.find(" | ");
                     if(!response.starts_with("C ") || separator==std::string::npos || !entity_stream.apply_list(response.substr(separator+3))) {fail("ENTITY LIST ERROR");break;}
                     response=response.substr(2,separator-2);last_entities=Clock::now();
+                    chunk_entity_confirmed=true;
                 }
             }
             if (response=="SAME") {

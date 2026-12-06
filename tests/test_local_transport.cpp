@@ -108,6 +108,22 @@ int main(int argc,char** argv) {
         auto uniform=snapshot({0,62500,0},-1,false);
         check(uniform.error.empty() && !uniform.same && uniform.uniform==voxgie::air && !uniform.chunk && !uniform.sky,"typed uniform chunk");
 
+        // Verify batched LocalChunkBatchRequest / LocalChunkBatchReply on real run_server:
+        check(local->batch_supported(), "run_server enables batch_supported on LocalTransport");
+        {
+            voxgie::LocalChunkBatchRequest batch_req;
+            batch_req.items.push_back({{0, 6, 0}, -1, true});
+            batch_req.items.push_back({{0, 6, 0}, water.revision, false});
+            batch_req.items.push_back({{0, 62500, 0}, -1, false});
+            voxgie::LocalChunkBatchReply batch_rep;
+            check(local->request_chunks_batch(batch_req, batch_rep), "request_chunks_batch succeeds");
+            check(batch_rep.error.empty() && batch_rep.items.size() == 3, "batch reply size and status");
+            check(!batch_rep.entities.empty(), "batch reply includes entity list");
+            check(batch_rep.items[0].error.empty() && batch_rep.items[0].chunk && batch_rep.items[0].sky, "batch item 0 full chunk + sky");
+            check(batch_rep.items[1].error.empty() && batch_rep.items[1].same && !batch_rep.items[1].chunk, "batch item 1 revision match");
+            check(batch_rep.items[2].error.empty() && batch_rep.items[2].uniform == voxgie::air, "batch item 2 uniform air");
+        }
+
         if(argc==2 && std::string(argv[1])=="--benchmark-remote") {
             constexpr int count=500;std::uint64_t checksum=0;
             auto begin=std::chrono::steady_clock::now();

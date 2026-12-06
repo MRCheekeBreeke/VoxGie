@@ -222,6 +222,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
     if (getsockname(listener,reinterpret_cast<sockaddr*>(&addr),&addrlen)!=0) { net_close(listener); return fail("Server address query failed"); }
     port=ntohs(addr.sin_port);
     std::cout << "VoxGie server on " << (secure?"0.0.0.0":"127.0.0.1") << ":" << port << " world: " << storage->path() << std::endl;
+    if (local) local->set_batch_supported(true);
     if (ready) { ready->set_value({port,{}}); ready=nullptr; }
     std::vector<Client> clients;
     if(local) {clients.push_back({invalid_socket, {}, {}, true, false});clients.back().peer="local";log.write("connect",{{"peer","local"}});}
@@ -366,7 +367,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                         if(auto uniform=world.known_uniform_chunk(request.coord,false))reply.uniform=*uniform;
                         else {
                             auto blocks=world.chunk(request.coord);
-                            for(auto& voxel:blocks)voxel=material_of(voxel);
+                            if(world.has_chunk(request.coord))for(auto& voxel:blocks)voxel=material_of(voxel);
                             if(std::all_of(blocks.begin()+1,blocks.end(),[&](Voxel v){return v==blocks[0];}))reply.uniform=blocks[0];
                             else {
                                 auto chunk=std::make_shared<CachedChunk>();chunk->blocks=std::move(blocks);
@@ -379,6 +380,63 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         }
         if(log.active())log.local_chunk_snapshot("server",request.coord.x,request.coord.y,request.coord.z,request.known,reply.revision,reply.error.empty()?(reply.same?"same":"ok"):reply.error,request.sky);
         return reply;
+    };
+    auto local_chunk_batch=[&](Client& c,const LocalChunkBatchRequest& batch) {
+        LocalChunkBatchReply out;
+        if((scene->has_rotation() && !c.angular_mode) || (scene->has_rotation_over(4096) && !c.large_angular)) {
+            c.read_closed=true;out.error="ERR protocol";return out;
+        }
+        if(!c.entity_mode) {out.error="ERR protocol";return out;}
+        if(batch.items.empty() || batch.items.size()>64) {out.error="ERR arguments";return out;}
+        out.entities=entity_request(*scene,"ENTITY_LIST",true,c.angular_mode);
+        if(out.entities.empty() || out.entities.back()!='\n') {out.error="ERR internal";return out;}
+        if(out.entities.starts_with("ERR ")) {out.entities.pop_back();out.error=std::move(out.entities);return out;}
+        out.entities.pop_back();
+
+        out.items.resize(batch.items.size());
+        std::unordered_map<Vec3,std::shared_ptr<const SkyOccluders>,Vec3Hash> batch_sky;
+        batch_sky.reserve(batch.items.size());
+
+        for(std::size_t i=0;i<batch.items.size();++i) {
+            const auto& req=batch.items[i];
+            auto& rep=out.items[i];
+            if(!valid_chunk_position(req.coord)) {rep.error="ERR range";}
+            else if(req.known < -1) {rep.error="ERR arguments";}
+            else {
+                auto revision=world.terrain_revision(req.coord);
+                if(revision>static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))rep.error="ERR range";
+                else {
+                    rep.revision=static_cast<std::int64_t>(revision);
+                    if(req.sky) {
+                        const Vec3 skey{req.coord.x,0,req.coord.z};
+                        auto sit=batch_sky.find(skey);
+                        if(sit!=batch_sky.end()) {
+                            rep.sky=sit->second;
+                        } else if(auto sky=world.sky_layers(req.coord.x,req.coord.z)) {
+                            rep.sky=std::make_shared<const SkyOccluders>(std::move(*sky));
+                            batch_sky.emplace(skey,rep.sky);
+                        } else {
+                            rep.error="ERR range";
+                        }
+                    }
+                    rep.same=req.known>=0 && req.known==rep.revision;
+                    if(rep.error.empty() && !rep.same) {
+                        if(auto uniform=world.known_uniform_chunk(req.coord,false))rep.uniform=*uniform;
+                        else {
+                            auto blocks=world.chunk(req.coord);
+                            if(world.has_chunk(req.coord))for(auto& voxel:blocks)voxel=material_of(voxel);
+                            if(std::all_of(blocks.begin()+1,blocks.end(),[&](Voxel v){return v==blocks[0];}))rep.uniform=blocks[0];
+                            else {
+                                auto chunk=std::make_shared<CachedChunk>();chunk->blocks=std::move(blocks);
+                                chunk->empty=false;chunk->index_lamps();rep.chunk=std::move(chunk);
+                            }
+                        }
+                    }
+                }
+            }
+            if(log.active())log.local_chunk_snapshot("server",req.coord.x,req.coord.y,req.coord.z,req.known,rep.revision,rep.error.empty()?(rep.same?"same":"ok"):rep.error,req.sky);
+        }
+        return out;
     };
     Socket lan_listener=invalid_socket, discovery=invalid_socket;
     auto close_lan=[&] { if(lan_listener!=invalid_socket) net_close(lan_listener); if(discovery!=invalid_socket) net_close(discovery); lan_listener=discovery=invalid_socket; };
@@ -426,18 +484,26 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             poll_index[i]=fds.size();fds.push_back({c.fd,events,0});
         }
         if(local && !clients.empty() && clients[0].fd==invalid_socket) {
-            auto& c=clients[0]; LocalRequest command;
+            auto& c=clients[0];
             if(local->closed()) c.alive=false;
-            else if(local->take(command)) {
-                if(auto text=std::get_if<std::string>(&command)) {
-                    c.input=std::move(*text);
-                    auto reply=c.input.size()>max_line ? std::string("ERR arguments\n") : dispatch(c);
-                    c.input.clear();
-                    if(!reply.empty() && reply.back()=='\n') reply.pop_back();
-                    local->respond(std::move(reply));
-                } else local->respond(local_chunk(c,std::get<LocalChunkRequest>(command)));
-                if(storage->poisoned()) result=1;
-                if(c.read_closed || storage->poisoned()) {c.alive=false;local->close();}
+            else {
+                for(int local_burst=0; local_burst<8 && c.alive; ++local_burst) {
+                    LocalRequest command;
+                    if(!local->take(command)) break;
+                    if(auto text=std::get_if<std::string>(&command)) {
+                        c.input=std::move(*text);
+                        auto reply=c.input.size()>max_line ? std::string("ERR arguments\n") : dispatch(c);
+                        c.input.clear();
+                        if(!reply.empty() && reply.back()=='\n') reply.pop_back();
+                        local->respond(std::move(reply));
+                    } else if(auto single=std::get_if<LocalChunkRequest>(&command)) {
+                        local->respond(local_chunk(c,*single));
+                    } else if(auto batch=std::get_if<LocalChunkBatchRequest>(&command)) {
+                        local->respond(local_chunk_batch(c,*batch));
+                    }
+                    if(storage->poisoned()) result=1;
+                    if(c.read_closed || storage->poisoned()) {c.alive=false;local->close();break;}
+                }
             }
         }
         const bool local_active=local && !clients.empty() && clients[0].fd==invalid_socket && clients[0].alive;

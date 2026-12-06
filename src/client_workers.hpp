@@ -3,8 +3,12 @@ std::string biome_label(int version,Vec3 pos) {
     if(version==0)return "UNKNOWN";
     if(version==static_cast<int>(TerrainVersion::flat))return "FLAT";
     if(version==static_cast<int>(TerrainVersion::islands))return "SKY ISLANDS";
-    if(version!=static_cast<int>(TerrainVersion::biomes))return "NONE (LEGACY WORLD)";
-    switch(biome_at(pos.x,pos.z)) {
+    if(version!=static_cast<int>(TerrainVersion::biomes) &&
+       version!=static_cast<int>(TerrainVersion::realistic))return "NONE (LEGACY WORLD)";
+    const Biome bm = (version==static_cast<int>(TerrainVersion::realistic))
+        ? biome_at_3d(TerrainVersion::realistic,0,pos)
+        : biome_at(pos.x,pos.z);
+    switch(bm) {
         case Biome::temperate:return "TEMPERATE";
         case Biome::forest:return "FOREST";
         case Biome::taiga:return "TAIGA";
@@ -17,6 +21,10 @@ std::string biome_label(int version,Vec3 pos) {
         case Biome::glacier:return "GLACIER";
         case Biome::badlands:return "BADLANDS";
         case Biome::karst:return "KARST";
+        case Biome::limestone_caverns:return "LIMESTONE CAVERNS";
+        case Biome::lush_caverns:return "LUSH CAVERNS";
+        case Biome::ice_caverns:return "ICE CAVERNS";
+        case Biome::basalt_depths:return "BASALT DEPTHS";
     }
     return "UNKNOWN";
 }
@@ -98,7 +106,7 @@ public:
     static constexpr std::size_t default_limit=8;
     static std::size_t recommended_threads() noexcept {
         const unsigned hc=std::thread::hardware_concurrency();
-        return std::clamp<unsigned>(hc>2 ? hc/2 : 2u, 2u, 4u);
+        return std::clamp<unsigned>(hc>2 ? hc/2 : 2u, 2u, 6u);
     }
 private:
     struct Job {Vec3 coord;Signature signature;std::shared_ptr<const Cache> snapshot;};

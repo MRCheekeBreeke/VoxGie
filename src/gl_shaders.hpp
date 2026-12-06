@@ -70,6 +70,13 @@ vec3 sample_atlas_mip(float u, float v, float layer, float m) {
     return texture2D(atlas,uv).rgb;
 }
 void main() {
+    if(unified_fog>0.5) {
+        float eff_d_early=max(horiz_distance,distance_to_eye*0.16);
+        if(eff_d_early>=max_distance*0.992) {
+            gl_FragColor=vec4(sky_fog_color,1.0);
+            return;
+        }
+    }
     int id=int(floor(material+0.5));
     float layer=7.0;
     if(id==1) layer=0.0;
@@ -219,30 +226,37 @@ void main() {
     if(hit_cumulus && t0<max_ext*1.18) {
         vec2 mid_xz=rd.xz*(0.5*(t0+t1));
         if(length(mid_xz)<max_ext*1.18) {
-            float dt=(t1-t0)*0.125;
-            float slab_h=max(dy_top-dy_bot,1.0);
-            vec2 sun_step_xz=cloud_sun_dir.xz*115.0;
-            float sun_step_h=clamp(cloud_sun_dir.y*115.0/slab_h,-0.25,0.35);
-            for(int i=0;i<8;++i) {
-                if(trans<0.025) break;
-                float fi=(float(i)+0.5)*0.125;
-                float t=t0+(t1-t0)*fi;
-                vec2 rxz=rd.xz*t;
-                float ry_rel=rd.y*t;
-                float h_frac=clamp((ry_rel-dy_bot)/slab_h,0.0,1.0);
-                float dens=eval_cumulus(rxz,h_frac);
-                if(dens>0.004) {
-                    float sun_occ=eval_cumulus(rxz+sun_step_xz,clamp(h_frac+sun_step_h,0.0,1.0));
-                    float lit_f=clamp(0.28+0.64*exp(-sun_occ*2.4)+0.26*h_frac+mie_lining*(1.0-dens*0.45),0.0,1.05);
-                    vec3 c_step=mix(cloud_shade_color,cloud_lit_color,clamp(lit_f,0.0,1.0));
-                    if(lit_f>1.0) c_step+=cloud_lit_color*(lit_f-1.0)*0.35;
-                    float step_a=1.0-exp(-dens*0.58*(dt/52.0));
-                    step_a=clamp(step_a,0.0,0.96);
-                    float w=trans*step_a;
-                    accum_rgb+=c_step*w;
-                    avg_horiz+=length(rxz)*w;
-                    weight_sum+=w;
-                    trans*=1.0-step_a;
+            bool skip_clear=false;
+            if(abs(rd.y)>0.28) {
+                float mid_r=texture2D(cloud_tex,cloud_uv_main.xy+mid_xz*cloud_uv_main.z+vec2(0.011,0.0065)).r;
+                if(mid_r<0.33) skip_clear=true;
+            }
+            if(!skip_clear) {
+                float dt=(t1-t0)*0.1666667;
+                float slab_h=max(dy_top-dy_bot,1.0);
+                vec2 sun_step_xz=cloud_sun_dir.xz*115.0;
+                float sun_step_h=clamp(cloud_sun_dir.y*115.0/slab_h,-0.25,0.35);
+                for(int i=0;i<6;++i) {
+                    if(trans<0.025) break;
+                    float fi=(float(i)+0.5)*0.1666667;
+                    float t=t0+(t1-t0)*fi;
+                    vec2 rxz=rd.xz*t;
+                    float ry_rel=rd.y*t;
+                    float h_frac=clamp((ry_rel-dy_bot)/slab_h,0.0,1.0);
+                    float dens=eval_cumulus(rxz,h_frac);
+                    if(dens>0.004) {
+                        float sun_occ=eval_cumulus(rxz+sun_step_xz,clamp(h_frac+sun_step_h,0.0,1.0));
+                        float lit_f=clamp(0.28+0.64*exp(-sun_occ*2.4)+0.26*h_frac+mie_lining*(1.0-dens*0.45),0.0,1.05);
+                        vec3 c_step=mix(cloud_shade_color,cloud_lit_color,clamp(lit_f,0.0,1.0));
+                        if(lit_f>1.0) c_step+=cloud_lit_color*(lit_f-1.0)*0.35;
+                        float step_a=1.0-exp(-dens*0.58*(dt/52.0));
+                        step_a=clamp(step_a,0.0,0.96);
+                        float w=trans*step_a;
+                        accum_rgb+=c_step*w;
+                        avg_horiz+=length(rxz)*w;
+                        weight_sum+=w;
+                        trans*=1.0-step_a;
+                    }
                 }
             }
         }

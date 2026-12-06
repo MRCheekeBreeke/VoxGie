@@ -162,9 +162,9 @@ public:
     const std::unordered_set<Vec3,Vec3Hash>& waters() const noexcept {return waters_;}
     std::uint64_t water_units() const noexcept {return water_units_;}
     // Set before loading any chunks; saved worlds pin their generator version & seed.
-    void set_terrain_version(TerrainVersion v) { terrain_=v; sky_cache_.clear(); }
+    void set_terrain_version(TerrainVersion v) { terrain_=v; sky_cache_.clear(); gen_cache_.clear(); }
     TerrainVersion terrain_version() const noexcept { return terrain_; }
-    void set_seed(std::uint64_t s) noexcept { seed_=s; sky_cache_.clear(); }
+    void set_seed(std::uint64_t s) noexcept { seed_=s; sky_cache_.clear(); gen_cache_.clear(); }
     std::uint64_t seed() const noexcept { return seed_; }
     // False means invalid coordinates/material or the edited-chunk budget was reached.
     bool set(Vec3 p, Voxel value);
@@ -192,6 +192,12 @@ private:
     std::unordered_map<Vec3,std::vector<std::int64_t>,Vec3Hash> modified_columns_;
     std::unordered_map<Vec3,std::vector<std::int64_t>,Vec3Hash> overlay_columns_;
     mutable std::unordered_map<Vec3,SkyOccluders,Vec3Hash> sky_cache_;
+    struct GenCacheSlot {
+        Vec3 coord{0x7fffffffffffffffLL, 0x7fffffffffffffffLL, 0x7fffffffffffffffLL};
+        bool valid = false;
+        Chunk blocks{};
+    };
+    mutable std::vector<GenCacheSlot> gen_cache_;
     std::unordered_set<Vec3,Vec3Hash> grains_,waters_;
     std::uint64_t water_units_=0;
     std::unordered_map<Vec3,Voxel,Vec3Hash> overlay_;

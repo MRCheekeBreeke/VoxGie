@@ -169,7 +169,16 @@ int main(int argc, char** argv) {
     if(session_log.active()) std::cerr<<"SESSION LOG "<<session_log.path()<<std::endl;
     session_log.write("session_start",{{"role","client"},{"privacy","contains IPs and player activity"}});
 
+#ifndef VOXGIE_HEADLESS_TEST
+    const bool first_run_no_settings = !std::filesystem::exists(settings_path);
+#endif
     GraphicsSettings settings=load_settings(settings_path);
+#ifndef VOXGIE_HEADLESS_TEST
+    if(first_run_no_settings && screenshot.empty()) {
+        settings.distance = 12;
+        settings.total_distance = 1024;
+    }
+#endif
     if(!nickname_override.empty())settings.nickname=nickname_override;
 
     // External assets, bitmap fonts, resource packs, and localization bootstrap

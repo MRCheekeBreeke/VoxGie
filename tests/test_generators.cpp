@@ -321,6 +321,29 @@ int main() {
             }
             CHECK(any_peak_lod);
         }
+
+        // Verify known_uniform_chunk fast-paths & gen_cache_ coherency with World::set:
+        {
+            CHECK(real_w.known_uniform_chunk({0, surf_cy + 16, 0}, false) == air);
+            CHECK(real_w.known_uniform_chunk({0, (realistic_stone_floor / 16) - 2, 0}, false) == stone);
+            CHECK(!real_w.known_uniform_chunk({0, surf_cy, 0}, false).has_value());
+
+            const Chunk warm = real_w.chunk({0, surf_cy + 1, 0});
+            const Voxel prev = warm[index(3, 3, 3)];
+            const Voxel next = (prev == stone) ? red_lamp : stone;
+            CHECK(real_w.set({3, (surf_cy + 1) * 16 + 3, 3}, next));
+            CHECK(real_w.chunk({0, surf_cy + 1, 0})[index(3, 3, 3)] == next);
+            CHECK(real_w.known_uniform_chunk({0, surf_cy + 16, 0}, false).has_value());
+
+            CHECK(real_w.set({0, (surf_cy + 16) * 16, 0}, stone));
+            CHECK(!real_w.known_uniform_chunk({0, surf_cy + 16, 0}, false).has_value());
+
+            World bio_w;
+            bio_w.set_terrain_version(TerrainVersion::biomes);
+            const int bio_cy = terrain_ground_height(TerrainVersion::biomes, 0, 0) / 16;
+            CHECK(bio_w.known_uniform_chunk({0, bio_cy + 16, 0}, false) == air);
+            CHECK(bio_w.known_uniform_chunk({0, bio_cy - 6, 0}, false) == stone);
+        }
     }
 
     std::cout << "All world generators, seeds, locked Custom preset, 3D biomes, caves, and Everest peaks verified\n";

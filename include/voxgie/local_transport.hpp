@@ -1,5 +1,6 @@
 #pragma once
 #include "voxgie/cached_chunk.hpp"
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <memory>
@@ -7,6 +8,7 @@
 #include <string>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace voxgie {
 struct LocalChunkRequest {
@@ -23,8 +25,24 @@ struct LocalChunkReply {
     std::shared_ptr<const SkyOccluders> sky;
     std::string entities;
 };
-using LocalRequest=std::variant<std::string,LocalChunkRequest>;
-using LocalResponse=std::variant<std::string,LocalChunkReply>;
+struct LocalChunkBatchRequest {
+    std::vector<LocalChunkRequest> items;
+};
+struct LocalChunkBatchItemReply {
+    std::string error;
+    bool same=false;
+    std::int64_t revision=-1;
+    int uniform=-1;
+    std::shared_ptr<const CachedChunk> chunk;
+    std::shared_ptr<const SkyOccluders> sky;
+};
+struct LocalChunkBatchReply {
+    std::string error;
+    std::string entities;
+    std::vector<LocalChunkBatchItemReply> items;
+};
+using LocalRequest=std::variant<std::string,LocalChunkRequest,LocalChunkBatchRequest>;
+using LocalResponse=std::variant<std::string,LocalChunkReply,LocalChunkBatchReply>;
 // One synchronous in-process client. Only the server thread accesses World;
 // requests and immutable replies cross this bounded mailbox, never a socket.
 class LocalTransport {
@@ -33,6 +51,7 @@ class LocalTransport {
     LocalRequest request_;
     LocalResponse response_;
     bool pending_=false, answered_=false, in_flight_=false, closed_=false;
+    std::atomic<bool> batch_supported_{false};
     template<class Request,class Response>
     bool exchange(Request command, Response& response) {
         std::unique_lock lock(mutex_);
@@ -46,8 +65,11 @@ class LocalTransport {
         return true;
     }
 public:
+    void set_batch_supported(bool v=true) noexcept { batch_supported_.store(v, std::memory_order_release); }
+    bool batch_supported() const noexcept { return batch_supported_.load(std::memory_order_acquire); }
     bool request(std::string command, std::string& response) {return exchange(std::move(command),response);}
     bool request_chunk(LocalChunkRequest command, LocalChunkReply& response) {return exchange(command,response);}
+    bool request_chunks_batch(LocalChunkBatchRequest command, LocalChunkBatchReply& response) {return exchange(std::move(command),response);}
     bool take(LocalRequest& command) {
         std::lock_guard lock(mutex_);
         if(closed_ || !pending_) return false;

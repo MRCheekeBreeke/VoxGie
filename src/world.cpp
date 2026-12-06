@@ -1099,55 +1099,98 @@ std::shared_ptr<const OrganicTree> cached_world_tree(TerrainVersion version, std
     return cached_organic(gx,gz,expanded,version==TerrainVersion::canopy,false,wseed,version);
 }
 DistantTreeSummary describe_world_tree(TerrainVersion version, std::int64_t gx, std::int64_t gz, std::uint64_t wseed) noexcept {
-    DistantTreeSummary out{};
-    if(version==TerrainVersion::legacy || version==TerrainVersion::flat) return out;
-    if(version==TerrainVersion::islands) return describe_island_tree(gx,gz,wseed);
-    if(version==TerrainVersion::biomes || version==TerrainVersion::realistic) {
-        const auto plan=plan_biome_tree(gx,gz,wseed,version);
-        if(!plan.valid) return out;
-        out.valid=true;
-        out.conical=(plan.species>=3);
-        out.x=plan.x; out.base_y=plan.base_y; out.z=plan.z;
-        out.height=plan.height;
-        out.crown_start=plan.crown_start;
-        out.crown_radius=plan.crown_radius;
-        out.trunk_radius=plan.base_radius+(plan.trunks>1?1.0:0.0);
-        out.lean_x=plan.main_lean_x;
-        out.lean_z=plan.main_lean_z;
-        out.bark=plan.bark;
-        out.leaves=plan.leaves;
-        return out;
+    if(version==TerrainVersion::legacy || version==TerrainVersion::flat) return {};
+    struct TreeSummaryEntry {
+        std::int64_t gx = 0x7fffffffffffffffLL;
+        std::int64_t gz = 0x7fffffffffffffffLL;
+        int ver = -1;
+        std::uint64_t seed = 0;
+        DistantTreeSummary summary{};
+    };
+    const int ver_id = static_cast<int>(version);
+    thread_local std::array<TreeSummaryEntry, 8> tls_trees{};
+    thread_local unsigned tls_hand = 0;
+    for(const auto& e : tls_trees) {
+        if(e.ver == ver_id && e.gx == gx && e.gz == gz && e.seed == wseed) return e.summary;
     }
-    const std::uint64_t sm = wseed == 0 ? 0ULL : mix(wseed ^ 0xA5A5F0F012345678ULL);
-    auto seed=mix(std::uint64_t(gx)^mix(std::uint64_t(gz)+(781ULL^sm)));
-    auto rnd=[&] {seed=mix(seed);return double(seed%1000000)/1000000.0;};
-    const double xx=double(gx*80)+12+rnd()*56, zz=double(gz*80)+12+rnd()*56;
-    if(version==TerrainVersion::natural || version==TerrainVersion::leafy) {
-        const auto ix=std::int64_t(xx), iz=std::int64_t(zz);
-        if((std::abs(xx)<105 && std::abs(zz)<105) || xx<-500 || xx>500 || zz<-500 || zz>500 || rnd()<0.2) return out;
-        const int by=natural_height(ix,iz,wseed)+1;
-        if(by<-11 || by>22) return out;
-        out.valid=true; out.x=ix; out.base_y=by; out.z=iz;
-        out.height=48+int(rnd()*35); out.trunk_radius=2.3+rnd()*1.6;
-        out.crown_start=int(out.height*0.42); out.crown_radius=18.5;
-        return out;
+    struct Shard {
+        std::mutex m;
+        std::array<TreeSummaryEntry, 128> slots{};
+    };
+    static std::array<Shard, 64> shards;
+    const std::uint64_t h = mix(static_cast<std::uint64_t>(gx) ^
+                                mix(static_cast<std::uint64_t>(gz) + static_cast<std::uint64_t>(ver_id) * 0x9E3779B1u) ^
+                                wseed);
+    auto& shard = shards[h & 63u];
+    const std::size_t idx = static_cast<std::size_t>((h >> 6) & 127u);
+    {
+        std::lock_guard lock(shard.m);
+        const auto& s = shard.slots[idx];
+        if(s.ver == ver_id && s.gx == gx && s.gz == gz && s.seed == wseed) {
+            tls_trees[tls_hand++ & 7u] = s;
+            return s.summary;
+        }
     }
-    const bool expanded=version!=TerrainVersion::organic;
-    const bool fuller=version==TerrainVersion::canopy;
-    if((std::abs(xx)<105 && std::abs(zz)<105) || (!expanded && (xx<-470 || xx>470 || zz<-470 || zz>470)) || rnd()<0.2) return out;
-    if(fuller && (xx<-coordinate_limit+56 || xx>=coordinate_limit-56 || zz<-coordinate_limit+56 || zz>=coordinate_limit-56)) return out;
-    const auto x=std::int64_t(std::floor(xx)), z=std::int64_t(std::floor(zz));
-    const int ground_y=natural_height(x,z,wseed);
-    if(ground_y<-11 || ground_y>=22) return out;
-    out.valid=true; out.x=x; out.base_y=ground_y+1; out.z=z;
-    const int trunks=rnd()<0.28 ? (rnd()<0.2 ? 3 : 2) : 1;
-    out.height=51+int(rnd()*28);
-    out.crown_start=int(out.height*0.38);
-    out.crown_radius=fuller ? 19.0 : 16.5;
-    out.trunk_radius=trunks>1 ? 3.5 : 2.5;
-    out.bark=oak_bark;
-    out.leaves=oak_leaves;
-    return out;
+
+    auto compute_uncached = [&]() noexcept -> DistantTreeSummary {
+        DistantTreeSummary out{};
+        if(version==TerrainVersion::islands) return describe_island_tree(gx,gz,wseed);
+        if(version==TerrainVersion::biomes || version==TerrainVersion::realistic) {
+            const auto plan=plan_biome_tree(gx,gz,wseed,version);
+            if(!plan.valid) return out;
+            out.valid=true;
+            out.conical=(plan.species>=3);
+            out.x=plan.x; out.base_y=plan.base_y; out.z=plan.z;
+            out.height=plan.height;
+            out.crown_start=plan.crown_start;
+            out.crown_radius=plan.crown_radius;
+            out.trunk_radius=plan.base_radius+(plan.trunks>1?1.0:0.0);
+            out.lean_x=plan.main_lean_x;
+            out.lean_z=plan.main_lean_z;
+            out.bark=plan.bark;
+            out.leaves=plan.leaves;
+            return out;
+        }
+        const std::uint64_t sm = wseed == 0 ? 0ULL : mix(wseed ^ 0xA5A5F0F012345678ULL);
+        auto seed=mix(std::uint64_t(gx)^mix(std::uint64_t(gz)+(781ULL^sm)));
+        auto rnd=[&] {seed=mix(seed);return double(seed%1000000)/1000000.0;};
+        const double xx=double(gx*80)+12+rnd()*56, zz=double(gz*80)+12+rnd()*56;
+        if(version==TerrainVersion::natural || version==TerrainVersion::leafy) {
+            const auto ix=std::int64_t(xx), iz=std::int64_t(zz);
+            if((std::abs(xx)<105 && std::abs(zz)<105) || xx<-500 || xx>500 || zz<-500 || zz>500 || rnd()<0.2) return out;
+            const int by=natural_height(ix,iz,wseed)+1;
+            if(by<-11 || by>22) return out;
+            out.valid=true; out.x=ix; out.base_y=by; out.z=iz;
+            out.height=48+int(rnd()*35); out.trunk_radius=2.3+rnd()*1.6;
+            out.crown_start=int(out.height*0.42); out.crown_radius=18.5;
+            return out;
+        }
+        const bool expanded=version!=TerrainVersion::organic;
+        const bool fuller=version==TerrainVersion::canopy;
+        if((std::abs(xx)<105 && std::abs(zz)<105) || (!expanded && (xx<-470 || xx>470 || zz<-470 || zz>470)) || rnd()<0.2) return out;
+        if(fuller && (xx<-coordinate_limit+56 || xx>=coordinate_limit-56 || zz<-coordinate_limit+56 || zz>=coordinate_limit-56)) return out;
+        const auto x=std::int64_t(std::floor(xx)), z=std::int64_t(std::floor(zz));
+        const int ground_y=natural_height(x,z,wseed);
+        if(ground_y<-11 || ground_y>=22) return out;
+        out.valid=true; out.x=x; out.base_y=ground_y+1; out.z=z;
+        const int trunks=rnd()<0.28 ? (rnd()<0.2 ? 3 : 2) : 1;
+        out.height=51+int(rnd()*28);
+        out.crown_start=int(out.height*0.38);
+        out.crown_radius=fuller ? 19.0 : 16.5;
+        out.trunk_radius=trunks>1 ? 3.5 : 2.5;
+        out.bark=oak_bark;
+        out.leaves=oak_leaves;
+        return out;
+    };
+
+    const DistantTreeSummary computed = compute_uncached();
+    const TreeSummaryEntry built{gx, gz, ver_id, wseed, computed};
+    {
+        std::lock_guard lock(shard.m);
+        shard.slots[idx] = built;
+    }
+    tls_trees[tls_hand++ & 7u] = built;
+    return computed;
 }
 OrganicTree generate_organic_tree(std::int64_t gx, std::int64_t gz, bool expanded, bool fuller, std::uint64_t wseed) {
     OrganicTree tree;
@@ -1932,12 +1975,19 @@ std::optional<Voxel> World::known_uniform_chunk(Vec3 c,bool include_body_view) c
     } else if(terrain_==TerrainVersion::realistic) {
         if(base+chunk_edge-1 <= realistic_stone_floor)return stone;
         if(base > realistic_sky_top)return air;
-        if(base > std::int64_t(realistic_chunk_max_surf_y(c.x, c.z, seed_)) + 192)return air;
+        const int min_gy = realistic_chunk_min_ground_y(c.x, c.z, seed_);
+        const int max_sy = realistic_chunk_max_surf_y(c.x, c.z, seed_);
+        const int tree_pad = (min_gy >= 19500) ? 0 : 96;
+        if(base > std::int64_t(max_sy) + tree_pad)return air;
+    } else if(terrain_==TerrainVersion::biomes) {
+        if(base>464)return air;
+        if(base+chunk_edge-1 < -160)return stone;
+        const auto cec = cached_chunk_earth_columns(c.x, c.z);
+        if(base > std::int64_t(cec->max_surf_y) + 188)return air;
+        if(base + chunk_edge - 1 < std::int64_t(cec->min_ground_y) - 52)return stone;
     } else {
-        const auto sky_top=(terrain_==TerrainVersion::biomes)?std::int64_t{464}:std::int64_t{160};
-        const auto stone_floor=(terrain_==TerrainVersion::biomes)?std::int64_t{-160}:std::int64_t{-64};
-        if(base>sky_top)return air;
-        if(base+chunk_edge-1 < stone_floor)return stone;
+        if(base>160)return air;
+        if(base+chunk_edge-1 < -64)return stone;
     }
     return std::nullopt;
 }
@@ -2081,8 +2131,13 @@ Voxel World::view_get(Vec3 p) const {
     auto it=overlay_.find(p);return it==overlay_.end()?material_of(get(p)):it->second;
 }
 Chunk World::view_chunk(Vec3 c) const {
-    auto out=chunk(c);for(auto& v:out)v=material_of(v);auto it=overlay_chunks_.find(c);
-    if(it!=overlay_chunks_.end())for(auto [n,v]:it->second)out[n]=v;
+    auto mod = chunks_.find(c);
+    Chunk out = (mod != chunks_.end()) ? mod->second : chunk(c);
+    if(mod != chunks_.end()) {
+        for(auto& v : out) v = material_of(v);
+    }
+    auto it = overlay_chunks_.find(c);
+    if(it != overlay_chunks_.end()) for(auto [n, v] : it->second) out[n] = v;
     return out;
 }
 std::optional<SkyOccluders> World::sky_layers(std::int64_t x,std::int64_t z) const {
@@ -2102,12 +2157,15 @@ std::optional<SkyOccluders> World::sky_layers(std::int64_t x,std::int64_t z) con
         const int min_gy = realistic_chunk_min_ground_y(x, z, seed_);
         const int max_sy = realistic_chunk_max_surf_y(x, z, seed_);
         bottom_cy = floor_div(min_gy, chunk_edge) - 2;
-        max_unmod_cy = floor_div(max_sy, chunk_edge);
-        if(min_gy < 19500) {
-            for(const auto& tree : organic_near(x * chunk_edge + 8, z * chunk_edge + 8, true, false, true, seed_, TerrainVersion::realistic)) {
-                for(const auto& [tc, vec] : tree->by_chunk) {
-                    if(tc.x == x && tc.z == z && !vec.empty()) max_unmod_cy = std::max(max_unmod_cy, tc.y);
-                }
+        max_unmod_cy = floor_div(max_sy + (min_gy < 19500 ? 96 : 0), chunk_edge);
+        top_cy = max_unmod_cy;
+    } else if(terrain_ == TerrainVersion::biomes) {
+        const auto cec = cached_chunk_earth_columns(x, z);
+        bottom_cy = std::max<std::int64_t>(-11, floor_div(cec->min_ground_y, chunk_edge) - 2);
+        max_unmod_cy = floor_div(cec->max_surf_y, chunk_edge);
+        for(const auto& tree : organic_near(x * chunk_edge + 8, z * chunk_edge + 8, true, false, true)) {
+            for(const auto& [tc, vec] : tree->by_chunk) {
+                if(tc.x == x && tc.z == z && !vec.empty()) max_unmod_cy = std::max(max_unmod_cy, tc.y);
             }
         }
         top_cy = max_unmod_cy;
@@ -2127,15 +2185,7 @@ std::optional<SkyOccluders> World::sky_layers(std::int64_t x,std::int64_t z) con
     std::sort(heights.begin(),heights.end(),std::greater<>());
     heights.erase(std::unique(heights.begin(),heights.end()),heights.end());
     SkyOccluders result;result.all.fill(-vertical_coordinate_limit-1);result.solid.fill(-vertical_coordinate_limit-1);
-    if(terrain_ == TerrainVersion::biomes) {
-        const auto cec = cached_chunk_earth_columns(x, z);
-        max_unmod_cy = floor_div(cec->max_surf_y, chunk_edge);
-        for(const auto& tree : organic_near(x * chunk_edge + 8, z * chunk_edge + 8, true, false, true)) {
-            for(const auto& [tc, vec] : tree->by_chunk) {
-                if(tc.x == x && tc.z == z && !vec.empty()) max_unmod_cy = std::max(max_unmod_cy, tc.y);
-            }
-        }
-    } else if(terrain_ == TerrainVersion::islands) {
+    if(terrain_ == TerrainVersion::islands) {
         const auto cic = cached_chunk_island_columns(x, z, seed_);
         if(cic->any_valid) {
             min_unmod_cy = floor_div(cic->min_bot_y, chunk_edge);
@@ -2266,6 +2316,18 @@ std::uint64_t World::revision(Vec3 c) const noexcept {
 }
 Chunk World::chunk(Vec3 c) const {
     auto it = chunks_.find(c);
-    return it == chunks_.end() ? generate_chunk(c) : it->second;
+    if (it != chunks_.end()) return it->second;
+    constexpr std::size_t gen_cache_mask = 2047u;
+    if (gen_cache_.size() != gen_cache_mask + 1u) {
+        gen_cache_.resize(gen_cache_mask + 1u);
+    }
+    auto& slot = gen_cache_[Vec3Hash{}(c) & gen_cache_mask];
+    if (slot.valid && slot.coord == c) {
+        return slot.blocks;
+    }
+    slot.blocks = generate_chunk(c);
+    slot.coord = c;
+    slot.valid = true;
+    return slot.blocks;
 }
 }
