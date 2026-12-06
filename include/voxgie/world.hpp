@@ -73,9 +73,10 @@ enum class TerrainVersion {
     canopy = 6,
     biomes = 7,
     flat = 8,
-    islands = 9
+    islands = 9,
+    realistic = 10
 };
-inline constexpr int max_terrain_version_id = static_cast<int>(TerrainVersion::islands);
+inline constexpr int max_terrain_version_id = static_cast<int>(TerrainVersion::realistic);
 enum class Biome {
     temperate = 0,
     forest = 1,
@@ -88,22 +89,31 @@ enum class Biome {
     karst = 8,
     alpine = 9,
     glacier = 10,
-    birch_grove = 11
+    birch_grove = 11,
+    // 3D subterranean biomes (TerrainVersion::realistic = 10):
+    limestone_caverns = 12,
+    lush_caverns = 13,
+    ice_caverns = 14,
+    basalt_depths = 15
 };
-inline constexpr int biome_count = 12;
+inline constexpr int surface_biome_count = 12;
+inline constexpr int biome_count = 16;
 struct EarthColumn {
-    int ground_y = 0;         // solid ground top Y (inclusive)
+    int ground_y = 0;         // solid ground top Y (inclusive; supports >88,480 Everest scale)
     int water_y = -1000;      // static water surface Y (inclusive) when > ground_y
     Biome biome = Biome::temperate;
     std::uint8_t slope = 0;   // local gradient magnitude (*4) for cliff/talus strata
     std::uint8_t flags = 0;   // 1=river, 2=lake/tarn, 4=ravine, 8=cliff, 16=hummock, 32=pit, 64=frozen_water
     std::int8_t lithology = 0;// rock province selector
 };
-EarthColumn sample_earth_column(TerrainVersion version, std::int64_t x, std::int64_t z) noexcept;
-EarthColumn sample_earth_column_fast(TerrainVersion version, std::int64_t x, std::int64_t z) noexcept;
-Voxel sample_earth_voxel(const EarthColumn& col, std::int64_t x, std::int64_t y, std::int64_t z, bool surface_hint = false) noexcept;
-Biome biome_at(std::int64_t x,std::int64_t z) noexcept;
-std::array<float,3> biome_grass_tint(TerrainVersion version, std::int64_t x, std::int64_t z) noexcept;
+EarthColumn sample_earth_column(TerrainVersion version, std::int64_t x, std::int64_t z, std::uint64_t seed = 0) noexcept;
+EarthColumn sample_earth_column_fast(TerrainVersion version, std::int64_t x, std::int64_t z, std::uint64_t seed = 0) noexcept;
+Voxel sample_earth_voxel(const EarthColumn& col, std::int64_t x, std::int64_t y, std::int64_t z,
+                         bool surface_hint = false, std::uint64_t seed = 0,
+                         TerrainVersion version = TerrainVersion::biomes) noexcept;
+Biome biome_at(std::int64_t x, std::int64_t z, std::uint64_t seed = 0) noexcept;
+Biome biome_at_3d(TerrainVersion version, std::uint64_t seed, Vec3 pos) noexcept;
+std::array<float,3> biome_grass_tint(TerrainVersion version, std::int64_t x, std::int64_t z, std::uint64_t seed = 0) noexcept;
 // Deterministic, unedited geometry of a tree in one 80-voxel world grid cell.
 struct OrganicTree {
     std::unordered_map<Vec3,Voxel,Vec3Hash> blocks;
@@ -111,11 +121,11 @@ struct OrganicTree {
     int trunks=0, hollows=0, branch_levels=0;
     int ground_y=0, collar_y=0, height=0, roots=0;
 };
-OrganicTree generate_organic_tree(std::int64_t grid_x,std::int64_t grid_z, bool expanded = false, bool fuller = false);
-OrganicTree generate_biome_tree(std::int64_t grid_x,std::int64_t grid_z);
-int terrain_ground_height(TerrainVersion version, std::int64_t x, std::int64_t z) noexcept;
+OrganicTree generate_organic_tree(std::int64_t grid_x, std::int64_t grid_z, bool expanded = false, bool fuller = false, std::uint64_t seed = 0);
+OrganicTree generate_biome_tree(std::int64_t grid_x, std::int64_t grid_z, std::uint64_t seed = 0, TerrainVersion version = TerrainVersion::biomes);
+int terrain_ground_height(TerrainVersion version, std::int64_t x, std::int64_t z, std::uint64_t seed = 0) noexcept;
 Voxel terrain_ground_voxel(TerrainVersion version, Biome biome, int ground_y, std::int64_t y, bool surface_cell) noexcept;
-std::shared_ptr<const OrganicTree> cached_world_tree(TerrainVersion version, std::int64_t grid_x, std::int64_t grid_z);
+std::shared_ptr<const OrganicTree> cached_world_tree(TerrainVersion version, std::int64_t grid_x, std::int64_t grid_z, std::uint64_t seed = 0);
 struct DistantTreeSummary {
     bool valid = false, conical = false;
     std::int64_t x = 0, base_y = 0, z = 0;
@@ -124,7 +134,7 @@ struct DistantTreeSummary {
     double lean_x = 0.0, lean_z = 0.0;
     Voxel bark = oak_bark, leaves = oak_leaves;
 };
-DistantTreeSummary describe_world_tree(TerrainVersion version, std::int64_t grid_x, std::int64_t grid_z) noexcept;
+DistantTreeSummary describe_world_tree(TerrainVersion version, std::int64_t grid_x, std::int64_t grid_z, std::uint64_t seed = 0) noexcept;
 struct SkyOccluders {
     std::array<std::int64_t,256> all{},solid{};
 };
@@ -151,9 +161,11 @@ public:
     const std::unordered_set<Vec3,Vec3Hash>& grains() const noexcept {return grains_;}
     const std::unordered_set<Vec3,Vec3Hash>& waters() const noexcept {return waters_;}
     std::uint64_t water_units() const noexcept {return water_units_;}
-    // Set before loading any chunks; saved worlds pin their generator version.
-    void set_terrain_version(TerrainVersion v) { terrain_=v; }
+    // Set before loading any chunks; saved worlds pin their generator version & seed.
+    void set_terrain_version(TerrainVersion v) { terrain_=v; sky_cache_.clear(); }
     TerrainVersion terrain_version() const noexcept { return terrain_; }
+    void set_seed(std::uint64_t s) noexcept { seed_=s; sky_cache_.clear(); }
+    std::uint64_t seed() const noexcept { return seed_; }
     // False means invalid coordinates/material or the edited-chunk budget was reached.
     bool set(Vec3 p, Voxel value);
     Chunk chunk(Vec3 c) const;
@@ -193,5 +205,6 @@ private:
     std::uint64_t sequence_ = 0,terrain_sequence_ = 0;
     std::size_t max_modified_chunks_;
     TerrainVersion terrain_ = TerrainVersion::legacy;
+    std::uint64_t seed_ = 0;
 };
 }

@@ -63,11 +63,18 @@ std::string player_request(Client& client, const std::vector<Client>& clients, c
         if(world.terrain_version()!=voxgie::TerrainVersion::legacy) {
             // Place the entire player footprint above solid terrain, including edits.
             int top=-9999;
-            for(int z=int(client.z)-3;z<int(client.z)+3;++z) for(int x=int(client.x)-3;x<int(client.x)+3;++x)
-                for(int y=472;y>=-96;--y) {
+            for(int z=int(client.z)-3;z<int(client.z)+3;++z) for(int x=int(client.x)-3;x<int(client.x)+3;++x) {
+                int y_hi = 472, y_lo = -96;
+                if(world.terrain_version()==voxgie::TerrainVersion::realistic) {
+                    const auto col = voxgie::sample_earth_column_fast(voxgie::TerrainVersion::realistic, x, z, world.seed());
+                    y_hi = std::max(472, col.ground_y + 196);
+                    y_lo = std::min(-96, col.ground_y - 32);
+                }
+                for(int y=y_hi;y>=y_lo;--y) {
                     const auto v=world.view_get({x,y,z});
                     if(v!=voxgie::air && v!=voxgie::water) {top=std::max(top,y);break;}
                 }
+            }
             if(world.terrain_version()==voxgie::TerrainVersion::flat) {
                 client.y = (top > -9999) ? (top + 1.0) : 1.0;
             } else if(world.terrain_version()==voxgie::TerrainVersion::islands) {

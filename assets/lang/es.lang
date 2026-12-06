@@ -32,7 +32,7 @@ create.start = CREAR Y JUGAR
 create.cancel = CANCELAR
 
 gen.realistic.name = REALISTA
-gen.realistic.desc = 12 BIOMAS, CORDILLERAS, RÍOS, OCÉANOS Y BOSQUES
+gen.realistic.desc = BIOMAS 3D, CUMBRES DE KILÓMETROS, VASTAS LLANURAS, RÍOS Y CUEVAS REALISTAS
 gen.classic.name = CLÁSICO
 gen.classic.desc = GENERADOR ANTIGUO DE COLINAS VERDES Y ÁRBOLES ORGÁNICOS
 gen.flat.name = PLANO
@@ -176,3 +176,15 @@ block.34 = PIZARRA
 block.35 = GRANITO
 block.36 = BASALTO
 block.37 = HIELO
+worlds.seed = SEMILLA:
+create.seed_label = SEMILLA DEL MUNDO (VACÍO = ALEATORIA)
+create.seed_random = SEMILLA ALEATORIA
+create.seed_reroll = AZAR
+gen.custom.name = PERSONALIZADO
+gen.custom.desc = GENERADOR PERSONALIZADO (CUSTOM) - BLOQUEADO POR AHORA
+gen.locked_badge = BLOQUEADO
+debug.seed = SEMILLA
+biome.limestone_caverns = CAVERNAS CALIZAS
+biome.lush_caverns = GRUTAS MUSGOSAS
+biome.ice_caverns = CUEVAS GLACIARES
+biome.basalt_depths = ABISMOS DE BASALTO

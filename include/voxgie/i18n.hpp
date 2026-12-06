@@ -44,7 +44,7 @@ public:
 
     // Convenience helpers for localized game domain names:
     std::string block_name(Voxel v) const;
-    std::string biome_name(int terrain_version, Vec3 pos) const;
+    std::string biome_name(int terrain_version, Vec3 pos, std::uint64_t world_seed = 0) const;
     std::string time_period_name(int hour_24) const;
 
 private:

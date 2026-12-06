@@ -214,6 +214,11 @@ void Storage::load(World& world) {
         output<<(old?"legacy-1\n":"biomes-7\n"); output.flush();
         if(!output) throw std::runtime_error("Cannot write generator metadata");
     }
+    world.set_seed(0);
+    if(const auto seed_path=directory_/"seed.txt"; std::filesystem::exists(seed_path)) {
+        std::ifstream sin(seed_path); std::uint64_t seed_val=0; std::string extra;
+        if((sin>>seed_val) && !(sin>>extra)) world.set_seed(seed_val);
+    }
     for (const auto& entry : std::filesystem::directory_iterator(directory_)) {
         if (entry.path().extension() != ".vgc") continue;
         Vec3 c; if (!entry.is_regular_file() || !parse_name(entry.path().filename().string(), c)) throw std::runtime_error("Invalid chunk file: " + entry.path().string());

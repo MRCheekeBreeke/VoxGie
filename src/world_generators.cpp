@@ -1,7 +1,11 @@
 #include "voxgie/generators.hpp"
 #include <algorithm>
+#include <atomic>
+#include <charconv>
+#include <chrono>
 #include <cmath>
 #include <mutex>
+#include <random>
 
 namespace voxgie {
 namespace {
@@ -16,6 +20,10 @@ std::uint64_t mix64(std::uint64_t x) noexcept {
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
     x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
     return x ^ (x >> 31);
+}
+
+std::uint64_t seed_salt(std::uint64_t seed) noexcept {
+    return seed == 0 ? 0ULL : mix64(seed ^ 0xA5A5F0F012345678ULL);
 }
 
 double hash2d(std::int64_t x, std::int64_t z, std::uint64_t salt) noexcept {
@@ -64,7 +72,6 @@ void add_candidate_span(IslandColumn& col, IslandSpan cand) noexcept {
         col.lower = cand;
         return;
     }
-    // Keep main as the lower span; fuse if overlapping or within 8 voxels vertically!
     auto fuse = [](IslandSpan a, IslandSpan b) noexcept -> IslandSpan {
         IslandSpan out{};
         out.bot_y = std::min(a.bot_y, b.bot_y);
@@ -75,7 +82,6 @@ void add_candidate_span(IslandColumn& col, IslandSpan cand) noexcept {
     };
 
     if (cand.top_y < col.lower.bot_y - 8) {
-        // Candidate sits strictly below current main: shift current main up if upper is free or fuse upper
         if (!col.upper.valid()) {
             col.upper = col.lower;
             col.lower = cand;
@@ -97,7 +103,6 @@ void add_candidate_span(IslandColumn& col, IslandSpan cand) noexcept {
         return;
     }
 
-    // Candidate sits strictly above main!
     if (!col.upper.valid()) {
         col.upper = cand;
     } else if (cand.bot_y <= col.upper.top_y + 8 && cand.top_y >= col.upper.bot_y - 8) {
@@ -107,32 +112,32 @@ void add_candidate_span(IslandColumn& col, IslandSpan cand) noexcept {
     }
 }
 
-std::uint8_t choose_island_style(double x, double z, int top_y, std::uint64_t seed_hint) noexcept {
-    if (top_y >= 166) return 2; // Frost & crystal-ice high-altitude peak
-    const double province = vnoise2(x, z, 420.0, 0x714a9b23ULL) + 0.25 * double((seed_hint & 7u) - 3.5) / 3.5;
-    if (province > 0.34) return 1;  // Autumnal mesa / sandstone-terracotta island
-    if (province < -0.44) return 3; // Ancient basalt-moss monolith
-    return 0;                       // Lush emerald meadow & limestone stalactites
+std::uint8_t choose_island_style(double x, double z, int top_y, std::uint64_t seed_hint, std::uint64_t sm) noexcept {
+    if (top_y >= 166) return 2;
+    const double province = vnoise2(x, z, 420.0, 0x714a9b23ULL ^ sm) + 0.25 * double((seed_hint & 7u) - 3.5) / 3.5;
+    if (province > 0.34) return 1;
+    if (province < -0.44) return 3;
+    return 0;
 }
 
-IslandColumn eval_raw_island_column(std::int64_t x, std::int64_t z) noexcept {
+IslandColumn eval_raw_island_column(std::int64_t x, std::int64_t z, std::uint64_t seed) noexcept {
     IslandColumn out{};
     const double wx = double(x);
     const double wz = double(z);
+    const std::uint64_t sm = seed_salt(seed);
 
-    // 1. Spawn Sanctuary Island centered around (36, 36) so multiplayer/solo spawns (8..78, 8..78)
-    // always stand on a wide, scenic sky-island overlooking neighboring floating archipelagos!
+    // 1. Spawn Sanctuary Island centered around (36, 36)
     {
         const double dx = wx - 36.0;
         const double dz = wz - 36.0;
         const double r2 = dx * dx + dz * dz;
         if (r2 < 78.0 * 78.0) {
-            const double warp_r = 54.0 + 11.0 * fbm2(wx, wz, 28.0, 3, 0x10a1ULL);
+            const double warp_r = 54.0 + 11.0 * fbm2(wx, wz, 28.0, 3, 0x10a1ULL ^ sm);
             const double dist = std::sqrt(r2);
             if (dist < warp_r) {
                 const double t = std::clamp(1.0 - dist / warp_r, 0.0, 1.0);
-                const double hill = 5.5 * fbm2(wx, wz, 34.0, 2, 0x10a2ULL);
-                const double spire = std::max(0.0, vnoise2(wx, wz, 11.0, 0x10a3ULL)) * 16.0 * t;
+                const double hill = 5.5 * fbm2(wx, wz, 34.0, 2, 0x10a2ULL ^ sm);
+                const double spire = std::max(0.0, vnoise2(wx, wz, 11.0, 0x10a3ULL ^ sm)) * 16.0 * t;
                 const int top_y = int(std::lround(65.0 + 5.0 * std::sqrt(t) + hill * t));
                 const int depth = std::max(3, int(std::lround(5.0 + 36.0 * std::pow(t, 1.35) + spire)));
                 IslandSpan s{};
@@ -146,34 +151,31 @@ IslandColumn eval_raw_island_column(std::int64_t x, std::int64_t z) noexcept {
 
     // 2. Colossal Domain-Warped Continents, Sky-Atolls & Terraced Mesas
     {
-        const double qx = wx + 52.0 * fbm2(wx, wz, 190.0, 2, 0x2101ULL);
-        const double qz = wz + 52.0 * fbm2(wx + 413.0, wz - 271.0, 190.0, 2, 0x2102ULL);
-        const double field = fbm2(qx, qz, 265.0, 3, 0x2103ULL);
-        // Carve occasional central lagoons/sky-holes inside the largest continents to create ring atolls!
-        const double ring_cut = vnoise2(qx, qz, 82.0, 0x2104ULL);
+        const double qx = wx + 52.0 * fbm2(wx, wz, 190.0, 2, 0x2101ULL ^ sm);
+        const double qz = wz + 52.0 * fbm2(wx + 413.0, wz - 271.0, 190.0, 2, 0x2102ULL ^ sm);
+        const double field = fbm2(qx, qz, 265.0, 3, 0x2103ULL ^ sm);
+        const double ring_cut = vnoise2(qx, qz, 82.0, 0x2104ULL ^ sm);
         const bool is_atoll_hole = (field > 0.44 && ring_cut > 0.52);
         if (field > 0.14 && !is_atoll_hole) {
             const double m = std::clamp((field - 0.14) / 0.42, 0.0, 1.35);
-            const double alt_wave = 78.0 + 58.0 * vnoise2(wx, wz, 520.0, 0x2105ULL);
-            double relief = 18.0 * fbm2(wx, wz, 56.0, 3, 0x2106ULL);
-            // Stepped mesa terraces on warm provinces
-            const std::uint8_t style = choose_island_style(wx, wz, int(alt_wave), 1u);
+            const double alt_wave = 78.0 + 58.0 * vnoise2(wx, wz, 520.0, 0x2105ULL ^ sm);
+            double relief = 18.0 * fbm2(wx, wz, 56.0, 3, 0x2106ULL ^ sm);
+            const std::uint8_t style = choose_island_style(wx, wz, int(alt_wave), 1u, sm);
             if (style == 1 && relief > 3.0) {
                 relief = std::floor(relief / 5.0) * 5.0 + 1.5;
             }
-            const double stalactite = std::pow(std::max(0.0, vnoise2(wx, wz, 13.0, 0x2107ULL)), 1.6) * 26.0 * std::min(1.0, m);
+            const double stalactite = std::pow(std::max(0.0, vnoise2(wx, wz, 13.0, 0x2107ULL ^ sm)), 1.6) * 26.0 * std::min(1.0, m);
             const int top_y = int(std::lround(alt_wave + (8.0 + relief) * std::min(1.0, std::sqrt(m))));
             const int thickness = std::max(3, int(std::lround(4.0 + 48.0 * std::pow(std::min(1.2, m), 1.3) + stalactite)));
             IslandSpan s{};
             s.top_y = static_cast<std::int16_t>(std::clamp(top_y, islands_min_world_y + 16, islands_max_world_y - 16));
             s.bot_y = static_cast<std::int16_t>(std::max<int>(islands_min_world_y, int(s.top_y) - thickness + 1));
-            s.style = choose_island_style(wx, wz, s.top_y, 3u);
+            s.style = choose_island_style(wx, wz, s.top_y, 3u, sm);
             add_candidate_span(out, s);
         }
     }
 
-    // 3. Medium Sculpted Sky-Islands in 112x112 Jittered Cells:
-    //    Produces 4 distinct shapes: Round/Oval, Rotated Elongated Sky-Bridges, Crescent Moons, and Spire Mesas!
+    // 3. Medium Sculpted Sky-Islands in 112x112 Jittered Cells
     {
         constexpr std::int64_t cell = 112;
         const std::int64_t cx0 = fdiv(x, cell);
@@ -182,17 +184,16 @@ IslandColumn eval_raw_island_column(std::int64_t x, std::int64_t z) noexcept {
             for (std::int64_t dxc = -1; dxc <= 1; ++dxc) {
                 const std::int64_t gx = cx0 + dxc;
                 const std::int64_t gz = cz0 + dzc;
-                // Keep immediate spawn view open so Spawn Sanctuary isn't buried under a random cell island
                 if (gx == 0 && gz == 0) continue;
-                std::uint64_t h = mix64(static_cast<std::uint64_t>(gx) ^ mix64(static_cast<std::uint64_t>(gz) + 0x3301ULL));
-                if ((h & 255u) >= 200u) continue; // ~78% occupancy
+                std::uint64_t h = mix64(static_cast<std::uint64_t>(gx) ^ mix64(static_cast<std::uint64_t>(gz) + (0x3301ULL ^ sm)));
+                if ((h & 255u) >= 200u) continue;
                 auto next_u = [&]() noexcept -> double {
                     h = mix64(h);
                     return double(h & 0xFFFFFFu) / double(0x1000000u);
                 };
                 const double ix = (double(gx) + 0.18 + 0.64 * next_u()) * double(cell);
                 const double iz = (double(gz) + 0.18 + 0.64 * next_u()) * double(cell);
-                const int shape = int(next_u() * 4.0); // 0=oval, 1=elongated bridge, 2=crescent, 3=spire/mesa
+                const int shape = int(next_u() * 4.0);
                 const double angle = next_u() * 6.283185307179586;
                 const double rx = (shape == 1) ? (30.0 + 22.0 * next_u())
                                 : (shape == 3) ? (12.0 + 14.0 * next_u())
@@ -208,11 +209,10 @@ IslandColumn eval_raw_island_column(std::int64_t x, std::int64_t z) noexcept {
                 const double ca = std::cos(angle), sa = std::sin(angle);
                 const double ux = (ddx * ca + ddz * sa) / rx;
                 const double uz = (-ddx * sa + ddz * ca) / rz;
-                const double edge_warp = 0.16 * vnoise2(wx, wz, 14.0, 0x3309ULL + (h & 0xFFFFu));
+                const double edge_warp = 0.16 * vnoise2(wx, wz, 14.0, (0x3309ULL ^ sm) + (h & 0xFFFFu));
                 double d_norm = std::sqrt(ux * ux + uz * uz) + edge_warp;
 
                 if (shape == 2) {
-                    // Crescent moon island: subtract an offset bite disc!
                     const double bx = ux - 0.48;
                     const double bz = uz - 0.12;
                     const double bite = std::sqrt(bx * bx + bz * bz);
@@ -226,21 +226,21 @@ IslandColumn eval_raw_island_column(std::int64_t x, std::int64_t z) noexcept {
                 const int base_alt = int(std::lround(-4.0 + 196.0 * next_u()));
                 const double dome = (shape == 3)
                     ? std::min(1.0, t * 3.2) * 8.0
-                    : std::sqrt(t) * (4.0 + 7.0 * std::max(0.0, vnoise2(wx, wz, 22.0, 0x3311ULL)));
+                    : std::sqrt(t) * (4.0 + 7.0 * std::max(0.0, vnoise2(wx, wz, 22.0, 0x3311ULL ^ sm)));
                 const double spire_tip = (shape == 3 ? 28.0 : 14.0) *
-                    std::pow(t, 1.45) * (0.55 + 0.45 * std::max(0.0, vnoise2(wx, wz, 9.0, 0x3312ULL)));
+                    std::pow(t, 1.45) * (0.55 + 0.45 * std::max(0.0, vnoise2(wx, wz, 9.0, 0x3312ULL ^ sm)));
                 const int top_y = std::clamp(base_alt + int(std::lround(dome)), islands_min_world_y + 12, islands_max_world_y - 12);
                 const int depth = std::max(2, int(std::lround(3.0 + (shape == 1 ? 12.0 : 24.0) * std::pow(t, 1.25) + spire_tip)));
                 IslandSpan s{};
                 s.top_y = static_cast<std::int16_t>(top_y);
                 s.bot_y = static_cast<std::int16_t>(std::max<int>(islands_min_world_y, top_y - depth + 1));
-                s.style = choose_island_style(wx, wz, top_y, h);
+                s.style = choose_island_style(wx, wz, top_y, h, sm);
                 add_candidate_span(out, s);
             }
         }
     }
 
-    // 4. Small Drifting Stepping-Stone Islets & High-Altitude Shards in 44x44 Cells:
+    // 4. Small Drifting Stepping-Stone Islets & High-Altitude Shards in 44x44 Cells
     {
         constexpr std::int64_t cell = 44;
         const std::int64_t cx0 = fdiv(x, cell);
@@ -250,8 +250,8 @@ IslandColumn eval_raw_island_column(std::int64_t x, std::int64_t z) noexcept {
                 const std::int64_t gx = cx0 + dxc;
                 const std::int64_t gz = cz0 + dzc;
                 if (gx >= 0 && gx <= 1 && gz >= 0 && gz <= 1) continue;
-                std::uint64_t h = mix64(static_cast<std::uint64_t>(gx) ^ mix64(static_cast<std::uint64_t>(gz) + 0x4401ULL));
-                if ((h & 255u) >= 166u) continue; // ~65% occupancy
+                std::uint64_t h = mix64(static_cast<std::uint64_t>(gx) ^ mix64(static_cast<std::uint64_t>(gz) + (0x4401ULL ^ sm)));
+                if ((h & 255u) >= 166u) continue;
                 auto next_u = [&]() noexcept -> double {
                     h = mix64(h);
                     return double(h & 0xFFFFFFu) / double(0x1000000u);
@@ -265,7 +265,7 @@ IslandColumn eval_raw_island_column(std::int64_t x, std::int64_t z) noexcept {
                 const double bound = rad + 3.0;
                 if (std::abs(ddx) > bound || std::abs(ddz) > bound) continue;
                 const double dist = std::sqrt(ddx * ddx + ddz * ddz) +
-                                    1.6 * vnoise2(wx, wz, 7.5, 0x4409ULL + (h & 0xFFFu));
+                                    1.6 * vnoise2(wx, wz, 7.5, (0x4409ULL ^ sm) + (h & 0xFFFu));
                 if (dist >= rad) continue;
                 const double t = std::clamp(1.0 - dist / rad, 0.0, 1.0);
                 const int base_alt = int(std::lround(14.0 + 216.0 * next_u()));
@@ -274,7 +274,7 @@ IslandColumn eval_raw_island_column(std::int64_t x, std::int64_t z) noexcept {
                 IslandSpan s{};
                 s.top_y = static_cast<std::int16_t>(top_y);
                 s.bot_y = static_cast<std::int16_t>(top_y - depth + 1);
-                s.style = choose_island_style(wx, wz, top_y, h);
+                s.style = choose_island_style(wx, wz, top_y, h, sm);
                 add_candidate_span(out, s);
             }
         }
@@ -283,16 +283,15 @@ IslandColumn eval_raw_island_column(std::int64_t x, std::int64_t z) noexcept {
     return out;
 }
 
-Voxel sample_span_voxel(const IslandSpan& sp, std::int64_t x, std::int64_t y, std::int64_t z) noexcept {
+Voxel sample_span_voxel(const IslandSpan& sp, std::int64_t x, std::int64_t y, std::int64_t z, std::uint64_t sm) noexcept {
     const int depth = int(sp.top_y) - int(y);
     const int from_bot = int(y) - int(sp.bot_y);
     const int thickness = int(sp.top_y) - int(sp.bot_y) + 1;
-    const auto hmix = mix64(static_cast<std::uint64_t>(x) * 0x9e3779b1u ^
-                            static_cast<std::uint64_t>(z) * 0x85ebca77u ^
-                            static_cast<std::uint64_t>(y) * 0xc2b2ae3du);
+    const auto hmix = mix64((static_cast<std::uint64_t>(x) * 0x9e3779b1u ^
+                             static_cast<std::uint64_t>(z) * 0x85ebca77u ^
+                             static_cast<std::uint64_t>(y) * 0xc2b2ae3du) ^ sm);
     const int jitter = int(hmix & 7u);
 
-    // Inverted stalactite / root tips on the bottom of floating islands!
     if (thickness >= 8 && from_bot <= 1) {
         if (sp.style == 2) return (jitter < 5) ? ice : slate;
         if (sp.style == 3) return basalt;
@@ -341,9 +340,10 @@ struct IslandTreePlan {
     std::uint64_t seed = 0;
 };
 
-IslandTreePlan plan_island_tree(std::int64_t gx, std::int64_t gz) noexcept {
+IslandTreePlan plan_island_tree(std::int64_t gx, std::int64_t gz, std::uint64_t world_seed) noexcept {
     IslandTreePlan out{};
-    std::uint64_t h = mix64(static_cast<std::uint64_t>(gx) ^ mix64(static_cast<std::uint64_t>(gz) + 0x7719ULL));
+    const std::uint64_t sm = seed_salt(world_seed);
+    std::uint64_t h = mix64(static_cast<std::uint64_t>(gx) ^ mix64(static_cast<std::uint64_t>(gz) + (0x7719ULL ^ sm)));
     auto rnd = [&]() noexcept -> double {
         h = mix64(h);
         return double(h & 0xFFFFFFu) / double(0x1000000u);
@@ -354,20 +354,17 @@ IslandTreePlan plan_island_tree(std::int64_t gx, std::int64_t gz) noexcept {
         tz < -coordinate_limit + 64 || tz >= coordinate_limit - 64) {
         return out;
     }
-    // Keep immediate spawn pad (within 32 voxels of (36,36)) clear so player never spawns inside a trunk
     if ((tx - 36) * (tx - 36) + (tz - 36) * (tz - 36) < 32 * 32) return out;
     if (rnd() < 0.22) return out;
 
-    const IslandColumn center = eval_raw_island_column(tx, tz);
-    // Prefer upper island if thick enough, else main island
+    const IslandColumn center = eval_raw_island_column(tx, tz, world_seed);
     const IslandSpan sp = (center.upper.valid() && (center.upper.top_y - center.upper.bot_y) >= 8)
                               ? center.upper
                               : center.lower;
     if (!sp.valid() || (sp.top_y - sp.bot_y) < 8) return out;
 
-    // Verify 3-voxel footing around trunk is also part of the same floating island deck!
     for (auto [ox, oz] : {std::pair{-3, 0}, std::pair{3, 0}, std::pair{0, -3}, std::pair{0, 3}}) {
-        const IslandColumn nb = eval_raw_island_column(tx + ox, tz + oz);
+        const IslandColumn nb = eval_raw_island_column(tx + ox, tz + oz, world_seed);
         const bool match_main = nb.lower.valid() && std::abs(int(nb.lower.top_y) - int(sp.top_y)) <= 4;
         const bool match_up = nb.upper.valid() && std::abs(int(nb.upper.top_y) - int(sp.top_y)) <= 4;
         if (!match_main && !match_up) return out;
@@ -433,7 +430,6 @@ OrganicTree build_island_tree(const IslandTreePlan& plan) {
     const double lean_x = (rnd() - 0.5) * 2.6;
     const double lean_z = (rnd() - 0.5) * 2.6;
 
-    // Root flare + curving trunk
     for (int dy = -2; dy <= plan.height; ++dy) {
         const double t = std::clamp(double(dy) / double(std::max(1, plan.height)), 0.0, 1.0);
         const double cx = double(plan.x) + lean_x * t * t;
@@ -471,7 +467,6 @@ OrganicTree build_island_tree(const IslandTreePlan& plan) {
             }
         }
     } else {
-        // Broadleaf multi-lobe canopy + primary boughs
         const double top_cx = double(plan.x) + lean_x;
         const double top_cz = double(plan.z) + lean_z;
         const double top_cy = double(plan.top_y + plan.height);
@@ -502,7 +497,6 @@ OrganicTree build_island_tree(const IslandTreePlan& plan) {
             const double bx = top_cx + std::cos(ang) * dist;
             const double bz = top_cz + std::sin(ang) * dist;
             const double by = top_cy - 1.5 + rnd() * 2.5;
-            // Branch wood line
             for (int st = 1; st <= 6; ++st) {
                 const double f = double(st) / 6.0;
                 put({std::int64_t(std::lround(top_cx + (bx - top_cx) * f)),
@@ -520,40 +514,102 @@ OrganicTree build_island_tree(const IslandTreePlan& plan) {
     return tree;
 }
 
+std::string_view trim_ascii(std::string_view sv) noexcept {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+        sv.remove_prefix(1);
+    }
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+        sv.remove_suffix(1);
+    }
+    return sv;
+}
+
 } // namespace
+
+std::uint64_t generate_random_world_seed() noexcept {
+    static std::atomic<std::uint64_t> counter{1};
+    std::random_device rd;
+    const std::uint64_t r0 = (static_cast<std::uint64_t>(rd()) << 32) ^ static_cast<std::uint64_t>(rd());
+    const std::uint64_t t0 = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::uint64_t c0 = counter.fetch_add(0x9e3779b97f4a7c15ULL, std::memory_order_relaxed);
+    std::uint64_t s = mix64(r0 ^ mix64(t0 + c0));
+    if (s == 0) s = 0x517cc1b727220a95ULL;
+    return s;
+}
+
+std::uint64_t parse_world_seed_input(std::string_view text) noexcept {
+    const std::string_view sv = trim_ascii(text);
+    if (sv.empty()) return generate_random_world_seed();
+
+    // Support unsigned 64-bit decimal or signed 64-bit decimal integers directly:
+    if (sv.front() == '-' && sv.size() > 1) {
+        std::int64_t signed_val = 0;
+        const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), signed_val, 10);
+        if (ec == std::errc{} && ptr == sv.data() + sv.size()) {
+            const auto u = static_cast<std::uint64_t>(signed_val);
+            return u == 0 ? 0x9e3779b97f4a7c15ULL : u;
+        }
+    } else {
+        std::string_view digits = (sv.front() == '+' && sv.size() > 1) ? sv.substr(1) : sv;
+        std::uint64_t unsigned_val = 0;
+        const auto [ptr, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), unsigned_val, 10);
+        if (ec == std::errc{} && ptr == digits.data() + digits.size()) {
+            // Even if user explicitly typed "0", map to a non-zero canonical seed so WORLD_INFO
+            // transmits it explicitly and distinguishes user-seeded "0" from legacy unseeded worlds!
+            return unsigned_val == 0 ? 0x9e3779b97f4a7c15ULL : unsigned_val;
+        }
+    }
+
+    // Arbitrary text phrase: 64-bit FNV-1a + SplitMix64 avalanche
+    std::uint64_t h = 0xcbf29ce484222325ULL;
+    for (unsigned char ch : sv) {
+        h ^= static_cast<std::uint64_t>(ch);
+        h *= 0x100000001b3ULL;
+    }
+    h = mix64(h);
+    return h == 0 ? 0x517cc1b727220a95ULL : h;
+}
+
+std::string format_world_seed(std::uint64_t seed) {
+    return std::to_string(seed);
+}
 
 TerrainVersion preset_to_terrain_version(WorldGeneratorPreset preset) noexcept {
     switch (preset) {
-        case WorldGeneratorPreset::realistic: return TerrainVersion::biomes;
+        case WorldGeneratorPreset::realistic: return TerrainVersion::realistic;
         case WorldGeneratorPreset::classic:   return TerrainVersion::canopy;
         case WorldGeneratorPreset::flat:      return TerrainVersion::flat;
         case WorldGeneratorPreset::islands:   return TerrainVersion::islands;
+        case WorldGeneratorPreset::custom:    return TerrainVersion::realistic;
     }
-    return TerrainVersion::biomes;
+    return TerrainVersion::realistic;
 }
 
 WorldGeneratorPreset terrain_version_to_preset(TerrainVersion version) noexcept {
     switch (version) {
-        case TerrainVersion::flat:    return WorldGeneratorPreset::flat;
-        case TerrainVersion::islands: return WorldGeneratorPreset::islands;
-        case TerrainVersion::biomes:  return WorldGeneratorPreset::realistic;
-        default:                      return WorldGeneratorPreset::classic;
+        case TerrainVersion::flat:      return WorldGeneratorPreset::flat;
+        case TerrainVersion::islands:   return WorldGeneratorPreset::islands;
+        case TerrainVersion::biomes:    return WorldGeneratorPreset::realistic;
+        case TerrainVersion::realistic: return WorldGeneratorPreset::realistic;
+        default:                        return WorldGeneratorPreset::classic;
     }
 }
 
 std::string_view terrain_version_tag(TerrainVersion version) noexcept {
     switch (version) {
-        case TerrainVersion::legacy:   return "legacy-1";
-        case TerrainVersion::natural:  return "natural-2";
-        case TerrainVersion::leafy:    return "leafy-3";
-        case TerrainVersion::organic:  return "organic-4";
-        case TerrainVersion::expanded: return "expanded-5";
-        case TerrainVersion::canopy:   return "canopy-6";
-        case TerrainVersion::biomes:   return "biomes-7";
-        case TerrainVersion::flat:     return "flat-8";
-        case TerrainVersion::islands:  return "islands-9";
+        case TerrainVersion::legacy:    return "legacy-1";
+        case TerrainVersion::natural:   return "natural-2";
+        case TerrainVersion::leafy:     return "leafy-3";
+        case TerrainVersion::organic:   return "organic-4";
+        case TerrainVersion::expanded:  return "expanded-5";
+        case TerrainVersion::canopy:    return "canopy-6";
+        case TerrainVersion::biomes:    return "biomes-7";
+        case TerrainVersion::flat:      return "flat-8";
+        case TerrainVersion::islands:   return "islands-9";
+        case TerrainVersion::realistic: return "realistic-10";
     }
-    return "biomes-7";
+    return "realistic-10";
 }
 
 std::optional<TerrainVersion> parse_terrain_version_tag(std::string_view tag) noexcept {
@@ -563,9 +619,10 @@ std::optional<TerrainVersion> parse_terrain_version_tag(std::string_view tag) no
     if (tag == "organic-4" || tag == "organic")     return TerrainVersion::organic;
     if (tag == "expanded-5" || tag == "expanded")   return TerrainVersion::expanded;
     if (tag == "canopy-6" || tag == "canopy" || tag == "classic") return TerrainVersion::canopy;
-    if (tag == "biomes-7" || tag == "biomes" || tag == "realistic") return TerrainVersion::biomes;
+    if (tag == "biomes-7" || tag == "biomes")       return TerrainVersion::biomes;
     if (tag == "flat-8" || tag == "flat")           return TerrainVersion::flat;
     if (tag == "islands-9" || tag == "islands")     return TerrainVersion::islands;
+    if (tag == "realistic-10" || tag == "realistic") return TerrainVersion::realistic;
     return std::nullopt;
 }
 
@@ -575,6 +632,7 @@ std::string_view generator_name_key(WorldGeneratorPreset preset) noexcept {
         case WorldGeneratorPreset::classic:   return "gen.classic.name";
         case WorldGeneratorPreset::flat:      return "gen.flat.name";
         case WorldGeneratorPreset::islands:   return "gen.islands.name";
+        case WorldGeneratorPreset::custom:    return "gen.custom.name";
     }
     return "gen.realistic.name";
 }
@@ -585,16 +643,18 @@ std::string_view generator_desc_key(WorldGeneratorPreset preset) noexcept {
         case WorldGeneratorPreset::classic:   return "gen.classic.desc";
         case WorldGeneratorPreset::flat:      return "gen.flat.desc";
         case WorldGeneratorPreset::islands:   return "gen.islands.desc";
+        case WorldGeneratorPreset::custom:    return "gen.custom.desc";
     }
     return "gen.realistic.desc";
 }
 
 std::string_view terrain_version_name_key(TerrainVersion version) noexcept {
     switch (version) {
-        case TerrainVersion::biomes:  return "gen.realistic.name";
-        case TerrainVersion::flat:    return "gen.flat.name";
-        case TerrainVersion::islands: return "gen.islands.name";
-        default:                      return "gen.classic.name";
+        case TerrainVersion::biomes:    return "gen.realistic.name";
+        case TerrainVersion::realistic: return "gen.realistic.name";
+        case TerrainVersion::flat:      return "gen.flat.name";
+        case TerrainVersion::islands:   return "gen.islands.name";
+        default:                        return "gen.classic.name";
     }
 }
 
@@ -625,11 +685,11 @@ void generate_flat_chunk(Vec3 c, Chunk& out) noexcept {
     }
 }
 
-IslandColumn sample_island_column(std::int64_t x, std::int64_t z) noexcept {
-    IslandColumn col = eval_raw_island_column(x, z);
+IslandColumn sample_island_column(std::int64_t x, std::int64_t z, std::uint64_t seed) noexcept {
+    IslandColumn col = eval_raw_island_column(x, z, seed);
     if (col.lower.valid() || col.upper.valid()) {
-        const IslandColumn px = eval_raw_island_column(x + 2, z);
-        const IslandColumn pz = eval_raw_island_column(x, z + 2);
+        const IslandColumn px = eval_raw_island_column(x + 2, z, seed);
+        const IslandColumn pz = eval_raw_island_column(x, z + 2, seed);
         if (col.lower.valid()) {
             const int dx = px.lower.valid() ? std::abs(int(px.lower.top_y) - int(col.lower.top_y)) : 6;
             const int dz = pz.lower.valid() ? std::abs(int(pz.lower.top_y) - int(col.lower.top_y)) : 6;
@@ -644,9 +704,10 @@ IslandColumn sample_island_column(std::int64_t x, std::int64_t z) noexcept {
     return col;
 }
 
-std::shared_ptr<const ChunkIslandColumns> cached_chunk_island_columns(std::int64_t cx, std::int64_t cz) {
+std::shared_ptr<const ChunkIslandColumns> cached_chunk_island_columns(std::int64_t cx, std::int64_t cz, std::uint64_t seed) {
     struct Slot {
         std::int64_t cx = 0x7fffffffffffffffLL, cz = 0x7fffffffffffffffLL;
+        std::uint64_t seed = 0;
         std::shared_ptr<const ChunkIslandColumns> value;
     };
     struct Shard {
@@ -654,23 +715,22 @@ std::shared_ptr<const ChunkIslandColumns> cached_chunk_island_columns(std::int64
         std::array<Slot, 64> slots{};
     };
     static std::array<Shard, 16> shards;
-    const std::uint64_t h = mix64(static_cast<std::uint64_t>(cx) ^ mix64(static_cast<std::uint64_t>(cz) + 0x91e10da5ULL));
+    const std::uint64_t h = mix64(static_cast<std::uint64_t>(cx) ^ mix64(static_cast<std::uint64_t>(cz) + (0x91e10da5ULL ^ seed)));
     auto& shard = shards[h & 15u];
     const std::size_t slot_idx = static_cast<std::size_t>((h >> 4) & 63u);
     {
         std::lock_guard lock(shard.m);
         const auto& s = shard.slots[slot_idx];
-        if (s.value && s.cx == cx && s.cz == cz) return s.value;
+        if (s.value && s.cx == cx && s.cz == cz && s.seed == seed) return s.value;
     }
 
-    // Sample 18x18 grid once so slope matches sample_island_column(wx, wz) bit-for-bit!
     std::array<IslandColumn, 18 * 18> raw{};
     const std::int64_t wx0 = cx * chunk_edge;
     const std::int64_t wz0 = cz * chunk_edge;
     for (int iz = 0; iz < 18; ++iz) {
         for (int ix = 0; ix < 18; ++ix) {
             if (ix >= 16 && iz >= 16) continue;
-            raw[std::size_t(iz * 18 + ix)] = eval_raw_island_column(wx0 + ix, wz0 + iz);
+            raw[std::size_t(iz * 18 + ix)] = eval_raw_island_column(wx0 + ix, wz0 + iz, seed);
         }
     }
 
@@ -702,23 +762,24 @@ std::shared_ptr<const ChunkIslandColumns> cached_chunk_island_columns(std::int64
 
     {
         std::lock_guard lock(shard.m);
-        shard.slots[slot_idx] = {cx, cz, built};
+        shard.slots[slot_idx] = {cx, cz, seed, built};
     }
     return built;
 }
 
-Voxel sample_island_voxel(const IslandColumn& col, std::int64_t x, std::int64_t y, std::int64_t z) noexcept {
+Voxel sample_island_voxel(const IslandColumn& col, std::int64_t x, std::int64_t y, std::int64_t z, std::uint64_t seed) noexcept {
+    const std::uint64_t sm = seed_salt(seed);
     if (col.lower.valid() && y >= col.lower.bot_y && y <= col.lower.top_y) {
-        return sample_span_voxel(col.lower, x, y, z);
+        return sample_span_voxel(col.lower, x, y, z, sm);
     }
     if (col.upper.valid() && y >= col.upper.bot_y && y <= col.upper.top_y) {
-        return sample_span_voxel(col.upper, x, y, z);
+        return sample_span_voxel(col.upper, x, y, z, sm);
     }
     return air;
 }
 
-std::array<float, 3> island_grass_tint(std::int64_t x, std::int64_t z) noexcept {
-    const double p = vnoise2(double(x), double(z), 420.0, 0x714a9b23ULL);
+std::array<float, 3> island_grass_tint(std::int64_t x, std::int64_t z, std::uint64_t seed) noexcept {
+    const double p = vnoise2(double(x), double(z), 420.0, 0x714a9b23ULL ^ seed_salt(seed));
     if (p > 0.25) {
         const float w = static_cast<float>(std::clamp((p - 0.25) / 0.35, 0.0, 1.0));
         return {0.82f + 0.42f * w, 1.18f - 0.14f * w, 0.72f - 0.08f * w};
@@ -730,9 +791,9 @@ std::array<float, 3> island_grass_tint(std::int64_t x, std::int64_t z) noexcept 
     return {0.82f, 1.18f, 0.72f};
 }
 
-DistantTreeSummary describe_island_tree(std::int64_t gx, std::int64_t gz) noexcept {
+DistantTreeSummary describe_island_tree(std::int64_t gx, std::int64_t gz, std::uint64_t seed) noexcept {
     DistantTreeSummary out{};
-    const auto plan = plan_island_tree(gx, gz);
+    const auto plan = plan_island_tree(gx, gz, seed);
     if (!plan.valid) return out;
     out.valid = true;
     out.conical = plan.conical;
@@ -748,9 +809,10 @@ DistantTreeSummary describe_island_tree(std::int64_t gx, std::int64_t gz) noexce
     return out;
 }
 
-std::shared_ptr<const OrganicTree> cached_island_tree(std::int64_t gx, std::int64_t gz) {
+std::shared_ptr<const OrganicTree> cached_island_tree(std::int64_t gx, std::int64_t gz, std::uint64_t seed) {
     struct Entry {
         std::int64_t gx = 0x7fffffffffffffffLL, gz = 0x7fffffffffffffffLL;
+        std::uint64_t seed = 0;
         std::shared_ptr<const OrganicTree> tree;
     };
     struct Shard {
@@ -758,30 +820,30 @@ std::shared_ptr<const OrganicTree> cached_island_tree(std::int64_t gx, std::int6
         std::array<Entry, 32> slots{};
     };
     static std::array<Shard, 16> shards;
-    const auto h = mix64(static_cast<std::uint64_t>(gx) ^ mix64(static_cast<std::uint64_t>(gz) + 0x5571ULL));
+    const auto h = mix64(static_cast<std::uint64_t>(gx) ^ mix64(static_cast<std::uint64_t>(gz) + (0x5571ULL ^ seed)));
     auto& shard = shards[h & 15u];
     const std::size_t idx = static_cast<std::size_t>((h >> 4) & 31u);
     {
         std::lock_guard lock(shard.m);
-        if (shard.slots[idx].tree && shard.slots[idx].gx == gx && shard.slots[idx].gz == gz) {
+        if (shard.slots[idx].tree && shard.slots[idx].gx == gx && shard.slots[idx].gz == gz && shard.slots[idx].seed == seed) {
             return shard.slots[idx].tree;
         }
     }
-    auto built = std::make_shared<const OrganicTree>(build_island_tree(plan_island_tree(gx, gz)));
+    auto built = std::make_shared<const OrganicTree>(build_island_tree(plan_island_tree(gx, gz, seed)));
     {
         std::lock_guard lock(shard.m);
-        shard.slots[idx] = {gx, gz, built};
+        shard.slots[idx] = {gx, gz, seed, built};
     }
     return built;
 }
 
-void generate_islands_chunk(Vec3 c, Chunk& out) {
+void generate_islands_chunk(Vec3 c, Chunk& out, std::uint64_t seed) {
     const std::int64_t base_y = c.y * chunk_edge;
     if (base_y > islands_max_world_y + 40 || base_y + chunk_edge - 1 < islands_min_world_y) {
         out.fill(air);
         return;
     }
-    const auto cic = cached_chunk_island_columns(c.x, c.z);
+    const auto cic = cached_chunk_island_columns(c.x, c.z, seed);
     out.fill(air);
     if (cic->any_valid && base_y <= std::int64_t(cic->max_top_y) && base_y + chunk_edge - 1 >= std::int64_t(cic->min_bot_y)) {
         const std::int64_t wx0 = c.x * chunk_edge;
@@ -792,18 +854,17 @@ void generate_islands_chunk(Vec3 c, Chunk& out) {
                 if (!col.any()) continue;
                 for (int ly = 0; ly < chunk_edge; ++ly) {
                     const std::int64_t wy = base_y + ly;
-                    out[index(lx, ly, lz)] = sample_island_voxel(col, wx0 + lx, wy, wz0 + lz);
+                    out[index(lx, ly, lz)] = sample_island_voxel(col, wx0 + lx, wy, wz0 + lz, seed);
                 }
             }
         }
     }
 
-    // Overlay sky-island trees from neighboring 80x80 cells
     const std::int64_t gx0 = fdiv(c.x * chunk_edge + 8, 80);
     const std::int64_t gz0 = fdiv(c.z * chunk_edge + 8, 80);
     for (std::int64_t dz = -1; dz <= 1; ++dz) {
         for (std::int64_t dx = -1; dx <= 1; ++dx) {
-            const auto tree = cached_island_tree(gx0 + dx, gz0 + dz);
+            const auto tree = cached_island_tree(gx0 + dx, gz0 + dz, seed);
             if (tree->blocks.empty()) continue;
             auto it = tree->by_chunk.find(c);
             if (it == tree->by_chunk.end()) continue;
@@ -814,15 +875,15 @@ void generate_islands_chunk(Vec3 c, Chunk& out) {
     }
 }
 
-Voxel sample_islands_world_voxel(Vec3 p) {
+Voxel sample_islands_world_voxel(Vec3 p, std::uint64_t seed) {
     if (p.y > islands_max_world_y + 40 || p.y < islands_min_world_y) return air;
-    const auto col = sample_island_column(p.x, p.z);
-    Voxel v = sample_island_voxel(col, p.x, p.y, p.z);
+    const auto col = sample_island_column(p.x, p.z, seed);
+    Voxel v = sample_island_voxel(col, p.x, p.y, p.z, seed);
     const std::int64_t gx0 = fdiv(p.x, 80);
     const std::int64_t gz0 = fdiv(p.z, 80);
     for (std::int64_t dz = -1; dz <= 1; ++dz) {
         for (std::int64_t dx = -1; dx <= 1; ++dx) {
-            const auto tree = cached_island_tree(gx0 + dx, gz0 + dz);
+            const auto tree = cached_island_tree(gx0 + dx, gz0 + dz, seed);
             if (tree->blocks.empty()) continue;
             auto it = tree->blocks.find(p);
             if (it != tree->blocks.end()) v = overlay_tree_voxel(v, it->second);

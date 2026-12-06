@@ -38,7 +38,10 @@ std::string handle_request(World& w, std::string_view line, Storage* storage, bo
     }
     if (!t.empty() && t[0] == "WORLD_INFO") {
         if(t.size()!=1)return "ERR arguments\n";
-        return "OK " + std::to_string(static_cast<int>(w.terrain_version())) + "\n";
+        std::string out = "OK " + std::to_string(static_cast<int>(w.terrain_version()));
+        if (w.seed() != 0) out += " " + std::to_string(w.seed());
+        out.push_back('\n');
+        return out;
     }
     if (!t.empty() && t[0]=="SKY2") {
         std::int64_t x=0,z=0;

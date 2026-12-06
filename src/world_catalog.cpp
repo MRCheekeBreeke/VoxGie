@@ -60,13 +60,21 @@ TerrainVersion read_world_generator(const std::filesystem::path& dir, bool has_v
         if (plus != std::string::npos) version.resize(plus);
         if (const auto tv = parse_terrain_version_tag(version)) return *tv;
     }
-    return has_vgc ? TerrainVersion::legacy : TerrainVersion::biomes;
+    return has_vgc ? TerrainVersion::legacy : TerrainVersion::realistic;
+}
+
+std::optional<std::uint64_t> read_seed_file(const std::filesystem::path& dir) {
+    std::ifstream in(dir / "seed.txt");
+    std::uint64_t val = 0;
+    if (in >> val) return val;
+    return std::nullopt;
 }
 
 bool read_world_cfg(const std::filesystem::path& dir,
                     std::string& out_name,
                     std::uint64_t& out_created,
-                    std::uint64_t& out_played) {
+                    std::uint64_t& out_played,
+                    std::uint64_t* out_seed = nullptr) {
     std::ifstream in(dir / "world.cfg");
     if (!in) return false;
     std::string line;
@@ -81,6 +89,8 @@ bool read_world_cfg(const std::filesystem::path& dir,
             try { out_created = std::stoull(val); } catch (...) {}
         } else if (key == "last_played_utc") {
             try { out_played = std::stoull(val); } catch (...) {}
+        } else if (key == "seed" && out_seed) {
+            try { *out_seed = std::stoull(val); } catch (...) {}
         }
     }
     return true;
@@ -89,12 +99,16 @@ bool read_world_cfg(const std::filesystem::path& dir,
 bool write_world_cfg(const std::filesystem::path& dir,
                      std::string_view name,
                      std::uint64_t created_utc,
-                     std::uint64_t played_utc) {
+                     std::uint64_t played_utc,
+                     std::uint64_t seed) {
     std::ofstream out(dir / "world.cfg", std::ios::binary | std::ios::trunc);
     if (!out) return false;
     out << "name_hex " << social_hex(name) << "\n"
         << "created_utc " << created_utc << "\n"
         << "last_played_utc " << played_utc << "\n";
+    if (seed != 0) {
+        out << "seed " << seed << "\n";
+    }
     out.flush();
     return bool(out);
 }
@@ -115,7 +129,13 @@ WorldEntry inspect_world_dir(const std::filesystem::path& dir) {
     e.modified_chunks = vgc_count;
     e.terrain_version = read_world_generator(dir, vgc_count > 0);
     e.preset = terrain_version_to_preset(e.terrain_version);
-    (void)read_world_cfg(dir, e.display_name, e.created_utc, e.last_played_utc);
+    std::uint64_t cfg_seed = 0;
+    (void)read_world_cfg(dir, e.display_name, e.created_utc, e.last_played_utc, &cfg_seed);
+    if (const auto sf = read_seed_file(dir)) {
+        e.seed = *sf;
+    } else {
+        e.seed = cfg_seed;
+    }
     if (e.last_played_utc == 0) {
         const auto ftime = std::filesystem::last_write_time(dir, ec);
         if (!ec) {
@@ -164,7 +184,12 @@ std::vector<WorldEntry> list_saved_worlds(const std::filesystem::path& worlds_ro
 std::optional<WorldEntry> create_new_world(const std::filesystem::path& worlds_root,
                                            std::string_view display_name,
                                            WorldGeneratorPreset preset,
-                                           std::string& error) {
+                                           std::string& error,
+                                           std::string_view seed_input) {
+    if (is_generator_preset_locked(preset)) {
+        error = "Custom generator is locked";
+        return std::nullopt;
+    }
     if (worlds_root.empty()) { error = "Empty worlds root"; return std::nullopt; }
     std::error_code ec;
     std::filesystem::create_directories(worlds_root, ec);
@@ -187,15 +212,22 @@ std::optional<WorldEntry> create_new_world(const std::filesystem::path& worlds_r
     if (ec) { error = ec.message(); return std::nullopt; }
 
     const TerrainVersion tv = preset_to_terrain_version(preset);
+    const std::uint64_t world_seed = parse_world_seed_input(seed_input);
     {
         std::ofstream gen(dir / "generator.txt", std::ios::binary | std::ios::trunc);
         gen << terrain_version_tag(tv) << "\n";
         gen.flush();
         if (!gen) { error = "Cannot write generator.txt"; return std::nullopt; }
     }
+    {
+        std::ofstream sf(dir / "seed.txt", std::ios::binary | std::ios::trunc);
+        sf << world_seed << "\n";
+        sf.flush();
+        if (!sf) { error = "Cannot write seed.txt"; return std::nullopt; }
+    }
 
     const auto ts = now_unix_seconds();
-    if (!write_world_cfg(dir, clean_name, ts, ts)) {
+    if (!write_world_cfg(dir, clean_name, ts, ts, world_seed)) {
         error = "Cannot write world.cfg";
         return std::nullopt;
     }
@@ -208,11 +240,12 @@ void touch_world_last_played(const std::filesystem::path& world_dir,
     std::error_code ec;
     if (world_dir.empty() || !std::filesystem::is_directory(world_dir, ec)) return;
     std::string name = fallback_display_name.empty() ? world_dir.filename().string() : std::string(fallback_display_name);
-    std::uint64_t created = 0, played = 0;
-    (void)read_world_cfg(world_dir, name, created, played);
+    std::uint64_t created = 0, played = 0, seed = 0;
+    (void)read_world_cfg(world_dir, name, created, played, &seed);
+    if (const auto sf = read_seed_file(world_dir)) seed = *sf;
     const auto ts = now_unix_seconds();
     if (created == 0) created = ts;
-    (void)write_world_cfg(world_dir, name, created, ts);
+    (void)write_world_cfg(world_dir, name, created, ts, seed);
 }
 
 bool delete_saved_world(const std::filesystem::path& worlds_root,

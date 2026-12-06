@@ -13,8 +13,9 @@ struct WorldEntry {
     std::string folder_id;          // directory name inside worlds_root
     std::string display_name;       // UTF-8 user-visible title
     std::filesystem::path path;     // worlds_root / folder_id
-    TerrainVersion terrain_version = TerrainVersion::biomes;
+    TerrainVersion terrain_version = TerrainVersion::realistic;
     WorldGeneratorPreset preset = WorldGeneratorPreset::realistic;
+    std::uint64_t seed = 0;
     std::size_t modified_chunks = 0;
     std::uint64_t created_utc = 0;
     std::uint64_t last_played_utc = 0;
@@ -23,11 +24,13 @@ struct WorldEntry {
 // List all saved worlds inside worlds_root, sorted by most recently played/created first.
 std::vector<WorldEntry> list_saved_worlds(const std::filesystem::path& worlds_root);
 
-// Create a new world directory with pinned generator.txt and world.cfg metadata.
+// Create a new world directory with pinned generator.txt, seed.txt, and world.cfg metadata.
+// Empty seed_input generates a fresh random 64-bit world seed; locked presets (Custom) fail cleanly.
 std::optional<WorldEntry> create_new_world(const std::filesystem::path& worlds_root,
                                            std::string_view display_name,
                                            WorldGeneratorPreset preset,
-                                           std::string& error);
+                                           std::string& error,
+                                           std::string_view seed_input = {});
 
 // Update last_played_utc in world_dir/world.cfg (creates world.cfg if absent).
 void touch_world_last_played(const std::filesystem::path& world_dir,

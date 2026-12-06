@@ -19,13 +19,19 @@
 int main() {
     using namespace voxgie;
 
-    // 1. Generator preset <-> TerrainVersion round-trips
+    // 1. Generator preset <-> TerrainVersion round-trips & locked Custom preset
+    CHECK(is_generator_preset_locked(WorldGeneratorPreset::custom));
+    CHECK(!is_generator_preset_locked(WorldGeneratorPreset::realistic));
     for (auto preset : all_generator_presets) {
         const auto tv = preset_to_terrain_version(preset);
-        CHECK(terrain_version_to_preset(tv) == preset);
+        if (!is_generator_preset_locked(preset)) {
+            CHECK(terrain_version_to_preset(tv) == preset);
+        }
         const auto tag = terrain_version_tag(tv);
         CHECK(parse_terrain_version_tag(tag) == tv);
     }
+    CHECK(parse_terrain_version_tag("realistic") == TerrainVersion::realistic);
+    CHECK(parse_terrain_version_tag("realistic-10") == TerrainVersion::realistic);
     CHECK(parse_terrain_version_tag("flat") == TerrainVersion::flat);
     CHECK(parse_terrain_version_tag("flat-8") == TerrainVersion::flat);
     CHECK(parse_terrain_version_tag("islands") == TerrainVersion::islands);
@@ -33,6 +39,18 @@ int main() {
     CHECK(parse_terrain_version_tag("biomes-7") == TerrainVersion::biomes);
     CHECK(parse_terrain_version_tag("canopy-6") == TerrainVersion::canopy);
     CHECK(!parse_terrain_version_tag("unknown_gen").has_value());
+
+    // Seed generation & parsing
+    {
+        const auto s1 = generate_random_world_seed();
+        const auto s2 = generate_random_world_seed();
+        CHECK(s1 != 0 && s2 != 0 && s1 != s2);
+        CHECK(parse_world_seed_input("") != 0);
+        CHECK(parse_world_seed_input("   ") != 0);
+        CHECK(parse_world_seed_input("424242") == 424242ULL);
+        CHECK(parse_world_seed_input("Everest Peak") == parse_world_seed_input("Everest Peak"));
+        CHECK(parse_world_seed_input("Everest Peak") != parse_world_seed_input("Karst Cavern"));
+    }
 
     // 2. Flat generator verification (flat_ground_y = 0)
     {
@@ -140,28 +158,46 @@ int main() {
             "Islas M\xc3\xa1gicas",
             "\xe6\xb5\xae\xe7\xa9\xba\xe7\xbe\xa4\xe5\xb2\x9b\xe4\xb8\x96\xe7\x95\x8c",
         };
+        // Locked Custom generator must fail world creation cleanly
+        {
+            std::string locked_err;
+            CHECK(!create_new_world(tmp_root, "Blocked Custom", WorldGeneratorPreset::custom, locked_err).has_value());
+            CHECK(!locked_err.empty());
+        }
+
         std::vector<WorldEntry> created_entries;
         for (int i = 0; i < 30; ++i) {
             std::string err;
-            const auto preset = all_generator_presets[std::size_t(i) % all_generator_presets.size()];
+            const auto preset = all_generator_presets[std::size_t(i) % 4];
             const std::string title = names[std::size_t(i) % names.size()] + " #" + std::to_string(i + 1);
-            auto entry = create_new_world(tmp_root, title, preset, err);
+            const std::string seed_in = (i % 3 == 0) ? "" : std::to_string(100000 + i * 7919);
+            auto entry = create_new_world(tmp_root, title, preset, err, seed_in);
             CHECK(entry.has_value() && err.empty());
             CHECK(entry->display_name == title);
             CHECK(entry->terrain_version == preset_to_terrain_version(preset));
+            CHECK(entry->seed != 0);
+            if (!seed_in.empty()) CHECK(entry->seed == std::stoull(seed_in));
             created_entries.push_back(*entry);
         }
 
         auto listed = list_saved_worlds(tmp_root);
         CHECK(listed.size() == 30);
 
-        // Open one Islands world via Storage::load and verify TerrainVersion::islands is preserved!
+        // Open one Realistic world and one Islands world via Storage::load and verify seed + TerrainVersion!
         {
+            const auto& real_entry = created_entries[0]; // index 0 -> realistic
+            World loaded_real;
+            Storage st_real(real_entry.path);
+            st_real.load(loaded_real);
+            CHECK(loaded_real.terrain_version() == TerrainVersion::realistic);
+            CHECK(loaded_real.seed() == real_entry.seed);
+
             const auto& isl_entry = created_entries[3]; // index 3 -> islands
             World loaded_w;
             Storage st(isl_entry.path);
             st.load(loaded_w);
             CHECK(loaded_w.terrain_version() == TerrainVersion::islands);
+            CHECK(loaded_w.seed() == isl_entry.seed);
         }
 
         // Reject path traversal on delete
@@ -181,6 +217,112 @@ int main() {
         std::filesystem::remove_all(tmp_root, ec);
     }
 
-    std::cout << "All 4 world generators, floating islands invariants, and unlimited world catalog verified\n";
+    // 5. Realistic-10 generator: wide 3D biomes, open plains + multi-km peaks, realistic caves (NO ores), seed variance, LOD
+    {
+        // Different seeds must produce genuinely different landscapes!
+        bool seed_diff = false;
+        for (std::int64_t x = -4000; x <= 4000 && !seed_diff; x += 500) {
+            if (terrain_ground_height(TerrainVersion::realistic, x, 2000, 111111ULL) !=
+                terrain_ground_height(TerrainVersion::realistic, x, 2000, 999999ULL)) {
+                seed_diff = true;
+            }
+        }
+        CHECK(seed_diff);
+
+        // Scan macro domain to confirm BOTH broad open flat plains AND multi-kilometer peaks exist!
+        int max_peak_y = 0;
+        std::int64_t peak_x = 0, peak_z = 0;
+        int open_plain_cols = 0;
+        for (std::int64_t z = -120000; z <= 120000; z += 1500) {
+            for (std::int64_t x = -120000; x <= 120000; x += 1500) {
+                const auto col = sample_earth_column(TerrainVersion::realistic, x, z, 777777ULL);
+                if (col.ground_y > max_peak_y) {
+                    max_peak_y = col.ground_y;
+                    peak_x = x;
+                    peak_z = z;
+                }
+                if (col.water_y <= col.ground_y && col.ground_y >= -20 && col.ground_y <= 320 && col.slope <= 2) {
+                    ++open_plain_cols;
+                }
+            }
+        }
+        CHECK(open_plain_cols >= 250);  // Abundant open, gentle, buildable plains/valleys!
+        CHECK(max_peak_y >= 45000);     // Everest-class massifs (> 4.5 km up to 8.85 km)!
+        CHECK(max_peak_y <= realistic_max_summit_y);
+
+        // Verify 3D vertical biome zonation on lowland, high mountain summit, & underground caverns
+        const Biome lowland_b = biome_at_3d(TerrainVersion::realistic, 777777ULL, {0, 30, 0});
+        const Biome summit_b = biome_at_3d(TerrainVersion::realistic, 777777ULL, {peak_x, max_peak_y + 8, peak_z});
+        const Biome cave_b = biome_at_3d(TerrainVersion::realistic, 777777ULL, {0, -250, 0});
+        const Biome deep_b = biome_at_3d(TerrainVersion::realistic, 777777ULL, {peak_x, -2600, peak_z});
+        CHECK(summit_b == Biome::glacier || summit_b == Biome::alpine);
+        CHECK(cave_b >= Biome::limestone_caverns && cave_b <= Biome::basalt_depths);
+        CHECK(deep_b == Biome::basalt_depths);
+        CHECK(lowland_b != deep_b && lowland_b != cave_b);
+        std::cout << "Realistic-10 stats: max_peak_y=" << max_peak_y << " (" << (max_peak_y / 10) << " m), open_plain_cols=" << open_plain_cols << "\n";
+
+        // Verify realistic cave carving underground AND strictly valid non-ore materials (0..37)
+        World real_w;
+        real_w.set_terrain_version(TerrainVersion::realistic);
+        real_w.set_seed(777777ULL);
+        int cave_air_voxels = 0;
+        int cave_solid_voxels = 0;
+        for (std::int64_t z = -1600; z <= 1600; z += 64) {
+            for (std::int64_t x = -1600; x <= 1600; x += 64) {
+                const auto col = sample_earth_column_fast(TerrainVersion::realistic, x, z, 777777ULL);
+                for (int d = 60; d <= 900; d += 28) {
+                    const Voxel v = real_w.get({x, std::int64_t(col.ground_y) - d, z});
+                    CHECK(v <= basalt); // Strictly existing natural materials 0..37 (zero ores!)
+                    if (v == air) ++cave_air_voxels;
+                    else ++cave_solid_voxels;
+                }
+            }
+        }
+        CHECK(cave_air_voxels > 25);
+        CHECK(cave_solid_voxels > 500);
+
+        // Verify chunk() == get() parity on both spawn lowland AND high mountain peak!
+        const int surf_cy = static_cast<int>(sample_earth_column_fast(TerrainVersion::realistic, 0, 0, 777777ULL).ground_y / 16);
+        for (int cy = surf_cy - 3; cy <= surf_cy + 2; ++cy) {
+            const Vec3 c{0, cy, 0};
+            const Chunk ch = real_w.chunk(c);
+            for (int y = 0; y < 16; ++y)
+                for (int z = 0; z < 16; ++z)
+                    for (int x = 0; x < 16; ++x)
+                        CHECK(ch[index(x, y, z)] == real_w.get({c.x * 16 + x, c.y * 16 + y, c.z * 16 + z}));
+        }
+        const std::int64_t pk_cx = peak_x / 16, pk_cz = peak_z / 16, pk_cy = max_peak_y / 16;
+        {
+            const Vec3 pc{pk_cx, pk_cy, pk_cz};
+            const Chunk pch = real_w.chunk(pc);
+            for (int y = 0; y < 16; ++y)
+                for (int z = 0; z < 16; ++z)
+                    for (int x = 0; x < 16; ++x)
+                        CHECK(pch[index(x, y, z)] == real_w.get({pc.x * 16 + x, pc.y * 16 + y, pc.z * 16 + z}));
+            const auto pk_sky = real_w.sky_layers(pk_cx, pk_cz);
+            CHECK(pk_sky.has_value());
+            std::int64_t max_sky_h = -100000;
+            for (auto sh : pk_sky->solid) max_sky_h = std::max<std::int64_t>(max_sky_h, sh);
+            CHECK(max_sky_h >= max_peak_y - 256);
+        }
+
+        // Verify LOD builds non-empty meshes around high realistic mountains!
+        {
+            LodEditSnapshot snap;
+            const std::int64_t s = 1 << 4; // LOD 4 (256-voxel cells)
+            const std::int64_t lx = peak_x / (16 * s);
+            const std::int64_t lz = peak_z / (16 * s);
+            const std::int64_t ly = max_peak_y / (16 * s);
+            bool any_peak_lod = false;
+            for (std::int64_t dy = -1; dy <= 1; ++dy) {
+                if (!build_lod_mesh(TerrainVersion::realistic, 4, {lx, ly + dy, lz}, 0, &snap, 777777ULL).empty()) {
+                    any_peak_lod = true;
+                }
+            }
+            CHECK(any_peak_lod);
+        }
+    }
+
+    std::cout << "All world generators, seeds, locked Custom preset, 3D biomes, caves, and Everest peaks verified\n";
     return 0;
 }

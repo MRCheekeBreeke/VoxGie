@@ -345,7 +345,7 @@ int main(int argc, char** argv) {
         enum class Menu { home, worlds, create_world, servers, settings, experimental, language };
         Menu page = Menu::home;
         Menu lang_return_page = Menu::home;
-        bool chosen=false, editing_nickname=false, editing_world_name=false;
+        bool chosen=false, editing_nickname=false, editing_world_name=false, editing_world_seed=false;
         std::string nickname_backup;
         int menu_stage=0; auto menu_start=Clock::now();
         std::string address="127.0.0.1:27022", menu_message;
@@ -358,6 +358,7 @@ int main(int argc, char** argv) {
         std::size_t world_scroll = 0;
         bool delete_confirm = false;
         std::string new_world_name;
+        std::string new_world_seed;
         WorldGeneratorPreset new_world_preset = WorldGeneratorPreset::realistic;
 
         auto refresh_worlds = [&] {
@@ -372,8 +373,10 @@ int main(int argc, char** argv) {
         auto open_create_world = [&] {
             refresh_worlds();
             new_world_name = i18n.str("create.default_name") + " " + std::to_string(saved_worlds.size() + 1);
+            new_world_seed.clear();
             new_world_preset = WorldGeneratorPreset::realistic;
             editing_world_name = false;
+            editing_world_seed = false;
             menu_message.clear();
             page = Menu::create_world;
         };
@@ -391,7 +394,7 @@ int main(int argc, char** argv) {
         }
         auto last_scan=Clock::time_point{};
         auto finish_nickname=[&] {if(editing_nickname) {editing_nickname=false;SDL_StopTextInput();save_config();}};
-        auto finish_world_name=[&] {if(editing_world_name) {editing_world_name=false;SDL_StopTextInput();}};
+        auto finish_world_name=[&] {if(editing_world_name || editing_world_seed) {editing_world_name=false;editing_world_seed=false;SDL_StopTextInput();}};
         SDL_SetRelativeMouseMode(SDL_FALSE);
         auto select_address=[&](std::string value) {
             auto colon=value.rfind(':'); std::string ip=value.substr(0,colon);
@@ -409,7 +412,8 @@ int main(int argc, char** argv) {
                 auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(now-menu_start).count();
                 auto click=[&](int x,int y){SDL_Event ev{};ev.type=SDL_MOUSEBUTTONDOWN;ev.button.button=SDL_BUTTON_LEFT;ev.button.windowID=SDL_GetWindowID(win);SDL_RenderLogicalToWindow(renderer,float(x),float(y),&ev.button.x,&ev.button.y);SDL_PushEvent(&ev);};
                 if(worlds_smoke) {
-                    // Exercise Language menu (Chinese -> English), Unlimited Worlds browser, and Islands generator creation!
+                    // Exercise Language menu (Chinese -> Zoomer -> English), Unlimited Worlds browser,
+                    // locked Custom card rejection, automatic random seed, and Islands generator creation!
                     if(menu_stage==0 && elapsed>120) {click(480,476);++menu_stage;} // Main -> Language
                     else if(menu_stage==1 && elapsed>240) {click(330,275);++menu_stage;} // Select Chinese (zh)
                     else if(menu_stage==2 && elapsed>360) {click(630,275);++menu_stage;} // Select Zoomer
@@ -417,8 +421,15 @@ int main(int argc, char** argv) {
                     else if(menu_stage==4 && elapsed>600) {click(480,450);++menu_stage;} // Back to Main
                     else if(menu_stage==5 && elapsed>720) {click(480,240);++menu_stage;} // Main -> Worlds
                     else if(menu_stage==6 && elapsed>840) {click(535,426);++menu_stage;} // Worlds -> Create World
-                    else if(menu_stage==7 && elapsed>960) {click(640,307);++menu_stage;} // Select Islands generator
-                    else if(menu_stage==8 && elapsed>1080) {click(316,432);++menu_stage;} // Create & Play!
+                    else if(menu_stage==7 && elapsed>940) {click(480,325);++menu_stage;} // Click locked Custom card (must remain Realistic!)
+                    else if(menu_stage==8 && elapsed>1040) {
+                        if(new_world_preset != WorldGeneratorPreset::realistic) {
+                            std::cerr<<"Locked Custom preset was selectable!\n"; running=false;
+                        } else {
+                            click(644,269);++menu_stage; // Select Islands generator
+                        }
+                    }
+                    else if(menu_stage==9 && elapsed>1160) {click(316,432);++menu_stage;} // Create & Play (auto-generates random seed!)
                 } else if(social_menu_smoke) {
                     if(menu_stage==0 && elapsed>150) {click(480,185);++menu_stage;}
                     else if(menu_stage==1 && elapsed>300) {
@@ -479,6 +490,10 @@ int main(int argc, char** argv) {
                     auto candidate=new_world_name+std::string(e.text.text);
                     if(valid_world_title_input(candidate)) new_world_name=std::move(candidate);
                 }
+                if(page==Menu::create_world && editing_world_seed && e.type==SDL_TEXTINPUT) {
+                    auto candidate=new_world_seed+std::string(e.text.text);
+                    if(candidate.size()<=32 && valid_world_title_input(candidate)) new_world_seed=std::move(candidate);
+                }
                 if(page==Menu::servers && e.type==SDL_TEXTINPUT) {
                     for(char c:std::string(e.text.text)) if(((c>='0'&&c<='9')||c=='.'||c==':') && address.size()<21) address.push_back(c);
                 }
@@ -495,9 +510,9 @@ int main(int argc, char** argv) {
                         else if(key==SDLK_BACKSPACE) erase_last_utf8(settings.nickname);
                         continue;
                     }
-                    if(page==Menu::create_world && editing_world_name) {
+                    if(page==Menu::create_world && (editing_world_name || editing_world_seed)) {
                         if(key==SDLK_ESCAPE || key==SDLK_RETURN || key==SDLK_KP_ENTER) finish_world_name();
-                        else if(key==SDLK_BACKSPACE) erase_last_utf8(new_world_name);
+                        else if(key==SDLK_BACKSPACE) erase_last_utf8(editing_world_seed ? new_world_seed : new_world_name);
                         continue;
                     }
                     if(key==SDLK_ESCAPE) {
@@ -521,7 +536,7 @@ int main(int argc, char** argv) {
                     }
                     else if(page==Menu::create_world && (key==SDLK_RETURN || key==SDLK_KP_ENTER)) {
                         std::string err;
-                        if(auto created=create_new_world(worlds_dir,new_world_name,new_world_preset,err)) launch_world_entry(*created);
+                        if(auto created=create_new_world(worlds_dir,new_world_name,new_world_preset,err,new_world_seed)) launch_world_entry(*created);
                         else menu_message=err;
                     }
                     else if(page==Menu::servers && key==SDLK_BACKSPACE && !address.empty()) address.pop_back();
@@ -592,23 +607,36 @@ int main(int argc, char** argv) {
                             page = Menu::home;
                         }
                     } else if(page==Menu::create_world) {
-                        if(x>=160 && x<=800 && y>=136 && y<178) {
+                        if(x>=160 && x<=472 && y>=124 && y<162) {
+                            editing_world_seed = false;
                             if(!editing_world_name) { editing_world_name = true; SDL_StartTextInput(); }
+                        } else if(x>=488 && x<=702 && y>=124 && y<162) {
+                            editing_world_name = false;
+                            if(!editing_world_seed) { editing_world_seed = true; SDL_StartTextInput(); }
+                        } else if(x>=708 && x<=800 && y>=124 && y<162) {
+                            finish_world_name();
+                            new_world_seed = format_world_seed(generate_random_world_seed());
                         } else {
                             finish_world_name();
-                            // 2x2 Generator cards:
-                            // (160..472, 204..266) Realistic | (488..800, 204..266) Classic
-                            // (160..472, 276..338) Flat      | (488..800, 276..338) Islands
-                            if(y>=204 && y<266) {
+                            // Generator cards:
+                            // (160..472, 186..236) Realistic | (488..800, 186..236) Classic
+                            // (160..472, 244..294) Flat      | (488..800, 244..294) Islands
+                            // (160..800, 302..348) Custom [LOCKED]
+                            if(y>=186 && y<236) {
+                                menu_message.clear();
                                 if(x>=160 && x<=472) new_world_preset = WorldGeneratorPreset::realistic;
                                 else if(x>=488 && x<=800) new_world_preset = WorldGeneratorPreset::classic;
-                            } else if(y>=276 && y<338) {
+                            } else if(y>=244 && y<294) {
+                                menu_message.clear();
                                 if(x>=160 && x<=472) new_world_preset = WorldGeneratorPreset::flat;
                                 else if(x>=488 && x<=800) new_world_preset = WorldGeneratorPreset::islands;
+                            } else if(x>=160 && x<=800 && y>=302 && y<348) {
+                                // Locked Custom generator — intentionally cannot be selected or launched yet!
+                                menu_message = i18n.str("gen.custom.desc");
                             } else if(y>=412 && y<452) {
                                 if(x>=160 && x<=472) {
                                     std::string err;
-                                    if(auto created=create_new_world(worlds_dir,new_world_name,new_world_preset,err)) {
+                                    if(auto created=create_new_world(worlds_dir,new_world_name,new_world_preset,err,new_world_seed)) {
                                         launch_world_entry(*created);
                                     } else {
                                         menu_message = err;
@@ -690,7 +718,10 @@ int main(int argc, char** argv) {
                         if(sel) rect_outline(renderer,160,ry,640,46,{175,245,204,255});
                         text_fit(renderer,174,ry+8,430,w.display_name,2,{240,250,242,255});
                         const std::string gen_badge = i18n.str(terrain_version_name_key(w.terrain_version));
-                        const std::string meta = gen_badge + "  /  " + i18n.str("worlds.chunks") + " " + std::to_string(w.modified_chunks) + "  /  " + w.folder_id;
+                        const std::string seed_badge = (w.seed != 0)
+                            ? ("  /  " + i18n.str("worlds.seed") + " " + format_world_seed(w.seed))
+                            : "";
+                        const std::string meta = gen_badge + seed_badge + "  /  " + i18n.str("worlds.chunks") + " " + std::to_string(w.modified_chunks) + "  /  " + w.folder_id;
                         text_fit(renderer,174,ry+31,610,meta,1,{195,228,206,255});
                     }
                     if(saved_worlds.size() > 5) {
@@ -710,30 +741,52 @@ int main(int argc, char** argv) {
                 text_centered(renderer,300,360,471,i18n.str("menu.back"),2,{235,245,237,255});
                 if(!menu_message.empty()) text_centered(renderer,160,640,504,menu_message,1,{255,190,170,255});
             } else if(page==Menu::create_world) {
-                text_centered(renderer,160,640,98,i18n.str("create.title"),2,{225,240,226,255});
-                text(renderer,160,120,i18n.str("create.name_label"),1,{190,220,200,255});
-                rect(renderer,160,136,640,42,editing_world_name?SDL_Color{56,96,84,255}:SDL_Color{40,68,61,255});
-                text_fit(renderer,174,150,612,new_world_name+(editing_world_name?"_":""),2,{235,245,237,255});
-                text(renderer,160,188,i18n.str("create.generator_label"),1,{190,220,200,255});
+                text_centered(renderer,160,640,86,i18n.str("create.title"),2,{225,240,226,255});
+                text_fit(renderer,160,110,312,i18n.str("create.name_label"),1,{190,220,200,255});
+                rect(renderer,160,124,312,38,editing_world_name?SDL_Color{56,96,84,255}:SDL_Color{40,68,61,255});
+                if(editing_world_name) rect_outline(renderer,160,124,312,38,{185,248,210,255});
+                text_fit(renderer,172,136,288,new_world_name+(editing_world_name?"_":""),2,{235,245,237,255});
 
-                for(std::size_t gi=0; gi<all_generator_presets.size(); ++gi) {
+                text_fit(renderer,488,110,312,i18n.str("create.seed_label"),1,{190,220,200,255});
+                rect(renderer,488,124,214,38,editing_world_seed?SDL_Color{56,96,84,255}:SDL_Color{40,68,61,255});
+                if(editing_world_seed) rect_outline(renderer,488,124,214,38,{185,248,210,255});
+                if(new_world_seed.empty() && !editing_world_seed) {
+                    text_fit(renderer,500,138,190,i18n.str("create.seed_random"),1,{152,190,170,255});
+                } else {
+                    text_fit(renderer,500,136,190,new_world_seed+(editing_world_seed?"_":""),2,{235,245,237,255});
+                }
+                rect(renderer,708,124,92,38,{53,95,77,255});
+                text_centered(renderer,708,92,138,i18n.str("create.seed_reroll"),1,{215,242,226,255});
+
+                text(renderer,160,171,i18n.str("create.generator_label"),1,{190,220,200,255});
+
+                for(std::size_t gi=0; gi<4; ++gi) {
                     const auto preset = all_generator_presets[gi];
                     const bool active = (preset == new_world_preset);
                     const int gx = (gi % 2 == 0) ? 160 : 488;
-                    const int gy = (gi < 2) ? 204 : 276;
-                    rect(renderer,gx,gy,312,62,active?SDL_Color{76,142,106,255}:SDL_Color{40,68,61,255});
-                    if(active) rect_outline(renderer,gx,gy,312,62,{185,248,210,255});
-                    text_centered(renderer,gx,312,gy+14,i18n.str(generator_name_key(preset)),2,{240,250,242,255});
-                    text_centered(renderer,gx,312,gy+41,std::string(terrain_version_tag(preset_to_terrain_version(preset))),1,{190,225,204,255});
+                    const int gy = (gi < 2) ? 186 : 244;
+                    rect(renderer,gx,gy,312,50,active?SDL_Color{76,142,106,255}:SDL_Color{40,68,61,255});
+                    if(active) rect_outline(renderer,gx,gy,312,50,{185,248,210,255});
+                    text_centered(renderer,gx,312,gy+10,i18n.str(generator_name_key(preset)),2,{240,250,242,255});
+                    text_centered(renderer,gx,312,gy+33,std::string(terrain_version_tag(preset_to_terrain_version(preset))),1,{190,225,204,255});
                 }
-                rect(renderer,160,350,640,48,{22,46,50,240});
-                text_centered(renderer,160,640,369,i18n.str(generator_desc_key(new_world_preset)),1,{210,238,220,255});
+                // Locked Custom ("Настраиваемый") generator card
+                rect(renderer,160,302,640,46,{28,40,44,235});
+                rect_outline(renderer,160,302,640,46,{78,96,102,255});
+                text_fit(renderer,176,311,430,i18n.str(generator_name_key(WorldGeneratorPreset::custom)),2,{152,172,176,255});
+                text_fit(renderer,176,332,450,i18n.str(generator_desc_key(WorldGeneratorPreset::custom)),1,{126,148,154,255});
+                rect(renderer,640,312,144,26,{62,56,42,255});
+                rect_outline(renderer,640,312,144,26,{165,142,88,255});
+                text_centered(renderer,640,144,321,i18n.str("gen.locked_badge"),1,{238,206,132,255});
+
+                rect(renderer,160,356,640,44,{22,46,50,240});
+                text_centered(renderer,160,640,373,i18n.str(generator_desc_key(new_world_preset)),1,{210,238,220,255});
 
                 rect(renderer,160,412,312,40,{83,150,110,255});
                 text_centered(renderer,160,312,425,i18n.str("create.start"),2,{12,35,25,255});
                 rect(renderer,488,412,312,40,{53,95,77,255});
                 text_centered(renderer,488,312,425,i18n.str("menu.back"),2,{235,245,237,255});
-                if(!menu_message.empty()) text_centered(renderer,160,640,468,menu_message,1,{255,190,170,255});
+                if(!menu_message.empty()) text_centered(renderer,160,640,466,menu_message,1,{255,205,155,255});
             } else if(page==Menu::language) {
                 text_centered(renderer,190,580,104,i18n.str("menu.select_language"),2,{225,240,226,255});
                 const auto langs = i18n.available_languages(asset_paths.assets_dir, asset_paths.resolve_pack_dir(settings.resource_pack));
@@ -1157,13 +1210,14 @@ int main(int argc, char** argv) {
         SDL_SetRenderDrawColor(renderer,0,0,0,255); SDL_RenderClear(renderer);
         if(gl_scene) {
             TerrainVersion lod_terrain_ver=TerrainVersion::biomes;
+            std::uint64_t lod_world_seed=0;
             std::shared_ptr<const LodEditSnapshot> all_edits, lod_edits;
-            network.lod_state(lod_terrain_ver,all_edits);
+            network.lod_state(lod_terrain_ver,all_edits,&lod_world_seed);
             if(total_dist>native_dist)lod_edits=std::move(all_edits);
             const double gl_maxdist=double(total_dist*chunk_edge);
             const Vec3 stream_centre_chunk=address_of(pos).chunk;
             SDL_RenderFlush(renderer);
-            gl_scene->render(cache_snapshot,visual_entities,others,eye,yaw,pitch,gl_maxdist,selected,brush_radius,network.order_snapshot(),gl_timing_enabled?&gl_timing:nullptr,native_dist,total_dist,lod_terrain_ver,lod_edits,stream_centre_chunk,day_phase,cloud_time);
+            gl_scene->render(cache_snapshot,visual_entities,others,eye,yaw,pitch,gl_maxdist,selected,brush_radius,network.order_snapshot(),gl_timing_enabled?&gl_timing:nullptr,native_dist,total_dist,lod_terrain_ver,lod_edits,stream_centre_chunk,day_phase,cloud_time,lod_world_seed);
             if(!loading) {
                 const double cur_fog=gl_scene->current_fog_distance();
                 if(prev_fog_total_dist==total_dist && prev_fog_dist<=gl_maxdist+0.01 && cur_fog+0.01<prev_fog_dist) fog_regressed=true;
@@ -1232,10 +1286,13 @@ int main(int argc, char** argv) {
             text(renderer,18,138,"DIST NATIVE " + std::to_string(native_dist) + " / TOTAL " + std::to_string(total_dist) + " / LOADED " + std::to_string(cache.size()),1,{235,244,236,255});
             text(renderer,18,156,"PLAYERS " + std::to_string(others.size()+1) + (gl_scene ? "  WORKERS " + std::to_string(gl_scene->native_worker_threads()) + "+" + std::to_string(gl_scene->lod_worker_threads()) : ""),1,{235,244,236,255});
             text(renderer,18,174,(gl_scene ? "OPENGL MESHES " + std::to_string(gl_scene->mesh_count()) + "  LOD " + std::to_string(gl_scene->lod_drawable_count()) + " (L" + std::to_string(gl_scene->active_lod_levels()) + ")" : "TEST FIXTURE") + "  SDL " + driver,1,{235,244,236,255});
-            text_fit(renderer,18,192,520,external?"SERVER " + host : i18n.str("debug.server_local"),1,{235,244,236,255});
+            const std::uint64_t dbg_seed = network.world_seed();
+            const std::string srv_seed_line = (external ? ("SERVER " + host) : i18n.str("debug.server_local")) +
+                (dbg_seed != 0 ? ("  " + i18n.str("debug.seed") + " " + format_world_seed(dbg_seed)) : "");
+            text_fit(renderer,18,192,520,srv_seed_line,1,{235,244,236,255});
             text_fit(renderer,18,210,520,gl_scene && gl_scene->budget_hit()?i18n.str("hud.mesh_limit"):"NETWORK " + localized_status,1,{235,244,236,255});
             text(renderer,18,228,"REV CHECKS " + std::to_string(net_stats.revision_checks) + " / FULL " + std::to_string(net_stats.full_chunks) + " / SAME " + std::to_string(net_stats.unchanged_chunks),1,{235,244,236,255});
-            text_fit(renderer,18,246,520,i18n.str("debug.biome") + " " + i18n.biome_name(network.terrain_version(),pos) + "  " + i18n.str("debug.time") + " " + time_of_day_label(day_phase),1,{235,244,236,255});
+            text_fit(renderer,18,246,520,i18n.str("debug.biome") + " " + i18n.biome_name(network.terrain_version(),pos,dbg_seed) + "  " + i18n.str("debug.time") + " " + time_of_day_label(day_phase),1,{235,244,236,255});
             text_fit(renderer,18,264,520,i18n.str("debug.target") + " " + target_info,1,{195,235,210,255});
             text_fit(renderer,18,282,520,i18n.str("debug.step_time"),1,{180,215,195,255});
         }
@@ -1333,13 +1390,13 @@ int main(int argc, char** argv) {
                (social_smoke && (social_stage!=2 || !show_players || social_status!=1 || social_players.empty() || social_messages.empty() || social_messages.back().text!="\xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82")) ||
                (jump_smoke && (jump_stage!=1 || jump_peak<jump_start+5 || std::abs(player.feet.y-jump_start)>0.1)) ||
                (gl_smoke && (!gl_scene || gl_stage!=7 || !settings.fullscreen || paused || gl_scene->mesh_count()==0)) ||
-               (worlds_smoke && (network.terrain_version()!=static_cast<int>(TerrainVersion::islands) || active_world_title.empty())) ||
+               (worlds_smoke && (network.terrain_version()!=static_cast<int>(TerrainVersion::islands) || network.world_seed()==0 || active_world_title.empty())) ||
                !save_screenshot(renderer,screenshot.c_str())) {
                 std::cerr<<"Smoke test failed: "<<status<<" stage="<<graphics_stage<<" debug="<<debug<<" graphics="<<graphics<<" experimental="<<experimental<<" distance="<<settings.distance<<" resolution="<<settings.resolution<<" fullscreen="<<settings.fullscreen<<" lod_x2="<<settings.lod_distant_x2<<" fog_regressed="<<fog_regressed<<" tv="<<network.terrain_version()<<" message="<<graphics_message<<'\n';
                 result=1;
             }
             if(social_smoke && result==0)std::cout<<"SOCIAL SMOKE OK "<<social_players.size()<<" "<<social_messages.size()<<std::endl;
-            if(worlds_smoke && result==0)std::cout<<"WORLDS SMOKE OK tv="<<network.terrain_version()<<" title="<<active_world_title<<std::endl;
+            if(worlds_smoke && result==0)std::cout<<"WORLDS SMOKE OK tv="<<network.terrain_version()<<" seed="<<network.world_seed()<<" title="<<active_world_title<<std::endl;
             std::cout << "Frames: " << frames << " in " << std::chrono::duration<double>(Clock::now()-started).count() << " seconds; loaded chunks: " << cache.size() << "; full chunks: " << net_stats.full_chunks << "; same chunks: " << net_stats.unchanged_chunks << "; backend: " << (gl_scene?"OPENGL":"TEST") << "; max frame ms: " << max_frame_ms << "; frames over 100ms: " << slow_frames << "\n";
             running=false;
         }

@@ -32,7 +32,7 @@ create.start = ГО КАТАТЬ!
 create.cancel = ГАЛЯ ОТМЕНА
 
 gen.realistic.name = ИРЛ УЛЬТРА ВАЙБ
-gen.realistic.desc = 12 БИОМОВ, ГОРЫ ДО НЕБА, РЕЧКИ И ТРАВА КОТОРУЮ МОЖНО ПОТРОГАТЬ
+gen.realistic.desc = 3D БИОМЫ, ГОРЫ РАЗМЕРОМ С ЭВЕРЕСТ, ПОЛЯНЫ И РЕАЛИСТИЧНЫЕ ПЕЩЕРЫ БЕЗ РУДЫ
 gen.classic.name = ОЛДСКУЛ БАЗА
 gen.classic.desc = ТОТ САМЫЙ ДЕДОВСКИЙ ГЕНЕРАТОР ИЗ 0.0.5 - ЧИСТЫЙ НОСТАЛЬЖИ
 gen.flat.name = ПЛОСКОЗЕМЕЛЬСК
@@ -176,3 +176,15 @@ block.34 = ЧЁРНЫЙ СЛАНЕЦ
 block.35 = ГРАНИТ НАУКИ
 block.36 = ВУЛКАН БАЗАЛЬТ
 block.37 = ЛЕДЫШКА
+worlds.seed = СИД:
+create.seed_label = СИД ЗАВОЗА (ПУСТО = ПОЛНЫЙ РАНДОМ)
+create.seed_random = ЛЮТЫЙ РАНДОМ
+create.seed_reroll = РАНД
+gen.custom.name = КАСТОМ
+gen.custom.desc = НАСТРАИВАЕМЫЙ ГЕНЕРАТОР (CUSTOM) - ПОКА ЗАЛОЧЕНО РАЗРАБОМ
+gen.locked_badge = ЗАЛОЧЕНО
+debug.seed = СИД
+biome.limestone_caverns = КАРСТОВЫЕ ДАНЖИ
+biome.lush_caverns = ЧИЛЛ-ГРОТЫ ВО МХУ
+biome.ice_caverns = ЛЕДЯНЫЕ ПЕЩЕРЫ
+biome.basalt_depths = БАЗАЛЬТОВЫЙ ДИП

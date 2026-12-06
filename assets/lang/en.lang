@@ -32,7 +32,7 @@ create.start = CREATE AND PLAY
 create.cancel = CANCEL
 
 gen.realistic.name = REALISTIC
-gen.realistic.desc = 12 BIOMES, MOUNTAIN RANGES, RIVERS, OCEANS AND FORESTS
+gen.realistic.desc = 3D BIOMES, EVEREST-SCALE MOUNTAINS, VAST PLAINS, RIVERS AND REALISTIC CAVES
 gen.classic.name = CLASSIC
 gen.classic.desc = LEGACY ROLLING HILLS, SANDY BASINS AND ORGANIC TREES
 gen.flat.name = FLAT
@@ -176,3 +176,15 @@ block.34 = SLATE
 block.35 = GRANITE
 block.36 = BASALT
 block.37 = ICE
+worlds.seed = SEED:
+create.seed_label = WORLD SEED (EMPTY = RANDOM)
+create.seed_random = RANDOM SEED
+create.seed_reroll = RND
+gen.custom.name = CUSTOM
+gen.custom.desc = CUSTOM WORLD GENERATOR - LOCKED IN THIS PROTOTYPE
+gen.locked_badge = LOCKED
+debug.seed = SEED
+biome.limestone_caverns = LIMESTONE CAVERNS
+biome.lush_caverns = LUSH CAVERNS
+biome.ice_caverns = GLACIAL CAVERNS
+biome.basalt_depths = BASALT DEPTHS

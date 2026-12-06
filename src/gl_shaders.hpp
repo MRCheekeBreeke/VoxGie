@@ -125,7 +125,7 @@ void main() {
     }
     float fog;
     if(unified_fog>0.5) {
-        float eff_d=max(horiz_distance,distance_to_eye*0.72);
+        float eff_d=max(horiz_distance,distance_to_eye*0.16);
         float d_norm=clamp(eff_d/max(max_distance,1.0),0.0,1.0);
         float aerial=smoothstep(0.18,0.90,d_norm)*0.24;
         float horizon=smoothstep(0.84,0.992,d_norm);

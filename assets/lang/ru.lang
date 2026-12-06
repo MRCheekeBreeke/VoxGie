@@ -32,7 +32,7 @@ create.start = СОЗДАТЬ И ИГРАТЬ
 create.cancel = ОТМЕНА
 
 gen.realistic.name = РЕАЛИСТИЧНЫЙ
-gen.realistic.desc = 12 БИОМОВ, ГОРНЫЕ ХРЕБТЫ, РЕКИ, ОКЕАНЫ И ГУСТЫЕ ЛЕСА
+gen.realistic.desc = 3D-БИОМЫ, КИЛОМЕТРОВЫЕ ГОРЫ ДО ЭВЕРЕСТА, ШИРОКИЕ РАВНИНЫ, РЕКИ И ПЕЩЕРЫ
 gen.classic.name = КЛАССИЧЕСКИЙ
 gen.classic.desc = СТАРЫЙ ГЕНЕРАТОР: ЗЕЛЁНЫЕ ХОЛМЫ, ПЕСЧАНЫЕ НИЗИНЫ И ДЕРЕВЬЯ
 gen.flat.name = ПЛОСКИЙ
@@ -176,3 +176,15 @@ block.34 = СЛАНЕЦ
 block.35 = ГРАНИТ
 block.36 = БАЗАЛЬТ
 block.37 = ЛЁД
+worlds.seed = СИД:
+create.seed_label = СИД МИРА (ПУСТО = СЛУЧАЙНЫЙ)
+create.seed_random = СЛУЧАЙНЫЙ СИД
+create.seed_reroll = СЛУЧ
+gen.custom.name = НАСТРАИВАЕМЫЙ
+gen.custom.desc = НАСТРАИВАЕМЫЙ ГЕНЕРАТОР (CUSTOM) - ПОКА ЗАБЛОКИРОВАНО
+gen.locked_badge = ЗАБЛОКИРОВАНО
+debug.seed = СИД
+biome.limestone_caverns = КАРСТОВЫЕ ПЕЩЕРЫ
+biome.lush_caverns = МШИСТЫЕ ГРОТЫ
+biome.ice_caverns = ЛЕДЯНЫЕ ПЕЩЕРЫ
+biome.basalt_depths = БАЗАЛЬТОВЫЕ ГЛУБИНЫ

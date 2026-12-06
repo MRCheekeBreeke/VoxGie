@@ -32,7 +32,7 @@ create.start = ERSTELLEN UND SPIELEN
 create.cancel = ABBRECHEN
 
 gen.realistic.name = REALISTISCH
-gen.realistic.desc = 12 BIOME, GEBIRGSKETTEN, FLÜSSE, OZEANE UND WÄLDER
+gen.realistic.desc = 3D-BIOME, KILOMETERHOHE GIPFEL, WEITE EBENEN, FLÜSSE UND REALISTISCHE HÖHLEN
 gen.classic.name = KLASSISCH
 gen.classic.desc = KLASSISCHER GENERATOR MIT SANFTEN HÜGELN UND BÄUMEN
 gen.flat.name = FLACHWELT
@@ -176,3 +176,15 @@ block.34 = SCHIEFER
 block.35 = GRANIT
 block.36 = BASALT
 block.37 = EIS
+worlds.seed = SEED:
+create.seed_label = WELT-SEED (LEER = ZUFÄLLIG)
+create.seed_random = ZUFÄLLIGER SEED
+create.seed_reroll = ZUF
+gen.custom.name = BENUTZERDEF.
+gen.custom.desc = BENUTZERDEFINIERTER GENERATOR (CUSTOM) - DERZEIT GESPERRT
+gen.locked_badge = GESPERRT
+debug.seed = SEED
+biome.limestone_caverns = KALKSTEINHÖHLEN
+biome.lush_caverns = MOOSGROTTEN
+biome.ice_caverns = EISHÖHLEN
+biome.basalt_depths = BASALTTIEFEN

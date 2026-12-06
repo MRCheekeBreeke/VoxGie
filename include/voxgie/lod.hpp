@@ -104,14 +104,17 @@ public:
 
 void lod_column_vertical_bounds(TerrainVersion version, int level,
                                 std::int64_t lx, std::int64_t lz,
-                                std::int64_t& out_ly0, std::int64_t& out_ly1) noexcept;
+                                std::int64_t& out_ly0, std::int64_t& out_ly1,
+                                std::uint64_t world_seed = 0) noexcept;
 
 std::vector<LodTarget> build_lod_targets(const LodLayout& layout, TerrainVersion version,
-                                         const LodEditSnapshot* edits = nullptr);
+                                         const LodEditSnapshot* edits = nullptr,
+                                         std::uint64_t world_seed = 0);
 
 std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod_coord,
                                      std::uint16_t border_mask = 0,
-                                     const LodEditSnapshot* edits = nullptr);
+                                     const LodEditSnapshot* edits = nullptr,
+                                     std::uint64_t world_seed = 0);
 
 // Dedicated background worker pool for distant LOD rings so native chunk meshing
 // on TerrainMeshWorker is never delayed by horizon generation.
@@ -122,6 +125,7 @@ public:
         TerrainVersion version = TerrainVersion::biomes;
         std::uint16_t border_mask = 0;
         std::uint64_t edit_sig = 0;
+        std::uint64_t world_seed = 0;
         bool operator==(const Signature&) const = default;
     };
     struct Result {
@@ -159,7 +163,8 @@ private:
             Result result{job.cell, job.signature, {}, {}};
             try {
                 auto faces = build_lod_mesh(job.signature.version, job.cell.level, job.cell.coord,
-                                            job.signature.border_mask, job.edits.get());
+                                            job.signature.border_mask, job.edits.get(),
+                                            job.signature.world_seed);
                 result.vertices = encode_(faces);
             } catch (...) {
                 result.error = std::current_exception();
@@ -232,11 +237,12 @@ public:
         std::lock_guard lock(mutex_);
         return jobs_.empty() && ready_.empty() && pending_.empty();
     }
-    void discard_stale(const LodLayout& layout, TerrainVersion version, const LodEditSnapshot* edits) {
+    void discard_stale(const LodLayout& layout, TerrainVersion version, const LodEditSnapshot* edits,
+                       std::uint64_t world_seed = 0) {
         std::lock_guard lock(mutex_);
         auto valid = [&](const LodCell& cell, const Signature& sig) noexcept {
             if (!layout.contains_lod_cell(cell)) return false;
-            if (sig.version != version) return false;
+            if (sig.version != version || sig.world_seed != world_seed) return false;
             if (sig.border_mask != layout.border_mask(cell.level, cell.coord)) return false;
             const std::uint64_t expected_edit = edits ? edits->region_signature(cell) : 0;
             return sig.edit_sig == expected_edit;

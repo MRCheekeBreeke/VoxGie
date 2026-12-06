@@ -16,6 +16,7 @@ class Network {
     Point position_{8,40,8}, spawn_{};
     bool spawn_ready_=false;
     int terrain_version_=0; // zero means the server did not provide world metadata
+    std::uint64_t world_seed_=0;
     std::shared_ptr<const LodEditSnapshot> lod_edits_;
     std::vector<RemotePlayer> players_;
     std::vector<SocialPlayer> social_players_;
@@ -107,9 +108,17 @@ class Network {
         {std::lock_guard lock(mutex_); entities_ready_=!entity_mode;}
         if(!request("WORLD_INFO",response)) {close_fd();fail("WORLD INFO ERROR");return;}
         if(response.starts_with("OK ")) {
-            int version=0;auto [end,error]=std::from_chars(response.data()+3,response.data()+response.size(),version);
-            if(error!=std::errc{} || end!=response.data()+response.size() || version<1 || version>max_terrain_version_id) {close_fd();fail("WORLD INFO ERROR");return;}
-            std::lock_guard lock(mutex_);terrain_version_=version;
+            int version=0;
+            std::uint64_t parsed_seed=0;
+            const char* end_buf=response.data()+response.size();
+            auto [end,error]=std::from_chars(response.data()+3,end_buf,version);
+            if(error!=std::errc{} || version<1 || version>max_terrain_version_id) {close_fd();fail("WORLD INFO ERROR");return;}
+            if(end!=end_buf) {
+                if(*end!=' ') {close_fd();fail("WORLD INFO ERROR");return;}
+                auto [send,serror]=std::from_chars(end+1,end_buf,parsed_seed);
+                if(serror!=std::errc{} || send!=end_buf) {close_fd();fail("WORLD INFO ERROR");return;}
+            }
+            std::lock_guard lock(mutex_);terrain_version_=version;world_seed_=parsed_seed;
         } else if(response!="ERR command") {close_fd();fail("WORLD INFO ERROR");return;}
         if (!request("JOIN",response)) { close_fd(); fail("JOIN FAILED"); return; }
         std::uint64_t id=0; Point spawn;
@@ -534,10 +543,12 @@ public:
     void remove(Vec3 p, int radius) { std::lock_guard lock(mutex_); if (edits_.size()<16) edits_.push_back({p,radius,air}); else message_="EDIT QUEUE FULL"; }
     void place(Vec3 p,Voxel material) { std::lock_guard lock(mutex_); if(edits_.size()<16) edits_.push_back({p,0,material}); else message_="EDIT QUEUE FULL"; }
     int terrain_version() {std::lock_guard lock(mutex_);return terrain_version_;}
-    void lod_state(TerrainVersion& version,std::shared_ptr<const LodEditSnapshot>& edits) {
+    std::uint64_t world_seed() {std::lock_guard lock(mutex_);return world_seed_;}
+    void lod_state(TerrainVersion& version,std::shared_ptr<const LodEditSnapshot>& edits,std::uint64_t* out_seed=nullptr) {
         std::lock_guard lock(mutex_);
         version=(terrain_version_>=1 && terrain_version_<=max_terrain_version_id)?static_cast<TerrainVersion>(terrain_version_):TerrainVersion::biomes;
         edits=lod_edits_;
+        if(out_seed)*out_seed=world_seed_;
     }
     void social_snapshot(std::vector<SocialPlayer>& players,std::vector<SocialMessage>& messages,int& status,std::uint64_t* self=nullptr,std::string* notice=nullptr) {std::lock_guard lock(mutex_);players=social_players_;messages.assign(social_messages_.begin(),social_messages_.end());status=social_status_;if(self)*self=player_id_;if(notice)*notice=social_notice_;}
     bool send_chat(std::string text) {std::lock_guard lock(mutex_);if(social_status_!=1 || !valid_chat(text) || outgoing_chat_.size()>=8)return false;outgoing_chat_.push_back(std::move(text));return true;}
