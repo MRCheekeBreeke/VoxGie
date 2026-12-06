@@ -81,8 +81,8 @@ class GLScene {
     GLint cloud_tex_loc_=-1, cloud_eye_rel_=-1, cloud_slab_=-1, cloud_opacity_=-1;
     GLint cloud_uv_main_=-1, cloud_uv_morph_=-1, cloud_uv_cirrus_=-1, cloud_sun_dir_=-1;
     GLint cloud_lit_color_=-1, cloud_shade_color_=-1, cloud_fog_color_=-1;
-    static constexpr int biome_tex_size=384;
-    static constexpr std::int64_t biome_tex_step=384;
+    static constexpr int biome_tex_size=256;
+    static constexpr std::int64_t biome_tex_step=512;
     static constexpr int cloud_tex_size=256;
     bool biome_map_valid_=false;
     std::int64_t biome_origin_x_=0, biome_origin_z_=0;

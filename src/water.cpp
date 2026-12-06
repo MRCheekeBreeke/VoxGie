@@ -14,7 +14,9 @@ bool WaterField::tick(const Blocked& blocked) {
     std::vector<Vec3> positions;positions.reserve(cells_.size());
     for(auto [p,v]:cells_) {(void)v;positions.push_back(p);}
     std::sort(positions.begin(),positions.end(),[](Vec3 a,Vec3 b){
-        if(a.y!=b.y)return a.y<b.y;if(a.z!=b.z)return a.z<b.z;return a.x<b.x;
+        if(a.y!=b.y)return a.y<b.y;
+        if(a.z!=b.z)return a.z<b.z;
+        return a.x<b.x;
     });
     auto next=cells_;
     std::vector<unsigned> remaining;remaining.reserve(positions.size());

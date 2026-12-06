@@ -38,7 +38,7 @@ int main() {
     CHECK(isolated.set({-16,vertical_coordinate_limit-1,0},0));CHECK(isolated.units()==0);
     for(int seed=0;seed<5;++seed) {
         std::mt19937 rng(seed);std::vector<std::pair<Vec3,unsigned>> initial;
-        for(int i=0;i<80;++i) initial.push_back({{int(rng()%9)-4,int(rng()%6)+1,int(rng()%9)-4},1+rng()%8});
+        for(int i=0;i<80;++i) initial.push_back({{int(rng()%9)-4,int(rng()%6)+1,int(rng()%9)-4},static_cast<unsigned>(1+rng()%8)});
         WaterField left,right;
         for(auto [p,v]:initial) CHECK(left.set(p,v));
         // Unique final values in reverse order preserve the original initial field.

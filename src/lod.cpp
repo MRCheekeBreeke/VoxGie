@@ -563,7 +563,8 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
     ground_surf_gy.fill(-1000);
     actual_ground_top_gy.fill(-1000);
 
-    // 1. Sample deterministic terrain heightfield & stitch inner-ring boundary heights watertightly.
+    std::array<LodColumnSample, 18 * 18> col_grid{};
+    std::array<bool, 18 * 18> col_valid{};
     for (int gz = -1; gz <= 16; ++gz) {
         for (int gx = -1; gx <= 16; ++gx) {
             const std::int64_t wx0 = origin.x + std::int64_t(gx) * s;
@@ -572,7 +573,40 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
                 wz0 < -coordinate_limit || wz0 >= coordinate_limit) {
                 continue;
             }
-            const LodColumnSample col_sample = sample_lod_column_full(version, level, wx0, wz0);
+            col_grid[cidx(gx, gz)] = sample_lod_column_full(version, level, wx0, wz0);
+            col_valid[cidx(gx, gz)] = true;
+        }
+    }
+
+    // Refine geological slope & sheer-cliff flags in O(1) from neighboring grid columns
+    // so distant alpine peaks, mesas, and canyons expose authentic rock strata.
+    if (version == TerrainVersion::biomes) {
+        for (int gz = -1; gz <= 16; ++gz) {
+            const int gz0 = std::max(-1, gz - 1), gz1 = std::min(16, gz + 1);
+            for (int gx = -1; gx <= 16; ++gx) {
+                if (!col_valid[cidx(gx, gz)]) continue;
+                const int gx0 = std::max(-1, gx - 1), gx1 = std::min(16, gx + 1);
+                if (!col_valid[cidx(gx0, gz)] || !col_valid[cidx(gx1, gz)] ||
+                    !col_valid[cidx(gx, gz0)] || !col_valid[cidx(gx, gz1)]) continue;
+                const double dx_span = double(std::max(1, gx1 - gx0) * s);
+                const double dz_span = double(std::max(1, gz1 - gz0) * s);
+                const double dhx = double(col_grid[cidx(gx1, gz)].raw_h - col_grid[cidx(gx0, gz)].raw_h) / dx_span;
+                const double dhz = double(col_grid[cidx(gx, gz1)].raw_h - col_grid[cidx(gx, gz0)].raw_h) / dz_span;
+                const double grad = std::hypot(dhx, dhz);
+                auto& ec = col_grid[cidx(gx, gz)].earth;
+                ec.slope = std::max(ec.slope, static_cast<std::uint8_t>(std::clamp(std::lround(grad * 4.0), 0L, 255L)));
+                if (grad >= 1.25) ec.flags |= 8u;
+            }
+        }
+    }
+
+    // 1. Sample deterministic terrain heightfield & stitch inner-ring boundary heights watertightly.
+    for (int gz = -1; gz <= 16; ++gz) {
+        for (int gx = -1; gx <= 16; ++gx) {
+            if (!col_valid[cidx(gx, gz)]) continue;
+            const std::int64_t wx0 = origin.x + std::int64_t(gx) * s;
+            const std::int64_t wz0 = origin.z + std::int64_t(gz) * s;
+            const LodColumnSample& col_sample = col_grid[cidx(gx, gz)];
             const int h_world = col_sample.raw_h;
             std::int64_t top_world = col_sample.top_world;
             std::int64_t min_neighbor_world = top_world;

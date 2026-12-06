@@ -704,9 +704,87 @@ std::array<float,3> biome_grass_tint(TerrainVersion version, std::int64_t x, std
 }
 int terrain_ground_height(TerrainVersion version, std::int64_t x, std::int64_t z) noexcept {
     if(version==TerrainVersion::legacy) return height(x,z);
-    if(version==TerrainVersion::biomes) return sample_earth_column(version,x,z).ground_y;
+    if(version==TerrainVersion::biomes) return sample_earth_column_fast(version,x,z).ground_y;
     return natural_height(x,z);
 }
+namespace {
+struct ChunkEarthColumns {
+    std::array<EarthColumn, chunk_edge * chunk_edge> cols{};
+    int min_ground_y = 32767;
+    int max_surf_y = -32768;
+};
+std::shared_ptr<const ChunkEarthColumns> cached_chunk_earth_columns(std::int64_t cx, std::int64_t cz) {
+    struct Slot {
+        std::int64_t cx = 0x7fffffffffffffffLL, cz = 0x7fffffffffffffffLL;
+        std::shared_ptr<const ChunkEarthColumns> value;
+    };
+    struct Shard {
+        std::mutex m;
+        std::array<Slot, 64> slots{};
+    };
+    static std::array<Shard, 16> shards;
+    const std::uint64_t h = mix(static_cast<std::uint64_t>(cx) ^ mix(static_cast<std::uint64_t>(cz) + 0x517cc1b727220a95ULL));
+    auto& shard = shards[h & 15u];
+    const std::size_t slot_idx = static_cast<std::size_t>((h >> 4) & 63u);
+    {
+        std::lock_guard<std::mutex> lock(shard.m);
+        const auto& s = shard.slots[slot_idx];
+        if (s.value && s.cx == cx && s.cz == cz) return s.value;
+    }
+
+    struct GridNode {
+        ClimateFields cf{};
+        ElevationCore core{};
+    };
+    std::array<GridNode, 18 * 18> grid{};
+    const std::int64_t wx0 = cx * chunk_edge;
+    const std::int64_t wz0 = cz * chunk_edge;
+    for (int iz = 0; iz < 18; ++iz) {
+        for (int ix = 0; ix < 18; ++ix) {
+            if (ix >= 16 && iz >= 16) continue;
+            auto& g = grid[std::size_t(iz * 18 + ix)];
+            g.cf = sample_climate(wx0 + ix, wz0 + iz);
+            g.core = eval_earth_core(wx0 + ix, wz0 + iz, g.cf);
+        }
+    }
+
+    auto built = std::make_shared<ChunkEarthColumns>();
+    for (int lz = 0; lz < chunk_edge; ++lz) {
+        for (int lx = 0; lx < chunk_edge; ++lx) {
+            const auto& center_n = grid[std::size_t(lz * 18 + lx)];
+            const auto& px_n     = grid[std::size_t(lz * 18 + (lx + 2))];
+            const auto& pz_n     = grid[std::size_t((lz + 2) * 18 + lx)];
+            const double dhx = (px_n.core.h - center_n.core.h) * 0.5;
+            const double dhz = (pz_n.core.h - center_n.core.h) * 0.5;
+            const double grad = std::hypot(dhx, dhz);
+
+            EarthColumn out{};
+            out.ground_y = static_cast<int>(center_n.core.h);
+            out.water_y = center_n.core.water_y;
+            out.biome = classify_earth_biome(center_n.cf, out.ground_y);
+            out.slope = static_cast<std::uint8_t>(std::clamp(std::lround(grad * 4.0), 0L, 255L));
+            out.flags = center_n.core.flags;
+            if (grad >= 1.35) out.flags |= 8u;
+            if (out.water_y > out.ground_y && out.biome == Biome::glacier && center_n.cf.temp < -0.52 &&
+                !(out.flags & 1u) && (out.water_y - out.ground_y) <= 6) {
+                out.ground_y = out.water_y;
+                out.water_y = -1024;
+                out.flags = static_cast<std::uint8_t>((out.flags & ~(2u | 32u)) | 64u);
+            }
+            out.lithology = static_cast<std::int8_t>(std::clamp(std::lround(center_n.cf.lith * 100.0), -100L, 100L));
+            built->min_ground_y = std::min(built->min_ground_y, int(out.ground_y));
+            built->max_surf_y = std::max({built->max_surf_y, int(out.ground_y), int(out.water_y)});
+            built->cols[std::size_t(lz * chunk_edge + lx)] = out;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(shard.m);
+        shard.slots[slot_idx] = {cx, cz, built};
+    }
+    return built;
+}
+} // namespace
 Voxel terrain_ground_voxel(TerrainVersion version, Biome biome, int ground_y, std::int64_t y, bool surface_cell) noexcept {
     if(version==TerrainVersion::legacy) {
         if(surface_cell) return grass;
@@ -1778,33 +1856,28 @@ Chunk World::generate_chunk(Vec3 c) const {
         if(base_y>sky_top) { out.fill(air); return out; }
         if(base_y+chunk_edge-1 < stone_floor) { out.fill(stone); return out; }
         if(terrain_==TerrainVersion::biomes) {
-            if(base_y > 184) {
-                const auto cx0 = c.x * chunk_edge, cz0 = c.z * chunk_edge;
-                const int pmax = std::max({
-                    int(sample_earth_column(TerrainVersion::biomes, cx0, cz0).ground_y),
-                    int(sample_earth_column(TerrainVersion::biomes, cx0 + 15, cz0).ground_y),
-                    int(sample_earth_column(TerrainVersion::biomes, cx0, cz0 + 15).ground_y),
-                    int(sample_earth_column(TerrainVersion::biomes, cx0 + 15, cz0 + 15).ground_y),
-                    int(sample_earth_column(TerrainVersion::biomes, cx0 + 8, cz0 + 8).ground_y)
-                });
-                if(base_y > std::int64_t(pmax) + 196) {
-                    out.fill(air);
-                    return out;
+            const auto cec = cached_chunk_earth_columns(c.x, c.z);
+            if(base_y > std::int64_t(cec->max_surf_y) + 188) {
+                out.fill(air);
+                return out;
+            }
+            if(base_y + chunk_edge - 1 < std::int64_t(cec->min_ground_y) - 52) {
+                out.fill(stone);
+                return out;
+            }
+            if(base_y > std::int64_t(cec->max_surf_y)) {
+                out.fill(air);
+            } else {
+                for(int z=0;z<chunk_edge;++z) for(int x=0;x<chunk_edge;++x) {
+                    const auto wx=c.x*chunk_edge+x, wz=c.z*chunk_edge+z;
+                    const auto& col=cec->cols[std::size_t(z*chunk_edge+x)];
+                    for(int y=0;y<chunk_edge;++y) {
+                        const auto wy=base_y+y;
+                        out[index(x,y,z)]=sample_earth_voxel(col,wx,wy,wz,false);
+                    }
                 }
             }
-            int chunk_max_ground = -32768;
-            int chunk_min_ground = 32767;
-            for(int z=0;z<chunk_edge;++z) for(int x=0;x<chunk_edge;++x) {
-                const auto wx=c.x*chunk_edge+x, wz=c.z*chunk_edge+z;
-                const auto col=sample_earth_column(TerrainVersion::biomes,wx,wz);
-                chunk_max_ground=std::max({chunk_max_ground,int(col.ground_y),int(col.water_y)});
-                chunk_min_ground=std::min(chunk_min_ground,int(col.ground_y));
-                for(int y=0;y<chunk_edge;++y) {
-                    const auto wy=base_y+y;
-                    out[index(x,y,z)]=sample_earth_voxel(col,wx,wy,wz,false);
-                }
-            }
-            if(base_y <= std::int64_t(chunk_max_ground) + 188 && base_y + chunk_edge - 1 >= std::int64_t(chunk_min_ground) - 16) {
+            if(base_y <= std::int64_t(cec->max_surf_y) + 188 && base_y + chunk_edge - 1 >= std::int64_t(cec->min_ground_y) - 16) {
                 for(const auto& tree:organic_near(c.x*chunk_edge+8,c.z*chunk_edge+8,true,false,true)) {
                     auto it=tree->by_chunk.find(c);if(it==tree->by_chunk.end())continue;
                     for(auto [i,v]:it->second) out[i]=overlay_tree(out[i],v);
@@ -1915,8 +1988,21 @@ std::optional<SkyOccluders> World::sky_layers(std::int64_t x,std::int64_t z) con
     std::sort(heights.begin(),heights.end(),std::greater<>());
     heights.erase(std::unique(heights.begin(),heights.end()),heights.end());
     SkyOccluders result;result.all.fill(-vertical_coordinate_limit-1);result.solid.fill(-vertical_coordinate_limit-1);
+    std::int64_t max_unmod_cy = top_cy;
+    if(terrain_ == TerrainVersion::biomes) {
+        const auto cec = cached_chunk_earth_columns(x, z);
+        max_unmod_cy = floor_div(cec->max_surf_y, chunk_edge);
+        for(const auto& tree : organic_near(x * chunk_edge + 8, z * chunk_edge + 8, true, false, true)) {
+            for(const auto& [tc, vec] : tree->by_chunk) {
+                if(tc.x == x && tc.z == z && !vec.empty()) max_unmod_cy = std::max(max_unmod_cy, tc.y);
+            }
+        }
+    }
     std::size_t remaining=256;
     for(auto cy:heights) {
+        if(terrain_ == TerrainVersion::biomes && cy > max_unmod_cy && !chunks_.contains({x,cy,z}) && !overlay_chunks_.contains({x,cy,z})) {
+            continue;
+        }
         auto cells=view_chunk({x,cy,z});
         for(int lz=0;lz<16;++lz)for(int lx=0;lx<16;++lx) {
             auto n=std::size_t(lx+16*lz);if(result.solid[n]!=-vertical_coordinate_limit-1)continue;
@@ -1930,7 +2016,7 @@ std::optional<SkyOccluders> World::sky_layers(std::int64_t x,std::int64_t z) con
     }
     // With the edited-chunk budget, unmodified deep stone necessarily exists.
     // The sentinel is retained if that assumption ever changes.
-    if(sky_cache_.size()>=256)sky_cache_.erase(sky_cache_.begin());
+    if(sky_cache_.size()>=8192)sky_cache_.erase(sky_cache_.begin());
     sky_cache_.emplace(key,result);return result;
 }
 std::optional<std::array<std::int64_t,256>> World::sky_occluders(std::int64_t x,std::int64_t z) const {

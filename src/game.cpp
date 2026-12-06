@@ -1092,6 +1092,48 @@ std::string biome_label(int version,Vec3 pos) {
     }
     return "UNKNOWN";
 }
+const char* voxel_material_label(Voxel v) noexcept {
+    switch(v) {
+        case grass: return "GRASS";
+        case dirt: return "DIRT";
+        case stone: return "STONE";
+        case sand: return "SAND";
+        case gravel: return "GRAVEL";
+        case oak_bark: return "OAK BARK";
+        case oak_wood: return "OAK WOOD";
+        case oak_leaves: return "OAK LEAVES";
+        case spruce_bark: return "SPRUCE BARK";
+        case spruce_wood: return "SPRUCE WOOD";
+        case spruce_leaves: return "SPRUCE LEAVES";
+        case pine_bark: return "PINE BARK";
+        case pine_wood: return "PINE WOOD";
+        case pine_leaves: return "PINE LEAVES";
+        case birch_bark: return "BIRCH BARK";
+        case birch_wood: return "BIRCH WOOD";
+        case birch_leaves: return "BIRCH LEAVES";
+        case maple_bark: return "MAPLE BARK";
+        case maple_wood: return "MAPLE WOOD";
+        case maple_leaves: return "MAPLE LEAVES";
+        case snow: return "SNOW";
+        case red_lamp: return "RED LAMP";
+        case green_lamp: return "GREEN LAMP";
+        case blue_lamp: return "BLUE LAMP";
+        case water: return "WATER";
+        case clay: return "CLAY";
+        case silt: return "SILT";
+        case peat: return "PEAT";
+        case moss: return "MOSS";
+        case podzol: return "PODZOL";
+        case limestone: return "LIMESTONE";
+        case sandstone: return "SANDSTONE";
+        case terracotta: return "TERRACOTTA";
+        case slate: return "SLATE";
+        case granite: return "GRANITE";
+        case basalt: return "BASALT";
+        case ice: return "ICE";
+        default: return "BLOCK";
+    }
+}
 Voxel sample(const Cache& cache, Vec3 p, bool unknown_solid) {
     if (!valid_voxel_position(p)) return unknown_solid ? stone : air;
     auto a=address_of(p); auto chunk=cache.get(a.chunk);
@@ -1554,7 +1596,7 @@ int main(int argc,char** argv) {
     session_log.write("hardware",{{"platform",SDL_GetPlatform()},{"cpu_cores",std::to_string(SDL_GetCPUCount())},{"system_ram_mb",std::to_string(SDL_GetSystemRAM())},{"cpu_cache_line",std::to_string(SDL_GetCPUCacheLineSize())}});
     if(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_TIMER)!=0) { session_log.write("error",{{"message","SDL init failed"},{"detail",SDL_GetError()}}); std::cerr<<"SDL: "<<SDL_GetError()<<'\n';return 1; }
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE,24);
-    SDL_Window* win=SDL_CreateWindow("VoxGie - prototype",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,960,540,SDL_WINDOW_RESIZABLE);
+    SDL_Window* win=SDL_CreateWindow("VoxGie 0.0.6 - prototype",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,960,540,SDL_WINDOW_RESIZABLE);
     if(!win) { session_log.write("error",{{"message","window creation failed"},{"detail",SDL_GetError()}}); std::cerr<<"Window: "<<SDL_GetError()<<'\n';SDL_Quit();return 1; }
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY,"1"); // Bilinear upscaling, not a substitute for native-resolution 3D.
     auto create_renderer = [&](bool opengl) -> SDL_Renderer* {
@@ -2255,7 +2297,7 @@ int main(int argc,char** argv) {
 #endif
         render_ms=std::chrono::duration<double,std::milli>(Clock::now()-render_start).count();
         rect(renderer,0,0,960,38,{13,27,31,210});
-        text(renderer,15,12,"VOXGIE / TEST WORLD",2,{220,240,226,255});
+        text(renderer,15,12,"VOXGIE 0.0.6 / TEST WORLD",2,{220,240,226,255});
         text(renderer,650,12,player.flying?"MODE FLIGHT":"MODE WALK",2,{160,235,194,255});
         rect(renderer,8,490,855,42,{13,27,31,190});
         text(renderer,18,502,"WASD MOVE / T CHAT / TAB PLAYERS / F FLY / N TIME / SPACE JUMP / LMB BREAK / ESC / F3",1,{225,239,230,255});
@@ -2284,7 +2326,10 @@ int main(int argc,char** argv) {
             std::string driver=info.name?info.name:"UNKNOWN";
             for(auto& c:driver) c=static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
             auto fmt=[](double d) { char b[48]; std::snprintf(b,sizeof(b),"%.1f",d); return std::string(b); };
-            rect(renderer,8,45,490,256,{8,19,24,210});
+            const std::string target_info=(selected.voxel && selected.voxel!=255)
+                ? (std::string(voxel_material_label(selected.voxel)) + " (#" + std::to_string(unsigned(selected.voxel)) + ")")
+                : std::string("NONE");
+            rect(renderer,8,45,510,274,{8,19,24,210});
             text(renderer,18,56,"F3 / VOXGIE DEBUG",2,{160,235,194,255});
             text(renderer,18,84,"FPS " + fmt(fps) + "  FRAME " + fmt(frame_ms) + " MS  SCENE " + fmt(render_ms) + " MS",1,{235,244,236,255});
             text(renderer,18,102,"XYZ VOXELS " + fmt(player.feet.x) + " / " + fmt(player.feet.y) + " / " + fmt(player.feet.z),1,{235,244,236,255});
@@ -2297,7 +2342,8 @@ int main(int argc,char** argv) {
             text(renderer,18,210,gl_scene && gl_scene->budget_hit()?"OPENGL MESH BUDGET HIT":"NETWORK " + status,1,{235,244,236,255});
             text(renderer,18,228,"REV CHECKS " + std::to_string(net_stats.revision_checks) + " / FULL " + std::to_string(net_stats.full_chunks) + " / SAME " + std::to_string(net_stats.unchanged_chunks),1,{235,244,236,255});
             text(renderer,18,246,"BIOME " + biome_label(network.terrain_version(),pos) + "  TIME " + time_of_day_label(day_phase),1,{235,244,236,255});
-            text(renderer,18,264,"PRESS N TO STEP TIME OF DAY",1,{180,215,195,255});
+            text(renderer,18,264,"TARGET " + target_info,1,{195,235,210,255});
+            text(renderer,18,282,"PRESS N TO STEP TIME OF DAY",1,{180,215,195,255});
         }
         if(loading) {
             rect(renderer,0,0,960,540,{7,22,25,255});

@@ -27,8 +27,14 @@ std::string handle_request(World& w, std::string_view line, Storage* storage, bo
         bool ok=include_body_view?w.changes_since(static_cast<std::uint64_t>(since),changes):w.terrain_changes_since(static_cast<std::uint64_t>(since),changes);
         if(!ok)return "RESET " + std::to_string(sequence) + "\n";
         std::string out="OK " + std::to_string(sequence) + " " + std::to_string(changes.size());
-        for(const auto& c:changes) out += " " + std::to_string(c.x) + " " + std::to_string(c.y) + " " + std::to_string(c.z);
-        return out + "\n";
+        out.reserve(out.size() + changes.size() * 12 + 2);
+        for(const auto& c:changes) {
+            out.push_back(' '); out += std::to_string(c.x);
+            out.push_back(' '); out += std::to_string(c.y);
+            out.push_back(' '); out += std::to_string(c.z);
+        }
+        out.push_back('\n');
+        return out;
     }
     if (!t.empty() && t[0] == "WORLD_INFO") {
         if(t.size()!=1)return "ERR arguments\n";
@@ -38,14 +44,22 @@ std::string handle_request(World& w, std::string_view line, Storage* storage, bo
         std::int64_t x=0,z=0;
         if(t.size()!=3 || !number(t[1],x) || !number(t[2],z))return "ERR arguments\n";
         auto heights=w.sky_layers(x,z);if(!heights)return "ERR range\n";
-        std::string out="OK";for(auto h:heights->all)out+=" "+std::to_string(h);
-        for(auto h:heights->solid)out+=" "+std::to_string(h);return out+"\n";
+        std::string out="OK";
+        out.reserve(3072);
+        for(auto h:heights->all) { out.push_back(' '); out+=std::to_string(h); }
+        for(auto h:heights->solid) { out.push_back(' '); out+=std::to_string(h); }
+        out.push_back('\n');
+        return out;
     }
     if (!t.empty() && t[0]=="SKY") {
         std::int64_t x=0,z=0;
         if(t.size()!=3 || !number(t[1],x) || !number(t[2],z))return "ERR arguments\n";
         auto heights=w.sky_occluders(x,z);if(!heights)return "ERR range\n";
-        std::string out="OK";for(auto h:*heights)out+=" "+std::to_string(h);return out+"\n";
+        std::string out="OK";
+        out.reserve(1536);
+        for(auto h:*heights) { out.push_back(' '); out+=std::to_string(h); }
+        out.push_back('\n');
+        return out;
     }
     if (t.size() == 1 && t[0] == "STATS") return "OK " + std::to_string(w.modified_chunks()) + "\n";
     if (t.empty() || (t[0] != "GET" && t[0] != "WATER" && t[0] != "SET" && t[0] != "CHUNK" && t[0] != "CHUNK_IF" && t[0] != "CHUNK_PACK" && t[0] != "BREAK" && t[0] != "PLACE")) return "ERR command\n";
