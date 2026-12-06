@@ -37,6 +37,7 @@ class Network {
     std::shared_ptr<const EntitySnapshot> entities_=std::make_shared<EntitySnapshot>();
     bool entities_ready_=false;
     NetworkStats stats_;
+    std::atomic<std::uint64_t> optimistic_edit_epoch_{0};
     std::atomic<bool> running_{true}, connected_{false};
     std::thread thread_;
     unsigned port_;
@@ -191,6 +192,7 @@ class Network {
                 published_gen_=snap_gen;
                 snapshot_=std::move(immediate_snap);
             }
+            optimistic_edit_epoch_.fetch_add(1,std::memory_order_release);
         }
     }
     void run() {
@@ -472,7 +474,9 @@ class Network {
         };
         std::uint64_t world_revision=0; bool revision_seen=false;
         Vec3 scan_centre{10000,10000,10000}; int scan_radius=-1; std::shared_ptr<const ChunkOrderView> order;
-        std::size_t cursor=0, near_cursor=0; std::deque<Vec3> refresh;
+        std::size_t cursor=0, near_cursor=0, frontier_cursor=0;
+        std::deque<Vec3> refresh;
+        std::vector<Vec3> frontier;
         std::array<std::shared_ptr<const CachedChunk>,max_material+1> uniform;
         for (int i=0;i<=max_material;++i) { auto c=std::make_shared<CachedChunk>(); c->blocks.fill(static_cast<Voxel>(i)); c->empty=(i==0); c->uniform=i; if(i>=red_lamp) c->index_lamps(); uniform[i]=c; }
         while (running_) {
@@ -580,13 +584,62 @@ class Network {
             { std::lock_guard lock(mutex_); current_centre=centre_; current_radius=radius_; }
             if (!(scan_centre==current_centre) || scan_radius!=current_radius) {
                 auto old_centre=scan_centre; int old_radius=scan_radius;
+                const bool prev_scan_complete=(order && cursor>=order->size());
                 scan_centre=current_centre; scan_radius=current_radius;
                 order=std::make_shared<const ChunkOrderView>(scan_centre,scan_radius,true);
                 near_cursor=0;
                 const auto step_manhattan = std::abs(scan_centre.x-old_centre.x) +
                                             std::abs(scan_centre.y-old_centre.y) +
                                             std::abs(scan_centre.z-old_centre.z);
-                if(old_radius!=scan_radius || step_manhattan>6 || cursor>order->size()) {
+                if(old_radius==scan_radius && step_manhattan>0 && step_manhattan<=4 && prev_scan_complete) {
+                    // Compact any remaining frontier items and append only the newly entered
+                    // boundary slab sorted near-first, so crossing a chunk boundary streams
+                    // the outer native ring immediately without re-scanning 30k loaded chunks!
+                    std::vector<Vec3> next_frontier;
+                    next_frontier.reserve(std::size_t(scan_radius*2+1)*std::size_t(scan_radius*2+1)*2u);
+                    for(std::size_t fi=frontier_cursor;fi<frontier.size();++fi) {
+                        const Vec3 fc=frontier[fi];
+                        if(std::abs(fc.x-scan_centre.x)<=scan_radius &&
+                           std::abs(fc.y-scan_centre.y)<=scan_radius &&
+                           std::abs(fc.z-scan_centre.z)<=scan_radius) {
+                            auto it=chunks.find(fc);
+                            if(it==chunks.end() || it->second.updated==Clock::time_point{}) next_frontier.push_back(fc);
+                        }
+                    }
+                    const std::int64_t x0=std::max<std::int64_t>(-world_chunks/2, scan_centre.x-scan_radius);
+                    const std::int64_t x1=std::min<std::int64_t>(world_chunks/2-1, scan_centre.x+scan_radius);
+                    const std::int64_t y0=std::max<std::int64_t>(-vertical_chunk_limit, scan_centre.y-scan_radius);
+                    const std::int64_t y1=std::min<std::int64_t>(vertical_chunk_limit-1, scan_centre.y+scan_radius);
+                    const std::int64_t z0=std::max<std::int64_t>(-world_chunks/2, scan_centre.z-scan_radius);
+                    const std::int64_t z1=std::min<std::int64_t>(world_chunks/2-1, scan_centre.z+scan_radius);
+                    const std::size_t sort_start=next_frontier.size();
+                    for(std::int64_t cy=y0;cy<=y1;++cy) {
+                        const bool y_old=(std::abs(cy-old_centre.y)<=old_radius);
+                        for(std::int64_t cz=z0;cz<=z1;++cz) {
+                            const bool yz_old=y_old && (std::abs(cz-old_centre.z)<=old_radius);
+                            for(std::int64_t cx=x0;cx<=x1;++cx) {
+                                if(yz_old && std::abs(cx-old_centre.x)<=old_radius) continue;
+                                const Vec3 nc{cx,cy,cz};
+                                auto it=chunks.find(nc);
+                                if(it==chunks.end() || it->second.updated==Clock::time_point{}) next_frontier.push_back(nc);
+                            }
+                        }
+                    }
+                    std::sort(next_frontier.begin()+static_cast<std::ptrdiff_t>(sort_start),next_frontier.end(),
+                        [&](Vec3 a,Vec3 b) {
+                            const auto ax=a.x-scan_centre.x, ay=a.y-scan_centre.y, az=a.z-scan_centre.z;
+                            const auto bx=b.x-scan_centre.x, by=b.y-scan_centre.y, bz=b.z-scan_centre.z;
+                            const auto da=ax*ax+ay*ay*3+az*az;
+                            const auto db=bx*bx+by*by*3+bz*bz;
+                            if(da!=db) return da<db;
+                            return std::tie(a.x,a.y,a.z)<std::tie(b.x,b.y,b.z);
+                        });
+                    frontier=std::move(next_frontier);
+                    frontier_cursor=0;
+                    cursor=order->size();
+                } else {
+                    frontier.clear();
+                    frontier_cursor=0;
                     cursor=0;
                 }
                 { std::lock_guard lock(mutex_); order_snapshot_=order; }
@@ -617,6 +670,15 @@ class Network {
                     auto it=chunks.find(out_t);
                     if(it==chunks.end() || it->second.updated==Clock::time_point{}) return true;
                 }
+                while (frontier_cursor<frontier.size() && scanned++<scan_budget) {
+                    out_t=frontier[frontier_cursor++];
+                    if(std::abs(out_t.x-scan_centre.x)>scan_radius ||
+                       std::abs(out_t.y-scan_centre.y)>scan_radius ||
+                       std::abs(out_t.z-scan_centre.z)>scan_radius) continue;
+                    auto it=chunks.find(out_t);
+                    if(it==chunks.end() || it->second.updated==Clock::time_point{}) return true;
+                }
+                if(frontier_cursor>=frontier.size() && !frontier.empty()) { frontier.clear(); frontier_cursor=0; }
                 if(cursor<near_cursor) cursor=near_cursor;
                 while (cursor<order->size() && scanned++<scan_budget) {
                     out_t=(*order)[cursor++];
@@ -636,7 +698,9 @@ class Network {
             }
             if (!editing) {
                 have=pull_next_missing(target);
-                scan_pending=(near_cursor<std::min<std::size_t>(order->size(),near_window)) || (cursor<order->size());
+                scan_pending=(near_cursor<std::min<std::size_t>(order->size(),near_window)) ||
+                             (frontier_cursor<frontier.size()) ||
+                             (cursor<order->size());
             }
             if (!have) {
                 publish_cache_snapshot(!scan_pending);
@@ -1122,4 +1186,5 @@ public:
         return true;
     }
     bool connected() const { return connected_; }
+    std::uint64_t optimistic_edit_epoch() const noexcept { return optimistic_edit_epoch_.load(std::memory_order_acquire); }
 };

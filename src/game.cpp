@@ -1216,7 +1216,15 @@ int main(int argc, char** argv) {
         const int native_dist=effective_distance(settings.distance);
         const int total_dist=effective_total_distance(settings);
         auto render_start=Clock::now();GLSceneTiming gl_timing{};
-        SDL_SetRenderDrawColor(renderer,0,0,0,255); SDL_RenderClear(renderer);
+        if(gl_scene) {
+            int out_w=0,out_h=0;
+            SDL_GetRendererOutputSize(renderer,&out_w,&out_h);
+            if(out_w>0 && out_h>0 && std::int64_t(out_w)*540!=std::int64_t(out_h)*960) {
+                SDL_SetRenderDrawColor(renderer,0,0,0,255); SDL_RenderClear(renderer);
+            }
+        } else {
+            SDL_SetRenderDrawColor(renderer,0,0,0,255); SDL_RenderClear(renderer);
+        }
         if(gl_scene) {
             TerrainVersion lod_terrain_ver=TerrainVersion::biomes;
             std::uint64_t lod_world_seed=0;
@@ -1226,7 +1234,7 @@ int main(int argc, char** argv) {
             const double gl_maxdist=double(total_dist*chunk_edge);
             const Vec3 stream_centre_chunk=address_of(pos).chunk;
             SDL_RenderFlush(renderer);
-            gl_scene->render(cache_snapshot,visual_entities,others,eye,yaw,pitch,gl_maxdist,selected,brush_radius,network.order_snapshot(),gl_timing_enabled?&gl_timing:nullptr,native_dist,total_dist,lod_terrain_ver,lod_edits,stream_centre_chunk,day_phase,cloud_time,lod_world_seed);
+            gl_scene->render(cache_snapshot,visual_entities,others,eye,yaw,pitch,gl_maxdist,selected,brush_radius,network.order_snapshot(),gl_timing_enabled?&gl_timing:nullptr,native_dist,total_dist,lod_terrain_ver,lod_edits,stream_centre_chunk,day_phase,cloud_time,lod_world_seed,network.optimistic_edit_epoch());
             if(!loading) {
                 const double cur_fog=gl_scene->current_fog_distance();
                 if(prev_fog_total_dist==total_dist && prev_fog_dist<=gl_maxdist+0.01 && cur_fog+0.01<prev_fog_dist) fog_regressed=true;

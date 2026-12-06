@@ -60,8 +60,7 @@ varying vec3 block_light;
 varying float sunlight;
 varying vec2 biome_uv;
 varying vec3 world_rel_eye;
-vec3 sample_atlas_mip(float u, float v, float layer, float m) {
-    float scale=exp2(-m);
+vec3 sample_atlas_mip_scale(float u, float v, float layer, float scale) {
     float tile=64.0*scale;
     float tx=mod(floor(u*scale),tile);
     float ty=mod(floor(v*scale),tile);
@@ -78,23 +77,18 @@ void main() {
         }
     }
     int id=int(floor(material+0.5));
-    float layer=7.0;
-    if(id==1) layer=0.0;
-    else if(id==2) layer=1.0;
-    else if(id==3) layer=2.0;
-    else if(id==4) layer=3.0;
-    else if(id==5) layer=4.0;
-    else if(id==6) layer=5.0;
-    else if(id>=7 && id<=37) layer=float(id-1);
+    float layer=(id>=1 && id<=37)?float(id-1):7.0;
     vec3 cell=floor(position-normal*0.001);
     float u=(seam_blend>0.5)?floor(position.x):(abs(normal.x)>0.5?cell.z:cell.x);
     float v=(seam_blend>0.5)?floor(position.z):(abs(normal.y)>0.5?cell.z:cell.y);
     float lod=clamp(log2(max(distance_to_eye*pixel_world_scale,1.0)),0.0,6.0);
     float m0=floor(lod);
-    vec3 color=sample_atlas_mip(u,v,layer,m0);
+    float scale0=exp2(-m0);
+    vec3 color=sample_atlas_mip_scale(u,v,layer,scale0);
     float blend=lod-m0;
     if(blend>0.001) {
-        color=mix(color,sample_atlas_mip(u,v,layer,min(m0+1.0,6.0)),blend);
+        float scale1=(m0<5.5)?(scale0*0.5):scale0;
+        color=mix(color,sample_atlas_mip_scale(u,v,layer,scale1),blend);
     }
     if(id==1 && biome_tint_strength>0.001) {
         vec3 btint=texture2D(biome_map,clamp(biome_uv,0.002,0.998)).rgb*2.0;
@@ -166,15 +160,18 @@ uniform vec3 cloud_shade_color;
 uniform vec3 cloud_fog_color;
 varying vec3 cloud_ray;
 
-// Seamless period-289 32-bit float value noise (zero 8-bit quantization, zero UV seams):
+// Seamless period-289 32-bit FMA polynomial value noise (zero transcendental sin() SFU stalls,
+// zero 8-bit quantization, zero UV seams):
 float hash12(vec2 p) {
-    vec2 q=mod(p,289.0);
-    return fract(sin(dot(q,vec2(127.1,311.7)))*43758.5453123);
+    vec3 p3=fract(vec3(mod(p,289.0).xyx)*vec3(0.1031,0.1030,0.0973));
+    p3+=dot(p3,p3.yzx+33.33);
+    return fract((p3.x+p3.y)*p3.z);
 }
 
 float hash13(vec3 p) {
-    vec3 q=mod(p,289.0);
-    return fract(sin(dot(q,vec3(127.1,311.7,74.7)))*43758.5453123);
+    vec3 p3=fract(mod(p,289.0)*0.1031);
+    p3+=dot(p3,p3.zyx+31.32);
+    return fract((p3.x+p3.y)*p3.z);
 }
 
 float vnoise2(vec2 p) {
@@ -207,17 +204,19 @@ float vnoise3(vec3 p) {
     return mix(mix(nx00,nx10,u.y),mix(nx01,nx11,u.y),u.z);
 }
 
-// Layer 0 (760-1,100 m): True 3D Volumetric Cumulus (broad 1.5-4 km cumulus clusters with 3D cauliflower domes)
-float eval_cumulus_3d(vec3 p3, float h_frac, bool detail_octaves) {
-    vec2 qxz=p3.xz;
-    // Broad synoptic weather systems (~9-19 km) + individual cumulus cloud bodies (~2.4-4.8 km):
+float eval_cumulus_cov_raw(vec2 qxz) {
     float syn=vnoise2(qxz*0.25+vec2(17.0,41.0))*0.56+vnoise2(qxz*0.50+vec2(103.0,67.0))*0.44;
     float macro=vnoise2(qxz*1.0+vec2(53.0,19.0))*0.58+vnoise2(qxz*2.0+cloud_morph.xy*0.5)*0.42;
-    float cov=smoothstep(0.43,0.72,syn*0.54+macro*0.46);
+    return syn*0.54+macro*0.46;
+}
+
+// Layer 0 (760-1,100 m): True 3D Volumetric Cumulus (broad 1.5-4 km cumulus clusters with 3D cauliflower domes)
+float eval_cumulus_3d_from_raw(vec3 p3, float h_frac, float raw_cov, bool detail_octaves) {
+    float cov=smoothstep(0.43,0.72,raw_cov);
     if(cov<=0.002) return 0.0;
 
     // Crisp flat Lifting Condensation Level (LCL) base + multi-tiered rounded cumulus turrets:
-    float turret=vnoise2(qxz*4.0+vec2(29.0,83.0));
+    float turret=vnoise2(p3.xz*4.0+vec2(29.0,83.0));
     float top_h=clamp(mix(0.28,0.96,smoothstep(0.08,0.82,cov))*(0.76+0.34*turret),0.22,1.0);
     if(h_frac>=top_h) return 0.0;
     float base_cut=smoothstep(0.0,0.14,h_frac);
@@ -238,11 +237,17 @@ float eval_cumulus_3d(vec3 p3, float h_frac, bool detail_octaves) {
     return smoothstep(0.03,0.32,env-erode);
 }
 
+float eval_cumulus_3d(vec3 p3, float h_frac, bool detail_octaves) {
+    float raw_cov=eval_cumulus_cov_raw(p3.xz);
+    if(raw_cov<=0.43) return 0.0;
+    return eval_cumulus_3d_from_raw(p3,h_frac,raw_cov,detail_octaves);
+}
+
 // Layer 1 (2,650-2,880 m): Sparse high-troposphere Altocumulus flocks & delicate Cirrus wisps
-float eval_high_deck_3d(vec3 p3, float h_frac) {
+float eval_high_deck_3d(vec3 p3, float h_frac, out float out_syn) {
     vec2 qxz=p3.xz;
-    float syn=vnoise2(qxz*0.25+vec2(149.0,97.0));
-    float patch_mask=smoothstep(0.55,0.78,syn);
+    out_syn=vnoise2(qxz*0.25+vec2(149.0,97.0));
+    float patch_mask=smoothstep(0.55,0.78,out_syn);
     if(patch_mask<=0.003) return 0.0;
 
     float v_env=smoothstep(0.0,0.30,h_frac)*(1.0-smoothstep(0.55,1.0,h_frac));
@@ -313,28 +318,56 @@ void main() {
 
     float sigma_k=(cloud_layer==0)?0.00110:0.00075;
     const float inv_scale=1.0/4800.0;
+    float step_qxz_len=length(rd.xz)*(dt*inv_scale);
+    // Strict mathematical Lipschitz bound of raw_cov (<= 1.28/|dqxz|) & high_syn (<= 0.38/|dqxz|)
+    // skips guaranteed-zero empty sky steps with 0.0000 pixel difference!
+    float skip1_cov=0.43-1.36*step_qxz_len;
+    float skip2_cov=0.43-2.72*step_qxz_len;
+    float skip1_hi=0.55-0.44*step_qxz_len;
     vec3 sun_step1=cloud_sun_dir*(slab_h*0.22);
     vec3 sun_step2=cloud_sun_dir*(slab_h*0.65);
     vec3 sun_q1=sun_step1*inv_scale;
     vec3 sun_q2=sun_step2*inv_scale;
 
+    int skip_steps=0;
     for(int i=0;i<20;++i) {
         if(i>=steps || trans<0.018) break;
+        if(skip_steps>0) {
+            --skip_steps;
+            continue;
+        }
         float t=t0+(float(i)+jitter)*dt;
         vec3 rel=rd*t;
         float h_frac=clamp((rel.y-dy_bot)/slab_h,0.0,1.0);
         vec3 p3=cloud_anchor+rel*inv_scale;
 
-        float dens=(cloud_layer==0)
-            ? eval_cumulus_3d(p3,h_frac,true)
-            : eval_high_deck_3d(p3,h_frac);
+        float dens=0.0;
+        if(cloud_layer==0) {
+            float raw_cov=eval_cumulus_cov_raw(p3.xz);
+            if(raw_cov>0.43) {
+                dens=eval_cumulus_3d_from_raw(p3,h_frac,raw_cov,true);
+            } else if(raw_cov<skip2_cov) {
+                skip_steps=2;
+                continue;
+            } else if(raw_cov<skip1_cov) {
+                skip_steps=1;
+                continue;
+            }
+        } else {
+            float hi_syn=0.0;
+            dens=eval_high_deck_3d(p3,h_frac,hi_syn);
+            if(dens<=0.0 && hi_syn<skip1_hi) {
+                skip_steps=1;
+                continue;
+            }
+        }
 
         if(dens>0.003) {
             vec3 c_step;
             if(cloud_layer==0) {
                 // Two-step 3D solar shadow ray for crisp volumetric depth & sunlit tops vs blue-slate undersides:
                 float h_s1=(rel.y+sun_step1.y-dy_bot)/slab_h;
-                float d_s1=(h_s1>0.0 && h_s1<1.0)?eval_cumulus_3d(p3+sun_q1,h_s1,true):0.0;
+                float d_s1=(h_s1>0.0 && h_s1<1.0)?eval_cumulus_3d(p3+sun_q1,h_s1,false):0.0;
                 float h_s2=(rel.y+sun_step2.y-dy_bot)/slab_h;
                 float d_s2=(h_s2>0.0 && h_s2<1.0)?eval_cumulus_3d(p3+sun_q2,h_s2,false):0.0;
                 float tau_sun=d_s1*1.45+d_s2*2.15;

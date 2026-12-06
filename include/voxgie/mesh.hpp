@@ -22,30 +22,57 @@ std::vector<MeshQuad> mesh_chunk_fast(const Chunk& chunk, Outside&& outside, boo
     std::array<Voxel,chunk_edge*chunk_edge> mask{};
     std::array<std::uint32_t,chunk_edge*chunk_edge> light;
     std::array<std::array<unsigned char,4>,chunk_edge*chunk_edge> shades;
-    auto query=[&](Vec3 p)->Voxel {
-        return p.x>=0 && p.x<16 && p.y>=0 && p.y<16 && p.z>=0 && p.z<16
-            ? chunk[index(int(p.x),int(p.y),int(p.z))] : outside(p);
-    };
+    std::array<std::uint8_t,18*18> ext_solid{};
+
     for(int axis=0;axis<3;++axis) for(int dir : {-1,1}) {
         const int u=(axis+1)%3, v=(axis+2)%3;
         for(int slice=0;slice<chunk_edge;++slice) {
+            const int n_slice=slice+dir;
+            const bool n_inside=(n_slice>=0 && n_slice<chunk_edge);
             bool any_face=false;
             for(int b=0;b<chunk_edge;++b) for(int a=0;a<chunk_edge;++a) {
                 int p[3]{}; p[axis]=slice; p[u]=a; p[v]=b;
-                auto material=chunk[index(p[0],p[1],p[2])];
+                const Voxel material=chunk[index(p[0],p[1],p[2])];
                 if(material==air) continue;
-                int n[3]={p[0],p[1],p[2]}; n[axis]+=dir;
-                Voxel adjacent=n[axis]>=0 && n[axis]<chunk_edge ? chunk[index(n[0],n[1],n[2])] : outside(Vec3{n[0],n[1],n[2]});
+                int n[3]={p[0],p[1],p[2]}; n[axis]=n_slice;
+                const Voxel adjacent=n_inside ? chunk[index(n[0],n[1],n[2])] : outside(Vec3{n[0],n[1],n[2]});
                 if(adjacent==air || (material!=water && adjacent==water)) {
                     const int cell=a+chunk_edge*b;
                     mask[cell]=material;
                     light[cell]=face_level(Vec3{n[0],n[1],n[2]});
-                    shades[cell]=ambient_corners(Vec3{p[0],p[1],p[2]},axis,dir,query);
                     any_face=true;
                 }
             }
             if(!any_face) continue;
             if(result.empty()) result.reserve(256);
+
+            // Pre-evaluate exterior 18x18 occlusion plane once for the whole slice
+            // instead of 8 redundant 3D lookups per exposed voxel face!
+            for(int bv=-1;bv<=chunk_edge;++bv) {
+                const bool bv_in=(bv>=0 && bv<chunk_edge);
+                for(int au=-1;au<=chunk_edge;++au) {
+                    int q[3]{}; q[axis]=n_slice; q[u]=au; q[v]=bv;
+                    const Voxel vq=(n_inside && bv_in && au>=0 && au<chunk_edge)
+                        ? chunk[index(q[0],q[1],q[2])]
+                        : outside(Vec3{q[0],q[1],q[2]});
+                    ext_solid[std::size_t((au+1)+18*(bv+1))]=static_cast<std::uint8_t>(vq!=air && vq!=water);
+                }
+            }
+            for(int b=0;b<chunk_edge;++b) for(int a=0;a<chunk_edge;++a) {
+                const int cell=a+chunk_edge*b;
+                if(mask[cell]==air) continue;
+                const int u_neg=ext_solid[std::size_t(a+18*(b+1))];
+                const int u_pos=ext_solid[std::size_t((a+2)+18*(b+1))];
+                const int v_neg=ext_solid[std::size_t((a+1)+18*b)];
+                const int v_pos=ext_solid[std::size_t((a+1)+18*(b+2))];
+                shades[cell]={
+                    static_cast<unsigned char>((u_neg&&v_neg)?0:3-u_neg-v_neg-int(ext_solid[std::size_t(a+18*b)])),
+                    static_cast<unsigned char>((u_pos&&v_neg)?0:3-u_pos-v_neg-int(ext_solid[std::size_t((a+2)+18*b)])),
+                    static_cast<unsigned char>((u_pos&&v_pos)?0:3-u_pos-v_pos-int(ext_solid[std::size_t((a+2)+18*(b+2))])),
+                    static_cast<unsigned char>((u_neg&&v_pos)?0:3-u_neg-v_pos-int(ext_solid[std::size_t(a+18*(b+2))]))
+                };
+            }
+
             for(int b=0;b<chunk_edge;++b) for(int a=0;a<chunk_edge;++a) {
                 const int base=a+chunk_edge*b;
                 auto material=mask[base]; if(material==air) continue;

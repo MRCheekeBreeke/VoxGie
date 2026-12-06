@@ -107,6 +107,11 @@ void lod_column_vertical_bounds(TerrainVersion version, int level,
                                 std::int64_t& out_ly0, std::int64_t& out_ly1,
                                 std::uint64_t world_seed = 0) noexcept;
 
+std::vector<LodTarget> build_lod_level_targets(const LodLayout& layout, int level,
+                                               TerrainVersion version,
+                                               const LodEditSnapshot* edits = nullptr,
+                                               std::uint64_t world_seed = 0);
+
 std::vector<LodTarget> build_lod_targets(const LodLayout& layout, TerrainVersion version,
                                          const LodEditSnapshot* edits = nullptr,
                                          std::uint64_t world_seed = 0);
@@ -134,7 +139,7 @@ public:
         std::vector<Vertex> vertices;
         std::exception_ptr error;
     };
-    static constexpr std::size_t limit = 384;
+    static constexpr std::size_t limit = 512;
 private:
     struct Job {
         LodCell cell{};
@@ -208,17 +213,36 @@ public:
         for (auto& t : threads_) if (t.joinable()) t.join();
     }
     std::size_t worker_count() const noexcept { return threads_.size(); }
-    bool submit(LodCell cell, Signature sig, std::shared_ptr<const LodEditSnapshot> edits, bool* full_out = nullptr) {
+    bool submit(LodCell cell, Signature sig, std::shared_ptr<const LodEditSnapshot> edits,
+                bool* full_out = nullptr, bool urgent = false) {
         {
             std::lock_guard lock(mutex_);
-            if (pending_.size() >= limit || pending_.contains(cell)) {
+            if (pending_.contains(cell)) {
+                if (urgent) {
+                    for (auto it = jobs_.begin(); it != jobs_.end(); ++it) {
+                        if (it->cell == cell) {
+                            if (it != jobs_.begin()) {
+                                Job promoted = std::move(*it);
+                                jobs_.erase(it);
+                                jobs_.push_front(std::move(promoted));
+                            }
+                            break;
+                        }
+                    }
+                }
                 if (full_out) *full_out = pending_.size() >= limit;
+                return false;
+            }
+            const std::size_t cap = urgent ? (limit + 128) : limit;
+            if (pending_.size() >= cap) {
+                if (full_out) *full_out = true;
                 return false;
             }
             auto [it, inserted] = pending_.insert(cell);
             (void)inserted;
             try {
-                jobs_.push_back({cell, sig, std::move(edits)});
+                if (urgent) jobs_.push_front({cell, sig, std::move(edits)});
+                else        jobs_.push_back({cell, sig, std::move(edits)});
             } catch (...) {
                 pending_.erase(it);
                 if (full_out) *full_out = pending_.size() >= limit;

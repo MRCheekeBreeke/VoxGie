@@ -21,34 +21,41 @@ class Cache {
             mutable std::mutex mutex;
             std::vector<Vec3> lost;
             std::uint64_t total_losses=0;
+            std::vector<Vec3> changed;
+            std::uint64_t total_changed=0;
         };
         std::shared_ptr<Token> token=std::make_shared<Token>();
-        std::uint64_t version=0,losses=0;
+        std::uint64_t version=0,losses=0,changed_seq=0;
         bool writer=true;
         MeshLineage()=default;
-        MeshLineage(const MeshLineage& other):token(other.token),version(other.version),losses(other.losses),writer(false) {}
+        MeshLineage(const MeshLineage& other):token(other.token),version(other.version),losses(other.losses),changed_seq(other.changed_seq),writer(false) {}
         MeshLineage& operator=(const MeshLineage& other) {
-            if(this!=&other) {token=other.token;version=other.version;losses=other.losses;writer=false;}
+            if(this!=&other) {token=other.token;version=other.version;losses=other.losses;changed_seq=other.changed_seq;writer=false;}
             return *this;
         }
         // A moved-from Cache has unspecified container contents. It must not
         // retain the old writer identity or compare equal to another moved-from
         // cache; its next change starts a fresh lineage.
-        MeshLineage(MeshLineage&& other) noexcept :token(std::move(other.token)),version(other.version),losses(other.losses),writer(other.writer) {
-            other.version=other.losses=0;other.writer=false;
+        MeshLineage(MeshLineage&& other) noexcept :token(std::move(other.token)),version(other.version),losses(other.losses),changed_seq(other.changed_seq),writer(other.writer) {
+            other.version=other.losses=other.changed_seq=0;other.writer=false;
         }
         MeshLineage& operator=(MeshLineage&& other) noexcept {
-            if(this!=&other) {token=std::move(other.token);version=other.version;losses=other.losses;writer=other.writer;other.version=other.losses=0;other.writer=false;}
-            else {token.reset();version=losses=0;writer=false;}
+            if(this!=&other) {token=std::move(other.token);version=other.version;losses=other.losses;changed_seq=other.changed_seq;writer=other.writer;other.version=other.losses=other.changed_seq=0;other.writer=false;}
+            else {token.reset();version=losses=changed_seq=0;writer=false;}
             return *this;
         }
         void change(bool loss,Vec3 coord={}) {
-            if(!writer || version==std::numeric_limits<std::uint64_t>::max() || (loss && losses==std::numeric_limits<std::uint64_t>::max())) {
-                token=std::make_shared<Token>();version=0;losses=0;writer=true;
+            if(!writer || version==std::numeric_limits<std::uint64_t>::max() ||
+               changed_seq==std::numeric_limits<std::uint64_t>::max() ||
+               (loss && losses==std::numeric_limits<std::uint64_t>::max())) {
+                token=std::make_shared<Token>();version=0;losses=0;changed_seq=0;writer=true;
             }
             ++version;
+            std::lock_guard lock(token->mutex);
+            if(token->changed.size()<Token::ring_size)token->changed.push_back(coord);
+            else token->changed[static_cast<std::size_t>(token->total_changed%Token::ring_size)]=coord;
+            changed_seq=++token->total_changed;
             if(loss) {
-                std::lock_guard lock(token->mutex);
                 if(token->lost.size()<Token::ring_size)token->lost.push_back(coord);
                 else token->lost[static_cast<std::size_t>(token->total_losses%Token::ring_size)]=coord;
                 losses=++token->total_losses;
@@ -70,7 +77,69 @@ class Cache {
                 out.push_back(token->lost[static_cast<std::size_t>(i%Token::ring_size)]);
             return true;
         }
+        bool changed_since(const MeshLineage& old,std::vector<Vec3>& out,std::size_t max_count) const {
+            out.clear();
+            if(!token || token!=old.token || version<old.version || changed_seq<old.changed_seq)return false;
+            const auto delta=changed_seq-old.changed_seq;
+            if(delta==0)return true;
+            if(delta>Token::ring_size || delta>max_count)return false;
+            std::lock_guard lock(token->mutex);
+            if(token->total_changed-old.changed_seq>Token::ring_size)return false;
+            out.reserve(static_cast<std::size_t>(delta));
+            for(std::uint64_t i=old.changed_seq;i<changed_seq;++i)
+                out.push_back(token->changed[static_cast<std::size_t>(i%Token::ring_size)]);
+            return true;
+        }
     } mesh_lineage_;
+    // Separate lineage for SkyColumn mutations so set_sky on a copied snapshot
+    // preserves mesh_lineage_.retains(...) while still reporting sky deltas.
+    struct SkyLineage {
+        struct Token {
+            static constexpr std::size_t ring_size=8192;
+            mutable std::mutex mutex;
+            std::vector<Vec3> changed;
+            std::uint64_t total_changed=0;
+        };
+        std::shared_ptr<Token> token=std::make_shared<Token>();
+        std::uint64_t seq=0;
+        bool writer=true;
+        SkyLineage()=default;
+        SkyLineage(const SkyLineage& other):token(other.token),seq(other.seq),writer(false) {}
+        SkyLineage& operator=(const SkyLineage& other) {
+            if(this!=&other) {token=other.token;seq=other.seq;writer=false;}
+            return *this;
+        }
+        SkyLineage(SkyLineage&& other) noexcept :token(std::move(other.token)),seq(other.seq),writer(other.writer) {
+            other.seq=0;other.writer=false;
+        }
+        SkyLineage& operator=(SkyLineage&& other) noexcept {
+            if(this!=&other) {token=std::move(other.token);seq=other.seq;writer=other.writer;other.seq=0;other.writer=false;}
+            else {token.reset();seq=0;writer=false;}
+            return *this;
+        }
+        void change(Vec3 col) {
+            if(!writer || seq==std::numeric_limits<std::uint64_t>::max()) {
+                token=std::make_shared<Token>();seq=0;writer=true;
+            }
+            std::lock_guard lock(token->mutex);
+            if(token->changed.size()<Token::ring_size)token->changed.push_back(col);
+            else token->changed[static_cast<std::size_t>(token->total_changed%Token::ring_size)]=col;
+            seq=++token->total_changed;
+        }
+        bool changed_since(const SkyLineage& old,std::vector<Vec3>& out,std::size_t max_count) const {
+            out.clear();
+            if(!token || token!=old.token || seq<old.seq)return false;
+            const auto delta=seq-old.seq;
+            if(delta==0)return true;
+            if(delta>Token::ring_size || delta>max_count)return false;
+            std::lock_guard lock(token->mutex);
+            if(token->total_changed-old.seq>Token::ring_size)return false;
+            out.reserve(static_cast<std::size_t>(delta));
+            for(std::uint64_t i=old.seq;i<seq;++i)
+                out.push_back(token->changed[static_cast<std::size_t>(i%Token::ring_size)]);
+            return true;
+        }
+    } sky_lineage_;
     struct LightEntry {std::array<std::uint64_t,27> signature{};std::shared_ptr<const LightCells> value;};
     struct LightMemo {std::mutex mutex;std::unordered_map<Vec3,LightEntry,Vec3Hash> chunks;};
     std::shared_ptr<LightMemo> light_memo_=std::make_shared<LightMemo>();
@@ -172,6 +241,11 @@ public:
     bool lost_mesh_chunks_since(const Cache& old,std::vector<Vec3>& out,std::size_t max_count=MeshLineage::Token::ring_size) const {
         return mesh_lineage_.lost_since(old.mesh_lineage_,out,max_count);
     }
+    bool changes_since(const Cache& old,std::vector<Vec3>& out_chunks,std::vector<Vec3>& out_sky,
+                       std::size_t max_chunks=4096,std::size_t max_sky=1024) const {
+        return mesh_lineage_.changed_since(old.mesh_lineage_,out_chunks,max_chunks) &&
+               sky_lineage_.changed_since(old.sky_lineage_,out_sky,max_sky);
+    }
     const SkyColumn* sky_column(Vec3 c) const {
         c.y=0;const auto& shard=sky_columns_[sky_shard(c)];if(!shard)return nullptr;
         auto it=shard->find(c);return it==shard->end()?nullptr:it->second.get();
@@ -207,6 +281,7 @@ public:
             sky_evict_=(sky_evict_+1)%sky_shards;
         }
         auto& shard=writable_sky(index);
+        sky_lineage_.change(c);
         if(column) {if(!old)++sky_size_;shard[c]=std::move(column);}
         else {shard.erase(c);--sky_size_;}
     }
@@ -310,7 +385,7 @@ public:
             auto left=lookup(wx-1,wz),right=lookup(wx+1,wz),back=lookup(wx,wz-1),front=lookup(wx,wz+1);
             if(left && right && back && front) {col.rim_known=true;col.rim=std::min({left->second,right->second,back->second,front->second});}
         }
-        auto field=propagate_sky_levels(lo,width,height,depth,
+        auto field=propagate_sky_levels_fast(lo,width,height,depth,
             [&](Vec3 p) {
                 const int dx=int(p.x-base.x)+16,dy=int(p.y-base.y)+16,dz=int(p.z-base.z)+16;
                 auto chunk=local.chunks[(dx>>4)+3*((dz>>4)+3*(dy>>4))];if(!chunk)return true;
@@ -326,7 +401,7 @@ public:
         auto result=std::make_shared<const SkyField>(std::move(*field));
         {
             std::lock_guard sky_lock(sky_memo_->mutex);
-            if(sky_memo_->chunks.size()>=256 && !sky_memo_->chunks.contains(c))sky_memo_->chunks.erase(sky_memo_->chunks.begin());
+            if(sky_memo_->chunks.size()>=2048 && !sky_memo_->chunks.contains(c))sky_memo_->chunks.erase(sky_memo_->chunks.begin());
             sky_memo_->chunks[c]={sig,result};
             sky_memo_->inflight.erase(c);
         }
@@ -379,7 +454,7 @@ public:
         auto result=std::make_shared<const LightCells>(std::move(values));
         {
             std::lock_guard lock(light_memo_->mutex);
-            if(light_memo_->chunks.size()>=128 && light_memo_->chunks.find(c)==light_memo_->chunks.end())light_memo_->chunks.erase(light_memo_->chunks.begin());
+            if(light_memo_->chunks.size()>=512 && light_memo_->chunks.find(c)==light_memo_->chunks.end())light_memo_->chunks.erase(light_memo_->chunks.begin());
             light_memo_->chunks[c]={signature,result};
         }
         return result;

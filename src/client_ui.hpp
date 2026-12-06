@@ -7,8 +7,9 @@ void text(SDL_Renderer* r, int x, int y, const std::string& s, int scale, SDL_Co
     if (scale <= 0 || s.empty()) return;
     SDL_SetRenderDrawColor(r, color.r, color.g, color.b, color.a);
     const int start = x;
-    std::vector<SDL_Rect> runs;
-    runs.reserve(s.size() * 8);
+    thread_local std::vector<SDL_Rect> runs;
+    runs.clear();
+    if (runs.capacity() < s.size() * 8) runs.reserve(s.size() * 8);
     for (std::size_t i = 0; i < s.size();) {
         if (s[i] == '\n') {
             ++i;

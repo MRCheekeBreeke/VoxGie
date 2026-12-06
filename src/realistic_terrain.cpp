@@ -1133,7 +1133,7 @@ void realistic_region_vertical_bounds(std::int64_t min_x, std::int64_t min_z, in
         int max_y = 0;
         std::uint64_t seed = 0;
     };
-    thread_local std::array<BoundsEntry, 8> tls_bounds{};
+    thread_local std::array<BoundsEntry, 16> tls_bounds{};
     thread_local unsigned tls_b_hand = 0;
     for (const auto& e : tls_bounds) {
         if (e.span == span && e.min_x == min_x && e.min_z == min_z && e.seed == seed) {
@@ -1145,22 +1145,26 @@ void realistic_region_vertical_bounds(std::int64_t min_x, std::int64_t min_z, in
 
     struct BoundsShard {
         std::mutex m;
-        std::array<BoundsEntry, 64> slots{};
+        std::array<BoundsEntry, 256> slots{};
+        std::array<std::uint8_t, 64> hands{};
     };
     static std::array<BoundsShard, 64> b_shards;
     const std::uint64_t bh = mix64(static_cast<std::uint64_t>(min_x) ^
                                    mix64(static_cast<std::uint64_t>(min_z) + static_cast<std::uint64_t>(span) * 0x9E3779B1u) ^
                                    seed);
     auto& b_shard = b_shards[bh & 63u];
-    const std::size_t b_idx = static_cast<std::size_t>((bh >> 6) & 63u);
+    const std::size_t b_set = static_cast<std::size_t>((bh >> 6) & 63u);
+    const std::size_t b_base = b_set * 4u;
     {
         std::lock_guard lock(b_shard.m);
-        const auto& s = b_shard.slots[b_idx];
-        if (s.span == span && s.min_x == min_x && s.min_z == min_z && s.seed == seed) {
-            out_min_y = s.min_y;
-            out_max_y = s.max_y;
-            tls_bounds[tls_b_hand++ & 7u] = s;
-            return;
+        for (std::size_t w = 0; w < 4u; ++w) {
+            const auto& s = b_shard.slots[b_base + w];
+            if (s.span == span && s.min_x == min_x && s.min_z == min_z && s.seed == seed) {
+                out_min_y = s.min_y;
+                out_max_y = s.max_y;
+                tls_bounds[tls_b_hand++ & 15u] = s;
+                return;
+            }
         }
     }
 
@@ -1206,9 +1210,10 @@ void realistic_region_vertical_bounds(std::int64_t min_x, std::int64_t min_z, in
     const BoundsEntry built{min_x, min_z, span, out_min_y, out_max_y, seed};
     {
         std::lock_guard lock(b_shard.m);
-        b_shard.slots[b_idx] = built;
+        const std::size_t way = b_shard.hands[b_set]++ & 3u;
+        b_shard.slots[b_base + way] = built;
     }
-    tls_bounds[tls_b_hand++ & 7u] = built;
+    tls_bounds[tls_b_hand++ & 15u] = built;
 }
 
 void generate_realistic_chunk(Vec3 c, std::uint64_t seed, Chunk& out) {

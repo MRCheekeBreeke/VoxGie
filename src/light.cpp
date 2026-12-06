@@ -46,57 +46,8 @@ std::uint8_t SkyField::at(Vec3 p) const noexcept {
 }
 std::optional<SkyField> propagate_sky_levels(Vec3 origin,int width,int height,int depth,
     const std::function<bool(Vec3)>& opaque,const std::function<std::uint8_t(Vec3)>& direct_level) {
-    constexpr int max_edge=64;
-    if(!opaque || !direct_level || width<=0 || height<=0 || depth<=0 ||
-       width>max_edge || height>max_edge || depth>max_edge || !valid_voxel_position(origin))return std::nullopt;
-    Vec3 last{origin.x+width-1,origin.y+height-1,origin.z+depth-1};
-    if(!valid_voxel_position(last))return std::nullopt;
-    const std::size_t total=std::size_t(width)*std::size_t(height)*std::size_t(depth);
-    SkyField field{origin,width,height,depth,std::vector<std::uint8_t>(total)};
-    const std::size_t stride_z=std::size_t(width);
-    const std::size_t stride_y=std::size_t(width)*std::size_t(depth);
-    std::vector<std::uint8_t> blocked(total);
-    // Pack 6-bit (x, y, z) + flat index into a flat contiguous vector queue (zero deque chunk allocations, zero divisions!).
-    struct QueueItem { std::uint32_t idx; std::uint8_t x, y, z; };
-    std::vector<QueueItem> queue;
-    queue.reserve(total);
-    for(int y=0;y<height;++y) {
-        const std::size_t base_y=std::size_t(y)*stride_y;
-        for(int z=0;z<depth;++z) {
-            const std::size_t base_yz=base_y+std::size_t(z)*stride_z;
-            for(int x=0;x<width;++x) {
-                const std::size_t i=base_yz+std::size_t(x);
-                Vec3 p{origin.x+x,origin.y+y,origin.z+z};
-                const bool blk=opaque(p);
-                blocked[i]=blk;
-                if(!blk) {
-                    const auto lv=std::min<std::uint8_t>(15,direct_level(p));
-                    field.levels[i]=lv;
-                    if(lv>1)queue.push_back({static_cast<std::uint32_t>(i),static_cast<std::uint8_t>(x),static_cast<std::uint8_t>(y),static_cast<std::uint8_t>(z)});
-                }
-            }
-        }
-    }
-    std::size_t head=0;
-    while(head<queue.size()) {
-        const auto item=queue[head++];
-        const auto value=field.levels[item.idx];
-        if(value<=1)continue;
-        const auto next=static_cast<std::uint8_t>(value-1);
-        auto push_nb=[&](std::size_t j,int nx,int ny,int nz) {
-            if(!blocked[j] && field.levels[j]<next) {
-                field.levels[j]=next;
-                if(next>1)queue.push_back({static_cast<std::uint32_t>(j),static_cast<std::uint8_t>(nx),static_cast<std::uint8_t>(ny),static_cast<std::uint8_t>(nz)});
-            }
-        };
-        if(item.x+1<width) push_nb(item.idx+1,item.x+1,item.y,item.z);
-        if(item.x>0)       push_nb(item.idx-1,item.x-1,item.y,item.z);
-        if(item.y+1<height)push_nb(item.idx+stride_y,item.x,item.y+1,item.z);
-        if(item.y>0)       push_nb(item.idx-stride_y,item.x,item.y-1,item.z);
-        if(item.z+1<depth) push_nb(item.idx+stride_z,item.x,item.y,item.z+1);
-        if(item.z>0)       push_nb(item.idx-stride_z,item.x,item.y,item.z-1);
-    }
-    return field;
+    if(!opaque || !direct_level)return std::nullopt;
+    return propagate_sky_levels_fast(origin,width,height,depth,opaque,direct_level);
 }
 
 std::optional<SkyField> propagate_sky(Vec3 origin,int width,int height,int depth,
