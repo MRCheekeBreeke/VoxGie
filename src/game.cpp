@@ -543,7 +543,7 @@ int main(int argc, char** argv) {
                             if(y>=170 && y<210) {if(!editing_nickname){nickname_backup=settings.nickname;editing_nickname=true;SDL_StartTextInput();}}
                             else if(y>=220 && y<260) {
                                 finish_nickname();
-                                if(has_cli_world) { chosen=true; }
+                                if(has_cli_world || external || menu_smoke || experimental_smoke || social_menu_smoke) { chosen=true; }
                                 else { refresh_worlds(); page=Menu::worlds; }
                             }
                             else if(y>=280 && y<320) {finish_nickname();page=Menu::servers;SDL_StartTextInput();last_scan=Clock::time_point{};}
