@@ -1495,7 +1495,7 @@ public:
                     if(submitted_entities<8 && entity_worker_->submit(e))++submitted_entities;
                 } else if(!sync_built_entity) {
                     sync_built_entity=true;
-                    auto mesh=mesh_entity(*e);
+                    auto mesh=mesh_entity_merged(*e);
                     install_entity(e->id(),e->revision(),mesh.anchor,encode_entity(mesh));
                 }
             }
@@ -1512,8 +1512,8 @@ public:
         };
         std::vector<Vertex> extra;
         if(cast_sun_shadows) {
-            constexpr double shadow_half_xy=160.0;
-            constexpr double shadow_half_z =320.0;
+            constexpr double shadow_half_xy=136.0;
+            constexpr double shadow_half_z =296.0;
             constexpr double texel_world   =(2.0*shadow_half_xy)/double(shadow_map_size);
             Vector up_ref=(std::abs(sun_dir.y)>0.92)?Vector{0.0,0.0,1.0}:Vector{0.0,1.0,0.0};
             Vector sun_r{
@@ -2135,26 +2135,40 @@ public:
             const int r2=brush*brush;
             const int inner_r=(brush>=2)?(brush-1):0;
             const int inner_r2=(brush>=2)?(inner_r*inner_r):-1;
+            Vec3 br_mru_coord{std::numeric_limits<std::int64_t>::max(),0,0};
+            const CachedChunk* br_mru_chunk=nullptr;
+            bool br_mru_valid=false;
+            auto br_sample=[&](Vec3 q)->Voxel {
+                if(!valid_voxel_position(q))return air;
+                const auto a=address_of(q);
+                if(!br_mru_valid || !(a.chunk==br_mru_coord)) {
+                    br_mru_coord=a.chunk;
+                    br_mru_chunk=cache.get(a.chunk);
+                    br_mru_valid=true;
+                }
+                if(!br_mru_chunk || br_mru_chunk->empty)return air;
+                return br_mru_chunk->blocks[index(a.x,a.y,a.z)];
+            };
             for(int y=-brush;y<=brush;++y) for(int z=-brush;z<=brush;++z) for(int x=-brush;x<=brush;++x) {
                 const int d2=x*x+y*y+z*z;
                 if(d2>r2) continue;
                 Vec3 p{selected.cell.x+x,selected.cell.y+y,selected.cell.z+z};
                 if(selected.entity) {
                     Vec3 local{selected.local.x+x,selected.local.y+y,selected.local.z+z};
-                    if(!selected.entity->cells().contains(local))continue;
+                    if(selected.entity->voxel_at(local)==air)continue;
                     if(d2<=inner_r2 &&
-                       selected.entity->cells().contains(Vec3{local.x+1,local.y,local.z}) &&
-                       selected.entity->cells().contains(Vec3{local.x-1,local.y,local.z}) &&
-                       selected.entity->cells().contains(Vec3{local.x,local.y+1,local.z}) &&
-                       selected.entity->cells().contains(Vec3{local.x,local.y-1,local.z}) &&
-                       selected.entity->cells().contains(Vec3{local.x,local.y,local.z+1}) &&
-                       selected.entity->cells().contains(Vec3{local.x,local.y,local.z-1})) continue;
+                       selected.entity->voxel_at(Vec3{local.x+1,local.y,local.z})!=air &&
+                       selected.entity->voxel_at(Vec3{local.x-1,local.y,local.z})!=air &&
+                       selected.entity->voxel_at(Vec3{local.x,local.y+1,local.z})!=air &&
+                       selected.entity->voxel_at(Vec3{local.x,local.y-1,local.z})!=air &&
+                       selected.entity->voxel_at(Vec3{local.x,local.y,local.z+1})!=air &&
+                       selected.entity->voxel_at(Vec3{local.x,local.y,local.z-1})!=air) continue;
                 } else {
-                    const Voxel sv=sample(cache,p,false);
+                    const Voxel sv=br_sample(p);
                     if(sv==air || sv==water) continue;
                     if(d2<=inner_r2) {
                         auto solid_at=[&](std::int64_t nx,std::int64_t ny,std::int64_t nz) {
-                            const Voxel nv=sample(cache,Vec3{nx,ny,nz},false);
+                            const Voxel nv=br_sample(Vec3{nx,ny,nz});
                             return nv!=air && nv!=water;
                         };
                         if(solid_at(p.x+1,p.y,p.z) && solid_at(p.x-1,p.y,p.z) &&

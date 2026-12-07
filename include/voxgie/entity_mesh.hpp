@@ -10,4 +10,6 @@ struct EntityMesh {
     std::vector<MeshQuad> quads;
 };
 EntityMesh mesh_entity(const EntityReplica& entity);
+// Greedy-merged coplanar faces with identical material & per-corner AO for GPU VBOs.
+EntityMesh mesh_entity_merged(const EntityReplica& entity);
 }

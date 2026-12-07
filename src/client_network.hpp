@@ -540,13 +540,24 @@ class Network {
                     pos=position_; yaw=yaw_; pitch=pitch_;
                     vx=vx_; vy=vy_; vz=vz_; flags=anim_flags_;
                 }
+                char buf[384];
+                char* p=buf;
+                auto push_d=[&](double val,int prec) {
+                    *p++=' ';
+                    auto [next,ec]=std::to_chars(p,buf+sizeof(buf),val,std::chars_format::general,prec);
+                    if(ec==std::errc{}) p=next;
+                    else *p++='0';
+                };
                 if(!rigid6d_mode) {
-                    return " "+std::to_string(pos.x)+" "+std::to_string(pos.y)+" "+std::to_string(pos.z);
+                    push_d(pos.x,9); push_d(pos.y,9); push_d(pos.z,9);
+                    return std::string(buf,static_cast<std::size_t>(p-buf));
                 }
-                std::ostringstream ss;
-                ss<<std::setprecision(9)<<' '<<pos.x<<' '<<pos.y<<' '<<pos.z
-                  <<' '<<yaw<<' '<<pitch<<' '<<vx<<' '<<vy<<' '<<vz<<' '<<flags;
-                return ss.str();
+                push_d(pos.x,9); push_d(pos.y,9); push_d(pos.z,9);
+                push_d(yaw,9); push_d(pitch,9);
+                push_d(vx,9); push_d(vy,9); push_d(vz,9);
+                *p++=' ';
+                p=std::to_chars(p,buf+sizeof(buf),flags).ptr;
+                return std::string(buf,static_cast<std::size_t>(p-buf));
             };
             const auto entity_period=rigid6d_mode?std::chrono::milliseconds(50):std::chrono::milliseconds(100);
             const auto state_period=rigid6d_mode?std::chrono::milliseconds(20):std::chrono::milliseconds(100);

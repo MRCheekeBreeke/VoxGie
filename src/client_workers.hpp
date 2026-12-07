@@ -214,7 +214,7 @@ private:
             {std::unique_lock lock(mutex_);wake_.wait(lock,[&]{return stopping_ || !jobs_.empty();});
              if(stopping_)return;entity=std::move(jobs_.front());jobs_.pop_front();}
             Result result;result.id=entity->id();result.revision=entity->revision();
-            try {auto mesh=mesh_entity(*entity);result.anchor=mesh.anchor;result.vertices=encode_(mesh);}catch(...) {result.error=std::current_exception();}
+            try {auto mesh=mesh_entity_merged(*entity);result.anchor=mesh.anchor;result.vertices=encode_(mesh);}catch(...) {result.error=std::current_exception();}
             {std::lock_guard lock(mutex_);if(stopping_)return;ready_.push_back(std::move(result));}
         }
     }

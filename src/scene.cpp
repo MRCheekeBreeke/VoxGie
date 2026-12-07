@@ -217,10 +217,10 @@ std::optional<VoxelBody> try_commit_quarter_turn(const VoxelBody& body,const Rot
 Vec3 world_pos(const VoxelBody& b,Vec3 p,bool display) {
     auto o=b.origin();return {o.x+p.x,o.y+p.y+(display && b.offset_y()>=0.5?1:0),o.z+p.z};
 }
-std::vector<Vec3> occupied_cells(const StoredBody& b) {
+std::vector<Vec3> occupied_cells(const StoredBody& b,const BodyCollider6D* col6d=nullptr) {
     std::vector<Vec3> result;
     if(b.rigid6d) {
-        return compute_occupied_cells_6d(b.body.cells(),*b.rigid6d);
+        return compute_occupied_cells_6d(b.body.cells(),*b.rigid6d,col6d);
     } else if(b.rotation) {
         auto angle=b.rotation->angle();
         if(b.body.sweep_rotation(b.rotation->pivot(),angle,angle,[](Vec3){return false;},250000,&result)!=RotationCheck::clear)
@@ -249,6 +249,11 @@ Scene::Scene(World& world,Storage& storage,bool physics_enabled):world_(world),s
     last_water_count_=world_.waters().size();
     refresh_entities();refresh_view();
 }
+Scene::~Scene() {
+    if(storage_.fast_io() && !storage_.poisoned() && (dirty_ || storage_.has_deferred())) {
+        try { std::string ignore; checkpoint(ignore); } catch(...) {}
+    }
+}
 bool Scene::has_rotation() const noexcept {
     return std::any_of(bodies_.begin(),bodies_.end(),[](const StoredBody& b){return bool(b.rotation) || bool(b.rigid6d);});
 }
@@ -269,9 +274,18 @@ bool Scene::has_activity() const noexcept {
         if(!b.rigid6d || !b.rigid6d->sleeping)return true;
         if(!player_actors_.empty()) {
             const Vec3d com=b.rigid6d->com_pos;
+            double brad=16.0;
+            if(auto cit=collider_cache_.find(b.id);cit!=collider_cache_.end()) {
+                brad=cit->second.collider.mass.bounding_radius;
+            }
             for(const auto& pl:player_actors_) {
                 const Vec3d pc{pl.feet.x,pl.feet.y+pl.height*0.5,pl.feet.z};
-                if((com-pc).norm_sq()<=3600.0)return true; // within 60 voxels (6 m)
+                const double half_diag=std::hypot(pl.half_width*1.42,pl.height*0.5)+1.5;
+                const double reach=brad+half_diag;
+                const double d2=(com-pc).norm_sq();
+                if(d2<=reach*reach && (pl.velocity.norm_sq()>1e-4 || d2<=(brad+pl.half_width+1.0)*(brad+pl.half_width+1.0))) {
+                    return true;
+                }
             }
         }
     }
@@ -305,6 +319,7 @@ void Scene::wake_region(Vec3 centre,int radius) {
         if(d.norm_sq()<=reach*reach) {
             b.rigid6d->sleeping=false;
             b.rigid6d->sleep_time=0.0;
+            ++entity_list_epoch_;
         }
     }
 }
@@ -390,7 +405,7 @@ const std::vector<Vec3>& Scene::body_occupancy(const StoredBody& b) {
         }
         OccupancyCache c{};
         c.revision=geometry->revision;c.is_6d=true;c.com_6d=st.com_pos;c.orient_6d=st.orient;
-        c.cells=occupied_cells(b);
+        c.cells=occupied_cells(b,&body_collider_6d(b));
         return occupancy_cache_.insert_or_assign(b.id,std::move(c)).first->second.cells;
     }
     int axis=-1,sign=0;Vec3 pivot{};double angle=0;
@@ -437,13 +452,18 @@ void Scene::refresh_entities() {
     next_load_check_.clear();
     for(auto it=occupancy_cache_.begin();it!=occupancy_cache_.end();)if(!entity_geometry_.contains(it->first))it=occupancy_cache_.erase(it);else ++it;
     for(auto it=collider_cache_.begin();it!=collider_cache_.end();)if(!entity_geometry_.contains(it->first))it=collider_cache_.erase(it);else ++it;
+    ++entity_list_epoch_;
 }
 void Scene::refresh_view() {
+    ++entity_list_epoch_;
     std::unordered_map<Vec3,Voxel,Vec3Hash> overlay;
     std::unordered_map<Vec3,std::vector<std::uint64_t>,Vec3Hash> occupied;
     std::unordered_set<Vec3,Vec3Hash> occupancy;
     std::unordered_map<std::uint64_t,const StoredBody*> by_id;
-    for(const auto& b:bodies_)by_id.emplace(b.id,&b);
+    const bool any_non_6d=std::any_of(bodies_.begin(),bodies_.end(),[](const StoredBody& b){return !b.rigid6d;});
+    if(any_non_6d) {
+        for(const auto& b:bodies_)by_id.emplace(b.id,&b);
+    }
     std::unordered_map<std::uint64_t,std::unordered_set<std::uint64_t>> compatible_pairs;
     auto compatible=[&](const StoredBody& a,const StoredBody& b) {
         if(a.rigid6d || b.rigid6d)return true;
@@ -451,8 +471,6 @@ void Scene::refresh_view() {
         if(!a.rotation || !b.rotation || !(a.body.origin()==b.body.origin()) || a.rotation->angle()!=b.rotation->angle())return false;
         auto x=a.rotation->pivot(),y=b.rotation->pivot();
         if(x.axis!=y.axis || x.sign!=y.sign || !(x.pivot==y.pivot))return false;
-        // These are fragments of the same lattice transform. Disjoint local
-        // voxels cannot geometrically overlap, even if their AABBs do.
         const auto* smaller=&a.body.cells();const auto* larger=&b.body.cells();
         if(smaller->size()>larger->size())std::swap(smaller,larger);
         for(const auto& [p,v]:*smaller){(void)v;if(larger->contains(p))return false;}
@@ -463,11 +481,15 @@ void Scene::refresh_view() {
         for(auto id:ids)if(id!=b.id && !compatible(*by_id.at(id),b))throw std::runtime_error("Bodies overlap");
         if(std::find(ids.begin(),ids.end(),b.id)==ids.end())ids.push_back(b.id);
     };
-    std::unordered_map<Vec3,Chunk,Vec3Hash> chunks;
+    Vec3 mru_coord{std::numeric_limits<std::int64_t>::max(),0,0};
+    const Chunk* mru_chunk=nullptr;
     auto solid=[&](Vec3 p) {
-        auto a=address_of(p);auto it=chunks.find(a.chunk);
-        if(it==chunks.end())it=chunks.emplace(a.chunk,world_.chunk(a.chunk)).first;
-        auto v=it->second[index(a.x,a.y,a.z)];
+        const auto a=address_of(p);
+        if(!(a.chunk==mru_coord) || !mru_chunk) {
+            mru_coord=a.chunk;
+            mru_chunk=&world_.chunk_ref(a.chunk);
+        }
+        const auto v=(*mru_chunk)[index(a.x,a.y,a.z)];
         return v!=air && v!=water;
     };
     for(const auto& b:bodies_) {
@@ -495,9 +517,6 @@ void Scene::refresh_view() {
                 auto ycell=static_cast<std::int64_t>(std::floor(h*s+y*c));
                 Vec3 q=pivot.axis==0?Vec3{origin.x+pivot.pivot.x+hcell,origin.y+pivot.pivot.y+ycell,origin.z+p.z}
                                        :Vec3{origin.x+p.x,origin.y+pivot.pivot.y+ycell,origin.z+pivot.pivot.z+hcell};
-                // The legacy overlay is only an approximation; rotated worlds
-                // cannot be accessed by legacy clients. Duplicate centres are
-                // harmless because the authoritative geometry remains separate.
                 if(valid_voxel_position(q) && !solid(q))overlay.emplace(q,v);
             }
             continue;
@@ -513,9 +532,11 @@ void Scene::refresh_view() {
             if(!valid_voxel_position(visible) || !overlay.emplace(visible,v).second)throw std::runtime_error("Body view overlaps or leaves world");
         }
     }
-    occupancy.reserve(occupancy.size()+occupied.size());
-    for(auto [p,id]:occupied){(void)id;occupancy.insert(p);}
-    world_.set_body_overlay(overlay,occupancy);
+    if(!occupied.empty()) {
+        occupancy.reserve(occupancy.size()+occupied.size());
+        for(auto [p,id]:occupied){(void)id;occupancy.insert(p);}
+    }
+    world_.set_body_overlay(std::move(overlay),std::move(occupancy));
 }
 std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
     if(!valid_voxel_position(centre))return "ERR range\n";
@@ -977,18 +998,24 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
         }
     }
     bool moved=false,geometry_changed=false;
-    std::unordered_map<Vec3,Chunk,Vec3Hash> collision_chunks;
-    auto terrain=[&](Vec3 p) {
-        auto a=address_of(p);auto it=collision_chunks.find(a.chunk);
-        if(it==collision_chunks.end())it=collision_chunks.emplace(a.chunk,world_.chunk(a.chunk)).first;
-        auto v=it->second[index(a.x,a.y,a.z)];
-        return v!=air && v!=water;
+    Vec3 col_mru_coord{std::numeric_limits<std::int64_t>::max(),0,0};
+    const Chunk* col_mru_chunk=nullptr;
+    auto reset_col_mru=[&]() noexcept {
+        col_mru_coord={std::numeric_limits<std::int64_t>::max(),0,0};
+        col_mru_chunk=nullptr;
     };
     auto read_raw_terrain=[&](Vec3 p)->Voxel {
         if(!valid_voxel_position(p))return stone;
-        auto a=address_of(p);auto it=collision_chunks.find(a.chunk);
-        if(it==collision_chunks.end())it=collision_chunks.emplace(a.chunk,world_.chunk(a.chunk)).first;
-        return it->second[index(a.x,a.y,a.z)];
+        const auto a=address_of(p);
+        if(!(a.chunk==col_mru_coord) || !col_mru_chunk) {
+            col_mru_coord=a.chunk;
+            col_mru_chunk=&world_.chunk_ref(a.chunk);
+        }
+        return (*col_mru_chunk)[index(a.x,a.y,a.z)];
+    };
+    auto terrain=[&](Vec3 p) {
+        const auto v=read_raw_terrain(p);
+        return v!=air && v!=water;
     };
 
     if((rigid6d_mode_ || has_rigid6d()) && !bodies_.empty()) {
@@ -1005,6 +1032,7 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
         if(step_rigid6d_simulation(slots,player_actors_,read_raw_terrain,dt,&impacts)) {
             moved=true;
         }
+        ++entity_list_epoch_;
 
         const double clamped_dt=std::clamp(dt,0.005,0.05);
         bool did_fracture_6d=false;
@@ -1035,7 +1063,7 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                 auto w_write=[&](Vec3 p,Voxel v) {
                     auto a=address_of(p);
                     auto it=w_changed.find(a.chunk);
-                    if(it==w_changed.end())it=w_changed.emplace(a.chunk,world_.chunk(a.chunk)).first;
+                    if(it==w_changed.end())it=w_changed.emplace(a.chunk,world_.chunk_ref(a.chunk)).first;
                     it->second[index(a.x,a.y,a.z)]=v;
                 };
 
@@ -1286,10 +1314,10 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                             std::vector<std::pair<Vec3,Chunk>> updates;updates.reserve(w_changed.size());
                             for(auto& e:w_changed)updates.push_back(e);
                             std::string error;
-                            if(storage_.set_scene(world_,updates,next_bodies,error)) {
+                            if(storage_.stage_fast_scene(world_,updates,next_bodies,error)) {
                                 bodies_=std::move(next_bodies);
                                 next_id_=next_id;
-                                collision_chunks.clear();
+                                reset_col_mru();
                                 for(auto gp:new_grains)if(is_grain(world_.get(gp)))active_grains_.insert(gp);
                                 for(auto sp:smashed_positions)wake_region(sp,2);
                                 refresh_entities();
@@ -1395,7 +1423,7 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                                             const Vec3 cand{bp.x+off.x,bp.y+off.y,bp.z+off.z};
                                             if(!valid_voxel_position(cand) || nocc.contains(cand) || external_blocked(cand))continue;
                                             auto a=address_of(cand);auto cit=d_ch.find(a.chunk);
-                                            if(cit==d_ch.end())cit=d_ch.emplace(a.chunk,world_.chunk(a.chunk)).first;
+                                            if(cit==d_ch.end())cit=d_ch.emplace(a.chunk,world_.chunk_ref(a.chunk)).first;
                                             auto& dst=cit->second[index(a.x,a.y,a.z)];
                                             if(dst==air){dst=gv;sp_gr.push_back(cand);break;}
                                         }
@@ -1405,8 +1433,9 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                                         std::sort(next_bodies.begin(),next_bodies.end(),[](const StoredBody& a,const StoredBody& b){return a.id<b.id;});
                                         std::vector<std::pair<Vec3,Chunk>> up;up.reserve(d_ch.size());for(auto& e:d_ch)up.push_back(e);
                                         std::string error;
-                                        if(storage_.set_scene(world_,up,next_bodies,error)) {
+                                        if(storage_.stage_fast_scene(world_,up,next_bodies,error)) {
                                             bodies_=std::move(next_bodies);next_id_=next_id;
+                                            reset_col_mru();
                                             for(auto gp:sp_gr)active_grains_.insert(gp);
                                             refresh_entities();dirty_=false;moved=true;did_fracture_6d=true;break;
                                         } else if(storage_.poisoned()) {
@@ -1557,7 +1586,7 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                     if(!valid_voxel_position(cand) || new_occ.contains(cand) || external_blocked(cand))continue;
                     auto a=address_of(cand);
                     auto cit=d_changed.find(a.chunk);
-                    if(cit==d_changed.end())cit=d_changed.emplace(a.chunk,world_.chunk(a.chunk)).first;
+                    if(cit==d_changed.end())cit=d_changed.emplace(a.chunk,world_.chunk_ref(a.chunk)).first;
                     auto& dst=cit->second[index(a.x,a.y,a.z)];
                     if(dst==air) { dst=gv; sp_grains.push_back(cand); break; }
                 }
@@ -1569,9 +1598,10 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                 std::vector<std::pair<Vec3,Chunk>> updates;updates.reserve(d_changed.size());
                 for(auto& e:d_changed)updates.push_back(e);
                 std::string error;
-                if(storage_.set_scene(world_,updates,next_bodies,error)) {
+                if(storage_.stage_fast_scene(world_,updates,next_bodies,error)) {
                     bodies_=std::move(next_bodies);
                     next_id_=next_id;
+                    reset_col_mru();
                     for(auto gp:sp_grains)active_grains_.insert(gp);
                     finite_water_settled_=false;
                     refresh_entities();
@@ -1723,7 +1753,7 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
         }
         bodies_=std::move(next_bodies);
         next_id_=next_id;
-        collision_chunks.clear();
+        reset_col_mru();
         occupied.clear();
         refresh_entities();
         for(const auto& sb:bodies_)add_body(sb);
@@ -1862,7 +1892,7 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
         }
         bodies_=std::move(next_bodies);
         next_id_=next_id;
-        collision_chunks.clear();
+        reset_col_mru();
         occupied.clear();
         occupancy_cache_.clear();
         refresh_entities();
@@ -2259,16 +2289,15 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
         std::vector<Vec3> seeds(structural_check_frontier_.begin(),structural_check_frontier_.end());
         std::sort(seeds.begin(),seeds.end(),[](Vec3 a,Vec3 b){if(a.y!=b.y)return a.y<b.y;if(a.z!=b.z)return a.z<b.z;return a.x<b.x;});
         structural_check_frontier_.clear();
-        std::unordered_map<Vec3,Chunk,Vec3Hash> st_changed,st_cache;
+        std::unordered_map<Vec3,Chunk,Vec3Hash> st_changed;
         auto st_read=[&](Vec3 p)->Voxel {
             auto a=address_of(p);
             auto it=st_changed.find(a.chunk);if(it!=st_changed.end())return it->second[index(a.x,a.y,a.z)];
-            auto old=st_cache.find(a.chunk);if(old==st_cache.end())old=st_cache.emplace(a.chunk,world_.chunk(a.chunk)).first;
-            return old->second[index(a.x,a.y,a.z)];
+            return world_.chunk_ref(a.chunk)[index(a.x,a.y,a.z)];
         };
         auto st_write=[&](Vec3 p,Voxel v) {
             auto a=address_of(p);
-            auto it=st_changed.find(a.chunk);if(it==st_changed.end())it=st_changed.emplace(a.chunk,world_.chunk(a.chunk)).first;
+            auto it=st_changed.find(a.chunk);if(it==st_changed.end())it=st_changed.emplace(a.chunk,world_.chunk_ref(a.chunk)).first;
             it->second[index(a.x,a.y,a.z)]=v;
         };
         std::vector<StoredBody> next_bodies=bodies_;
@@ -2413,7 +2442,7 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                 std::vector<std::pair<Vec3,Chunk>> up;up.reserve(st_changed.size());for(auto& e:st_changed)up.push_back(e);
                 std::string error;
                 const bool snap=bodies_added || !bodies_.empty();
-                if(snap ? storage_.set_scene(world_,up,next_bodies,error) : storage_.set_chunks(world_,up,error)) {
+                if(snap ? storage_.stage_fast_scene(world_,up,next_bodies,error) : storage_.stage_fast_chunks(world_,up,error)) {
                     for(auto gp:sp_grains)active_grains_.insert(gp);
                     finite_water_settled_=false;
                     if(bodies_added){bodies_=std::move(next_bodies);next_id_=next_id;refresh_entities();refresh_view();}
@@ -2434,16 +2463,15 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
         std::vector<Vec3> sfront(soil_slump_frontier_.begin(),soil_slump_frontier_.end());
         std::sort(sfront.begin(),sfront.end(),[](Vec3 a,Vec3 b){if(a.y!=b.y)return a.y<b.y;if(a.z!=b.z)return a.z<b.z;return a.x<b.x;});
         std::unordered_set<Vec3,Vec3Hash> next_soil;
-        std::unordered_map<Vec3,Chunk,Vec3Hash> sl_changed,sl_cache;
+        std::unordered_map<Vec3,Chunk,Vec3Hash> sl_changed;
         auto sl_read=[&](Vec3 p)->Voxel {
             auto a=address_of(p);
             auto it=sl_changed.find(a.chunk);if(it!=sl_changed.end())return it->second[index(a.x,a.y,a.z)];
-            auto old=sl_cache.find(a.chunk);if(old==sl_cache.end())old=sl_cache.emplace(a.chunk,world_.chunk(a.chunk)).first;
-            return old->second[index(a.x,a.y,a.z)];
+            return world_.chunk_ref(a.chunk)[index(a.x,a.y,a.z)];
         };
         auto sl_write=[&](Vec3 p,Voxel v) {
             auto a=address_of(p);
-            auto it=sl_changed.find(a.chunk);if(it==sl_changed.end())it=sl_changed.emplace(a.chunk,world_.chunk(a.chunk)).first;
+            auto it=sl_changed.find(a.chunk);if(it==sl_changed.end())it=sl_changed.emplace(a.chunk,world_.chunk_ref(a.chunk)).first;
             it->second[index(a.x,a.y,a.z)]=v;
         };
         auto sl_open=[&](Vec3 p)->bool {
@@ -2520,7 +2548,7 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                 std::vector<std::pair<Vec3,Chunk>> up;up.reserve(sl_changed.size());for(auto& e:sl_changed)up.push_back(e);
                 std::string error;
                 if(storage_.fast_io()) {
-                    if(!storage_.set_chunks(world_,up,error))throw std::runtime_error("Soil slump write failed: "+error);
+                    if(!storage_.stage_fast_chunks(world_,up,error))throw std::runtime_error("Soil slump write failed: "+error);
                     if(!bodies_.empty())dirty_=true;
                 } else {
                     if(!storage_.set_scene(world_,up,bodies_,error))throw std::runtime_error("Soil slump transaction failed: "+error);
@@ -2618,7 +2646,7 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
             std::vector<std::pair<Vec3,Chunk>> updates;updates.reserve(changed.size());for(auto& e:changed)updates.push_back(e);
             std::string error;
             if(storage_.fast_io()) {
-                if(!storage_.set_chunks(world_,updates,error))throw std::runtime_error("Granular chunk write failed: "+error);
+                if(!storage_.stage_fast_chunks(world_,updates,error))throw std::runtime_error("Granular chunk write failed: "+error);
                 if(!bodies_.empty())dirty_=true;
             } else {
                 if(!storage_.set_scene(world_,updates,bodies_,error))throw std::runtime_error("Granular transaction failed: "+error);
@@ -2640,16 +2668,15 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
             return a.x<b.x;
         });
         std::unordered_set<Vec3,Vec3Hash> next_frontier;
-        std::unordered_map<Vec3,Chunk,Vec3Hash> sw_changed,sw_cache;
+        std::unordered_map<Vec3,Chunk,Vec3Hash> sw_changed;
         auto sw_read=[&](Vec3 p)->Voxel {
             auto a=address_of(p);
             auto it=sw_changed.find(a.chunk);if(it!=sw_changed.end())return it->second[index(a.x,a.y,a.z)];
-            auto old=sw_cache.find(a.chunk);if(old==sw_cache.end())old=sw_cache.emplace(a.chunk,world_.chunk(a.chunk)).first;
-            return old->second[index(a.x,a.y,a.z)];
+            return world_.chunk_ref(a.chunk)[index(a.x,a.y,a.z)];
         };
         auto sw_write=[&](Vec3 p,Voxel v) {
             auto a=address_of(p);
-            auto it=sw_changed.find(a.chunk);if(it==sw_changed.end())it=sw_changed.emplace(a.chunk,world_.chunk(a.chunk)).first;
+            auto it=sw_changed.find(a.chunk);if(it==sw_changed.end())it=sw_changed.emplace(a.chunk,world_.chunk_ref(a.chunk)).first;
             it->second[index(a.x,a.y,a.z)]=v;
         };
         auto sw_free_air=[&](Vec3 p)->bool {
@@ -2767,7 +2794,7 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                 for(auto& e:sw_changed)updates.push_back(e);
                 std::string error;
                 if(storage_.fast_io()) {
-                    if(!storage_.set_chunks(world_,updates,error))throw std::runtime_error("Static water chunk write failed: "+error);
+                    if(!storage_.stage_fast_chunks(world_,updates,error))throw std::runtime_error("Static water chunk write failed: "+error);
                     if(!bodies_.empty())dirty_=true;
                 } else {
                     if(!storage_.set_scene(world_,updates,bodies_,error))throw std::runtime_error("Static water transaction failed: "+error);
@@ -2788,11 +2815,9 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
     }
     if(!world_.waters().empty() && !finite_water_settled_ && grain_tick_%2==0) {
         WaterField water_field(grain_tick_/2);
-        std::unordered_map<Vec3,Chunk,Vec3Hash> water_cache;
         auto read_water=[&](Vec3 p) {
-            auto a=address_of(p);auto it=water_cache.find(a.chunk);
-            if(it==water_cache.end())it=water_cache.emplace(a.chunk,world_.chunk(a.chunk)).first;
-            return it->second[index(a.x,a.y,a.z)];
+            auto a=address_of(p);
+            return world_.chunk_ref(a.chunk)[index(a.x,a.y,a.z)];
         };
         for(auto p:world_.waters())water_field.set(p,water_amount(read_water(p)));
         auto units=water_field.units();
@@ -2805,7 +2830,7 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
             std::unordered_map<Vec3,Chunk,Vec3Hash> updates_by_chunk;
             auto write_water=[&](Vec3 p,Voxel v) {
                 auto a=address_of(p);auto it=updates_by_chunk.find(a.chunk);
-                if(it==updates_by_chunk.end())it=updates_by_chunk.emplace(a.chunk,world_.chunk(a.chunk)).first;
+                if(it==updates_by_chunk.end())it=updates_by_chunk.emplace(a.chunk,world_.chunk_ref(a.chunk)).first;
                 it->second[index(a.x,a.y,a.z)]=v;
             };
             for(auto p:world_.waters()) if(water_field.get(p)!=water_amount(read_water(p)))write_water(p,air);
@@ -2831,7 +2856,7 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                 std::vector<std::pair<Vec3,Chunk>> updates;updates.reserve(updates_by_chunk.size());for(auto& e:updates_by_chunk)updates.push_back(e);
                 std::string error;
                 if(storage_.fast_io()) {
-                    if(!storage_.set_chunks(world_,updates,error))throw std::runtime_error("Water chunk write failed: "+error);
+                    if(!storage_.stage_fast_chunks(world_,updates,error))throw std::runtime_error("Water chunk write failed: "+error);
                     if(!bodies_.empty())dirty_=true;
                 } else {
                     if(!storage_.set_scene(world_,updates,bodies_,error))throw std::runtime_error("Water transaction failed: "+error);
@@ -2870,15 +2895,14 @@ bool Scene::step_player_footprint(double old_x,double old_y,double old_z,double 
     const std::int64_t pminz=static_cast<std::int64_t>(std::floor(new_z-3.0));
     const std::int64_t pmaxz=static_cast<std::int64_t>(std::floor(new_z+3.0));
 
-    std::unordered_map<Vec3,Chunk,Vec3Hash> changed,cache;
+    std::unordered_map<Vec3,Chunk,Vec3Hash> changed;
     auto read_cell=[&](Vec3 p)->Voxel {
         auto a=address_of(p);auto it=changed.find(a.chunk);if(it!=changed.end())return it->second[index(a.x,a.y,a.z)];
-        auto old=cache.find(a.chunk);if(old==cache.end())old=cache.emplace(a.chunk,world_.chunk(a.chunk)).first;
-        return old->second[index(a.x,a.y,a.z)];
+        return world_.chunk_ref(a.chunk)[index(a.x,a.y,a.z)];
     };
     auto write_cell=[&](Vec3 p,Voxel v) {
         auto a=address_of(p);auto it=changed.find(a.chunk);
-        if(it==changed.end())it=changed.emplace(a.chunk,world_.chunk(a.chunk)).first;
+        if(it==changed.end())it=changed.emplace(a.chunk,world_.chunk_ref(a.chunk)).first;
         it->second[index(a.x,a.y,a.z)]=v;
     };
 
@@ -2911,7 +2935,10 @@ bool Scene::step_player_footprint(double old_x,double old_y,double old_z,double 
     std::vector<std::pair<Vec3,Chunk>> updates;updates.reserve(changed.size());
     for(auto& e:changed)updates.push_back(e);
     std::string error;
-    if(!bodies_.empty()) {
+    if(storage_.fast_io()) {
+        if(!storage_.stage_fast_chunks(world_,updates,error))return false;
+        if(!bodies_.empty())dirty_=true;
+    } else if(!bodies_.empty()) {
         if(!storage_.set_scene(world_,updates,bodies_,error))return false;
         dirty_=false;
     } else {
@@ -2920,8 +2947,12 @@ bool Scene::step_player_footprint(double old_x,double old_y,double old_z,double 
     return true;
 }
 bool Scene::checkpoint(std::string& error) {
-    if(!dirty_)return true;
-    if(!storage_.set_scene(world_,{},bodies_,error))return false;
-    dirty_=false;return true;
+    if(!dirty_ && !storage_.has_deferred()) { error.clear(); return true; }
+    if(dirty_ || !bodies_.empty()) {
+        if(!storage_.set_scene(world_,{},bodies_,error))return false;
+        dirty_=false;
+        return true;
+    }
+    return storage_.flush_deferred(world_,error);
 }
 }

@@ -2,9 +2,11 @@
 #include "voxgie/world.hpp"
 #include "voxgie/body_storage.hpp"
 #include <filesystem>
+#include <optional>
 #include <string>
-#include <vector>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 namespace voxgie {
 // Single-writer on-disk chunk store. Throws on corrupt data, locking or I/O errors.
 class Storage {
@@ -25,6 +27,13 @@ public:
     // Returns success only after all data is durable; failures after journal
     // publication poison the store and require recovery before serving.
     bool set_scene(World& world,const std::vector<std::pair<Vec3,Chunk>>& chunks,const std::vector<StoredBody>& bodies,std::string& error);
+    // In fast_io_ mode, validates & publishes tick updates immediately into RAM (`world`) while
+    // coalescing disk journal/chunk writes until checkpoint/explicit commit. Falls back to synchronous
+    // durable commit when fast_io_ is disabled.
+    bool stage_fast_chunks(World& world,const std::vector<std::pair<Vec3,Chunk>>& chunks,std::string& error);
+    bool stage_fast_scene(World& world,const std::vector<std::pair<Vec3,Chunk>>& chunks,const std::vector<StoredBody>& bodies,std::string& error);
+    bool flush_deferred(World& world,std::string& error);
+    bool has_deferred() const noexcept { return !deferred_disk_chunks_.empty() || deferred_body_snapshot_.has_value(); }
     // Call only after load() has recovered a pending transaction.
     std::vector<StoredBody> load_bodies() const;
     // Live server gameplay uses atomic temp-write + rename without per-file hardware barriers
@@ -44,7 +53,10 @@ private:
     bool water_format_=false;
     bool rotation_format_=false;
     bool rigid6d_format_=false;
-    bool write_chunk(World& world, Vec3 c, const Chunk& chunk, std::string& error);
+    std::unordered_map<Vec3,Chunk,Vec3Hash> deferred_disk_chunks_;
+    std::optional<std::vector<std::uint8_t>> deferred_body_snapshot_;
+    bool write_chunk(World& world, Vec3 c, const Chunk& chunk, std::string& error, bool force_disk=false);
+    bool stage_fast_impl(World& world,const std::vector<std::pair<Vec3,Chunk>>& input,const std::vector<std::uint8_t>* body_snapshot,std::string& error);
     void recover(World& world);
     void write_format_metadata();
     void pin_body_format();

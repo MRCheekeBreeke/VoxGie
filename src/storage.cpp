@@ -197,6 +197,8 @@ void Storage::flush_durable() noexcept {
 }
 void Storage::load(World& world) {
     if(poisoned_)throw std::runtime_error("Storage recovery requires a new Storage instance");
+    deferred_disk_chunks_.clear();
+    deferred_body_snapshot_.reset();
     body_format_=false;grain_format_=false;water_format_=false;rotation_format_=false;rigid6d_format_=false;
     // Pin generator before reading chunks. Worlds predating metadata keep legacy terrain.
     auto metadata=directory_/"generator.txt";
@@ -344,14 +346,71 @@ bool Storage::set_scene(World& world,const std::vector<std::pair<Vec3,Chunk>>& c
     try {auto snapshot=encode_bodies(bodies);return commit(world,chunks,&snapshot,error);}
     catch(const std::exception& e){std::cerr<<"Invalid body snapshot: "<<e.what()<<'\n';error="range";return false;}
 }
-bool Storage::commit(World& world,const std::vector<std::pair<Vec3,Chunk>>& input,const std::vector<std::uint8_t>* body_snapshot,std::string& error) {
+bool Storage::stage_fast_chunks(World& world,const std::vector<std::pair<Vec3,Chunk>>& input,std::string& error) {
+    return stage_fast_impl(world,input,nullptr,error);
+}
+bool Storage::stage_fast_scene(World& world,const std::vector<std::pair<Vec3,Chunk>>& chunks,const std::vector<StoredBody>& bodies,std::string& error) {
+    if(!fast_io_) return set_scene(world,chunks,bodies,error);
+    if(poisoned_){error="storage";return false;}
+    try {auto snapshot=encode_bodies(bodies);return stage_fast_impl(world,chunks,&snapshot,error);}
+    catch(const std::exception& e){std::cerr<<"Invalid body snapshot: "<<e.what()<<'\n';error="range";return false;}
+}
+bool Storage::flush_deferred(World& world,std::string& error) {
+    if(!has_deferred()) { error.clear(); return true; }
+    return commit(world,{},nullptr,error);
+}
+bool Storage::stage_fast_impl(World& world,const std::vector<std::pair<Vec3,Chunk>>& input,const std::vector<std::uint8_t>* body_snapshot,std::string& error) {
+    if(!fast_io_) return commit(world,input,body_snapshot,error);
     if(poisoned_){error="storage";return false;}
     if(input.size()>max_transaction_chunks){error="capacity";return false;}
     ChunkUpdates updates;updates.reserve(input.size());std::unordered_set<Vec3,Vec3Hash> seen;
-    std::size_t new_chunks=0;bool has_grains=false,has_water=false;std::uint64_t old_water=0,new_water=0;
+    std::size_t new_chunks=0,new_deferred=0;bool has_grains=false,has_water=false;std::uint64_t old_water=0,new_water=0;
     for(const auto& [c,chunk]:input) {
         if(!valid_chunk_position(c) || !seen.insert(c).second || std::any_of(chunk.begin(),chunk.end(),[](Voxel v){return !valid_stored_voxel(v);})) {error="range";return false;}
-        auto old=world.chunk(c);if(old==chunk)continue;
+        const Chunk& old=world.chunk_ref(c);
+        if(old==chunk)continue;
+        for(auto v:old)old_water+=water_amount(v);
+        for(auto v:chunk)new_water+=water_amount(v);
+        has_grains |= std::any_of(chunk.begin(),chunk.end(),is_grain);
+        has_water |= std::any_of(chunk.begin(),chunk.end(),is_water);
+        if(!world.has_chunk(c))++new_chunks;
+        if(!deferred_disk_chunks_.contains(c))++new_deferred;
+        updates.emplace_back(c,chunk);
+    }
+    if(new_chunks>world.remaining_chunks() || world.water_units()-old_water+new_water>max_water_units){error="capacity";return false;}
+    if(updates.empty() && !body_snapshot)return true;
+    if(!deferred_disk_chunks_.empty() && deferred_disk_chunks_.size()+new_deferred>max_transaction_chunks) {
+        if(!flush_deferred(world,error))return false;
+    }
+    try {
+        if(body_snapshot)pin_body_format();
+        if(has_grains)pin_grain_format();
+        if(has_water)pin_water_format();
+        if(body_snapshot && body_snapshot->size()>=5 && (*body_snapshot)[4]=='2')pin_rotation_format();
+        if(body_snapshot && body_snapshot->size()>=5 && (*body_snapshot)[4]=='3')pin_rigid6d_format();
+    } catch(const std::exception& e) {
+        std::cerr<<"Metadata pin failed: "<<e.what()<<'\n';error="storage";return false;
+    }
+    for(const auto& [c,chunk]:updates) {
+        if(!world.load_chunk(c,chunk)) {error="storage";return false;}
+        deferred_disk_chunks_[c]=chunk;
+    }
+    if(body_snapshot) deferred_body_snapshot_=*body_snapshot;
+    return true;
+}
+bool Storage::commit(World& world,const std::vector<std::pair<Vec3,Chunk>>& input,const std::vector<std::uint8_t>* body_snapshot,std::string& error) {
+    if(poisoned_){error="storage";return false;}
+    if(input.size()>max_transaction_chunks){error="capacity";return false;}
+    ChunkUpdates updates;updates.reserve(input.size()+deferred_disk_chunks_.size());
+    std::unordered_set<Vec3,Vec3Hash> seen;
+    std::size_t new_chunks=0,overlap_deferred=0;
+    bool has_grains=false,has_water=false;std::uint64_t old_water=0,new_water=0;
+    for(const auto& [c,chunk]:input) {
+        if(!valid_chunk_position(c) || !seen.insert(c).second || std::any_of(chunk.begin(),chunk.end(),[](Voxel v){return !valid_stored_voxel(v);})) {error="range";return false;}
+        const bool was_deferred=deferred_disk_chunks_.contains(c);
+        if(was_deferred) ++overlap_deferred;
+        const Chunk& old=world.chunk_ref(c);
+        if(old==chunk && !was_deferred)continue;
         for(auto v:old)old_water+=water_amount(v);
         for(auto v:chunk)new_water+=water_amount(v);
         has_grains |= std::any_of(chunk.begin(),chunk.end(),is_grain);
@@ -360,8 +419,60 @@ bool Storage::commit(World& world,const std::vector<std::pair<Vec3,Chunk>>& inpu
         updates.emplace_back(c,chunk);
     }
     if(new_chunks>world.remaining_chunks() || world.water_units()-old_water+new_water>max_water_units){error="capacity";return false;}
-    if(updates.empty() && !body_snapshot)return true;
-    if(updates.size()==1 && !body_snapshot && (!has_grains || grain_format_) && (!has_water || water_format_))return set_chunk(world,updates[0].first,updates[0].second,error);
+    // If merging deferred_disk_chunks_ would exceed max_transaction_chunks, flush deferred first!
+    if(!deferred_disk_chunks_.empty() &&
+       (deferred_disk_chunks_.size()-overlap_deferred)+updates.size()>max_transaction_chunks) {
+        auto saved_deferred=std::move(deferred_disk_chunks_);
+        auto saved_body=std::move(deferred_body_snapshot_);
+        deferred_disk_chunks_.clear();
+        deferred_body_snapshot_.reset();
+        ChunkUpdates flush_batch;
+        flush_batch.reserve(saved_deferred.size());
+        bool fb_grains=false,fb_water=false;
+        for(auto& [dc,dchunk]:saved_deferred) {
+            fb_grains |= std::any_of(dchunk.begin(),dchunk.end(),is_grain);
+            fb_water |= std::any_of(dchunk.begin(),dchunk.end(),is_water);
+            flush_batch.emplace_back(dc,std::move(dchunk));
+        }
+        std::sort(flush_batch.begin(),flush_batch.end(),[](const auto& a,const auto& b) {
+            if(a.first.y!=b.first.y)return a.first.y<b.first.y;
+            if(a.first.z!=b.first.z)return a.first.z<b.first.z;
+            return a.first.x<b.first.x;
+        });
+        const std::vector<std::uint8_t>* fb_snap=saved_body?&(*saved_body):nullptr;
+        bool fb_pub=false;
+        try {
+            if(std::filesystem::exists(directory_/transaction_name)) {poisoned_=true;throw std::runtime_error("Pending transaction journal");}
+            if(fb_snap)pin_body_format();
+            if(fb_grains)pin_grain_format();
+            if(fb_water)pin_water_format();
+            if(fb_snap && fb_snap->size()>=5 && (*fb_snap)[4]=='2')pin_rotation_format();
+            if(fb_snap && fb_snap->size()>=5 && (*fb_snap)[4]=='3')pin_rigid6d_format();
+            auto journal=encode_transaction(flush_batch,fb_snap);publish_file(directory_,transaction_name,journal,false,fb_pub,!fast_io_);poisoned_=true;
+            for(const auto& [dc,dchunk]:flush_batch) if(!write_chunk(world,dc,dchunk,error,true))throw std::runtime_error("Chunk write failed: "+error);
+            if(fb_snap) {bool op=false;publish_file(directory_,bodies_name,*fb_snap,true,op,!fast_io_);}
+            remove_journal(directory_,!fast_io_);poisoned_=false;
+        } catch(const std::exception& e) {
+            if(fb_pub)poisoned_=true;
+            std::cerr<<"Deferred flush failed: "<<e.what()<<'\n';error="storage";return false;
+        }
+    }
+    // Fold any remaining deferred RAM-published chunks into this atomic commit
+    std::unordered_set<Vec3,Vec3Hash> force_disk_set;
+    if(!deferred_disk_chunks_.empty()) {
+        force_disk_set.reserve(deferred_disk_chunks_.size());
+        for(const auto& [dc,dchunk]:deferred_disk_chunks_) {
+            force_disk_set.insert(dc);
+            if(seen.insert(dc).second) {
+                has_grains |= std::any_of(dchunk.begin(),dchunk.end(),is_grain);
+                has_water |= std::any_of(dchunk.begin(),dchunk.end(),is_water);
+                updates.emplace_back(dc,dchunk);
+            }
+        }
+    }
+    const std::vector<std::uint8_t>* eff_body=body_snapshot?body_snapshot:(deferred_body_snapshot_?&(*deferred_body_snapshot_):nullptr);
+    if(updates.empty() && !eff_body)return true;
+    if(updates.size()==1 && !eff_body && force_disk_set.empty() && (!has_grains || grain_format_) && (!has_water || water_format_))return set_chunk(world,updates[0].first,updates[0].second,error);
     std::sort(updates.begin(),updates.end(),[](const auto& a,const auto& b) {
         if(a.first.y!=b.first.y)return a.first.y<b.first.y;
         if(a.first.z!=b.first.z)return a.first.z<b.first.z;
@@ -370,15 +481,18 @@ bool Storage::commit(World& world,const std::vector<std::pair<Vec3,Chunk>>& inpu
     bool published=false;
     try {
         if(std::filesystem::exists(directory_/transaction_name)) {poisoned_=true;throw std::runtime_error("Pending transaction journal");}
-        if(body_snapshot)pin_body_format();
+        if(eff_body)pin_body_format();
         if(has_grains)pin_grain_format();
         if(has_water)pin_water_format();
-        if(body_snapshot && body_snapshot->size()>=5 && (*body_snapshot)[4]=='2')pin_rotation_format();
-        if(body_snapshot && body_snapshot->size()>=5 && (*body_snapshot)[4]=='3')pin_rigid6d_format();
-        auto journal=encode_transaction(updates,body_snapshot);publish_file(directory_,transaction_name,journal,false,published,!fast_io_);poisoned_=true;
-        for(const auto& [c,chunk]:updates) if(!write_chunk(world,c,chunk,error))throw std::runtime_error("Chunk write failed: "+error);
-        if(body_snapshot) {bool object_published=false;publish_file(directory_,bodies_name,*body_snapshot,true,object_published,!fast_io_);}
-        remove_journal(directory_,!fast_io_);poisoned_=false;return true;
+        if(eff_body && eff_body->size()>=5 && (*eff_body)[4]=='2')pin_rotation_format();
+        if(eff_body && eff_body->size()>=5 && (*eff_body)[4]=='3')pin_rigid6d_format();
+        auto journal=encode_transaction(updates,eff_body);publish_file(directory_,transaction_name,journal,false,published,!fast_io_);poisoned_=true;
+        for(const auto& [c,chunk]:updates) if(!write_chunk(world,c,chunk,error,force_disk_set.contains(c)))throw std::runtime_error("Chunk write failed: "+error);
+        if(eff_body) {bool object_published=false;publish_file(directory_,bodies_name,*eff_body,true,object_published,!fast_io_);}
+        remove_journal(directory_,!fast_io_);poisoned_=false;
+        deferred_disk_chunks_.clear();
+        deferred_body_snapshot_.reset();
+        return true;
     } catch(const std::exception& e) {
         if(published)poisoned_=true;
         std::cerr<<"Transaction failed: "<<e.what()<<'\n';error="storage";return false;
@@ -391,18 +505,25 @@ bool Storage::set(World& world, Vec3 p, Voxel value, std::string& error) {
     auto a = address_of(p);
     if (!world.can_modify(a.chunk)) { error="capacity"; return false; }
     auto chunk = world.chunk(a.chunk); chunk[index(a.x,a.y,a.z)] = value;
+    if (has_deferred()) return commit(world,{{a.chunk,chunk}},nullptr,error);
     return set_chunk(world,a.chunk,chunk,error);
 }
 bool Storage::set_chunk(World& world, Vec3 c, const Chunk& chunk, std::string& error) {
     if(poisoned_) {error="storage"; return false;}
+    if(has_deferred()) return commit(world,{{c,chunk}},nullptr,error);
     std::uint64_t old_water=0,new_water=0;
-    if(valid_chunk_position(c)) {for(auto v:world.chunk(c))old_water+=water_amount(v);for(auto v:chunk)new_water+=water_amount(v);}
+    if(valid_chunk_position(c)) {
+        const Chunk& old=world.chunk_ref(c);
+        for(auto v:old)old_water+=water_amount(v);
+        for(auto v:chunk)new_water+=water_amount(v);
+    }
     if(world.water_units()-old_water+new_water>max_water_units){error="capacity";return false;}
-    return write_chunk(world,c,chunk,error);
+    return write_chunk(world,c,chunk,error,false);
 }
-bool Storage::write_chunk(World& world, Vec3 c, const Chunk& chunk, std::string& error) {
+bool Storage::write_chunk(World& world, Vec3 c, const Chunk& chunk, std::string& error, bool force_disk) {
     if (!valid_chunk_position(c) || std::any_of(chunk.begin(),chunk.end(),[](Voxel v){return !valid_stored_voxel(v);}) || (!grain_format_ && std::any_of(chunk.begin(),chunk.end(),is_grain)) || (!water_format_ && std::any_of(chunk.begin(),chunk.end(),is_water))) { error="range"; return false; }
-    if (world.chunk(c)==chunk) return true;
+    const bool same_in_ram = (world.chunk_ref(c) == chunk);
+    if (same_in_ram && !force_disk) return true;
     if (!world.can_modify(c)) { error="capacity"; return false; }
     auto sum=checksum(chunk);
     unsigned char bytes[4] = {static_cast<unsigned char>(sum>>24),static_cast<unsigned char>(sum>>16),static_cast<unsigned char>(sum>>8),static_cast<unsigned char>(sum)};
@@ -423,7 +544,7 @@ bool Storage::write_chunk(World& world, Vec3 c, const Chunk& chunk, std::string&
         fd=INVALID_HANDLE_VALUE;
         if (!MoveFileExW(temp.c_str(),(directory_/name(c)).c_str(),MOVEFILE_REPLACE_EXISTING|(fast_io_?0:MOVEFILE_WRITE_THROUGH))) throw std::runtime_error("MoveFileEx failed");
         renamed=true;
-        if (!world.load_chunk(c,chunk)) throw std::runtime_error("Failed to publish chunk");
+        if (!same_in_ram && !world.load_chunk(c,chunk)) throw std::runtime_error("Failed to publish chunk");
         return true;
     } catch (const std::exception& e) {
         if(fd!=INVALID_HANDLE_VALUE) CloseHandle(fd);
@@ -444,7 +565,7 @@ bool Storage::write_chunk(World& world, Vec3 c, const Chunk& chunk, std::string&
         renamed = true;
         // After rename, publish the same state in memory even if directory fsync fails.
         // This avoids contradicting a file already visible on disk.
-        if (!world.load_chunk(c,chunk)) throw std::runtime_error("Failed to publish chunk");
+        if (!same_in_ram && !world.load_chunk(c,chunk)) throw std::runtime_error("Failed to publish chunk");
         if (!fast_io_) {
             int dirfd = open(directory_.c_str(),O_RDONLY);
             if (dirfd < 0) throw std::runtime_error(std::strerror(errno));

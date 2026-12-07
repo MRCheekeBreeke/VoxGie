@@ -1,72 +1,115 @@
 #include "voxgie/protocol.hpp"
 #include "voxgie/storage.hpp"
-#include <charconv>
-#include <sstream>
-#include <vector>
-#include <unordered_map>
 #include <algorithm>
+#include <array>
+#include <charconv>
+#include <unordered_map>
+#include <vector>
 namespace voxgie {
 namespace {
-bool number(const std::string& s, std::int64_t& n) {
+constexpr bool proto_space(char c) noexcept {
+    return c == ' ' || static_cast<unsigned>(static_cast<unsigned char>(c) - '\t') < 5u;
+}
+std::size_t split_tokens(std::string_view line, std::array<std::string_view, 8>& out) noexcept {
+    std::size_t count = 0, i = 0;
+    while (i < line.size()) {
+        while (i < line.size() && proto_space(line[i])) ++i;
+        if (i >= line.size()) break;
+        std::size_t end = i + 1;
+        while (end < line.size() && !proto_space(line[end])) ++end;
+        if (count < out.size()) out[count] = line.substr(i, end - i);
+        ++count;
+        i = end;
+    }
+    return count;
+}
+bool number(std::string_view s, std::int64_t& n) noexcept {
     auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), n);
     return ec == std::errc{} && end == s.data() + s.size();
 }
+template<class Int>
+inline void append_int(std::string& dst, Int val) {
+    char buf[32];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), val);
+    if (ec == std::errc{}) dst.append(buf, static_cast<std::size_t>(ptr - buf));
+}
 }
 std::string handle_request(World& w, std::string_view line, Storage* storage, bool include_body_view) {
-    std::istringstream in{std::string(line)};
-    std::vector<std::string> t;
-    for (std::string s; in >> s;) t.push_back(s);
-    if (t.size() == 1 && t[0] == "HELLO") return include_body_view?"OK VOXGIE 8\n":"OK VOXGIE 9\n";
+    std::array<std::string_view, 8> t{};
+    const std::size_t tc = split_tokens(line, t);
+    if (tc == 1 && t[0] == "HELLO") return include_body_view?"OK VOXGIE 8\n":"OK VOXGIE 9\n";
     const auto sequence=include_body_view?w.sequence():w.terrain_sequence();
-    if (t.size() == 1 && t[0] == "REVISION") return "OK " + std::to_string(sequence) + "\n";
-    if (!t.empty() && t[0] == "CHANGES") {
+    if (tc == 1 && t[0] == "REVISION") {
+        std::string out = "OK ";
+        append_int(out, sequence);
+        out.push_back('\n');
+        return out;
+    }
+    if (tc > 0 && t[0] == "CHANGES") {
         std::int64_t since=0;
-        if(t.size()!=2 || !number(t[1],since) || since<0) return "ERR arguments\n";
+        if(tc!=2 || !number(t[1],since) || since<0) return "ERR arguments\n";
         if(static_cast<std::uint64_t>(since)>sequence) return "ERR range\n";
         std::vector<Vec3> changes;
         bool ok=include_body_view?w.changes_since(static_cast<std::uint64_t>(since),changes):w.terrain_changes_since(static_cast<std::uint64_t>(since),changes);
-        if(!ok)return "RESET " + std::to_string(sequence) + "\n";
-        std::string out="OK " + std::to_string(sequence) + " " + std::to_string(changes.size());
-        out.reserve(out.size() + changes.size() * 12 + 2);
+        if(!ok) {
+            std::string out = "RESET ";
+            append_int(out, sequence);
+            out.push_back('\n');
+            return out;
+        }
+        std::string out;
+        out.reserve(32 + changes.size() * 14);
+        out.append("OK ");
+        append_int(out, sequence);
+        out.push_back(' ');
+        append_int(out, changes.size());
         for(const auto& c:changes) {
-            out.push_back(' '); out += std::to_string(c.x);
-            out.push_back(' '); out += std::to_string(c.y);
-            out.push_back(' '); out += std::to_string(c.z);
+            out.push_back(' '); append_int(out, c.x);
+            out.push_back(' '); append_int(out, c.y);
+            out.push_back(' '); append_int(out, c.z);
         }
         out.push_back('\n');
         return out;
     }
-    if (!t.empty() && t[0] == "WORLD_INFO") {
-        if(t.size()!=1)return "ERR arguments\n";
-        std::string out = "OK " + std::to_string(static_cast<int>(w.terrain_version()));
-        if (w.seed() != 0) out += " " + std::to_string(w.seed());
+    if (tc > 0 && t[0] == "WORLD_INFO") {
+        if(tc!=1)return "ERR arguments\n";
+        std::string out = "OK ";
+        append_int(out, static_cast<int>(w.terrain_version()));
+        if (w.seed() != 0) { out.push_back(' '); append_int(out, w.seed()); }
         out.push_back('\n');
         return out;
     }
-    if (!t.empty() && t[0]=="SKY2") {
+    if (tc > 0 && t[0]=="SKY2") {
         std::int64_t x=0,z=0;
-        if(t.size()!=3 || !number(t[1],x) || !number(t[2],z))return "ERR arguments\n";
+        if(tc!=3 || !number(t[1],x) || !number(t[2],z))return "ERR arguments\n";
         auto heights=w.sky_layers(x,z);if(!heights)return "ERR range\n";
-        std::string out="OK";
+        std::string out;
         out.reserve(3072);
-        for(auto h:heights->all) { out.push_back(' '); out+=std::to_string(h); }
-        for(auto h:heights->solid) { out.push_back(' '); out+=std::to_string(h); }
+        out.append("OK");
+        for(auto h:heights->all) { out.push_back(' '); append_int(out, h); }
+        for(auto h:heights->solid) { out.push_back(' '); append_int(out, h); }
         out.push_back('\n');
         return out;
     }
-    if (!t.empty() && t[0]=="SKY") {
+    if (tc > 0 && t[0]=="SKY") {
         std::int64_t x=0,z=0;
-        if(t.size()!=3 || !number(t[1],x) || !number(t[2],z))return "ERR arguments\n";
+        if(tc!=3 || !number(t[1],x) || !number(t[2],z))return "ERR arguments\n";
         auto heights=w.sky_occluders(x,z);if(!heights)return "ERR range\n";
-        std::string out="OK";
+        std::string out;
         out.reserve(1536);
-        for(auto h:*heights) { out.push_back(' '); out+=std::to_string(h); }
+        out.append("OK");
+        for(auto h:*heights) { out.push_back(' '); append_int(out, h); }
         out.push_back('\n');
         return out;
     }
-    if (t.size() == 1 && t[0] == "STATS") return "OK " + std::to_string(w.modified_chunks()) + "\n";
-    if (t.empty() || (t[0] != "GET" && t[0] != "WATER" && t[0] != "SET" && t[0] != "CHUNK" && t[0] != "CHUNK_IF" && t[0] != "CHUNK_PACK" && t[0] != "BREAK" && t[0] != "PLACE")) return "ERR command\n";
-    if (t.size() != ((t[0] == "SET" || t[0] == "CHUNK_IF" || t[0] == "CHUNK_PACK" || t[0] == "BREAK" || t[0] == "PLACE") ? 5u : 4u)) return "ERR arguments\n";
+    if (tc == 1 && t[0] == "STATS") {
+        std::string out = "OK ";
+        append_int(out, w.modified_chunks());
+        out.push_back('\n');
+        return out;
+    }
+    if (tc == 0 || (t[0] != "GET" && t[0] != "WATER" && t[0] != "SET" && t[0] != "CHUNK" && t[0] != "CHUNK_IF" && t[0] != "CHUNK_PACK" && t[0] != "BREAK" && t[0] != "PLACE")) return "ERR command\n";
+    if (tc != ((t[0] == "SET" || t[0] == "CHUNK_IF" || t[0] == "CHUNK_PACK" || t[0] == "BREAK" || t[0] == "PLACE") ? 5u : 4u)) return "ERR arguments\n";
     Vec3 p; std::int64_t material = 0;
     if (!number(t[1], p.x) || !number(t[2], p.y) || !number(t[3], p.z) ||
         ((t[0] == "SET" || t[0] == "CHUNK_IF" || t[0] == "CHUNK_PACK" || t[0] == "BREAK" || t[0] == "PLACE") && !number(t[4], material))) return "ERR arguments\n";
@@ -75,18 +118,54 @@ std::string handle_request(World& w, std::string_view line, Storage* storage, bo
         if (t[0] != "CHUNK" && material < -1) return "ERR arguments\n";
         auto revision=include_body_view?w.revision(p):w.terrain_revision(p);
         if (t[0] != "CHUNK" && material >= 0 && static_cast<std::uint64_t>(material) == revision) return "SAME\n";
-        if(t[0]=="CHUNK_PACK")if(auto uniform=w.known_uniform_chunk(p,include_body_view))
-            return "OK " + std::to_string(revision) + " U " + std::to_string(*uniform) + "\n";
-        auto chunk = include_body_view?w.view_chunk(p):w.chunk(p);
-        if(!include_body_view)for(auto& v:chunk)v=material_of(v);
-        if (t[0] == "CHUNK_PACK" && std::all_of(chunk.begin()+1,chunk.end(),[&](Voxel v){return v==chunk[0];}))
-            return "OK " + std::to_string(revision) + " U " + std::to_string(chunk[0]) + "\n";
+        if(t[0]=="CHUNK_PACK")if(auto uniform=w.known_uniform_chunk(p,include_body_view)) {
+            std::string out = "OK ";
+            append_int(out, revision);
+            out.append(" U ");
+            append_int(out, unsigned(*uniform));
+            out.push_back('\n');
+            return out;
+        }
         constexpr char hex[] = "0123456789abcdef";
-        std::string out = "OK ";
-        if (t[0] != "CHUNK") out += std::to_string(revision) + " ";
-        out.reserve(out.size() + chunk_volume * 2 + 1);
-        for (auto v : chunk) { out += hex[v >> 4]; out += hex[v & 15]; }
-        return out + '\n';
+        if (!include_body_view) {
+            const Chunk& raw = w.chunk_ref(p);
+            const Voxel v0 = material_of(raw[0]);
+            if (t[0] == "CHUNK_PACK" && std::all_of(raw.begin() + 1, raw.end(), [v0](Voxel v) { return material_of(v) == v0; })) {
+                std::string out = "OK ";
+                append_int(out, revision);
+                out.append(" U ");
+                append_int(out, unsigned(v0));
+                out.push_back('\n');
+                return out;
+            }
+            std::string out;
+            out.reserve(chunk_volume * 2 + 32);
+            out.append("OK ");
+            if (t[0] != "CHUNK") { append_int(out, revision); out.push_back(' '); }
+            for (Voxel rv : raw) {
+                const Voxel v = material_of(rv);
+                out.push_back(hex[v >> 4]);
+                out.push_back(hex[v & 15]);
+            }
+            out.push_back('\n');
+            return out;
+        }
+        auto chunk = w.view_chunk(p);
+        if (t[0] == "CHUNK_PACK" && std::all_of(chunk.begin()+1,chunk.end(),[&](Voxel v){return v==chunk[0];})) {
+            std::string out = "OK ";
+            append_int(out, revision);
+            out.append(" U ");
+            append_int(out, unsigned(chunk[0]));
+            out.push_back('\n');
+            return out;
+        }
+        std::string out;
+        out.reserve(chunk_volume * 2 + 32);
+        out.append("OK ");
+        if (t[0] != "CHUNK") { append_int(out, revision); out.push_back(' '); }
+        for (auto v : chunk) { out.push_back(hex[v >> 4]); out.push_back(hex[v & 15]); }
+        out.push_back('\n');
+        return out;
     }
     if (!valid_voxel_position(p)) return "ERR range\n";
     if (t[0] == "BREAK") {

@@ -460,7 +460,7 @@ public:
                         if(submitted_entities<8 && entity_worker_->submit(e))++submitted_entities;
                     } else if(!sync_built_entity) {
                         sync_built_entity=true;
-                        auto mesh=mesh_entity(*e);
+                        auto mesh=mesh_entity_merged(*e);
                         install_entity(e->id(),e->revision(),mesh.anchor,encode_entity(mesh));
                         it=entity_meshes_.find(e->id());
                     }

@@ -11,6 +11,7 @@ namespace voxgie {
 class Scene {
 public:
     Scene(World& world,Storage& storage,bool physics_enabled=true);
+    ~Scene();
     std::string break_blocks(Vec3 centre,int radius,bool include_bodies=true);
     // Entity-local edit: id/revision guard against editing a stale or replaced
     // geometry while it moves. Does not damage terrain or other entities.
@@ -31,11 +32,13 @@ public:
     bool physics_enabled() const noexcept {return physics_enabled_;}
     bool has_bodies() const noexcept {return !bodies_.empty();}
     bool has_activity() const noexcept;
+    std::uint64_t entity_list_epoch() const noexcept {return entity_list_epoch_;}
     const std::vector<StoredBody>& bodies() const noexcept {return bodies_;}
     const BodyCollider6D& body_collider_6d(const StoredBody& b);
 private:
     World& world_;Storage& storage_;bool physics_enabled_;
     bool rigid6d_mode_=false;
+    std::uint64_t entity_list_epoch_=1;
     std::vector<StoredBody> bodies_;
     std::vector<PlayerActor6D> player_actors_;
     std::uint64_t next_id_=1;

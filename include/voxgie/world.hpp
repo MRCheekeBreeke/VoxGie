@@ -172,6 +172,7 @@ public:
     SkyOccluders compute_procedural_sky_layers(std::int64_t chunk_x,std::int64_t chunk_z) const;
     void store_sky_layers(std::int64_t chunk_x,std::int64_t chunk_z,const SkyOccluders& sky) const;
     void set_body_overlay(const std::unordered_map<Vec3,Voxel,Vec3Hash>& cells,const std::unordered_set<Vec3,Vec3Hash>& occupancy);
+    void set_body_overlay(std::unordered_map<Vec3,Voxel,Vec3Hash>&& cells,std::unordered_set<Vec3,Vec3Hash>&& occupancy);
     bool has_body_voxel(Vec3 p) const { return body_occupancy_.contains(p); }
     const std::unordered_set<Vec3,Vec3Hash>& grains() const noexcept {return grains_;}
     const std::unordered_set<Vec3,Vec3Hash>& waters() const noexcept {return waters_;}

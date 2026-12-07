@@ -206,6 +206,31 @@ struct BodyCollider6D {
     std::vector<Vec3> boundary_cells;
     std::size_t surface_count = 0;
 
+    // Dense O(1) local 3D voxel lookup table for fast narrowphase & neighborhood queries
+    Vec3 grid_min{};
+    int grid_sx = 0;
+    int grid_sy = 0;
+    int grid_sz = 0;
+    std::vector<Voxel> dense_voxels;
+
+    Voxel voxel_at(Vec3 p, const VoxelBody::Cells* fallback = nullptr) const noexcept {
+        if (!dense_voxels.empty()) {
+            const std::int64_t lx = p.x - grid_min.x;
+            const std::int64_t ly = p.y - grid_min.y;
+            const std::int64_t lz = p.z - grid_min.z;
+            if (lx < 0 || lx >= grid_sx || ly < 0 || ly >= grid_sy || lz < 0 || lz >= grid_sz) return air;
+            const std::size_t idx = (static_cast<std::size_t>(ly) * static_cast<std::size_t>(grid_sz) +
+                                     static_cast<std::size_t>(lz)) * static_cast<std::size_t>(grid_sx) +
+                                    static_cast<std::size_t>(lx);
+            return dense_voxels[idx];
+        }
+        if (fallback) {
+            auto it = fallback->find(p);
+            return it != fallback->end() ? it->second : Voxel(air);
+        }
+        return Voxel(air);
+    }
+
     static BodyCollider6D build(const VoxelBody::Cells& cells);
 };
 
@@ -242,7 +267,10 @@ struct RigidBodySlot6D {
 void material_surface_props(Voxel m, double& friction, double& restitution) noexcept;
 
 // Conservative integer world cells overlapped by a 6-DOF oriented voxel body
-std::vector<Vec3> compute_occupied_cells_6d(const VoxelBody::Cells& cells, const RigidState6D& state);
+std::vector<Vec3> compute_occupied_cells_6d(
+    const VoxelBody::Cells& cells,
+    const RigidState6D& state,
+    const BodyCollider6D* collider = nullptr);
 
 // Full 3D 6-DOF Sequential Impulse + Coulomb friction + Baumgarte multi-contact step
 bool step_rigid6d_simulation(

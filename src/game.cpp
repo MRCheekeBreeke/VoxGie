@@ -1600,8 +1600,53 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        const auto solid_query=[&](Vec3 p){auto v=sample(cache,p,true);return (v!=air && v!=water) || entity_solid(*entities,p) || entity_solid(visual_entities,p);};
-        const auto water_query=[&](Vec3 p){return sample(cache,p,false)==water;};
+        // Pre-filter nearby entities once per frame & deduplicate pointers across authoritative/visual snapshots
+        std::vector<const EntityReplica*> player_nearby_entities;
+        if (!entities->empty() || !visual_entities.empty()) {
+            const std::int64_t pbx0 = static_cast<std::int64_t>(std::floor(player.feet.x)) - 20;
+            const std::int64_t pbx1 = static_cast<std::int64_t>(std::floor(player.feet.x)) + 20;
+            const std::int64_t pby0 = static_cast<std::int64_t>(std::floor(player.feet.y)) - 20;
+            const std::int64_t pby1 = static_cast<std::int64_t>(std::floor(player.feet.y)) + 38;
+            const std::int64_t pbz0 = static_cast<std::int64_t>(std::floor(player.feet.z)) - 20;
+            const std::int64_t pbz1 = static_cast<std::int64_t>(std::floor(player.feet.z)) + 20;
+            auto consider_entity = [&](const std::shared_ptr<const EntityReplica>& e) {
+                if (!e) return;
+                const Vec3 wmin = e->world_min(), wmax = e->world_max();
+                if (wmax.x < pbx0 || wmin.x > pbx1 ||
+                    wmax.y < pby0 || wmin.y > pby1 ||
+                    wmax.z < pbz0 || wmin.z > pbz1) return;
+                const EntityReplica* raw = e.get();
+                if (std::find(player_nearby_entities.begin(), player_nearby_entities.end(), raw) == player_nearby_entities.end()) {
+                    player_nearby_entities.push_back(raw);
+                }
+            };
+            for (const auto& e : *entities) consider_entity(e);
+            for (const auto& e : visual_entities) consider_entity(e);
+        }
+        Vec3 move_mru_coord{std::numeric_limits<std::int64_t>::max(), 0, 0};
+        const CachedChunk* move_mru_chunk = nullptr;
+        bool move_mru_valid = false;
+        auto sample_player_fast = [&](Vec3 p, bool unloaded_solid) -> Voxel {
+            if (!valid_voxel_position(p)) return unloaded_solid ? stone : air;
+            const auto a = address_of(p);
+            if (!move_mru_valid || !(a.chunk == move_mru_coord)) {
+                move_mru_coord = a.chunk;
+                move_mru_chunk = cache.get(a.chunk);
+                move_mru_valid = true;
+            }
+            if (!move_mru_chunk) return unloaded_solid ? stone : air;
+            if (move_mru_chunk->empty) return air;
+            return move_mru_chunk->blocks[index(a.x, a.y, a.z)];
+        };
+        const auto solid_query = [&](Vec3 p) {
+            const auto v = sample_player_fast(p, true);
+            if (v != air && v != water) return true;
+            for (const EntityReplica* ent : player_nearby_entities) {
+                if (ent->intersects_cell(p)) return true;
+            }
+            return false;
+        };
+        const auto water_query = [&](Vec3 p) { return sample_player_fast(p, false) == water; };
         prev_feet=player.feet;
         if(!paused && !loading && !chat_active && !catalog_open && network.connected()) {
             const Uint8* keys=SDL_GetKeyboardState(nullptr);
