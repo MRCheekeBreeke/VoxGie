@@ -138,24 +138,37 @@ void main() {
         vec3 btint=texture2D(biome_map,clamp(biome_uv,0.002,0.998)).rgb*2.0;
         color*=mix(vec3(1.0),btint,biome_tint_strength);
     }
-    vec3 wn=normalize(world_normal);
-    float hemi_shade=0.70+0.30*clamp(wn.y*0.5+0.5,0.0,1.0);
-    if(abs(wn.x)>0.5) hemi_shade*=0.94;
-    if(seam_blend>0.5) hemi_shade=max(hemi_shade,0.88);
-    color*=hemi_shade*ambient;
+    float sh_vis=1.0;
+    if(unified_fog>0.5) {
+        vec3 wn=normalize(world_normal);
+        float hemi_shade=0.70+0.30*clamp(wn.y*0.5+0.5,0.0,1.0);
+        if(abs(wn.x)>0.5) hemi_shade*=0.94;
+        if(seam_blend>0.5) hemi_shade=max(hemi_shade,0.88);
+        color*=hemi_shade*ambient;
 
-    float sun_above=smoothstep(-0.04,0.14,sun_world_dir.y);
-    float ndotl=max(dot(wn,sun_world_dir),0.0);
-    float is_foliage_mat=(id==8 || id==11 || id==14 || id==17 || id==20)?1.0:0.0;
-    float eff_ndotl=mix(ndotl,max(ndotl,0.42),is_foliage_mat);
-    float sh_vis=(sun_above>0.01 && eff_ndotl>0.005)?sample_sun_shadow(shadow_coord.xyz,eff_ndotl):0.0;
-    // Sky dome fill (cool ambient daylight even in shadow) + crisp moving directional sun beam!
-    float sky_dome=sunlight*mix(1.0,0.34,sun_above);
-    float sun_beam=sunlight*sun_above*sh_vis*(0.16+0.96*eff_ndotl);
+        float sun_above=smoothstep(-0.04,0.14,sun_world_dir.y);
+        float ndotl=max(dot(wn,sun_world_dir),0.0);
+        float is_foliage_mat=(id==8 || id==11 || id==14 || id==17 || id==20)?1.0:0.0;
+        float eff_ndotl=mix(ndotl,max(ndotl,0.42),is_foliage_mat);
+        sh_vis=(sun_above>0.01 && eff_ndotl>0.005)?sample_sun_shadow(shadow_coord.xyz,eff_ndotl):0.0;
+        // Sky dome fill (cool ambient daylight even in shadow) + crisp moving directional sun beam (calibrated to ~1.04 peak, zero blowout)!
+        float sky_dome=sunlight*mix(1.0,0.38,sun_above);
+        float sun_beam=sunlight*sun_above*sh_vis*(0.08+0.58*eff_ndotl);
 
-    float lamp_gain=0.85+max(0.0,0.92-sun_light_color.g)*0.18;
-    vec3 sky_tint=mix(sun_light_color,mix(sun_light_color,sky_fog_color*1.18,0.35),1.0-sh_vis*sun_above);
-    color*=vec3(ambient_floor)+sky_tint*sky_dome+sun_light_color*sun_beam+block_light*lamp_gain;
+        float lamp_gain=0.85+max(0.0,0.92-sun_light_color.g)*0.18;
+        vec3 sky_tint=mix(sun_light_color,mix(sun_light_color,sky_fog_color*1.18,0.35),1.0-sh_vis*sun_above);
+        color*=vec3(ambient_floor)+sky_tint*sky_dome+sun_light_color*sun_beam+block_light*lamp_gain;
+    } else {
+        float dir_shade=normal.y>0.5?1.0:(abs(normal.x)>0.5?0.72:0.84);
+        if(lod_scale>=1.5) {
+            if(normal.y<-0.5) dir_shade=0.62;
+            else if(normal.y>-0.1) dir_shade=mix(dir_shade,0.93,clamp((lod_scale-1.5)/12.0,0.0,0.55));
+        }
+        if(seam_blend>0.5) dir_shade=0.97;
+        color*=dir_shade*ambient;
+        float lamp_gain=0.85+max(0.0,0.92-sun_light_color.g)*0.18;
+        color*=vec3(ambient_floor)+sun_light_color*sunlight+block_light*lamp_gain;
+    }
     float out_alpha=1.0;
     if(id==25) {
         vec2 wp=position.xz;

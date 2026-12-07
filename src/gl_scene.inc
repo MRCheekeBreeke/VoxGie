@@ -1502,7 +1502,7 @@ public:
         }
 
         // Pass 0: Real-time directional solar shadow map (world-texel snapped orthographic sun cascade).
-        const bool cast_sun_shadows=(shadow_enabled_ && shadow_fbo_!=0 && shadow_texture_!=0 && shadow_program_!=0 &&
+        const bool cast_sun_shadows=(use_unified_fog && shadow_enabled_ && shadow_fbo_!=0 && shadow_texture_!=0 && shadow_program_!=0 &&
                                      uniform_mat3_!=nullptr && uniform_mat4_!=nullptr && sun_dir.y>0.03);
         GLfloat shadow_mvp_mat[16]={1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
         const GLfloat view_to_world_mat[9]={
