@@ -274,10 +274,89 @@ int main(int argc, char** argv) {
     }
     if(!rebuild_renderer()) { session_log.write("error",{{"message","renderer creation failed"},{"detail",SDL_GetError()}}); std::cerr<<"No usable GPU renderer. OpenGL is required when Vulkan is unavailable.\n";SDL_DestroyWindow(win);SDL_Quit();return 1; }
 
-    bool running=true, paused=false, graphics=false, experimental=false, debug=false, jump_requested=false;
+    static_assert(default_control_bindings[static_cast<std::size_t>(ControlAction::sneak)] == SDLK_LSHIFT);
+    static_assert(default_control_bindings[static_cast<std::size_t>(ControlAction::sprint)] == SDLK_LCTRL);
+    static_assert(default_control_bindings[static_cast<std::size_t>(ControlAction::camera_mode)] == SDLK_F5);
+    static_assert(default_control_bindings[static_cast<std::size_t>(ControlAction::debug_overlay)] == SDLK_F3);
+
+    bool running=true, paused=false, options_hub=false, graphics=false, controls_open=false, lang_in_pause=false, experimental=false, debug=false, jump_requested=false, catalog_open=false;
     int dragging_slider=0;
-    double yaw=0, pitch=-0.12; int brush_radius=0; Voxel selected_lamp=red_lamp;
+    int rebinding_action=-1;
+    std::size_t controls_scroll=0;
+    static constexpr std::size_t controls_visible_rows=6;
+    double yaw=0, pitch=-0.12; int brush_radius=0;
+    std::array<Voxel, 9> hotbar_slots = { grass, stone, oak_wood, oak_leaves, sand, red_lamp, green_lamp, blue_lamp, water };
+    int hotbar_slot = 5; // default slot 6 = red_lamp, 1..9 switch any slot, E opens full 37-block catalog!
+    double hotbar_label_timer = 0.0;
+    double last_jump_tap_sec = -10.0;
     Player player;
+
+    auto binding_label_key = [](ControlAction a) -> const char* {
+        switch(a) {
+        case ControlAction::move_forward:  return "controls.bind_forward";
+        case ControlAction::move_back:     return "controls.bind_back";
+        case ControlAction::move_left:     return "controls.bind_left";
+        case ControlAction::move_right:    return "controls.bind_right";
+        case ControlAction::jump:          return "controls.bind_jump";
+        case ControlAction::sneak:         return "controls.bind_sneak";
+        case ControlAction::sprint:        return "controls.bind_sprint";
+        case ControlAction::attack_break:  return "controls.bind_attack";
+        case ControlAction::place_block:   return "controls.bind_place";
+        case ControlAction::pick_block:    return "controls.bind_pick";
+        case ControlAction::inventory:     return "controls.bind_inventory";
+        case ControlAction::camera_mode:   return "controls.bind_camera";
+        case ControlAction::debug_overlay: return "controls.bind_debug";
+        default:                           return "controls.title";
+        }
+    };
+    auto binding_display_name = [&](std::int32_t code) -> std::string {
+        if(code == 0) return "---";
+        if(code == -1) return i18n.str("controls.mouse1");
+        if(code == -2) return i18n.str("controls.mouse2");
+        if(code == -3) return i18n.str("controls.mouse3");
+        if(code == -4) return i18n.str("controls.mouse4");
+        if(code <= -5) return i18n.str("controls.mouse5");
+        if(code == SDLK_LSHIFT) return "LSHIFT";
+        if(code == SDLK_RSHIFT) return "RSHIFT";
+        if(code == SDLK_LCTRL)  return "LCTRL";
+        if(code == SDLK_RCTRL)  return "RCTRL";
+        if(code == SDLK_SPACE)  return "SPACE";
+        const char* raw = SDL_GetKeyName(static_cast<SDL_Keycode>(code));
+        if(!raw || !raw[0]) return "KEY " + std::to_string(code);
+        std::string out(raw);
+        for(char& ch : out) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        return out;
+    };
+    auto is_binding_down = [&](ControlAction act, const Uint8* keys, Uint32 mouse_mask) noexcept -> bool {
+        const std::int32_t code = settings.binding(act);
+        if(code == 0) return false;
+        if(code < 0) {
+            const int btn = -code;
+            return (btn >= 1 && btn <= 8) && ((mouse_mask & SDL_BUTTON(btn)) != 0u);
+        }
+        const SDL_Scancode sc = SDL_GetScancodeFromKey(static_cast<SDL_Keycode>(code));
+        if(sc != SDL_SCANCODE_UNKNOWN && keys[sc]) return true;
+        if(code == SDLK_LSHIFT && keys[SDL_SCANCODE_RSHIFT]) return true;
+        if(code == SDLK_LCTRL  && keys[SDL_SCANCODE_RCTRL])  return true;
+        return false;
+    };
+    auto matches_binding_event = [&](ControlAction act, const SDL_Event& ev) noexcept -> bool {
+        const std::int32_t code = settings.binding(act);
+        if(code == 0) return false;
+        if(code < 0) {
+            return ev.type == SDL_MOUSEBUTTONDOWN && static_cast<int>(ev.button.button) == -code;
+        }
+        if(ev.type != SDL_KEYDOWN || ev.key.repeat) return false;
+        const SDL_Keycode sym = ev.key.keysym.sym;
+        if(sym == static_cast<SDL_Keycode>(code)) return true;
+        if(code == SDLK_LSHIFT && sym == SDLK_RSHIFT) return true;
+        if(code == SDLK_LCTRL  && sym == SDLK_RCTRL)  return true;
+        return false;
+    };
+    auto set_sensitivity_from_x = [&](float x) {
+        const double ratio = std::clamp((double(x) - 240.0) / 460.0, 0.0, 1.0);
+        settings.mouse_sensitivity_pct = std::clamp(static_cast<int>(std::lround(15.0 + ratio * 285.0)), 15, 300);
+    };
 
     auto save_config = [&] {
         std::string error;
@@ -381,16 +460,70 @@ int main(int argc, char** argv) {
     host = initial_host;
     port = initial_port;
     world_path = initial_world_path;
-    paused = false; graphics = false; experimental = false; jump_requested = false;
-    dragging_slider = 0;
+    paused = false; options_hub = false; graphics = false; controls_open = false; lang_in_pause = false; experimental = false; jump_requested = false; catalog_open = false;
+    dragging_slider = 0; rebinding_action = -1; controls_scroll = 0;
     yaw = 0; pitch = -0.12;
     player = Player{};
+    last_jump_tap_sec = -10.0;
+    hotbar_label_timer = 2.0;
     bool return_to_menu = false;
     std::string active_world_title;
 
+    auto draw_options_hub_panel = [&](int mx, int my, int top_y) {
+        ui_panel(renderer, 236, top_y, 488, 344);
+        text_centered(renderer, 256, 448, top_y + 20, i18n.str("options.title"), 3, {236, 248, 240, 255});
+        hgrad_rect(renderer, 280, top_y + 56, 200, 1, {96, 188, 148, 0}, {132, 228, 182, 145});
+        hgrad_rect(renderer, 480, top_y + 56, 200, 1, {132, 228, 182, 145}, {96, 188, 148, 0});
+
+        ui_button(renderer, 260, top_y + 76, 440, 44, i18n.str("options.video"), 2, UiBtnStyle::secondary,
+                  pt_in_rect(mx, my, 260, top_y + 76, 440, 44));
+        ui_button(renderer, 260, top_y + 132, 440, 44, i18n.str("options.controls"), 2, UiBtnStyle::secondary,
+                  pt_in_rect(mx, my, 260, top_y + 132, 440, 44));
+        ui_button(renderer, 260, top_y + 188, 440, 44, i18n.str("options.language") + "  [" + i18n.language_name() + "]", 2, UiBtnStyle::accent,
+                  pt_in_rect(mx, my, 260, top_y + 188, 440, 44));
+        ui_button(renderer, 260, top_y + 266, 440, 42, i18n.str("options.done"), 2, UiBtnStyle::primary,
+                  pt_in_rect(mx, my, 260, top_y + 266, 440, 42));
+    };
+
+    auto draw_controls_panel = [&](int mx, int my) {
+        ui_panel(renderer, 160, 72, 640, 434);
+        text_centered(renderer, 180, 600, 86, i18n.str("controls.title"), 2, {234, 248, 238, 255});
+
+        const std::string sens_lbl = i18n.str("controls.sensitivity") + ": " + std::to_string(settings.mouse_sensitivity_pct) + "%";
+        text_centered(renderer, 190, 580, 112, sens_lbl, 1, {192, 228, 206, 255});
+        const std::size_t sens_step = static_cast<std::size_t>(std::clamp(settings.mouse_sensitivity_pct - 15, 0, 285));
+        ui_slider(renderer, 190, 126, 580, 34, 240, 460, sens_step, 286,
+                  pt_in_rect(mx, my, 190, 126, 580, 34), dragging_slider == 3);
+
+        rect(renderer, 184, 168, 556, 266, {10, 22, 27, 235});
+        rect_outline(renderer, 184, 168, 556, 266, {56, 98, 92, 185});
+        for(std::size_t r = 0; r < controls_visible_rows && (controls_scroll + r) < control_action_count; ++r) {
+            const std::size_t ai = controls_scroll + r;
+            const auto act = static_cast<ControlAction>(ai);
+            const int ry = 174 + static_cast<int>(r) * 42;
+            rect(renderer, 190, ry, 544, 36, (r & 1u) ? SDL_Color{16, 32, 38, 200} : SDL_Color{13, 26, 32, 200});
+            text_fit(renderer, 202, ry + 13, 304, i18n.str(binding_label_key(act)), 1, {226, 244, 232, 255});
+            const bool active_rebind = (rebinding_action == static_cast<int>(ai));
+            const std::string key_txt = active_rebind ? i18n.str("controls.press_key") : binding_display_name(settings.controls[ai]);
+            ui_button(renderer, 516, ry + 2, 210, 32, key_txt, 1,
+                      active_rebind ? UiBtnStyle::primary : UiBtnStyle::secondary,
+                      pt_in_rect(mx, my, 516, ry + 2, 210, 32), active_rebind);
+        }
+        ui_button(renderer, 746, 174, 36, 40, "^", 2, controls_scroll > 0 ? UiBtnStyle::secondary : UiBtnStyle::locked,
+                  pt_in_rect(mx, my, 746, 174, 36, 40));
+        ui_button(renderer, 746, 388, 36, 40, "V", 2, (controls_scroll + controls_visible_rows < control_action_count) ? UiBtnStyle::secondary : UiBtnStyle::locked,
+                  pt_in_rect(mx, my, 746, 388, 36, 40));
+
+        text_centered(renderer, 184, 592, 438, i18n.str("controls.scroll_hint"), 1, {164, 202, 186, 235});
+        ui_button(renderer, 184, 454, 286, 38, i18n.str("controls.reset"), 2, UiBtnStyle::danger,
+                  pt_in_rect(mx, my, 184, 454, 286, 38));
+        ui_button(renderer, 486, 454, 296, 38, i18n.str("options.done"), 2, UiBtnStyle::primary,
+                  pt_in_rect(mx, my, 486, 454, 296, 38));
+    };
+
     // Interactive front end. CLI --port and automated direct smoke runs retain direct launch.
     if((screenshot.empty() && !external) || menu_smoke || experimental_smoke || discover_smoke || social_menu_smoke || worlds_smoke) {
-        enum class Menu { home, worlds, create_world, servers, settings, experimental, language };
+        enum class Menu { home, worlds, create_world, servers, options, settings, controls, experimental, language };
         Menu page = Menu::home;
         Menu lang_return_page = Menu::home;
         bool chosen=false, editing_nickname=false, editing_world_name=false, editing_world_seed=false;
@@ -877,6 +1010,10 @@ int main(int argc, char** argv) {
                 text_centered(renderer, 190, 580, 384, "ASSETS/ + RESOURCEPACKS/ (" + std::to_string(material_atlas.external_layers_loaded()) + "/37 PNG)", 1, {176, 218, 198, 255});
                 ui_button(renderer, 300, 430, 360, 40, i18n.str("menu.back"), 2, UiBtnStyle::secondary,
                           pt_in_rect(menu_mx, menu_my, 300, 430, 360, 40));
+            } else if(page==Menu::options) {
+                draw_options_hub_panel(menu_mx, menu_my, 102);
+            } else if(page==Menu::controls) {
+                draw_controls_panel(menu_mx, menu_my);
             } else if(page==Menu::settings) {
                 const int eff_native=effective_distance(settings.distance);
                 const int eff_total=effective_total_distance(settings);
@@ -1057,7 +1194,10 @@ int main(int argc, char** argv) {
         return std::string(buf) + " (" + i18n.time_period_name(hh) + ")";
     };
 
-    if (exercise || fly_smoke || brush_smoke || gl_smoke || worlds_smoke) { SDL_Event key{}; key.type=SDL_KEYDOWN; key.key.keysym.sym=SDLK_f; SDL_PushEvent(&key); }
+    if (exercise || fly_smoke || brush_smoke || gl_smoke || worlds_smoke) {
+        SDL_Event key{}; key.type=SDL_KEYDOWN; key.key.keysym.sym=SDLK_SPACE;
+        SDL_PushEvent(&key); SDL_PushEvent(&key); // Double-tap SPACE toggles creative flight!
+    }
     if (debug_smoke) { SDL_Event key{}; key.type=SDL_KEYDOWN; key.key.keysym.sym=SDLK_F3; SDL_PushEvent(&key); }
     if (third_person_smoke) { SDL_Event key{}; key.type=SDL_KEYDOWN; key.key.keysym.sym=SDLK_F5; SDL_PushEvent(&key); }
 
@@ -1083,36 +1223,38 @@ int main(int argc, char** argv) {
                 SDL_Event e{}; e.type=type; e.button.button=SDL_BUTTON_LEFT; e.button.windowID=SDL_GetWindowID(win);
                 SDL_RenderLogicalToWindow(renderer,x,y,&e.button.x,&e.button.y); SDL_PushEvent(&e);
             };
-            if(graphics_stage==0 && elapsed>300) { press(SDLK_F3); ++graphics_stage; }
-            else if(graphics_stage==1 && elapsed>600) { press(SDLK_ESCAPE); ++graphics_stage; }
-            else if(graphics_stage==2 && elapsed>900) { click(SDL_MOUSEBUTTONDOWN,480,336); ++graphics_stage; }
-            else if(graphics_stage==3 && elapsed>1200) { press(SDLK_d); ++graphics_stage; }
-            else if(graphics_stage==4 && elapsed>1500) { press(SDLK_r); ++graphics_stage; }
-            else if(graphics_stage==5 && elapsed>1800) { press(SDLK_f); ++graphics_stage; }
-            else if(graphics_stage==6 && elapsed>2100) { click(SDL_MOUSEBUTTONDOWN,680,195); ++graphics_stage; }
-            else if(graphics_stage==7 && elapsed>2250) { click(SDL_MOUSEBUTTONUP,680,195); ++graphics_stage; }
-            else if(graphics_stage==8 && elapsed>2400) { click(SDL_MOUSEBUTTONDOWN,480,325); ++graphics_stage; }
-            else if(graphics_stage==9 && elapsed>2550) { click(SDL_MOUSEBUTTONDOWN,480,415); ++graphics_stage; }
+            if(graphics_stage==0 && elapsed>250) { press(SDLK_F3); ++graphics_stage; }
+            else if(graphics_stage==1 && elapsed>500) { press(SDLK_ESCAPE); ++graphics_stage; }
+            else if(graphics_stage==2 && elapsed>750) { click(SDL_MOUSEBUTTONDOWN,480,336); ++graphics_stage; } // Pause -> Options
+            else if(graphics_stage==3 && elapsed>1000) { click(SDL_MOUSEBUTTONDOWN,480,200); ++graphics_stage; } // Options -> Video Settings
+            else if(graphics_stage==4 && elapsed>1250) { press(SDLK_d); ++graphics_stage; }
+            else if(graphics_stage==5 && elapsed>1500) { press(SDLK_r); ++graphics_stage; }
+            else if(graphics_stage==6 && elapsed>1750) { press(SDLK_f); ++graphics_stage; }
+            else if(graphics_stage==7 && elapsed>2050) { click(SDL_MOUSEBUTTONDOWN,680,195); ++graphics_stage; }
+            else if(graphics_stage==8 && elapsed>2250) { click(SDL_MOUSEBUTTONUP,680,195); ++graphics_stage; }
+            else if(graphics_stage==9 && elapsed>2500) { click(SDL_MOUSEBUTTONDOWN,480,425); ++graphics_stage; }
         }
         if(gl_smoke) {
             auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(now-started).count();
             auto press=[](SDL_Keycode key) { SDL_Event e{};e.type=SDL_KEYDOWN;e.key.keysym.sym=key;SDL_PushEvent(&e); };
             auto click=[&](float x,float y) { SDL_Event e{};e.type=SDL_MOUSEBUTTONDOWN;e.button.button=SDL_BUTTON_LEFT;e.button.windowID=SDL_GetWindowID(win);SDL_RenderLogicalToWindow(renderer,x,y,&e.button.x,&e.button.y);SDL_PushEvent(&e); };
-            if(gl_stage==0 && elapsed>500) { press(SDLK_ESCAPE);++gl_stage; }
-            else if(gl_stage==1 && elapsed>800) { click(480,336);++gl_stage; }
-            else if(gl_stage==2 && elapsed>1100) { click(480,325);++gl_stage; }
-            else if(gl_stage==3 && elapsed>1400) { press(SDLK_v);click(480,390);++gl_stage; }
-            else if(gl_stage==4 && elapsed>1700) { press(SDLK_f);++gl_stage; }
-            else if(gl_stage==5 && elapsed>2000) { click(480,475);++gl_stage; }
-            else if(gl_stage==6 && elapsed>2300) { click(480,280);++gl_stage; }
+            if(gl_stage==0 && elapsed>400) { press(SDLK_ESCAPE);++gl_stage; }
+            else if(gl_stage==1 && elapsed>700) { click(480,336);++gl_stage; } // Pause -> Options
+            else if(gl_stage==2 && elapsed>1000) { click(480,200);++gl_stage; } // Options -> Video Settings
+            else if(gl_stage==3 && elapsed>1300) { click(480,425);++gl_stage; } // Toggle VSync
+            else if(gl_stage==4 && elapsed>1600) { press(SDLK_f);++gl_stage; } // Toggle Fullscreen
+            else if(gl_stage==5 && elapsed>1900) { click(480,475);++gl_stage; } // Back to Options
+            else if(gl_stage==6 && elapsed>2200) { click(480,388);++gl_stage; } // Options -> Done
+            else if(gl_stage==7 && elapsed>2500) { click(480,280);++gl_stage; } // Resume
         }
         if(experimental_smoke && !loading) {
             auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(now-started).count();
             auto press=[](SDL_Keycode key) { SDL_Event e{};e.type=SDL_KEYDOWN;e.key.keysym.sym=key;SDL_PushEvent(&e); };
             auto click=[&](float x,float y) { SDL_Event e{};e.type=SDL_MOUSEBUTTONDOWN;e.button.button=SDL_BUTTON_LEFT;e.button.windowID=SDL_GetWindowID(win);SDL_RenderLogicalToWindow(renderer,x,y,&e.button.x,&e.button.y);SDL_PushEvent(&e); };
-            if(exp_stage==0 && elapsed>500) { press(SDLK_ESCAPE);++exp_stage; }
-            else if(exp_stage==1 && elapsed>850) { click(480,336);++exp_stage; }
-            else if(exp_stage==2 && elapsed>1200) { click(595,114);++exp_stage; }
+            if(exp_stage==0 && elapsed>450) { press(SDLK_ESCAPE);++exp_stage; }
+            else if(exp_stage==1 && elapsed>750) { click(480,336);++exp_stage; } // Pause -> Options
+            else if(exp_stage==2 && elapsed>1050) { click(480,200);++exp_stage; } // Options -> Video Settings
+            else if(exp_stage==3 && elapsed>1350) { click(595,114);++exp_stage; } // Video -> Experimental
         }
         if (jump_smoke && jump_stage==0 && now-started>std::chrono::seconds(2)) {
             jump_start=player.feet.y; jump_peak=jump_start;
@@ -1172,17 +1314,87 @@ int main(int argc, char** argv) {
                 }
                 continue;
             }
+            if(paused && controls_open && rebinding_action>=0) {
+                if(e.type==SDL_KEYDOWN && !e.key.repeat) {
+                    if(e.key.keysym.sym!=SDLK_ESCAPE) {
+                        settings.controls[static_cast<std::size_t>(rebinding_action)]=static_cast<std::int32_t>(e.key.keysym.sym);
+                        save_config();
+                    }
+                    rebinding_action=-1;
+                    continue;
+                }
+                if(e.type==SDL_MOUSEBUTTONDOWN && e.button.button>=1 && e.button.button<=5) {
+                    settings.controls[static_cast<std::size_t>(rebinding_action)]=-static_cast<std::int32_t>(e.button.button);
+                    save_config();
+                    rebinding_action=-1;
+                    continue;
+                }
+            }
+            if(catalog_open && !paused) {
+                if(e.type==SDL_KEYDOWN && !e.key.repeat) {
+                    const auto key=e.key.keysym.sym;
+                    if(key==SDLK_ESCAPE || matches_binding_event(ControlAction::inventory,e)) {
+                        catalog_open=false;
+                        SDL_SetRelativeMouseMode(SDL_TRUE);
+                    } else if(key>=SDLK_1 && key<=SDLK_9) {
+                        const int target_slot=int(key-SDLK_1);
+                        int win_mx=0,win_my=0; SDL_GetMouseState(&win_mx,&win_my);
+                        float lx=0.f,ly=0.f; SDL_RenderWindowToLogical(renderer,win_mx,win_my,&lx,&ly);
+                        const int cx=int(lx), cy=int(ly);
+                        if(cx>=246 && cx<714 && cy>=126 && cy<386) {
+                            const int col=(cx-246)/52, row=(cy-126)/52;
+                            const int idx=row*9+col;
+                            if(col>=0 && col<9 && row>=0 && row<5 && ((cx-246)%52)<46 && ((cy-126)%52)<46 && idx>=0 && idx<int(max_material)) {
+                                hotbar_slots[static_cast<std::size_t>(target_slot)]=static_cast<Voxel>(idx+1);
+                                hotbar_slot=target_slot;
+                                hotbar_label_timer=2.2;
+                            }
+                        }
+                    }
+                } else if(e.type==SDL_MOUSEBUTTONDOWN && e.button.button==SDL_BUTTON_LEFT) {
+                    const int cx=e.button.x, cy=e.button.y;
+                    if(cx>=246 && cx<714 && cy>=126 && cy<386) {
+                        const int col=(cx-246)/52, row=(cy-126)/52;
+                        const int idx=row*9+col;
+                        if(col>=0 && col<9 && row>=0 && row<5 && ((cx-246)%52)<46 && ((cy-126)%52)<46 && idx>=0 && idx<int(max_material)) {
+                            hotbar_slots[static_cast<std::size_t>(hotbar_slot)]=static_cast<Voxel>(idx+1);
+                            hotbar_label_timer=2.2;
+                            catalog_open=false;
+                            SDL_SetRelativeMouseMode(SDL_TRUE);
+                        }
+                    } else if(!pt_in_rect(cx,cy,220,76,520,388)) {
+                        catalog_open=false;
+                        SDL_SetRelativeMouseMode(SDL_TRUE);
+                    }
+                }
+                continue;
+            }
+            if(paused && controls_open && e.type==SDL_MOUSEWHEEL) {
+                int dy=e.wheel.direction==SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
+                if(dy>0 && controls_scroll>0) --controls_scroll;
+                else if(dy<0 && controls_scroll+controls_visible_rows<control_action_count) ++controls_scroll;
+                continue;
+            }
             if(e.type==SDL_KEYDOWN && !e.key.repeat) {
                 auto key=e.key.keysym.sym;
                 if(!paused && key==SDLK_TAB) {show_players=true;continue;}
                 if(!paused && key==SDLK_t) {chat_active=true;chat_notice.clear();chat_input.clear();SDL_SetRelativeMouseMode(SDL_FALSE);SDL_StartTextInput();continue;}
-                if(key==SDLK_F3) { debug=!debug; continue; }
-                if(!paused && key==SDLK_F5) { camera_mode=(camera_mode+1)%3; continue; }
+                if(matches_binding_event(ControlAction::debug_overlay,e)) { debug=!debug; continue; }
+                if(!paused && matches_binding_event(ControlAction::camera_mode,e)) { camera_mode=(camera_mode+1)%3; continue; }
+                if(!paused && matches_binding_event(ControlAction::inventory,e)) {
+                    catalog_open=true;
+                    SDL_SetRelativeMouseMode(SDL_FALSE);
+                    continue;
+                }
                 if(key==SDLK_ESCAPE) {
                     if(dragging_slider) { dragging_slider=0; save_config(); }
+                    rebinding_action=-1;
                     if(experimental) experimental=false;
-                    else if(graphics) graphics=false;
-                    else { paused=!paused; SDL_SetRelativeMouseMode(paused?SDL_FALSE:SDL_TRUE); }
+                    else if(graphics) { graphics=false; options_hub=true; }
+                    else if(controls_open) { controls_open=false; options_hub=true; }
+                    else if(lang_in_pause) { lang_in_pause=false; options_hub=true; }
+                    else if(options_hub) options_hub=false;
+                    else { catalog_open=false; paused=!paused; SDL_SetRelativeMouseMode(paused?SDL_FALSE:SDL_TRUE); }
                     continue;
                 }
                 if(experimental) {
@@ -1201,28 +1413,55 @@ int main(int argc, char** argv) {
                     else if(key==SDLK_n) step_time_of_day();
                     continue;
                 }
-                if(!paused && key==SDLK_n) { step_time_of_day(); continue; }
-                if(!paused && key>=SDLK_1 && key<=SDLK_4) { selected_lamp=static_cast<Voxel>(red_lamp+(key-SDLK_1)); continue; }
-                if(!paused && key==SDLK_SPACE && !player.flying) { jump_requested=true; continue; }
-                if(!paused && key==SDLK_f) { player.flying=!player.flying; player.velocity_y=0; }
-                else if(paused && key==SDLK_q) {
-                    if(can_return_to_menu) return_to_menu=true;
-                    else running=false;
+                if(paused) {
+                    if(key==SDLK_q && !options_hub && !controls_open && !lang_in_pause) {
+                        if(can_return_to_menu) return_to_menu=true;
+                        else running=false;
+                    }
+                    continue;
+                }
+                if(key==SDLK_n) { step_time_of_day(); continue; }
+                if(key==SDLK_LEFTBRACKET)  { brush_radius=std::clamp(brush_radius-1,0,max_brush_radius); continue; }
+                if(key==SDLK_RIGHTBRACKET) { brush_radius=std::clamp(brush_radius+1,0,max_brush_radius); continue; }
+                if(key>=SDLK_1 && key<=SDLK_9) {
+                    hotbar_slot=int(key-SDLK_1);
+                    hotbar_label_timer=2.2;
+                    continue;
                 }
             }
-            if(!paused && e.type==SDL_MOUSEMOTION) { yaw+=e.motion.xrel*0.0025; pitch=std::clamp(pitch-e.motion.yrel*0.0025,-1.54,1.54); }
-            if (paused && graphics && !experimental && dragging_slider && e.type==SDL_MOUSEMOTION) {
-                if(dragging_slider==1) set_distance_from_x(float(e.motion.x));
-                else set_total_distance_from_x(float(e.motion.x));
+            if(!paused && !catalog_open && matches_binding_event(ControlAction::jump,e)) {
+                const double tap_now=std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
+                if(tap_now-last_jump_tap_sec<=0.34) {
+                    player.flying=!player.flying;
+                    player.velocity_y=0.0;
+                    player.swimming=false;
+                    jump_requested=false;
+                    last_jump_tap_sec=-10.0;
+                } else {
+                    last_jump_tap_sec=tap_now;
+                    if(!player.flying) jump_requested=true;
+                }
+            }
+            if(!paused && !catalog_open && e.type==SDL_MOUSEMOTION) {
+                const double sens=0.0025*settings.mouse_sensitivity_scale();
+                yaw+=double(e.motion.xrel)*sens;
+                pitch=std::clamp(pitch-double(e.motion.yrel)*sens,-1.54,1.54);
+            }
+            if(paused && dragging_slider && e.type==SDL_MOUSEMOTION) {
+                if(dragging_slider==1 && graphics && !experimental) set_distance_from_x(float(e.motion.x));
+                else if(dragging_slider==2 && graphics && !experimental) set_total_distance_from_x(float(e.motion.x));
+                else if(dragging_slider==3 && controls_open) set_sensitivity_from_x(float(e.motion.x));
                 continue;
             }
-            if (paused && graphics && !experimental && dragging_slider && e.type==SDL_MOUSEBUTTONUP && e.button.button==SDL_BUTTON_LEFT) {
-                if(dragging_slider==1) set_distance_from_x(float(e.button.x));
-                else set_total_distance_from_x(float(e.button.x));
+            if(paused && dragging_slider && e.type==SDL_MOUSEBUTTONUP && e.button.button==SDL_BUTTON_LEFT) {
+                if(dragging_slider==1 && graphics && !experimental) set_distance_from_x(float(e.button.x));
+                else if(dragging_slider==2 && graphics && !experimental) set_total_distance_from_x(float(e.button.x));
+                else if(dragging_slider==3 && controls_open) set_sensitivity_from_x(float(e.button.x));
                 dragging_slider=0; save_config(); continue;
             }
             if(paused && e.type==SDL_MOUSEBUTTONDOWN && e.button.button==SDL_BUTTON_LEFT) {
                 const float mx=float(e.button.x), my=float(e.button.y);
+                const int imx=int(mx), imy=int(my);
                 if(experimental && mx>=255 && mx<=705) {
                     if(my>=195 && my<235) set_lod_distant_x2();
                     else if(my>=455 && my<495) experimental=false;
@@ -1235,13 +1474,50 @@ int main(int argc, char** argv) {
                     else if(my>=260 && my<300) set_fullscreen();
                     else if(my>=336 && my<376) { set_total_distance_from_x(mx); dragging_slider=2; }
                     else if(my>=405 && my<445) set_vsync();
-                    else if(my>=455 && my<495) { graphics=false; }
-                } else if(!graphics && !experimental) {
+                    else if(my>=455 && my<495) { graphics=false; options_hub=true; }
+                } else if(controls_open) {
+                    if(imx>=190 && imx<=770 && imy>=126 && imy<160) {
+                        set_sensitivity_from_x(mx); dragging_slider=3;
+                    } else if(imx>=516 && imx<=726 && imy>=174 && imy<426) {
+                        const std::size_t row=static_cast<std::size_t>((imy-174)/42);
+                        if(((imy-174)%42)<36 && controls_scroll+row<control_action_count) {
+                            rebinding_action=static_cast<int>(controls_scroll+row);
+                        }
+                    } else if(imx>=746 && imx<=782) {
+                        if(imy>=174 && imy<214 && controls_scroll>0) --controls_scroll;
+                        else if(imy>=388 && imy<428 && controls_scroll+controls_visible_rows<control_action_count) ++controls_scroll;
+                    } else if(imy>=454 && imy<492) {
+                        if(imx>=184 && imx<=470) { settings.reset_controls(); save_config(); rebinding_action=-1; }
+                        else if(imx>=486 && imx<=782) { rebinding_action=-1; controls_open=false; options_hub=true; }
+                    }
+                } else if(lang_in_pause) {
+                    const auto langs = i18n.available_languages(asset_paths.assets_dir, asset_paths.resolve_pack_dir(settings.resource_pack));
+                    for(std::size_t i=0; i<langs.size() && i<6; ++i) {
+                        const int bx = (i % 2 == 0) ? 190 : 490;
+                        const int by = 136 + int(i / 2) * 58;
+                        if(imx>=bx && imx<=bx+280 && imy>=by && imy<by+46) {
+                            settings.language = langs[i].code;
+                            reload_assets_and_lang(gl_scene.get());
+                            save_config();
+                        }
+                    }
+                    if(imx>=190 && imx<=770 && imy>=326 && imy<368) {
+                        cycle_resource_pack();
+                    } else if(imx>=300 && imx<=660 && imy>=430 && imy<470) {
+                        lang_in_pause=false; options_hub=true;
+                    }
+                } else if(options_hub && imx>=260 && imx<=700) {
+                    constexpr int top_y=102;
+                    if(imy>=top_y+76 && imy<top_y+120) { options_hub=false; graphics=true; }
+                    else if(imy>=top_y+132 && imy<top_y+176) { options_hub=false; rebinding_action=-1; controls_scroll=0; controls_open=true; }
+                    else if(imy>=top_y+188 && imy<top_y+232) { options_hub=false; lang_in_pause=true; }
+                    else if(imy>=top_y+266 && imy<top_y+308) { options_hub=false; }
+                } else if(!graphics && !experimental && !options_hub && !controls_open && !lang_in_pause) {
                     if(mx>=700 && mx<=944 && my>=48 && my<=84) {
                         cycle_language();
                     } else if(mx>=350 && mx<=610) {
                         if(my>=260 && my<=300) { paused=false;SDL_SetRelativeMouseMode(SDL_TRUE); }
-                        else if(my>=316 && my<=356) graphics=true;
+                        else if(my>=316 && my<=356) options_hub=true;
                         else if(my>=372 && my<=412) {
                             if(can_return_to_menu) return_to_menu=true;
                             else running=false;
@@ -1255,33 +1531,46 @@ int main(int argc, char** argv) {
                 }
                 continue;
             }
-            if(!paused && e.type==SDL_MOUSEWHEEL) {
+            if(!paused && !catalog_open && e.type==SDL_MOUSEWHEEL) {
                 int dy=e.wheel.direction==SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
                 if(SDL_GetModState() & KMOD_SHIFT) {
-                    brush_radius=std::clamp(brush_radius+dy,0,5);
+                    brush_radius=std::clamp(brush_radius+dy,0,max_brush_radius);
                 } else if(dy!=0) {
-                    int slot = int(selected_lamp) - int(red_lamp);
-                    slot = ((slot - (dy > 0 ? 1 : -1)) % 4 + 4) % 4;
-                    selected_lamp = static_cast<Voxel>(int(red_lamp) + slot);
+                    hotbar_slot = ((hotbar_slot - (dy > 0 ? 1 : -1)) % 9 + 9) % 9;
+                    hotbar_label_timer = 2.2;
                 }
                 continue;
             }
-            if(!paused && e.type==SDL_MOUSEBUTTONDOWN && (e.button.button==SDL_BUTTON_LEFT || e.button.button==SDL_BUTTON_RIGHT) && network.connected()) {
-                local_swing_until=std::chrono::duration<double>(now.time_since_epoch()).count()+0.30;
-                std::string status;bool entities_ready=false;std::shared_ptr<const EntitySnapshot> entities;auto cache=network.snapshot(status,nullptr,nullptr,&entities,&entities_ready);
-                Vector eye{player.feet.x,player.feet.y+16.2,player.feet.z};
-                const auto& picking=same_entity_geometry(visual_entities,*entities)?visual_entities:*entities;
-                auto hit=trace_scene(*cache,picking,eye,look(yaw,pitch),50,true);
-                if(hit.voxel && hit.voxel!=255) {
-                    if(e.button.button==SDL_BUTTON_LEFT) {
-                        if(hit.entity)network.remove_entity(hit.entity->id(),hit.entity->revision(),hit.local,brush_radius);
-                        else network.remove(hit.cell,brush_radius);
-                    }
-                    else if(!(hit.entity && (hit.entity->rotation_pivot() || hit.entity->pose6d()))) {
-                        Vec3 place{hit.cell.x+std::int64_t(hit.normal.x),hit.cell.y+std::int64_t(hit.normal.y),hit.cell.z+std::int64_t(hit.normal.z)};
-                        auto a=address_of(place);
-                        const Voxel cur_place=sample(*cache,place,false);
-                        if(valid_voxel_position(place) && cache->get(a.chunk) && (cur_place==air || cur_place==water) && !entity_solid(*entities,place) && !entity_solid(picking,place) && !player_collides(player.feet,[&](Vec3 p){return p==place;})) network.place(place,selected_lamp);
+            if(!paused && !catalog_open && network.connected()) {
+                const bool do_attack = matches_binding_event(ControlAction::attack_break, e);
+                const bool do_place  = matches_binding_event(ControlAction::place_block, e);
+                const bool do_pick   = matches_binding_event(ControlAction::pick_block, e);
+                if(do_attack || do_place || do_pick) {
+                    if(do_attack || do_place) local_swing_until=std::chrono::duration<double>(now.time_since_epoch()).count()+0.30;
+                    std::string status;bool entities_ready=false;std::shared_ptr<const EntitySnapshot> entities;auto cache=network.snapshot(status,nullptr,nullptr,&entities,&entities_ready);
+                    Vector eye{player.feet.x,player.feet.y+player.eye_offset_y,player.feet.z};
+                    const auto& picking=same_entity_geometry(visual_entities,*entities)?visual_entities:*entities;
+                    auto hit=trace_scene(*cache,picking,eye,look(yaw,pitch),50,true);
+                    if(hit.voxel && hit.voxel!=255) {
+                        if(do_pick) {
+                            const Voxel picked = material_of(hit.voxel);
+                            if(picked >= 1 && picked <= max_material) {
+                                int existing = -1;
+                                for(int si=0; si<9; ++si) if(hotbar_slots[std::size_t(si)]==picked) { existing=si; break; }
+                                if(existing >= 0) hotbar_slot = existing;
+                                else hotbar_slots[std::size_t(hotbar_slot)] = picked;
+                                hotbar_label_timer = 2.2;
+                            }
+                        } else if(do_attack) {
+                            if(hit.entity)network.remove_entity(hit.entity->id(),hit.entity->revision(),hit.local,brush_radius);
+                            else network.remove(hit.cell,brush_radius);
+                        } else if(!(hit.entity && (hit.entity->rotation_pivot() || hit.entity->pose6d()))) {
+                            const Voxel active_mat = hotbar_slots[static_cast<std::size_t>(hotbar_slot)];
+                            Vec3 place{hit.cell.x+std::int64_t(hit.normal.x),hit.cell.y+std::int64_t(hit.normal.y),hit.cell.z+std::int64_t(hit.normal.z)};
+                            auto a=address_of(place);
+                            const Voxel cur_place=sample(*cache,place,false);
+                            if(valid_voxel_position(place) && cache->get(a.chunk) && (cur_place==air || cur_place==water) && !entity_solid(*entities,place) && !entity_solid(picking,place) && (active_mat==water || !player_collides(player.feet,[&](Vec3 p){return p==place;}))) network.place(place,active_mat);
+                        }
                     }
                 }
             }
@@ -1311,36 +1600,45 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        bool is_sprinting=false;
+        const auto solid_query=[&](Vec3 p){auto v=sample(cache,p,true);return (v!=air && v!=water) || entity_solid(*entities,p) || entity_solid(visual_entities,p);};
+        const auto water_query=[&](Vec3 p){return sample(cache,p,false)==water;};
         prev_feet=player.feet;
-        if(!paused && !loading && !chat_active && network.connected()) {
-            if(jump_requested) player_jump(player,[&](Vec3 p){auto v=sample(cache,p,true);return (v!=air && v!=water) || entity_solid(*entities,p) || entity_solid(visual_entities,p);});
+        if(!paused && !loading && !chat_active && !catalog_open && network.connected()) {
             const Uint8* keys=SDL_GetKeyboardState(nullptr);
-            double forward=double(keys[SDL_SCANCODE_W])-double(keys[SDL_SCANCODE_S]);
-            double strafe=double(keys[SDL_SCANCODE_D])-double(keys[SDL_SCANCODE_A]);
-            double length=std::sqrt(forward*forward+strafe*strafe); if(length>1){forward/=length;strafe/=length;}
-            is_sprinting=(keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL]) && length>0.01;
-            double speed=35.0*((keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL])?2.0:1.0)*std::min(dt,0.05);
-            double vertical=double(keys[SDL_SCANCODE_SPACE])-double(keys[SDL_SCANCODE_LSHIFT]||keys[SDL_SCANCODE_RSHIFT]);
-            if(keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL]) vertical*=2.0;
-            move_player(player,(std::sin(yaw)*forward+std::cos(yaw)*strafe)*speed,(std::cos(yaw)*forward-std::sin(yaw)*strafe)*speed,vertical,dt,[&](Vec3 p){auto v=sample(cache,p,true);return (v!=air && v!=water) || entity_solid(*entities,p) || entity_solid(visual_entities,p);});
+            const Uint32 mouse_mask=SDL_GetMouseState(nullptr,nullptr);
+            double fwd = double(is_binding_down(ControlAction::move_forward,keys,mouse_mask)) - double(is_binding_down(ControlAction::move_back,keys,mouse_mask));
+            double str = double(is_binding_down(ControlAction::move_right,keys,mouse_mask))   - double(is_binding_down(ControlAction::move_left,keys,mouse_mask));
+            const double len = std::hypot(fwd, str);
+            if(len > 1.0) { fwd /= len; str /= len; }
+            PlayerMoveInput mv{};
+            mv.wish_dir_x = std::sin(yaw) * fwd + std::cos(yaw) * str;
+            mv.wish_dir_z = std::cos(yaw) * fwd - std::sin(yaw) * str;
+            mv.jump_pressed = jump_requested;
+            mv.jump_held  = is_binding_down(ControlAction::jump,keys,mouse_mask);
+            mv.sneak_held = is_binding_down(ControlAction::sneak,keys,mouse_mask);
+            mv.sprint_held = is_binding_down(ControlAction::sprint,keys,mouse_mask) && (fwd > 0.1 || player.flying || player.swimming);
+            step_player_movement(player, mv, dt, solid_query, water_query);
+        } else if(!paused && !loading) {
+            PlayerMoveInput idle_mv{};
+            step_player_movement(player, idle_mv, dt, solid_query, water_query);
         }
         if(dt>1e-4 && !paused && !loading) {
             const double inv_dt=1.0/std::max(dt,0.002);
-            local_vx=std::clamp((player.feet.x-prev_feet.x)*inv_dt,-300.0,300.0);
-            local_vy=std::clamp((player.feet.y-prev_feet.y)*inv_dt,-300.0,300.0);
-            local_vz=std::clamp((player.feet.z-prev_feet.z)*inv_dt,-300.0,300.0);
+            local_vx=std::clamp((player.feet.x-prev_feet.x)*inv_dt,-350.0,350.0);
+            local_vy=std::clamp((player.feet.y-prev_feet.y)*inv_dt,-350.0,350.0);
+            local_vz=std::clamp((player.feet.z-prev_feet.z)*inv_dt,-350.0,350.0);
         } else {
             local_vx=local_vy=local_vz=0.0;
         }
-        const auto solid_query=[&](Vec3 p){auto v=sample(cache,p,true);return (v!=air && v!=water) || entity_solid(*entities,p) || entity_solid(visual_entities,p);};
-        const bool local_grounded=!player.flying && std::abs(player.velocity_y)<0.05 &&
+        const bool local_grounded=!player.flying && !player.swimming && std::abs(player.velocity_y)<0.05 &&
                                   player_collides({player.feet.x,player.feet.y-0.05,player.feet.z},solid_query);
         Vec3 pos{static_cast<std::int64_t>(std::floor(player.feet.x)),static_cast<std::int64_t>(std::floor(player.feet.y)),static_cast<std::int64_t>(std::floor(player.feet.z))};
         {
             std::uint32_t net_flags=avatar_flag_oriented;
-            if(local_grounded) net_flags|=avatar_flag_grounded;
-            if(is_sprinting) net_flags|=avatar_flag_sprinting;
+            if(local_grounded)   net_flags|=avatar_flag_grounded;
+            if(player.sneaking)  net_flags|=avatar_flag_crouching;
+            if(player.sprinting) net_flags|=avatar_flag_sprinting;
+            if(player.swimming)  net_flags|=avatar_flag_swimming;
             if(now_sec<local_swing_until) net_flags|=avatar_flag_swing;
             network.update(address_of(pos).chunk, player.feet, effective_distance(settings.distance),
                            yaw, pitch, local_vx, local_vy, local_vz, net_flags);
@@ -1350,30 +1648,36 @@ int main(int argc, char** argv) {
             day_phase+=sim_dt/600.0;
             day_phase-=std::floor(day_phase);
             cloud_time+=sim_dt;
+            if(hotbar_label_timer>0.0) hotbar_label_timer=std::max(0.0,hotbar_label_timer-sim_dt);
             const double lhspeed=std::hypot(local_vx,local_vz);
-            if(lhspeed>0.8) {
-                local_walk_phase=std::fmod(local_walk_phase+sim_dt*std::clamp(lhspeed*0.24,2.5,14.5),6.283185307179586);
+            if(lhspeed>0.8 || player.swimming) {
+                const double cadence = player.swimming ? std::max(5.5, lhspeed * 0.28) : std::clamp(lhspeed*0.24,2.5,15.5);
+                local_walk_phase=std::fmod(local_walk_phase+sim_dt*cadence,6.283185307179586);
             } else {
                 local_walk_phase-=std::sin(local_walk_phase)*std::clamp(sim_dt*9.0,0.0,0.8);
             }
         }
         jump_requested=false;
         if(jump_stage) jump_peak=std::max(jump_peak,player.feet.y);
-        Vector eye{player.feet.x,player.feet.y+16.2,player.feet.z};
+        Vector eye{player.feet.x,player.feet.y+player.eye_offset_y,player.feet.z};
         Hit selected;
-        if(!paused && !loading && !chat_active && network.connected() && camera_mode!=2) selected=trace_scene(cache,visual_entities,eye,look(yaw,pitch),50,true);
+        if(!paused && !loading && !chat_active && !catalog_open && network.connected() && camera_mode!=2) selected=trace_scene(cache,visual_entities,eye,look(yaw,pitch),50,true);
+
+        const double local_swing_prog=(local_swing_until>now_sec)?(1.0-(local_swing_until-now_sec)/0.30):0.0;
+        const AvatarPose self_pose=evaluate_avatar_kinematics(
+            self_id,player.feet,yaw,pitch,std::hypot(local_vx,local_vz),local_vy,
+            local_grounded,local_walk_phase,local_swing_prog,local_body_yaw,std::min(dt,0.1),true,
+            player.sneaking,player.swimming
+        );
 
         Vector render_eye=eye;
         double render_yaw=yaw, render_pitch=pitch;
         std::vector<AvatarPose> render_players=others;
+        const AvatarPose* first_person_shadow = &self_pose;
         if(camera_mode!=0) {
-            const double local_swing_prog=(local_swing_until>now_sec)?(1.0-(local_swing_until-now_sec)/0.30):0.0;
-            const AvatarPose self_pose=evaluate_avatar_kinematics(
-                self_id,player.feet,yaw,pitch,std::hypot(local_vx,local_vz),local_vy,
-                local_grounded,local_walk_phase,local_swing_prog,local_body_yaw,std::min(dt,0.1),true
-            );
             render_players.push_back(self_pose);
-            const Vector cam_pivot{player.feet.x,player.feet.y+15.6,player.feet.z};
+            first_person_shadow = nullptr; // already in render_players!
+            const Vector cam_pivot{player.feet.x,player.feet.y+player.eye_offset_y-0.6,player.feet.z};
             constexpr double max_cam_dist=36.0;
             if(camera_mode==1) {
                 const Vector f_dir=look(yaw,pitch);
@@ -1411,7 +1715,7 @@ int main(int argc, char** argv) {
             const double gl_maxdist=double(total_dist*chunk_edge);
             const Vec3 stream_centre_chunk=address_of(pos).chunk;
             SDL_RenderFlush(renderer);
-            gl_scene->render(cache_snapshot,visual_entities,render_players,render_eye,render_yaw,render_pitch,gl_maxdist,selected,brush_radius,network.order_snapshot(),gl_timing_enabled?&gl_timing:nullptr,native_dist,total_dist,lod_terrain_ver,lod_edits,stream_centre_chunk,day_phase,cloud_time,lod_world_seed,network.optimistic_edit_epoch());
+            gl_scene->render(cache_snapshot,visual_entities,render_players,render_eye,render_yaw,render_pitch,gl_maxdist,selected,brush_radius,network.order_snapshot(),gl_timing_enabled?&gl_timing:nullptr,native_dist,total_dist,lod_terrain_ver,lod_edits,stream_centre_chunk,day_phase,cloud_time,lod_world_seed,network.optimistic_edit_epoch(),first_person_shadow);
             if(!loading) {
                 const double cur_fog=gl_scene->current_fog_distance();
                 if(prev_fog_total_dist==total_dist && prev_fog_dist<=gl_maxdist+0.01 && cur_fog+0.01<prev_fog_dist) fog_regressed=true;
@@ -1434,9 +1738,9 @@ int main(int argc, char** argv) {
 #endif
         render_ms=std::chrono::duration<double,std::milli>(Clock::now()-render_start).count();
 
-        // Live logical mouse coordinates for Pause/Settings hover highlights
+        // Live logical mouse coordinates for Pause/Settings/Catalog hover highlights
         int ui_mx = -1, ui_my = -1;
-        if (paused) {
+        if (paused || catalog_open) {
             int win_mx = 0, win_my = 0;
             SDL_GetMouseState(&win_mx, &win_my);
             float lx = 0.f, ly = 0.f;
@@ -1485,90 +1789,96 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // --- Top-Left Frosted Telemetry & Compass Pill ---
-            ui_panel(renderer, 8, 6, 444, 36, {15, 32, 39, 214}, {10, 21, 27, 224}, {94, 184, 150, 125});
-            const std::string world_banner = "VOXGIE 0.0.6  /  " + (active_world_title.empty() ? i18n.str("hud.world_default") : active_world_title);
-            text_fit(renderer, 20, 11, 310, world_banner, 1, {226, 246, 232, 255});
-
-            // Cardinal heading from yaw + compact meter coordinates + HH:MM clock
-            constexpr std::array<const char*, 8> kDirs = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
-            const double norm_yaw = std::fmod(std::fmod(yaw, 6.283185307179586) + 6.283185307179586, 6.283185307179586);
-            const int dir_idx = static_cast<int>(std::lround(norm_yaw / 0.7853981633974483)) & 7;
-            const int tot_min = static_cast<int>(std::lround((day_phase - std::floor(day_phase)) * 1440.0) + 360) % 1440;
-            char coord_buf[96];
-            std::snprintf(coord_buf, sizeof(coord_buf), "[%s]  %.1f, %.1f, %.1f M   %02d:%02d",
-                          kDirs[std::size_t(dir_idx)],
-                          player.feet.x * voxel_meters, player.feet.y * voxel_meters, player.feet.z * voxel_meters,
-                          tot_min / 60, tot_min % 60);
-            text_fit(renderer, 20, 25, 420, coord_buf, 1, {164, 218, 194, 255});
-
-            // --- Top-Right Status, Flight Mode & Target Inspector Pill ---
-            ui_panel(renderer, 636, 6, 316, 36, {15, 32, 39, 214}, {10, 21, 27, 224},
-                     player.flying ? SDL_Color{110, 214, 250, 145} : SDL_Color{94, 184, 150, 125});
-            const bool net_ok = (status == "CONNECTED");
-            const SDL_Color dot_col = net_ok ? SDL_Color{92, 238, 152, 255}
-                                    : (status == "CONNECTING" || status == "SYNCING ENTITIES") ? SDL_Color{250, 208, 92, 255}
-                                                                                               : SDL_Color{248, 102, 92, 255};
-            rect(renderer, 648, 13, 6, 6, dot_col);
-            text_fit(renderer, 660, 12, 165, localized_status, 1, {214, 238, 224, 255});
-
-            // Mode badge inside top-right pill
-            const SDL_Color mode_bg = player.flying ? SDL_Color{34, 82, 104, 235} : SDL_Color{34, 74, 62, 235};
-            const SDL_Color mode_bd = player.flying ? SDL_Color{132, 224, 255, 220} : SDL_Color{124, 218, 168, 210};
-            rect(renderer, 830, 11, 114, 24, mode_bg);
-            rect_outline(renderer, 830, 11, 114, 24, mode_bd);
-            text_centered(renderer, 830, 114, 19, i18n.str(player.flying ? "hud.mode_flight" : "hud.mode_walk"), 1,
-                          player.flying ? SDL_Color{202, 244, 255, 255} : SDL_Color{196, 248, 216, 255});
-
             const bool has_target = (selected.voxel != 0 && selected.voxel != 255);
-            if (has_target) {
-                const std::string tgt_txt = i18n.block_name(selected.voxel) + (selected.entity ? " *" : "");
-                text_fit(renderer, 668, 26, 156, tgt_txt, 1,
-                         selected.entity ? SDL_Color{255, 226, 124, 255} : SDL_Color{174, 228, 198, 255});
-                draw_voxel_iso_icon(renderer, 654.0f, 30.0f, 6.5f, material_atlas, selected.voxel);
-            } else if (gl_scene && gl_scene->budget_hit()) {
-                text_fit(renderer, 648, 26, 176, i18n.str("hud.mesh_limit"), 1, {255, 195, 150, 255});
+            // Unobtrusive warning pill only when network is degraded or GPU budget is hit
+            if (!debug && (status != "CONNECTED" || (gl_scene && gl_scene->budget_hit()))) {
+                const std::string warn_txt = (status != "CONNECTED") ? localized_status : i18n.str("hud.mesh_limit");
+                const int ww = std::clamp(measure_ui_text_width(warn_txt, 1) + 28, 96, 360);
+                rect(renderer, 952 - ww, 8, ww, 20, {12, 24, 30, 195});
+                rect_outline(renderer, 952 - ww, 8, ww, 20, {245, 196, 102, 180});
+                text_centered(renderer, 952 - ww, ww, 14, warn_txt, 1, {255, 224, 162, 255});
             }
 
-            // --- Dynamic Outlined Crosshair + Bottom Hotbar (hidden while Pause modal is open) ---
+            // --- Clean Minimalist HUD: Compact Crosshair + 9-Slot Block Hotbar ---
             if (!paused) {
-                draw_hud_crosshair(renderer, has_target, selected.entity != nullptr);
-
-                // --- Bottom-Center 4-Slot Block Hotbar + Brush Radius Gauge ---
-                ui_panel(renderer, 256, 464, 448, 52, {14, 30, 37, 226}, {9, 19, 25, 236}, {96, 186, 150, 135});
-                constexpr std::array<Voxel, 4> kHotbarMats = {red_lamp, green_lamp, blue_lamp, water};
-                for (int si = 0; si < 4; ++si) {
-                    const int sx = 268 + si * 48;
-                    const int sy = 470;
-                    const bool sel = (selected_lamp == kHotbarMats[std::size_t(si)]);
-                    vgrad_rect(renderer, sx, sy, 42, 40,
-                               sel ? SDL_Color{54, 108, 88, 250} : SDL_Color{22, 42, 46, 238},
-                               sel ? SDL_Color{30, 68, 56, 252}  : SDL_Color{14, 27, 32, 244});
-                    rect_outline(renderer, sx, sy, 42, 40,
-                                 sel ? SDL_Color{255, 228, 102, 255} : SDL_Color{62, 104, 98, 195});
-                    if (sel) rect_outline(renderer, sx + 1, sy + 1, 40, 38, {168, 248, 204, 180});
-                    draw_voxel_iso_icon(renderer, float(sx + 22), float(sy + 23), sel ? 11.2f : 9.8f,
-                                        material_atlas, kHotbarMats[std::size_t(si)]);
-                    text_shadowed(renderer, sx + 4, sy + 4, std::to_string(si + 1), 1,
-                                  sel ? SDL_Color{255, 234, 118, 255} : SDL_Color{164, 198, 186, 230});
+                if (!catalog_open) {
+                    draw_hud_crosshair(renderer, has_target, selected.entity != nullptr);
                 }
 
-                // Active item nameplate + Brush Radius 6-segment gauge inside right half of hotbar dock
-                text_fit(renderer, 468, 472, 224, i18n.str("hud.place") + " " + i18n.block_name(selected_lamp), 1, {236, 250, 240, 255});
-                const std::string brush_lbl = i18n.str("hud.brush") + " R" + std::to_string(brush_radius);
-                text_fit(renderer, 468, 490, 118, brush_lbl, 1, {176, 226, 198, 255});
-                for (int bi = 0; bi <= 5; ++bi) {
-                    const int bx = 592 + bi * 16;
-                    const bool lit = (bi <= brush_radius);
-                    rect(renderer, bx, 489, 13, 9, lit ? SDL_Color{88, 206, 148, 245} : SDL_Color{24, 44, 48, 225});
-                    rect_outline(renderer, bx, 489, 13, 9, lit ? SDL_Color{178, 250, 210, 245} : SDL_Color{58, 92, 92, 185});
+                // Centered 9-slot hotbar at bottom of screen
+                constexpr int slot_w = 40, slot_step = 42;
+                constexpr int bar_w = 9 * slot_step + 6;
+                constexpr int bar_x = (960 - bar_w) / 2;
+                constexpr int bar_y = 486;
+                rect(renderer, bar_x, bar_y, bar_w, 46, {10, 20, 26, 212});
+                rect_outline(renderer, bar_x, bar_y, bar_w, 46, {74, 134, 116, 175});
+                for (int si = 0; si < 9; ++si) {
+                    const int sx = bar_x + 4 + si * slot_step;
+                    const int sy = bar_y + 3;
+                    const bool sel = (si == hotbar_slot);
+                    vgrad_rect(renderer, sx, sy, slot_w, 40,
+                               sel ? SDL_Color{56, 112, 92, 246} : SDL_Color{20, 38, 44, 226},
+                               sel ? SDL_Color{30, 68, 56, 248}  : SDL_Color{12, 24, 30, 232});
+                    rect_outline(renderer, sx, sy, slot_w, 40,
+                                 sel ? SDL_Color{245, 252, 248, 255} : SDL_Color{56, 92, 88, 175});
+                    if (sel) rect_outline(renderer, sx - 1, sy - 1, slot_w + 2, 42, {158, 242, 198, 210});
+                    draw_voxel_iso_icon(renderer, float(sx + 20), float(sy + 23), sel ? 11.2f : 9.8f,
+                                        material_atlas, hotbar_slots[std::size_t(si)]);
+                    text_shadowed(renderer, sx + 3, sy + 3, std::to_string(si + 1), 1,
+                                  sel ? SDL_Color{255, 238, 132, 255} : SDL_Color{146, 182, 172, 195});
                 }
 
-                // Translucent controls pill along bottom edge (readable even over bright snow!)
-                const int ctrl_w = std::clamp(measure_ui_text_width(i18n.str("hud.controls"), 1) + 28, 360, 920);
-                rect(renderer, (960 - ctrl_w) / 2, 520, ctrl_w, 16, {8, 18, 24, 185});
-                rect_outline(renderer, (960 - ctrl_w) / 2, 520, ctrl_w, 16, {54, 96, 90, 135});
-                text_centered(renderer, (960 - ctrl_w) / 2, ctrl_w, 525, i18n.str("hud.controls"), 1, {206, 236, 218, 240});
+                // Subtle brush badge next to hotbar when sphere brush > R0 (or flight indicator)
+                if (brush_radius > 0 || player.flying) {
+                    std::string badge;
+                    if (brush_radius > 0) badge = "R" + std::to_string(brush_radius);
+                    if (player.flying) badge += (badge.empty() ? "FLY" : " FLY");
+                    const int bw = std::max(38, measure_ui_text_width(badge, 1) + 14);
+                    rect(renderer, bar_x + bar_w + 6, bar_y + 13, bw, 20, {12, 26, 32, 200});
+                    rect_outline(renderer, bar_x + bar_w + 6, bar_y + 13, bw, 20,
+                                 player.flying ? SDL_Color{122, 218, 252, 195} : SDL_Color{116, 218, 168, 190});
+                    text_centered(renderer, bar_x + bar_w + 6, bw, bar_y + 19, badge, 1, {222, 248, 236, 255});
+                }
+
+                // Fading active block name above hotbar on slot switch
+                if (hotbar_label_timer > 0.01 && !catalog_open) {
+                    const double a_f = std::clamp(hotbar_label_timer / 0.6, 0.0, 1.0);
+                    const Uint8 a_u = static_cast<Uint8>(std::lround(245.0 * a_f));
+                    const Uint8 bg_u = static_cast<Uint8>(std::lround(155.0 * a_f));
+                    const std::string item_name = i18n.block_name(hotbar_slots[static_cast<std::size_t>(hotbar_slot)]);
+                    const int nw = measure_ui_text_width(item_name, 1) + 16;
+                    rect(renderer, (960 - nw) / 2, bar_y - 22, nw, 17, {8, 18, 24, bg_u});
+                    text_centered(renderer, (960 - nw) / 2, nw, bar_y - 17, item_name, 1, {242, 252, 246, a_u});
+                }
+
+                // Full 37-Block Creative Selection Catalog ('E' by default)
+                if (catalog_open) {
+                    vgrad_rect(renderer, 0, 0, 960, 480, {4, 10, 15, 148}, {6, 16, 20, 176});
+                    ui_panel(renderer, 220, 76, 520, 388);
+                    text_centered(renderer, 240, 480, 94, i18n.str("catalog.title"), 2, {234, 248, 238, 255});
+                    Voxel hovered_mat = air;
+                    for (int idx = 0; idx < int(max_material); ++idx) {
+                        const int col = idx % 9, row = idx / 9;
+                        const int cx = 246 + col * 52;
+                        const int cy = 126 + row * 52;
+                        const Voxel mat = static_cast<Voxel>(idx + 1);
+                        const bool hov = pt_in_rect(ui_mx, ui_my, cx, cy, 46, 46);
+                        const bool in_cur = (hotbar_slots[static_cast<std::size_t>(hotbar_slot)] == mat);
+                        if (hov) hovered_mat = mat;
+                        vgrad_rect(renderer, cx, cy, 46, 46,
+                                   hov ? SDL_Color{58, 116, 94, 248} : SDL_Color{20, 38, 44, 236},
+                                   hov ? SDL_Color{32, 72, 58, 250}  : SDL_Color{12, 24, 30, 242});
+                        rect_outline(renderer, cx, cy, 46, 46,
+                                     hov ? SDL_Color{255, 236, 122, 255}
+                                         : (in_cur ? SDL_Color{142, 240, 192, 230} : SDL_Color{58, 96, 92, 185}));
+                        draw_voxel_iso_icon(renderer, float(cx + 23), float(cy + 26), hov ? 12.2f : 10.8f, material_atlas, mat);
+                    }
+                    const std::string hover_lbl = (hovered_mat != air)
+                        ? (i18n.block_name(hovered_mat) + "  (#" + std::to_string(unsigned(hovered_mat)) + ")")
+                        : i18n.block_name(hotbar_slots[static_cast<std::size_t>(hotbar_slot)]);
+                    text_centered(renderer, 240, 480, 404, hover_lbl, 2, {182, 244, 208, 255});
+                    text_centered(renderer, 232, 496, 436, i18n.str("catalog.hint"), 1, {172, 208, 192, 240});
+                }
             }
         }
 
@@ -1637,31 +1947,95 @@ int main(int argc, char** argv) {
             }
         }
         if(debug) {
-            SDL_RendererInfo info{}; SDL_GetRendererInfo(renderer,&info);
-            std::string driver=info.name?info.name:"UNKNOWN";
-            for(auto& c:driver) c=static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-            auto fmt=[](double d) { char b[48]; std::snprintf(b,sizeof(b),"%.1f",d); return std::string(b); };
-            const std::string target_info=(selected.voxel && selected.voxel!=255)
-                ? (i18n.block_name(selected.voxel) + " (#" + std::to_string(unsigned(selected.voxel)) + ")")
-                : i18n.str("debug.none");
-            ui_panel(renderer, 8, 48, 544, 262, {10, 23, 30, 222}, {7, 16, 22, 232}, {92, 188, 152, 130});
-            text_fit(renderer, 18, 58, 520, i18n.str("debug.header"), 2, {164, 240, 198, 255});
-            text_shadowed(renderer, 18, 84, "FPS " + fmt(fps) + "  FRAME " + fmt(frame_ms) + " MS  SCENE " + fmt(render_ms) + " MS", 1, {236, 246, 238, 255});
-            text_shadowed(renderer, 18, 102, "XYZ VOXELS " + fmt(player.feet.x) + " / " + fmt(player.feet.y) + " / " + fmt(player.feet.z), 1, {236, 246, 238, 255});
-            auto cp=address_of(pos).chunk;
-            text_shadowed(renderer, 18, 120, "CHUNK " + std::to_string(cp.x) + " / " + std::to_string(cp.y) + " / " + std::to_string(cp.z), 1, {236, 246, 238, 255});
-            text_shadowed(renderer, 18, 138, "DIST NATIVE " + std::to_string(native_dist) + " / TOTAL " + std::to_string(total_dist) + " / LOADED " + std::to_string(cache.size()), 1, {236, 246, 238, 255});
-            text_shadowed(renderer, 18, 156, "PLAYERS " + std::to_string(others.size()+1) + (gl_scene ? "  WORKERS " + std::to_string(gl_scene->native_worker_threads()) + "+" + std::to_string(gl_scene->lod_worker_threads()) : "") + "  ENTITIES " + std::to_string(visual_entities.size()), 1, {236, 246, 238, 255});
-            text_shadowed(renderer, 18, 174, (gl_scene ? "OPENGL MESHES " + std::to_string(gl_scene->mesh_count()) + "  LOD " + std::to_string(gl_scene->lod_drawable_count()) + " (L" + std::to_string(gl_scene->active_lod_levels()) + ")" : "TEST FIXTURE") + "  SDL " + driver, 1, {236, 246, 238, 255});
+            // Minecraft-style two-column F3 diagnostic overlay with crisp per-line dark strips!
+            auto fmt1=[](double d) { char b[48]; std::snprintf(b,sizeof(b),"%.1f",d); return std::string(b); };
+            auto fmt2=[](double d) { char b[48]; std::snprintf(b,sizeof(b),"%.2f",d); return std::string(b); };
+            auto draw_dbg_left=[&](int row, const std::string& line, SDL_Color col={232,240,236,255}) {
+                if(line.empty()) return;
+                const int ly = 6 + row * 12;
+                const int lw = std::min(466, measure_ui_text_width(line, 1) + 6);
+                rect(renderer, 4, ly - 2, lw, 11, {12, 16, 20, 148});
+                text_fit(renderer, 7, ly, 460, line, 1, col);
+            };
+            auto draw_dbg_right=[&](int row, const std::string& line, SDL_Color col={232,240,236,255}) {
+                if(line.empty()) return;
+                const int ly = 6 + row * 12;
+                const int tw = std::min(460, measure_ui_text_width(line, 1));
+                rect(renderer, 956 - tw - 6, ly - 2, tw + 6, 11, {12, 16, 20, 148});
+                text_fit(renderer, 953 - tw, ly, tw + 2, line, 1, col);
+            };
+
+            const auto addr = address_of(pos);
+            const auto cp = addr.chunk;
+            const int lx = int(pos.x - cp.x * 16), ly_c = int(pos.y - cp.y * 16), lz = int(pos.z - cp.z * 16);
+            int sky_lv = 15;
+            const Vec3 head_pos{pos.x, static_cast<std::int64_t>(std::floor(eye.y)), pos.z};
+            const Vec3 head_c{
+                static_cast<std::int64_t>(std::floor(double(head_pos.x)/16.0)),
+                static_cast<std::int64_t>(std::floor(double(head_pos.y)/16.0)),
+                static_cast<std::int64_t>(std::floor(double(head_pos.z)/16.0))
+            };
+            if(auto sk = cache.sky_chunk(head_c)) sky_lv = int(sk->at(head_pos));
+            int blk_lv = 0;
+            if(auto lt = cache.light_chunk(head_c)) {
+                auto lit = lt->find(head_pos);
+                if(lit != lt->end()) blk_lv = std::max({int(lit->second.r), int(lit->second.g), int(lit->second.b)});
+            }
+            const int tot_lv = std::max(sky_lv, blk_lv);
+
+            constexpr double kRad2Deg = 180.0 / 3.14159265358979323846;
+            const double yaw_deg = std::fmod(std::fmod(yaw * kRad2Deg, 360.0) + 540.0, 360.0) - 180.0;
+            const double pitch_deg = -pitch * kRad2Deg;
+            const Vector f_vec = look(yaw, 0.0);
+            const char* facing_str = (std::abs(f_vec.z) >= std::abs(f_vec.x))
+                ? (f_vec.z >= 0.0 ? "SOUTH (+Z)" : "NORTH (-Z)")
+                : (f_vec.x >= 0.0 ? "EAST (+X)"  : "WEST (-X)");
+
+            const char* move_state = player.flying ? "FLY" : (player.swimming ? "SWIM" : (player.sneaking ? "SNEAK" : (player.sprinting ? "SPRINT" : "WALK")));
+            const double spd_vox = std::sqrt(local_vx*local_vx + local_vy*local_vy + local_vz*local_vz);
             const std::uint64_t dbg_seed = network.world_seed();
-            const std::string srv_seed_line = (external ? ("SERVER " + host) : i18n.str("debug.server_local")) +
-                (dbg_seed != 0 ? ("  " + i18n.str("debug.seed") + " " + format_world_seed(dbg_seed)) : "");
-            text_fit(renderer, 18, 192, 520, srv_seed_line, 1, {236, 246, 238, 255});
-            text_fit(renderer, 18, 210, 520, gl_scene && gl_scene->budget_hit()?i18n.str("hud.mesh_limit"):"NETWORK " + localized_status, 1, {236, 246, 238, 255});
-            text_shadowed(renderer, 18, 228, "REV CHECKS " + std::to_string(net_stats.revision_checks) + " / FULL " + std::to_string(net_stats.full_chunks) + " / SAME " + std::to_string(net_stats.unchanged_chunks), 1, {236, 246, 238, 255});
-            text_fit(renderer, 18, 246, 520, i18n.str("debug.biome") + " " + i18n.biome_name(network.terrain_version(),pos,dbg_seed) + "  " + i18n.str("debug.time") + " " + time_of_day_label(day_phase), 1, {236, 246, 238, 255});
-            text_fit(renderer, 18, 264, 520, i18n.str("debug.target") + " " + target_info, 1, {195, 238, 212, 255});
-            text_fit(renderer, 18, 282, 520, i18n.str("debug.step_time"), 1, {178, 214, 196, 255});
+
+            // Left column
+            draw_dbg_left(0, "VOXGIE 0.0.6 (" + std::to_string(int(std::lround(fps))) + " FPS, " + fmt1(frame_ms) + " MS, SCENE " + fmt1(render_ms) + " MS)", {172, 244, 204, 255});
+            draw_dbg_left(1, "C: " + std::to_string(gl_scene ? gl_scene->drawable_mesh_count() : cache.size()) + "/" + std::to_string(cache.size()) +
+                             "  D: " + std::to_string(native_dist) + " (LOD " + std::to_string(total_dist) + ")  E: " + std::to_string(visual_entities.size()) +
+                             "  P: " + std::to_string(others.size() + 1));
+            draw_dbg_left(3, "XYZ: " + fmt2(player.feet.x) + " / " + fmt2(player.feet.y) + " / " + fmt2(player.feet.z) +
+                             "  (" + fmt1(player.feet.x*voxel_meters) + ", " + fmt1(player.feet.y*voxel_meters) + ", " + fmt1(player.feet.z*voxel_meters) + " M)");
+            draw_dbg_left(4, "BLOCK: " + std::to_string(pos.x) + " " + std::to_string(pos.y) + " " + std::to_string(pos.z) +
+                             "  [" + std::to_string(lx) + " " + std::to_string(ly_c) + " " + std::to_string(lz) + "]");
+            draw_dbg_left(5, "CHUNK: " + std::to_string(cp.x) + " " + std::to_string(cp.y) + " " + std::to_string(cp.z));
+            draw_dbg_left(6, std::string("FACING: ") + facing_str + " (" + fmt1(yaw_deg) + " / " + fmt1(pitch_deg) + ")");
+            draw_dbg_left(7, "CLIENT LIGHT: " + std::to_string(tot_lv) + " (" + std::to_string(sky_lv) + " SKY, " + std::to_string(blk_lv) + " BLOCK)");
+            draw_dbg_left(8, i18n.str("debug.biome") + ": " + i18n.biome_name(network.terrain_version(), pos, dbg_seed));
+            draw_dbg_left(9, i18n.str("debug.time") + ": " + time_of_day_label(day_phase) + "  [N]");
+            draw_dbg_left(10, std::string("STATE: ") + move_state + "  SPEED: " + fmt1(spd_vox) + " VOX/S (" + fmt1(spd_vox*voxel_meters) + " M/S)  BRUSH: R" + std::to_string(brush_radius));
+            draw_dbg_left(11, (external ? ("SERVER: " + host) : i18n.str("debug.server_local")) +
+                              (dbg_seed != 0 ? ("  " + i18n.str("debug.seed") + ": " + format_world_seed(dbg_seed)) : ""));
+
+            // Right column
+            int out_w = 960, out_h = 540;
+            SDL_GetRendererOutputSize(renderer, &out_w, &out_h);
+            draw_dbg_right(0, "CPU: " + std::to_string(SDL_GetCPUCount()) + " CORES  RAM: " + std::to_string(SDL_GetSystemRAM()) + " MB");
+            if (gl_scene) {
+                const std::size_t used_mb = (gl_scene->gpu_bytes() + gl_scene->lod_gpu_bytes()) / (1024u * 1024u);
+                const std::size_t bud_mb  = gl_scene->budget_bytes() / (1024u * 1024u);
+                draw_dbg_right(1, "VRAM MESHES: " + std::to_string(used_mb) + " / " + std::to_string(bud_mb) + " MB  (LOD " +
+                                  std::to_string(gl_scene->lod_gpu_bytes() / (1024u * 1024u)) + " MB)");
+                draw_dbg_right(3, "DISPLAY: " + std::to_string(out_w) + "X" + std::to_string(out_h) + (settings.vsync ? " (VSYNC)" : ""));
+                if (!gl_scene->gpu_renderer().empty()) draw_dbg_right(4, "GPU: " + gl_scene->gpu_renderer());
+                if (!gl_scene->gpu_version().empty())  draw_dbg_right(5, "OPENGL: " + gl_scene->gpu_version());
+                draw_dbg_right(6, "WORKERS: " + std::to_string(gl_scene->native_worker_threads()) + " NATIVE + " + std::to_string(gl_scene->lod_worker_threads()) + " LOD");
+            } else {
+                draw_dbg_right(1, "DISPLAY: " + std::to_string(rw) + "X" + std::to_string(rh) + " (SOFTWARE FIXTURE)");
+            }
+            draw_dbg_right(7, "NET: " + localized_status + "  FULL " + std::to_string(net_stats.full_chunks) + " / SAME " + std::to_string(net_stats.unchanged_chunks));
+            if (selected.voxel && selected.voxel != 255) {
+                draw_dbg_right(9, std::string(selected.entity ? "TARGETED ENTITY: " : "TARGETED BLOCK: ") +
+                                  std::to_string(selected.cell.x) + ", " + std::to_string(selected.cell.y) + ", " + std::to_string(selected.cell.z),
+                               {184, 244, 206, 255});
+                draw_dbg_right(10, i18n.block_name(selected.voxel) + " (#" + std::to_string(unsigned(selected.voxel)) + ")", {255, 232, 134, 255});
+            }
         }
         if(loading) {
             const double load_t = std::chrono::duration<double>(now - started).count();
@@ -1725,6 +2099,27 @@ int main(int argc, char** argv) {
                 ui_button(renderer, 255, 455, 450, 40, i18n.str("menu.back"), 2, UiBtnStyle::primary,
                           pt_in_rect(ui_mx, ui_my, 255, 455, 450, 40));
                 if(!graphics_message.empty()) text_fit(renderer, 260, 506, 440, graphics_message, 1, {255, 190, 170, 255});
+            } else if(controls_open) {
+                draw_controls_panel(ui_mx, ui_my);
+            } else if(lang_in_pause) {
+                ui_panel(renderer, 170, 86, 620, 402);
+                text_centered(renderer, 190, 580, 102, i18n.str("menu.select_language"), 2, {226, 246, 232, 255});
+                const auto langs = i18n.available_languages(asset_paths.assets_dir, asset_paths.resolve_pack_dir(settings.resource_pack));
+                for(std::size_t i=0; i<langs.size() && i<6; ++i) {
+                    const int bx = (i % 2 == 0) ? 190 : 490;
+                    const int by = 136 + int(i / 2) * 58;
+                    const bool active = (langs[i].code == settings.language);
+                    ui_button(renderer, bx, by, 280, 46, langs[i].display_name, 2,
+                              active ? UiBtnStyle::primary : UiBtnStyle::secondary,
+                              pt_in_rect(ui_mx, ui_my, bx, by, 280, 46), active);
+                }
+                const std::string pack_disp = settings.resource_pack.empty() ? i18n.str("menu.pack_default") : settings.resource_pack;
+                ui_button(renderer, 190, 326, 580, 42, i18n.str("menu.resource_pack") + " " + pack_disp, 2, UiBtnStyle::accent,
+                          pt_in_rect(ui_mx, ui_my, 190, 326, 580, 42));
+                ui_button(renderer, 300, 430, 360, 40, i18n.str("options.done"), 2, UiBtnStyle::primary,
+                          pt_in_rect(ui_mx, ui_my, 300, 430, 360, 40));
+            } else if(options_hub) {
+                draw_options_hub_panel(ui_mx, ui_my, 102);
             } else {
                 // Quick language cycle pill in top-right corner of Pause screen
                 ui_button(renderer, 700, 48, 244, 36, i18n.str("menu.language") + ": " + i18n.language_name(), 1,
@@ -1739,7 +2134,7 @@ int main(int argc, char** argv) {
 
                 ui_button(renderer, 350, 260, 260, 40, i18n.str("pause.resume"), 2, UiBtnStyle::primary,
                           pt_in_rect(ui_mx, ui_my, 350, 260, 260, 40));
-                ui_button(renderer, 350, 316, 260, 40, i18n.str("pause.graphics"), 2, UiBtnStyle::secondary,
+                ui_button(renderer, 350, 316, 260, 40, i18n.str("pause.options"), 2, UiBtnStyle::secondary,
                           pt_in_rect(ui_mx, ui_my, 350, 316, 260, 40));
                 ui_button(renderer, 350, 372, 260, 40, i18n.str("pause.quit"), 2, UiBtnStyle::danger,
                           pt_in_rect(ui_mx, ui_my, 350, 372, 260, 40));
@@ -1767,7 +2162,7 @@ int main(int argc, char** argv) {
             if(!network.connected() || cache.empty() || fog_regressed ||
                (exercise && (!player.flying || !paused || !sent_resume || !sent_second_pause)) ||
                (graphics_smoke && (!debug || !graphics || settings.distance!=1024 || graphics_stage!=10 || !graphics_message.empty() || settings.resolution!=400 || !settings.fullscreen || settings.opengl_present)) ||
-               (experimental_smoke && (!paused || !graphics || !experimental || exp_stage!=3 || !settings.lod_distant_x2)) ||
+               (experimental_smoke && (!paused || !graphics || !experimental || exp_stage!=4 || !settings.lod_distant_x2)) ||
                (debug_smoke && !debug) ||
                (brush_smoke && (!player.flying || brush_radius!=2 || brush_stage!=3)) ||
                (loading_smoke && loading) ||
@@ -1775,7 +2170,7 @@ int main(int argc, char** argv) {
                (discover_smoke && !external) ||
                (social_smoke && (social_stage!=2 || !show_players || social_status!=1 || social_players.empty() || social_messages.empty() || social_messages.back().text!="\xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82")) ||
                (jump_smoke && (jump_stage!=1 || jump_peak<jump_start+5 || std::abs(player.feet.y-jump_start)>0.1)) ||
-               (gl_smoke && (!gl_scene || gl_stage!=7 || !settings.fullscreen || paused || gl_scene->mesh_count()==0)) ||
+               (gl_smoke && (!gl_scene || gl_stage!=8 || !settings.fullscreen || paused || gl_scene->mesh_count()==0)) ||
                (worlds_smoke && (network.terrain_version()!=static_cast<int>(TerrainVersion::islands) || network.world_seed()==0 || active_world_title.empty())) ||
                !save_screenshot(renderer,screenshot.c_str())) {
                 std::cerr<<"Smoke test failed: "<<status<<" stage="<<graphics_stage<<" debug="<<debug<<" graphics="<<graphics<<" experimental="<<experimental<<" distance="<<settings.distance<<" resolution="<<settings.resolution<<" fullscreen="<<settings.fullscreen<<" lod_x2="<<settings.lod_distant_x2<<" fog_regressed="<<fog_regressed<<" tv="<<network.terrain_version()<<" message="<<graphics_message<<'\n';

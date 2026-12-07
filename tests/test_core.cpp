@@ -42,7 +42,7 @@ int main() {
     World journal;
     for(std::size_t i=0;i<change_history_limit+2;++i) CHECK(journal.set({0,100,0}, i%2 ? stone : dirt));
     CHECK(handle_request(journal, "CHANGES 0").starts_with("RESET "));
-    CHECK(handle_request(journal, "CHANGES 1025").starts_with("OK 1026 1 "));
+    CHECK(handle_request(journal, "CHANGES " + std::to_string(change_history_limit + 1)).starts_with("OK " + std::to_string(change_history_limit + 2) + " 1 "));
     CHECK(handle_request(w, "CHUNK_IF -2 6 2 -2") == "ERR arguments\n");
     CHECK(valid_voxel_position({-coordinate_limit,0,0})); CHECK(!valid_voxel_position({coordinate_limit,0,0}));
     CHECK(valid_chunk_position({-world_chunks/2,0,0})); CHECK(!valid_chunk_position({world_chunks/2,0,0}));
@@ -296,7 +296,10 @@ int main() {
     CHECK(edge_trees>0);
     World brush; CHECK(handle_request(brush, "BREAK 15 -100 15 2") == "OK 33\n");
     CHECK(brush.get({15,-100,15})==air); CHECK(brush.get({17,-100,15})==air);
-    CHECK(brush.get({18,-100,15})==stone); CHECK(handle_request(brush, "BREAK 0 0 0 6") == "ERR radius\n");
+    CHECK(brush.get({18,-100,15})==stone);
+    CHECK(handle_request(brush, "BREAK 0 -200 0 10").starts_with("OK "));
+    CHECK(brush.get({10,-200,0})==air && brush.get({11,-200,0})==stone);
+    CHECK(handle_request(brush, "BREAK 0 0 0 11") == "ERR radius\n");
     World limited(1); CHECK(handle_request(limited, "BREAK 15 -100 15 2") == "ERR capacity\n");
     CHECK(limited.get({15,-100,15})==stone && limited.modified_chunks()==0);
     std::cout << "Core tests passed\n";

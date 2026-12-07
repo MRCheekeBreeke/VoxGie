@@ -97,5 +97,93 @@ int main() {
         CHECK(!custom_model.quads.empty());
     }
 
+    // Head yaw rotation sign verification: looking toward +X (yaw = +0.55 => look = (+sin, 0, +cos))
+    // with body_yaw = 0 MUST rotate the front face of the head (local -Z) toward +X, never -X!
+    {
+        AvatarPose pose{};
+        pose.oriented = true;
+        pose.position = {0.0, 0.0, 0.0};
+        pose.body_yaw = 0.0;
+        pose.head_yaw_rel = 0.55;
+        pose.head_pitch = 0.0;
+        PlayerModelQuad face_q{};
+        face_q.anim_group = 1u; // Head
+        for (int vi = 0; vi < 4; ++vi) { face_q.p[vi][0] = 0.0f; face_q.p[vi][1] = 16.0f; face_q.p[vi][2] = -2.0f; }
+        face_q.nx = 0.0f; face_q.ny = 0.0f; face_q.nz = -1.0f;
+        const auto out_q = PlayerVoxelModel::transform_quad(face_q, pose, 0.0, 0.0, 0.0);
+        CHECK(out_q.p[0][0] > 0.8f && out_q.nx > 0.4f && out_q.nz > 0.7f);
+    }
+
+    // Crouch & Swim poses lower head height appropriately:
+    {
+        double body_yaw = 0.0;
+        const auto stand_pose  = evaluate_avatar_kinematics(1, {0, 0, 0}, 0.0, 0.0, 0.0, 0.0, true, 0.0, 0.0, body_yaw, 0.016, true, false, false);
+        const auto crouch_pose = evaluate_avatar_kinematics(1, {0, 0, 0}, 0.0, 0.0, 0.0, 0.0, true, 0.0, 0.0, body_yaw, 0.016, true, true,  false);
+        const auto swim_pose   = evaluate_avatar_kinematics(1, {0, 0, 0}, 0.0, 0.0, 12.0, 0.0, false, 1.0, 0.0, body_yaw, 0.016, true, false, true);
+        CHECK(crouch_pose.crouch_amount > 0.9 && !crouch_pose.swimming);
+        CHECK(swim_pose.swimming);
+        PlayerModelQuad crown{};
+        crown.anim_group = 1u; // Head
+        for (int vi = 0; vi < 4; ++vi) { crown.p[vi][0] = 0.0f; crown.p[vi][1] = 18.0f; crown.p[vi][2] = 0.0f; }
+        crown.nx = 0.0f; crown.ny = 1.0f; crown.nz = 0.0f;
+        const float y_stand  = PlayerVoxelModel::transform_quad(crown, stand_pose, 0, 0, 0).p[0][1];
+        const float y_crouch = PlayerVoxelModel::transform_quad(crown, crouch_pose, 0, 0, 0).p[0][1];
+        const float y_swim   = PlayerVoxelModel::transform_quad(crown, swim_pose, 0, 0, 0).p[0][1];
+        CHECK(y_crouch < y_stand - 1.5f);
+        CHECK(y_swim < y_stand - 2.0f && swim_pose.right_arm_pitch > 0.4);
+    }
+
+    // Realistic client locomotion (`step_player_movement`): sprint > walk, sneak lowers eye & prevents ledge fall,
+    // high-altitude freefall accelerates past -160 vox/s, and swimming buoys & hops onto shore!
+    {
+        auto no_water = [](Vec3) { return false; };
+        Player walker{}, sprinter{};
+        walker.feet = {0.0, 0.0, 0.0};
+        sprinter.feet = {0.0, 0.0, 0.0};
+        PlayerMoveInput walk_in{0.0, 1.0, false, false, false, false};
+        PlayerMoveInput spr_in {0.0, 1.0, false, false, false, true};
+        for (int i = 0; i < 60; ++i) {
+            step_player_movement(walker, walk_in, 0.016, floor, no_water);
+            step_player_movement(sprinter, spr_in, 0.016, floor, no_water);
+        }
+        CHECK(walker.feet.z > 20.0);
+        CHECK(sprinter.feet.z > walker.feet.z * 1.45 && sprinter.sprinting);
+
+        // Sneaking on a narrow pillar [x in -4..4, z in -4..4, y < 0] MUST NOT fall off the z=+4 edge!
+        auto pillar = [](Vec3 cell) { return cell.y < 0 && std::abs(cell.x) <= 4 && std::abs(cell.z) <= 4; };
+        Player sneaker{};
+        sneaker.feet = {0.0, 0.0, 0.0};
+        PlayerMoveInput sneak_in{0.0, 1.0, false, false, true, false};
+        for (int i = 0; i < 120; ++i) {
+            step_player_movement(sneaker, sneak_in, 0.016, pillar, no_water);
+        }
+        CHECK(sneaker.sneaking);
+        CHECK(sneaker.eye_offset_y < 14.2);
+        CHECK(sneaker.feet.y >= -0.01); // stayed safely on the ledge!
+
+        // Accelerating high-altitude freefall reaches > 165 vox/s downward speed
+        Player diver{};
+        diver.feet = {0.0, 500.0, 0.0};
+        PlayerMoveInput fall_in{};
+        for (int i = 0; i < 120; ++i) {
+            step_player_movement(diver, fall_in, 0.016, empty_world, no_water);
+        }
+        CHECK(diver.velocity_y < -165.0 && diver.velocity_y >= -265.0);
+
+        // Buoyant water swimming rises toward surface and hops out onto shore bank
+        auto pool_solid = [](Vec3 c) { return c.y < 0 || (c.z >= 10 && c.y <= 14); };
+        auto pool_water = [](Vec3 c) { return c.y >= 0 && c.y <= 13 && c.z < 10; };
+        Player swimmer{};
+        swimmer.feet = {0.0, 1.0, 0.0};
+        PlayerMoveInput swim_in{0.0, 1.0, false, true, false, false};
+        bool saw_swim = false;
+        for (int i = 0; i < 160; ++i) {
+            step_player_movement(swimmer, swim_in, 0.016, pool_solid, pool_water);
+            if (swimmer.swimming) saw_swim = true;
+        }
+        CHECK(saw_swim);
+        CHECK(swimmer.feet.y >= 14.5 && swimmer.feet.z > 8.0); // climbed out onto the y=15 shore!
+    }
+
     std::cout << "Player tests passed\n";
 }

@@ -2097,6 +2097,41 @@ bool World::is_ground_anchor(Vec3 p,Voxel current) const noexcept {
     Voxel generated=terrain_==TerrainVersion::legacy?generated_voxel(p):ground(p.y,h);
     return current==generated;
 }
+bool World::is_intact_ground_anchor(Vec3 p,Voxel current) const noexcept {
+    if(!valid_voxel_position(p) || current==air || current==water || is_grain(current) || is_water(current))return false;
+    const Voxel mv=material_of(current);
+    if(is_foliage(mv) || mv==oak_bark || mv==oak_wood || mv==spruce_bark || mv==spruce_wood ||
+       mv==pine_bark || mv==pine_wood || mv==birch_bark || mv==birch_wood || mv==maple_bark || mv==maple_wood) {
+        return false;
+    }
+    if(terrain_==TerrainVersion::flat) {
+        return p.y<=flat_ground_y && current==sample_flat_voxel(p.y);
+    }
+    if(terrain_==TerrainVersion::islands) {
+        if(p.y>islands_max_world_y || p.y<islands_min_world_y)return false;
+        const auto col=sample_island_column(p.x,p.z,seed_);
+        if(sample_island_voxel(col,p.x,p.y,p.z,seed_)!=current)return false;
+        return (col.lower.valid() && p.y>=col.lower.bot_y && p.y<=col.lower.top_y) ||
+               (col.upper.valid() && p.y>=col.upper.bot_y && p.y<=col.upper.top_y);
+    }
+    if(terrain_==TerrainVersion::realistic) {
+        if(p.y>realistic_sky_top)return false;
+        const auto col=cached_realistic_column(p.x,p.z,seed_);
+        if(p.y>std::int64_t(col.ground_y))return false;
+        return current==sample_realistic_voxel(col,p.x,p.y,p.z,p.y==std::int64_t(col.ground_y),seed_);
+    }
+    const auto sky_top=(terrain_==TerrainVersion::biomes)?std::int64_t{464}:std::int64_t{160};
+    if(p.y>sky_top)return false;
+    if(terrain_==TerrainVersion::biomes) {
+        const auto col=sample_earth_column(TerrainVersion::biomes,p.x,p.z);
+        if(p.y>std::int64_t(col.ground_y))return false;
+        return current==sample_earth_voxel(col,p.x,p.y,p.z,p.y==std::int64_t(col.ground_y));
+    }
+    const auto h=terrain_==TerrainVersion::legacy?height(p.x,p.z):natural_height(p.x,p.z,seed_);
+    if(p.y>std::int64_t(h))return false;
+    Voxel generated=terrain_==TerrainVersion::legacy?generated_voxel(p):ground(p.y,h);
+    return current==generated;
+}
 Voxel World::get(Vec3 p) const {
     auto a = address_of(p);
     auto it = chunks_.find(a.chunk);
@@ -2522,7 +2557,7 @@ std::uint64_t World::revision(Vec3 c) const noexcept {
 Chunk World::generate_procedural_chunk(Vec3 c) const {
     return generate_chunk(c);
 }
-Chunk World::chunk(Vec3 c) const {
+const Chunk& World::chunk_ref(Vec3 c) const {
     auto it = chunks_.find(c);
     if (it != chunks_.end()) return it->second;
     constexpr std::size_t gen_cache_mask = 2047u;
@@ -2537,5 +2572,8 @@ Chunk World::chunk(Vec3 c) const {
     slot.coord = c;
     slot.valid = true;
     return slot.blocks;
+}
+Chunk World::chunk(Vec3 c) const {
+    return chunk_ref(c);
 }
 }

@@ -90,7 +90,7 @@ std::string handle_request(World& w, std::string_view line, Storage* storage, bo
     }
     if (!valid_voxel_position(p)) return "ERR range\n";
     if (t[0] == "BREAK") {
-        if (material < 0 || material > 5) return "ERR radius\n";
+        if (material < 0 || material > max_brush_radius) return "ERR radius\n";
         int r=static_cast<int>(material), count=0;
         std::unordered_map<Vec3,Chunk,Vec3Hash> changed;
         for(int dy=-r;dy<=r;++dy) for(int dz=-r;dz<=r;++dz) for(int dx=-r;dx<=r;++dx) {

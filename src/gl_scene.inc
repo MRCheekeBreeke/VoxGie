@@ -2,6 +2,21 @@
 // exposing client-side networking types to the engine.
 #include "gl_shaders.hpp"
 #include "voxgie/lod.hpp"
+#ifndef GL_DEPTH_COMPONENT24
+#define GL_DEPTH_COMPONENT24 0x81A6
+#endif
+#ifndef GL_CLAMP_TO_EDGE
+#define GL_CLAMP_TO_EDGE 0x812F
+#endif
+#ifndef GL_TEXTURE0
+#define GL_TEXTURE0 0x84C0
+#endif
+#ifndef GL_TEXTURE1
+#define GL_TEXTURE1 0x84C1
+#endif
+#ifndef GL_TEXTURE2
+#define GL_TEXTURE2 0x84C2
+#endif
 // CPU submission timings only; asynchronous GPU execution is not measured.
 struct GLSceneTiming {
     double prepare_ms=0,prune_ms=0,terrain_draw_ms=0;
@@ -41,11 +56,11 @@ class GLScene {
     };
     struct LodMesh { GLuint buffer=0; int count=0; LodSignature signature{}; bool ready=false; bool rejected=false; std::uint64_t memory_generation=0; std::size_t required_bytes=0,draw_index=no_drawable_mesh; };
 #define GL_BASE_LIST(X) \
-    X(glGetIntegerv) X(glGetError) X(glPushAttrib) X(glPopAttrib) X(glPushClientAttrib) X(glPopClientAttrib) \
-    X(glMatrixMode) X(glPushMatrix) X(glPopMatrix) X(glLoadIdentity) X(glLoadMatrixd) X(glTranslated) X(glRotated) X(glFrustum) X(glViewport) \
-    X(glClear) X(glClearColor) X(glEnable) X(glDisable) X(glFrontFace) X(glCullFace) X(glDepthFunc) X(glDepthMask) X(glBlendFunc) \
+    X(glGetIntegerv) X(glGetString) X(glGetError) X(glPushAttrib) X(glPopAttrib) X(glPushClientAttrib) X(glPopClientAttrib) \
+    X(glMatrixMode) X(glPushMatrix) X(glPopMatrix) X(glLoadIdentity) X(glLoadMatrixd) X(glTranslated) X(glRotated) X(glFrustum) X(glOrtho) X(glViewport) \
+    X(glClear) X(glClearColor) X(glColorMask) X(glEnable) X(glDisable) X(glFrontFace) X(glCullFace) X(glDepthFunc) X(glDepthMask) X(glBlendFunc) \
     X(glFogf) X(glFogi) X(glFogfv) X(glPolygonOffset) X(glEnableClientState) X(glDisableClientState) X(glVertexPointer) X(glColorPointer) X(glNormalPointer) X(glTexCoordPointer) X(glDrawArrays) \
-    X(glGenTextures) X(glDeleteTextures) X(glBindTexture) X(glTexParameteri) X(glTexImage2D)
+    X(glGenTextures) X(glDeleteTextures) X(glBindTexture) X(glTexParameteri) X(glTexImage2D) X(glDrawBuffer) X(glReadBuffer)
 #define DECLARE_GL(name) decltype(&::name) name##_ = nullptr;
     GL_BASE_LIST(DECLARE_GL)
 #undef DECLARE_GL
@@ -70,14 +85,32 @@ class GLScene {
     PFNGLUNIFORM1IPROC uniform1i_=nullptr;
     PFNGLUNIFORM1FPROC uniform1f_=nullptr;
     PFNGLUNIFORM3FPROC uniform3f_=nullptr;
+    PFNGLUNIFORMMATRIX3FVPROC uniform_mat3_=nullptr;
+    PFNGLUNIFORMMATRIX4FVPROC uniform_mat4_=nullptr;
     PFNGLACTIVETEXTUREPROC active_texture_=nullptr;
     PFNGLCLIENTACTIVETEXTUREARBPROC client_active_texture_=nullptr;
+    using GenFboProc    = void (APIENTRYP)(GLsizei, GLuint*);
+    using DelFboProc    = void (APIENTRYP)(GLsizei, const GLuint*);
+    using BindFboProc   = void (APIENTRYP)(GLenum, GLuint);
+    using FboTex2DProc  = void (APIENTRYP)(GLenum, GLenum, GLenum, GLuint, GLint);
+    using CheckFboProc  = GLenum (APIENTRYP)(GLenum);
+    GenFboProc   gen_fbo_=nullptr;
+    DelFboProc   del_fbo_=nullptr;
+    BindFboProc  bind_fbo_=nullptr;
+    FboTex2DProc fbo_tex2d_=nullptr;
+    CheckFboProc check_fbo_=nullptr;
+    static constexpr int shadow_map_size=2048;
+    bool shadow_enabled_=false;
+    GLuint shadow_fbo_=0, shadow_texture_=0, shadow_program_=0;
+    GLint shadow_chunk_offset_=-1;
     GLuint program_=0, cloud_program_=0, material_texture_=0, biome_texture_=0, cloud_noise_texture_=0, stream_buffer_=0;
     GLint phase_=-1, max_distance_=-1, atlas_location_=-1, chunk_offset_=-1, pitch_trig_=-1;
     GLint pixel_world_scale_=-1, unified_fog_=-1, lod_scale_=-1;
     GLint biome_map_loc_=-1, biome_tint_strength_=-1, biome_uv_transform_=-1;
     GLint sky_fog_color_=-1, sun_light_color_=-1, ambient_floor_=-1;
     GLint eye_rel_origin_=-1, sun_world_dir_=-1, water_time_=-1;
+    GLint view_to_world_rot_=-1, sun_shadow_mvp_=-1, shadow_map_loc_=-1, has_shadow_map_=-1, shadow_texel_=-1;
+    std::string gpu_renderer_str_, gpu_version_str_;
     GLint cloud_layer_loc_=-1, cloud_eye_rel_=-1, cloud_anchor_loc_=-1, cloud_morph_loc_=-1;
     GLint cloud_slab_=-1, cloud_opacity_=-1, cloud_sun_dir_=-1, cloud_noise_tex_loc_=-1;
     GLint cloud_lit_color_=-1, cloud_shade_color_=-1, cloud_fog_color_=-1;
@@ -594,9 +627,24 @@ public:
         GL_PROC(link_program_,PFNGLLINKPROGRAMPROC,"glLinkProgram") GL_PROC(get_program_,PFNGLGETPROGRAMIVPROC,"glGetProgramiv")
         GL_PROC(program_log_,PFNGLGETPROGRAMINFOLOGPROC,"glGetProgramInfoLog") GL_PROC(delete_program_,PFNGLDELETEPROGRAMPROC,"glDeleteProgram")
         GL_PROC(uniform_location_,PFNGLGETUNIFORMLOCATIONPROC,"glGetUniformLocation") GL_PROC(uniform1i_,PFNGLUNIFORM1IPROC,"glUniform1i")
-        GL_PROC(uniform1f_,PFNGLUNIFORM1FPROC,"glUniform1f") GL_PROC(uniform3f_,PFNGLUNIFORM3FPROC,"glUniform3f") GL_PROC(active_texture_,PFNGLACTIVETEXTUREPROC,"glActiveTexture")
+        GL_PROC(uniform1f_,PFNGLUNIFORM1FPROC,"glUniform1f") GL_PROC(uniform3f_,PFNGLUNIFORM3FPROC,"glUniform3f")
+        GL_PROC(uniform_mat3_,PFNGLUNIFORMMATRIX3FVPROC,"glUniformMatrix3fv") GL_PROC(uniform_mat4_,PFNGLUNIFORMMATRIX4FVPROC,"glUniformMatrix4fv")
+        GL_PROC(active_texture_,PFNGLACTIVETEXTUREPROC,"glActiveTexture")
         GL_PROC(client_active_texture_,PFNGLCLIENTACTIVETEXTUREARBPROC,"glClientActiveTexture")
 #undef GL_PROC
+        if(glGetString_) {
+            if(const auto* r=glGetString_(GL_RENDERER)) gpu_renderer_str_=reinterpret_cast<const char*>(r);
+            if(const auto* v=glGetString_(GL_VERSION))  gpu_version_str_=reinterpret_cast<const char*>(v);
+        }
+        auto load_fbo_proc=[](const char* core_name,const char* ext_name)->void* {
+            void* p=SDL_GL_GetProcAddress(core_name);
+            return p?p:SDL_GL_GetProcAddress(ext_name);
+        };
+        gen_fbo_=reinterpret_cast<GenFboProc>(load_fbo_proc("glGenFramebuffers","glGenFramebuffersEXT"));
+        del_fbo_=reinterpret_cast<DelFboProc>(load_fbo_proc("glDeleteFramebuffers","glDeleteFramebuffersEXT"));
+        bind_fbo_=reinterpret_cast<BindFboProc>(load_fbo_proc("glBindFramebuffer","glBindFramebufferEXT"));
+        fbo_tex2d_=reinterpret_cast<FboTex2DProc>(load_fbo_proc("glFramebufferTexture2D","glFramebufferTexture2DEXT"));
+        check_fbo_=reinterpret_cast<CheckFboProc>(load_fbo_proc("glCheckFramebufferStatus","glCheckFramebufferStatusEXT"));
         GLint depth=0; glGetIntegerv_(GL_DEPTH_BITS,&depth); if(depth<16) return false;
         auto shader=[&](GLenum type,const char* source)->GLuint {
             GLuint id=create_shader_(type);if(!id) return 0; shader_source_(id,1,&source,nullptr);compile_shader_(id);
@@ -625,6 +673,11 @@ public:
         eye_rel_origin_=uniform_location_(program_,"eye_rel_origin");
         sun_world_dir_=uniform_location_(program_,"sun_world_dir");
         water_time_=uniform_location_(program_,"water_time");
+        view_to_world_rot_=uniform_location_(program_,"view_to_world_rot");
+        sun_shadow_mvp_=uniform_location_(program_,"sun_shadow_mvp");
+        shadow_map_loc_=uniform_location_(program_,"shadow_map");
+        has_shadow_map_=uniform_location_(program_,"has_shadow_map");
+        shadow_texel_=uniform_location_(program_,"shadow_texel");
 
         GLuint cvs=shader(GL_VERTEX_SHADER,gl_cloud_vert),cfs=shader(GL_FRAGMENT_SHADER,gl_cloud_frag);
         if(!cvs || !cfs) {if(cvs) delete_shader_(cvs);if(cfs) delete_shader_(cfs);return false;}
@@ -687,6 +740,49 @@ public:
             glTexImage2D_(GL_TEXTURE_2D,0,GL_RGBA,256,256,0,GL_RGBA,GL_UNSIGNED_BYTE,noise_rgba.data());
         }
 
+        // Optional real-time directional solar shadow map FBO (2048x2048 depth texture)
+        if(gen_fbo_ && del_fbo_ && bind_fbo_ && fbo_tex2d_ && check_fbo_) {
+            GLuint svs=shader(GL_VERTEX_SHADER,gl_shadow_vert), sfs=shader(GL_FRAGMENT_SHADER,gl_shadow_frag);
+            if(svs && sfs) {
+                shadow_program_=create_program_();
+                if(shadow_program_) { attach_shader_(shadow_program_,svs); attach_shader_(shadow_program_,sfs); link_program_(shadow_program_); }
+            }
+            if(svs) delete_shader_(svs);
+            if(sfs) delete_shader_(sfs);
+            GLint slinked=0;
+            if(shadow_program_) get_program_(shadow_program_,GL_LINK_STATUS,&slinked);
+            if(slinked) {
+                shadow_chunk_offset_=uniform_location_(shadow_program_,"shadow_chunk_offset");
+                GLint prev_fbo=0;
+                glGetIntegerv_(0x8CA6,&prev_fbo); // GL_FRAMEBUFFER_BINDING
+                while(glGetError_()!=GL_NO_ERROR) {}
+                glGenTextures_(1,&shadow_texture_);
+                glBindTexture_(GL_TEXTURE_2D,shadow_texture_);
+                glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+                glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+                glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+                glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+                glTexImage2D_(GL_TEXTURE_2D,0,GL_DEPTH_COMPONENT24,shadow_map_size,shadow_map_size,0,GL_DEPTH_COMPONENT,GL_UNSIGNED_INT,nullptr);
+                if(glGetError_()!=GL_NO_ERROR) {
+                    glTexImage2D_(GL_TEXTURE_2D,0,GL_DEPTH_COMPONENT,shadow_map_size,shadow_map_size,0,GL_DEPTH_COMPONENT,GL_UNSIGNED_SHORT,nullptr);
+                }
+                gen_fbo_(1,&shadow_fbo_);
+                bind_fbo_(0x8D40,shadow_fbo_); // GL_FRAMEBUFFER
+                glDrawBuffer_(GL_NONE);
+                glReadBuffer_(GL_NONE);
+                fbo_tex2d_(0x8D40,0x8D00,GL_TEXTURE_2D,shadow_texture_,0); // GL_DEPTH_ATTACHMENT
+                const GLenum st=check_fbo_(0x8D40);
+                bind_fbo_(0x8D40,static_cast<GLuint>(prev_fbo));
+                while(glGetError_()!=GL_NO_ERROR) {}
+                if(st==0x8CD5) { // GL_FRAMEBUFFER_COMPLETE
+                    shadow_enabled_=true;
+                } else {
+                    if(shadow_fbo_) { del_fbo_(1,&shadow_fbo_); shadow_fbo_=0; }
+                    if(shadow_texture_) { glDeleteTextures_(1,&shadow_texture_); shadow_texture_=0; }
+                }
+            }
+        }
+
         glBindTexture_(GL_TEXTURE_2D,0);
         return glGetError_()==GL_NO_ERROR;
     }
@@ -700,9 +796,12 @@ public:
             if(stream_buffer_)doomed_buffers_.push_back(stream_buffer_);
             flush_doomed_buffers();
         }
+        if(shadow_fbo_ && del_fbo_) del_fbo_(1,&shadow_fbo_);
+        if(shadow_texture_ && glDeleteTextures_) glDeleteTextures_(1,&shadow_texture_);
         if(material_texture_ && glDeleteTextures_) glDeleteTextures_(1,&material_texture_);
         if(biome_texture_ && glDeleteTextures_) glDeleteTextures_(1,&biome_texture_);
         if(cloud_noise_texture_ && glDeleteTextures_) glDeleteTextures_(1,&cloud_noise_texture_);
+        if(shadow_program_ && delete_program_) delete_program_(shadow_program_);
         if(program_ && delete_program_) delete_program_(program_);
         if(cloud_program_ && delete_program_) delete_program_(cloud_program_);
     }
@@ -729,14 +828,17 @@ public:
     bool budget_hit() const { return rejected_meshes_>0 || rejected_entities_>0; }
     std::uint64_t mesh_builds() const {return mesh_builds_;}
     std::size_t gpu_bytes() const {return gpu_bytes_;}
+    std::size_t budget_bytes() const noexcept {return budget_;}
+    const std::string& gpu_renderer() const noexcept {return gpu_renderer_str_;}
+    const std::string& gpu_version() const noexcept {return gpu_version_str_;}
     bool entity_budget_hit() const {return rejected_entities_>0;}
     template<class P> requires std::same_as<P, Point>
-    void render(const std::shared_ptr<const Cache>& cache_snapshot, const EntitySnapshot& entities,const std::vector<P>& player_points,Vector eye,double yaw,double pitch,double maxdist, Hit selected,int brush, const std::shared_ptr<const ChunkOrderView>& order, GLSceneTiming* timing=nullptr, int native_chunks=0, int total_chunks=0, TerrainVersion terrain_version=TerrainVersion::biomes, const std::shared_ptr<const LodEditSnapshot>& lod_edits=nullptr, std::optional<Vec3> stream_centre=std::nullopt, double day_phase=0.25, double cloud_time=0.0, std::uint64_t world_seed=0, std::optional<std::uint64_t> optimistic_edit_epoch=std::nullopt) {
+    void render(const std::shared_ptr<const Cache>& cache_snapshot, const EntitySnapshot& entities,const std::vector<P>& player_points,Vector eye,double yaw,double pitch,double maxdist, Hit selected,int brush, const std::shared_ptr<const ChunkOrderView>& order, GLSceneTiming* timing=nullptr, int native_chunks=0, int total_chunks=0, TerrainVersion terrain_version=TerrainVersion::biomes, const std::shared_ptr<const LodEditSnapshot>& lod_edits=nullptr, std::optional<Vec3> stream_centre=std::nullopt, double day_phase=0.25, double cloud_time=0.0, std::uint64_t world_seed=0, std::optional<std::uint64_t> optimistic_edit_epoch=std::nullopt, const AvatarPose* shadow_self=nullptr) {
         std::vector<AvatarPose> poses;poses.reserve(player_points.size());
         for(const auto& pt:player_points)poses.push_back(AvatarPose::from_point(pt));
-        render(cache_snapshot,entities,poses,eye,yaw,pitch,maxdist,selected,brush,order,timing,native_chunks,total_chunks,terrain_version,lod_edits,stream_centre,day_phase,cloud_time,world_seed,optimistic_edit_epoch);
+        render(cache_snapshot,entities,poses,eye,yaw,pitch,maxdist,selected,brush,order,timing,native_chunks,total_chunks,terrain_version,lod_edits,stream_centre,day_phase,cloud_time,world_seed,optimistic_edit_epoch,shadow_self);
     }
-    void render(const std::shared_ptr<const Cache>& cache_snapshot, const EntitySnapshot& entities,const std::vector<AvatarPose>& players,Vector eye,double yaw,double pitch,double maxdist, Hit selected,int brush, const std::shared_ptr<const ChunkOrderView>& order, GLSceneTiming* timing=nullptr, int native_chunks=0, int total_chunks=0, TerrainVersion terrain_version=TerrainVersion::biomes, const std::shared_ptr<const LodEditSnapshot>& lod_edits=nullptr, std::optional<Vec3> stream_centre=std::nullopt, double day_phase=0.25, double cloud_time=0.0, std::uint64_t world_seed=0, std::optional<std::uint64_t> optimistic_edit_epoch=std::nullopt) {
+    void render(const std::shared_ptr<const Cache>& cache_snapshot, const EntitySnapshot& entities,const std::vector<AvatarPose>& players,Vector eye,double yaw,double pitch,double maxdist, Hit selected,int brush, const std::shared_ptr<const ChunkOrderView>& order, GLSceneTiming* timing=nullptr, int native_chunks=0, int total_chunks=0, TerrainVersion terrain_version=TerrainVersion::biomes, const std::shared_ptr<const LodEditSnapshot>& lod_edits=nullptr, std::optional<Vec3> stream_centre=std::nullopt, double day_phase=0.25, double cloud_time=0.0, std::uint64_t world_seed=0, std::optional<std::uint64_t> optimistic_edit_epoch=std::nullopt, const AvatarPose* shadow_self=nullptr) {
         if(timing)*timing={};
         const auto frame_now=Clock::now();
         double frame_dt=0.016;
@@ -1358,16 +1460,214 @@ public:
         const bool enable_biome_tint=(use_unified_fog && (terrain_version==TerrainVersion::biomes || terrain_version==TerrainVersion::realistic || terrain_version==TerrainVersion::islands) && biome_texture_!=0);
         if(enable_biome_tint)ensure_biome_map(eye.x,eye.z,terrain_version,world_seed);
 
-        glMatrixMode_(GL_PROJECTION); glPushMatrix_(); glLoadIdentity_();
-        const double n=render_maxdist>32768.0?0.85:(render_maxdist>2048.0?0.5:0.2);
-        const double f=std::max(render_maxdist*1.45+512.0,use_unified_fog?240000.0:256.0);
-        const double aspect=960.0/540;
-        glFrustum_(-aspect*.65*n,aspect*.65*n,-.65*n,.65*n,n,f);
         Vector forward=look(yaw,pitch),right{std::cos(yaw),0,-std::sin(yaw)};
         Vector up{-std::sin(yaw)*std::sin(pitch),std::cos(pitch),-std::cos(yaw)*std::sin(pitch)};
         auto dot=[](Vector a,Vector b){return a.x*b.x+a.y*b.y+a.z*b.z;};
         const double x_origin=std::floor(eye.x/16.0)*16.0, y_origin=std::floor(eye.y/16.0)*16.0, z_origin=std::floor(eye.z/16.0)*16.0;
         Vector rebased_eye{eye.x-x_origin,eye.y-y_origin,eye.z-z_origin};
+
+        // Prepare entity VBOs up front so both the solar shadow map pass and main pass draw them cleanly.
+        std::unordered_map<std::uint64_t,std::uint64_t> entity_revisions;
+        entity_revisions.reserve(entities.size());for(const auto& e:entities)entity_revisions[e->id()]=e->revision();
+        for(auto it=entity_meshes_.begin();it!=entity_meshes_.end();) {
+            auto found=entity_revisions.find(it->first);
+            if(found==entity_revisions.end() || (!entity_worker_ && found->second!=it->second.revision)) {auto old=it++;erase_entity(old);} else ++it;
+        }
+        if(entity_worker_) {
+            entity_worker_->discard_stale(entity_revisions);
+            auto entity_start=Clock::now();EntityMeshWorker<Vertex>::Result result;
+            while(Clock::now()-entity_start<std::chrono::milliseconds(4) && entity_worker_->pop(result)) {
+                if(result.error)std::rethrow_exception(result.error);
+                auto found=entity_revisions.find(result.id);
+                if(found!=entity_revisions.end() && found->second==result.revision)install_entity(result.id,result.revision,result.anchor,result.vertices);
+            }
+        }
+        int submitted_entities=0;
+        bool sync_built_entity=false;
+        for(const auto& e:entities) {
+            auto it=entity_meshes_.find(e->id());
+            if(it!=entity_meshes_.end() && it->second.rejected && it->second.memory_generation!=memory_generation_ && !sync_built_entity) {
+                erase_entity(it);it=entity_meshes_.end();
+            }
+            const bool needs_build=(it==entity_meshes_.end() || it->second.revision!=e->revision());
+            if(needs_build) {
+                if(entity_worker_) {
+                    if(submitted_entities<8 && entity_worker_->submit(e))++submitted_entities;
+                } else if(!sync_built_entity) {
+                    sync_built_entity=true;
+                    auto mesh=mesh_entity(*e);
+                    install_entity(e->id(),e->revision(),mesh.anchor,encode_entity(mesh));
+                }
+            }
+        }
+
+        // Pass 0: Real-time directional solar shadow map (world-texel snapped orthographic sun cascade).
+        const bool cast_sun_shadows=(shadow_enabled_ && shadow_fbo_!=0 && shadow_texture_!=0 && shadow_program_!=0 &&
+                                     uniform_mat3_!=nullptr && uniform_mat4_!=nullptr && sun_dir.y>0.03);
+        GLfloat shadow_mvp_mat[16]={1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+        const GLfloat view_to_world_mat[9]={
+            float(right.x),   float(right.y),   float(right.z),
+            float(up.x),      float(up.y),      float(up.z),
+            float(-forward.x),float(-forward.y),float(-forward.z)
+        };
+        std::vector<Vertex> extra;
+        if(cast_sun_shadows) {
+            constexpr double shadow_half_xy=160.0;
+            constexpr double shadow_half_z =320.0;
+            constexpr double texel_world   =(2.0*shadow_half_xy)/double(shadow_map_size);
+            Vector up_ref=(std::abs(sun_dir.y)>0.92)?Vector{0.0,0.0,1.0}:Vector{0.0,1.0,0.0};
+            Vector sun_r{
+                up_ref.y*sun_dir.z-up_ref.z*sun_dir.y,
+                up_ref.z*sun_dir.x-up_ref.x*sun_dir.z,
+                up_ref.x*sun_dir.y-up_ref.y*sun_dir.x
+            };
+            const double sr_len=std::sqrt(sun_r.x*sun_r.x+sun_r.y*sun_r.y+sun_r.z*sun_r.z);
+            if(sr_len>1e-9) {sun_r.x/=sr_len;sun_r.y/=sr_len;sun_r.z/=sr_len;}
+            const Vector sun_u{
+                sun_dir.y*sun_r.z-sun_dir.z*sun_r.y,
+                sun_dir.z*sun_r.x-sun_dir.x*sun_r.z,
+                sun_dir.x*sun_r.y-sun_dir.y*sun_r.x
+            };
+            const Vector w_origin{x_origin,y_origin,z_origin};
+            const double cx_abs=std::floor(dot(sun_r,eye)/texel_world)*texel_world;
+            const double cy_abs=std::floor(dot(sun_u,eye)/texel_world)*texel_world;
+            const double cz_abs=std::floor(dot(sun_dir,eye)/4.0)*4.0;
+            const double tx=dot(sun_r,w_origin)-cx_abs;
+            const double ty=dot(sun_u,w_origin)-cy_abs;
+            const double tz=dot(sun_dir,w_origin)-cz_abs;
+            const GLdouble sun_view[16]={
+                sun_r.x, sun_u.x, sun_dir.x, 0.0,
+                sun_r.y, sun_u.y, sun_dir.y, 0.0,
+                sun_r.z, sun_u.z, sun_dir.z, 0.0,
+                tx,      ty,      tz,        1.0
+            };
+            const float inv2R=float(0.5/shadow_half_xy);
+            const float inv2Z=float(-0.5/shadow_half_z);
+            shadow_mvp_mat[0] =float(sun_r.x)*inv2R;   shadow_mvp_mat[1] =float(sun_u.x)*inv2R;   shadow_mvp_mat[2] =float(sun_dir.x)*inv2Z; shadow_mvp_mat[3] =0.0f;
+            shadow_mvp_mat[4] =float(sun_r.y)*inv2R;   shadow_mvp_mat[5] =float(sun_u.y)*inv2R;   shadow_mvp_mat[6] =float(sun_dir.y)*inv2Z; shadow_mvp_mat[7] =0.0f;
+            shadow_mvp_mat[8] =float(sun_r.z)*inv2R;   shadow_mvp_mat[9] =float(sun_u.z)*inv2R;   shadow_mvp_mat[10]=float(sun_dir.z)*inv2Z; shadow_mvp_mat[11]=0.0f;
+            shadow_mvp_mat[12]=float(tx)*inv2R+0.5f;   shadow_mvp_mat[13]=float(ty)*inv2R+0.5f;   shadow_mvp_mat[14]=float(tz)*inv2Z+0.5f;   shadow_mvp_mat[15]=1.0f;
+
+            GLint prev_fbo=0;
+            glGetIntegerv_(0x8CA6,&prev_fbo);
+            bind_fbo_(0x8D40,shadow_fbo_);
+            glViewport_(0,0,shadow_map_size,shadow_map_size);
+            glDisable_(GL_SCISSOR_TEST);
+            glDisable_(GL_BLEND);
+            glDisable_(GL_FOG);
+            glDisable_(GL_CULL_FACE);
+            glEnable_(GL_DEPTH_TEST);
+            glDepthMask_(GL_TRUE);
+            glDepthFunc_(GL_LEQUAL);
+            glColorMask_(GL_FALSE,GL_FALSE,GL_FALSE,GL_FALSE);
+            glClear_(GL_DEPTH_BUFFER_BIT);
+            glEnable_(GL_POLYGON_OFFSET_FILL);
+            glPolygonOffset_(1.8f,3.5f);
+
+            glMatrixMode_(GL_PROJECTION); glPushMatrix_(); glLoadIdentity_();
+            glOrtho_(-shadow_half_xy,shadow_half_xy,-shadow_half_xy,shadow_half_xy,-shadow_half_z,shadow_half_z);
+            glMatrixMode_(GL_MODELVIEW); glPushMatrix_(); glLoadMatrixd_(sun_view);
+
+            client_active_texture_(GL_TEXTURE0);
+            glEnableClientState_(GL_VERTEX_ARRAY);
+            glDisableClientState_(GL_COLOR_ARRAY);
+            glDisableClientState_(GL_NORMAL_ARRAY);
+            glDisableClientState_(GL_TEXTURE_COORD_ARRAY);
+            use_(shadow_program_);
+
+            const auto& sh_items=draw_meshes_.items();
+            const double cull_xy=shadow_half_xy+16.0;
+            const double cull_z =shadow_half_z +16.0;
+            for(std::size_t di=0;di<sh_items.size();++di) {
+                const auto& m=sh_items[di];
+                const int wcount=(di<native_water_counts_.size())?native_water_counts_[di]:0;
+                const int ocount=m.count-wcount;
+                if(ocount<=0) continue;
+                const Vec3 c=m.coord;
+                const Vector p_rel{double(c.x*16)+8.0-x_origin,double(c.y*16)+8.0-y_origin,double(c.z*16)+8.0-z_origin};
+                if(std::abs(dot(sun_r,p_rel)+tx)>cull_xy) continue;
+                if(std::abs(dot(sun_u,p_rel)+ty)>cull_xy) continue;
+                if(std::abs(dot(sun_dir,p_rel)+tz)>cull_z) continue;
+                if(shadow_chunk_offset_>=0) {
+                    uniform3f_(shadow_chunk_offset_,float(double(c.x*16)-x_origin),float(double(c.y*16)-y_origin),float(double(c.z*16)-z_origin));
+                }
+                bind_(GL_ARRAY_BUFFER,m.buffer);
+                glVertexPointer_(3,GL_FLOAT,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,x)));
+                glDrawArrays_(GL_TRIANGLES,0,ocount);
+            }
+            if(shadow_chunk_offset_>=0) uniform3f_(shadow_chunk_offset_,0.0f,0.0f,0.0f);
+
+            // Dynamic 6-DOF & hinged entities cast real-time moving shadows onto terrain and trees!
+            for(const auto& e:entities) {
+                auto it=entity_meshes_.find(e->id());
+                if(it==entity_meshes_.end() || !it->second.buffer || it->second.count<=0) continue;
+                const auto& m=it->second;
+                const auto o=e->origin();
+                const auto x=o.x+m.anchor.x,y=o.y+m.anchor.y,z=o.z+m.anchor.z;
+                glPushMatrix_();
+                if(const auto& p6=e->pose6d()) {
+                    glTranslated_(p6->com_pos.x-x_origin,p6->com_pos.y-y_origin,p6->com_pos.z-z_origin);
+                    Quatd q=p6->orient.normalized();
+                    if(q.w<0.0)q={-q.w,-q.x,-q.y,-q.z};
+                    const double s=std::sqrt(q.x*q.x+q.y*q.y+q.z*q.z);
+                    if(s>1e-9) {
+                        constexpr double rad_to_deg=360.0/3.14159265358979323846;
+                        glRotated_(std::atan2(s,q.w)*rad_to_deg,q.x/s,q.y/s,q.z/s);
+                    }
+                    glTranslated_(double(m.anchor.x)-p6->local_com.x,double(m.anchor.y)-p6->local_com.y,double(m.anchor.z)-p6->local_com.z);
+                } else if(auto pivot=e->rotation_pivot()) {
+                    glTranslated_(double(o.x+pivot->pivot.x)-x_origin,double(o.y+pivot->pivot.y)-y_origin+e->offset_y(),double(o.z+pivot->pivot.z)-z_origin);
+                    constexpr double degrees=180.0/3.14159265358979323846;
+                    if(pivot->axis==0)glRotated_(e->rotation_angle()*degrees,0,0,1);
+                    else glRotated_(-e->rotation_angle()*degrees,1,0,0);
+                    glTranslated_(double(m.anchor.x-pivot->pivot.x),double(m.anchor.y-pivot->pivot.y),double(m.anchor.z-pivot->pivot.z));
+                } else {
+                    glTranslated_(double(x)-x_origin,double(y)-y_origin+e->offset_y(),double(z)-z_origin);
+                }
+                bind_(GL_ARRAY_BUFFER,m.buffer);
+                glVertexPointer_(3,GL_FLOAT,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,x)));
+                glDrawArrays_(GL_TRIANGLES,0,m.count);
+                glPopMatrix_();
+            }
+
+            // Player avatars (including first-person local player shadow!) cast articulated shadows on the ground!
+            if(!players.empty() || shadow_self!=nullptr) {
+                const auto avatar_model=active_player_voxel_model();
+                const std::size_t total_pl=players.size()+(shadow_self?1u:0u);
+                extra.clear();
+                extra.reserve(total_pl*avatar_model->quads.size()*6u);
+                auto append_shadow_avatar=[&](const AvatarPose& pl) {
+                    for(const auto& src_q:avatar_model->quads) {
+                        const auto q=PlayerVoxelModel::transform_quad(src_q,pl,x_origin,y_origin,z_origin);
+                        for(int vi:{0,1,2,0,2,3}) {
+                            extra.push_back({q.p[vi][0],q.p[vi][1],q.p[vi][2],1,1,1,1,0,0,0});
+                        }
+                    }
+                };
+                for(const auto& pl:players) append_shadow_avatar(pl);
+                if(shadow_self) append_shadow_avatar(*shadow_self);
+                if(!extra.empty()) {
+                    bind_(GL_ARRAY_BUFFER,stream_buffer_);
+                    data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(extra.size()*sizeof(Vertex)),extra.data(),GL_STREAM_DRAW);
+                    glVertexPointer_(3,GL_FLOAT,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,x)));
+                    glDrawArrays_(GL_TRIANGLES,0,static_cast<GLsizei>(extra.size()));
+                    extra.clear();
+                }
+            }
+
+            use_(0);
+            glDisable_(GL_POLYGON_OFFSET_FILL);
+            glColorMask_(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
+            glMatrixMode_(GL_MODELVIEW); glPopMatrix_();
+            glMatrixMode_(GL_PROJECTION); glPopMatrix_();
+            bind_fbo_(0x8D40,static_cast<GLuint>(prev_fbo));
+        }
+
+        glMatrixMode_(GL_PROJECTION); glPushMatrix_(); glLoadIdentity_();
+        const double n=render_maxdist>32768.0?0.85:(render_maxdist>2048.0?0.5:0.2);
+        const double f=std::max(render_maxdist*1.45+512.0,use_unified_fog?240000.0:256.0);
+        const double aspect=960.0/540;
+        glFrustum_(-aspect*.65*n,aspect*.65*n,-.65*n,.65*n,n,f);
         GLdouble view[]={right.x,up.x,-forward.x,0,right.y,up.y,-forward.y,0,right.z,up.z,-forward.z,0,-dot(right,rebased_eye),-dot(up,rebased_eye),dot(forward,rebased_eye),1};
         glMatrixMode_(GL_MODELVIEW); glPushMatrix_(); glLoadMatrixd_(view);
         int w=0,h=0; SDL_GL_GetDrawableSize(window_,&w,&h);
@@ -1384,6 +1684,9 @@ public:
         glEnable_(GL_CULL_FACE);glCullFace_(GL_BACK);glFrontFace_(GL_CW);
         client_active_texture_(GL_TEXTURE0);
         glEnableClientState_(GL_VERTEX_ARRAY); glEnableClientState_(GL_COLOR_ARRAY);glEnableClientState_(GL_NORMAL_ARRAY);glEnableClientState_(GL_TEXTURE_COORD_ARRAY);
+        if(cast_sun_shadows) {
+            active_texture_(GL_TEXTURE2);glBindTexture_(GL_TEXTURE_2D,shadow_texture_);
+        }
         if(enable_biome_tint) {
             active_texture_(GL_TEXTURE1);glBindTexture_(GL_TEXTURE_2D,biome_texture_);
         }
@@ -1409,6 +1712,11 @@ public:
         if(pixel_world_scale_>=0)uniform1f_(pixel_world_scale_,float(1.30/double(std::max(vh,1))));
         if(unified_fog_>=0)uniform1f_(unified_fog_,use_unified_fog?1.0f:0.0f);
         if(lod_scale_>=0)uniform1f_(lod_scale_,0.0f);
+        if(view_to_world_rot_>=0 && uniform_mat3_)uniform_mat3_(view_to_world_rot_,1,GL_FALSE,view_to_world_mat);
+        if(sun_shadow_mvp_>=0 && uniform_mat4_)uniform_mat4_(sun_shadow_mvp_,1,GL_FALSE,shadow_mvp_mat);
+        if(shadow_map_loc_>=0)uniform1i_(shadow_map_loc_,2);
+        if(has_shadow_map_>=0)uniform1f_(has_shadow_map_,cast_sun_shadows?1.0f:0.0f);
+        if(shadow_texel_>=0)uniform1f_(shadow_texel_,1.0f/float(shadow_map_size));
 
         if(timing)phase_start=Clock::now();
         frame_water_draws_.clear();
@@ -1503,43 +1811,9 @@ public:
             if(timing)timing->lod_draw_ms=std::chrono::duration<double,std::milli>(Clock::now()-phase_start).count();
         }
         uniform3f_(chunk_offset_,0,0,0);
-        // Entity VBOs are keyed by immutable geometry revision; the worker
-        // prepares geometry while the render thread owns all GL resources.
-        // Keep the previous revision's VBO alive while entity_worker_ builds a
-        // fresh revision so large fracturing 6-DOF bodies never blink out!
-        std::unordered_map<std::uint64_t,std::uint64_t> entity_revisions;
-        entity_revisions.reserve(entities.size());for(const auto& e:entities)entity_revisions[e->id()]=e->revision();
-        for(auto it=entity_meshes_.begin();it!=entity_meshes_.end();) {
-            auto found=entity_revisions.find(it->first);
-            if(found==entity_revisions.end() || (!entity_worker_ && found->second!=it->second.revision)) {auto old=it++;erase_entity(old);} else ++it;
-        }
-        if(entity_worker_) {
-            entity_worker_->discard_stale(entity_revisions);
-            auto entity_start=Clock::now();EntityMeshWorker<Vertex>::Result result;
-            while(Clock::now()-entity_start<std::chrono::milliseconds(4) && entity_worker_->pop(result)) {
-                if(result.error)std::rethrow_exception(result.error);
-                auto found=entity_revisions.find(result.id);
-                if(found!=entity_revisions.end() && found->second==result.revision)install_entity(result.id,result.revision,result.anchor,result.vertices);
-            }
-        }
-        int submitted_entities=0;
-        bool sync_built_entity=false;
+        // Entity VBOs were already prepared before Pass 0; draw them in the main pass.
         for(const auto& e:entities) {
             auto it=entity_meshes_.find(e->id());
-            if(it!=entity_meshes_.end() && it->second.rejected && it->second.memory_generation!=memory_generation_ && !sync_built_entity) {
-                erase_entity(it);it=entity_meshes_.end();
-            }
-            const bool needs_build=(it==entity_meshes_.end() || it->second.revision!=e->revision());
-            if(needs_build) {
-                if(entity_worker_) {
-                    if(submitted_entities<8 && entity_worker_->submit(e))++submitted_entities;
-                } else if(!sync_built_entity) {
-                    sync_built_entity=true;
-                    auto mesh=mesh_entity(*e);
-                    install_entity(e->id(),e->revision(),mesh.anchor,encode_entity(mesh));
-                    it=entity_meshes_.find(e->id());
-                }
-            }
             if(it==entity_meshes_.end() || !it->second.buffer)continue;
             const auto& m=it->second;auto o=e->origin();
             auto x=o.x+m.anchor.x,y=o.y+m.anchor.y,z=o.z+m.anchor.z;
@@ -1586,7 +1860,7 @@ public:
         }
         // Celestial bodies, volumetric 3D clouds, translucent water pass, player boxes and brush overlay.
         glDisable_(GL_CULL_FACE);use_(0);glDisableClientState_(GL_NORMAL_ARRAY);glDisableClientState_(GL_TEXTURE_COORD_ARRAY);
-        std::vector<Vertex> extra;
+        extra.clear();
         glDisable_(GL_FOG);
         glDepthMask_(GL_FALSE);
         const double celestial_dist=use_unified_fog?std::max(render_maxdist*1.12,13500.0):std::max(render_maxdist-1.0,64.0);
@@ -1650,8 +1924,8 @@ public:
                 double min_extent;
             };
             static constexpr std::array<CloudDeckSpec,2> decks={{
-                {0,  7600.0, 11000.0,  26.0, 16.5,  0.0055, 0.0028, -0.0042, 0.96f,  92000.0},
-                {1, 26500.0, 28800.0,  42.0, 21.0,  0.0040, 0.0020,  0.0035, 0.72f, 140000.0}
+                {0,  7600.0, 11000.0, 168.0, 102.0,  0.0085, 0.0042, -0.0065, 0.96f,  92000.0},
+                {1, 26500.0, 28800.0, 252.0, 134.0,  0.0062, 0.0030,  0.0052, 0.72f, 140000.0}
             }};
             // Back-to-front vertical sort so high cirrus sits behind lower 3D cumulus when viewed from ground,
             // and lower 3D cumulus sea sits below high cirrus when flying at high altitude!
@@ -1769,9 +2043,14 @@ public:
             uniform3f_(chunk_offset_,0,0,0);
             glDisable_(GL_BLEND);
             use_(0);
+            if(cast_sun_shadows) {
+                active_texture_(GL_TEXTURE2);glBindTexture_(GL_TEXTURE_2D,0);active_texture_(GL_TEXTURE0);
+            }
             glBindTexture_(GL_TEXTURE_2D,0);
             glDisableClientState_(GL_NORMAL_ARRAY);
             glDisableClientState_(GL_TEXTURE_COORD_ARRAY);
+        } else if(cast_sun_shadows) {
+            active_texture_(GL_TEXTURE2);glBindTexture_(GL_TEXTURE_2D,0);active_texture_(GL_TEXTURE0);
         }
 
         glDepthMask_(GL_TRUE);
@@ -1783,26 +2062,105 @@ public:
         if(!players.empty()) {
             const auto avatar_model=active_player_voxel_model();
             extra.reserve(extra.size()+players.size()*avatar_model->quads.size()*6u);
+            const float sun_above=float(sstep(-0.04,0.22,sun_dir.y));
+            const float lamp_gain=0.85f+std::max(0.0f,0.92f-sun_lg)*0.18f;
+            auto sample_player_env=[&](double wx,double wy,double wz,float& out_sky,float& out_sun_vis,float& lr,float& lg,float& lb) {
+                const std::int64_t ix=static_cast<std::int64_t>(std::floor(wx));
+                const std::int64_t iy=static_cast<std::int64_t>(std::floor(wy));
+                const std::int64_t iz=static_cast<std::int64_t>(std::floor(wz));
+                const Vec3 cell_p{ix,iy,iz};
+                const Vec3 c{
+                    static_cast<std::int64_t>(std::floor(double(ix)/16.0)),
+                    static_cast<std::int64_t>(std::floor(double(iy)/16.0)),
+                    static_cast<std::int64_t>(std::floor(double(iz)/16.0))
+                };
+                int sky_lvl=15;
+                if(auto sk=cache.sky_chunk(c)) {
+                    sky_lvl=int(sk->at(cell_p));
+                }
+                out_sky=float(sky_lvl)/15.0f;
+                lr=lg=lb=0.0f;
+                if(auto lt=cache.light_chunk(c)) {
+                    auto lit=lt->find(cell_p);
+                    if(lit!=lt->end()) {
+                        lr=float(lit->second.r)/15.0f*lamp_gain;
+                        lg=float(lit->second.g)/15.0f*lamp_gain;
+                        lb=float(lit->second.b)/15.0f*lamp_gain;
+                    }
+                }
+                out_sun_vis=1.0f;
+                if(sun_above>0.01f && out_sky>0.05f) {
+                    for(int step=2;step<=28;step+=2) {
+                        const Vec3 sp{
+                            static_cast<std::int64_t>(std::floor(wx+sun_dir.x*double(step))),
+                            static_cast<std::int64_t>(std::floor(wy+sun_dir.y*double(step))),
+                            static_cast<std::int64_t>(std::floor(wz+sun_dir.z*double(step)))
+                        };
+                        const Voxel sv=sample(cache,sp,false);
+                        if(sv!=air && sv!=water) {
+                            out_sun_vis*=is_foliage(sv)?0.68f:0.0f;
+                            if(out_sun_vis<=0.02f) {out_sun_vis=0.0f;break;}
+                        }
+                    }
+                } else {
+                    out_sun_vis=0.0f;
+                }
+            };
             for(const auto& pl:players) {
+                float p_sky=1.0f, p_sun_vis=1.0f, p_lr=0.0f, p_lg=0.0f, p_lb=0.0f;
+                sample_player_env(pl.position.x,pl.position.y+12.0,pl.position.z,p_sky,p_sun_vis,p_lr,p_lg,p_lb);
                 for(const auto& src_q:avatar_model->quads) {
                     const auto q=PlayerVoxelModel::transform_quad(src_q,pl,x_origin,y_origin,z_origin);
+                    const float ndotl=std::max(0.0f,q.nx*float(sun_dir.x)+q.ny*float(sun_dir.y)+q.nz*float(sun_dir.z));
+                    const float hemi=0.78f+0.22f*q.ny;
+                    const float sky_dome=p_sky*(1.0f+(0.36f-1.0f)*sun_above)*hemi;
+                    const float sun_beam=p_sky*sun_above*p_sun_vis*(0.14f+0.92f*ndotl);
+                    const float dl_r=std::max(amb_floor*hemi,(sky_dome*0.90f+sun_beam)*sun_lr);
+                    const float dl_g=std::max(amb_floor*hemi,(sky_dome*0.95f+sun_beam)*sun_lg);
+                    const float dl_b=std::max(amb_floor*hemi,(sky_dome*1.06f+sun_beam)*sun_lb);
+                    const float tot_r=std::min(1.25f,std::max(dl_r,p_lr)+std::min(dl_r,p_lr)*0.30f);
+                    const float tot_g=std::min(1.25f,std::max(dl_g,p_lg)+std::min(dl_g,p_lg)*0.30f);
+                    const float tot_b=std::min(1.25f,std::max(dl_b,p_lb)+std::min(dl_b,p_lb)*0.30f);
+                    const float cr=std::clamp(q.r*tot_r,0.0f,1.0f);
+                    const float cg=std::clamp(q.g*tot_g,0.0f,1.0f);
+                    const float cb=std::clamp(q.b*tot_b,0.0f,1.0f);
                     for(int vi:{0,1,2,0,2,3}) {
-                        extra.push_back({q.p[vi][0],q.p[vi][1],q.p[vi][2],q.r,q.g,q.b,1.0f,q.nx,q.ny,q.nz});
+                        extra.push_back({q.p[vi][0],q.p[vi][1],q.p[vi][2],cr,cg,cb,1.0f,q.nx,q.ny,q.nz});
                     }
                 }
             }
             temp_draw(extra); extra.clear();
         }
         if(selected.voxel) {
+            const int r2=brush*brush;
+            const int inner_r=(brush>=2)?(brush-1):0;
+            const int inner_r2=(brush>=2)?(inner_r*inner_r):-1;
             for(int y=-brush;y<=brush;++y) for(int z=-brush;z<=brush;++z) for(int x=-brush;x<=brush;++x) {
-                if(x*x+y*y+z*z>brush*brush) continue;
+                const int d2=x*x+y*y+z*z;
+                if(d2>r2) continue;
                 Vec3 p{selected.cell.x+x,selected.cell.y+y,selected.cell.z+z};
                 if(selected.entity) {
                     Vec3 local{selected.local.x+x,selected.local.y+y,selected.local.z+z};
                     if(!selected.entity->cells().contains(local))continue;
+                    if(d2<=inner_r2 &&
+                       selected.entity->cells().contains(Vec3{local.x+1,local.y,local.z}) &&
+                       selected.entity->cells().contains(Vec3{local.x-1,local.y,local.z}) &&
+                       selected.entity->cells().contains(Vec3{local.x,local.y+1,local.z}) &&
+                       selected.entity->cells().contains(Vec3{local.x,local.y-1,local.z}) &&
+                       selected.entity->cells().contains(Vec3{local.x,local.y,local.z+1}) &&
+                       selected.entity->cells().contains(Vec3{local.x,local.y,local.z-1})) continue;
                 } else {
                     const Voxel sv=sample(cache,p,false);
                     if(sv==air || sv==water) continue;
+                    if(d2<=inner_r2) {
+                        auto solid_at=[&](std::int64_t nx,std::int64_t ny,std::int64_t nz) {
+                            const Voxel nv=sample(cache,Vec3{nx,ny,nz},false);
+                            return nv!=air && nv!=water;
+                        };
+                        if(solid_at(p.x+1,p.y,p.z) && solid_at(p.x-1,p.y,p.z) &&
+                           solid_at(p.x,p.y+1,p.z) && solid_at(p.x,p.y-1,p.z) &&
+                           solid_at(p.x,p.y,p.z+1) && solid_at(p.x,p.y,p.z-1)) continue;
+                    }
                 }
                 if(selected.entity && (selected.entity->rotation_pivot() || selected.entity->pose6d())) {
                     Vec3 local{selected.local.x+x,selected.local.y+y,selected.local.z+z};

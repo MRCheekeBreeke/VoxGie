@@ -183,9 +183,12 @@ std::vector<AvatarPose> PlayerInterpolation::sample_avatars(const std::vector<Re
         }
         const double swing_prog=(tr.swing_until>now)?(1.0-(tr.swing_until-now)/0.30):0.0;
         const bool grounded=(tr.anim_flags & avatar_flag_grounded)!=0u;
+        const bool crouching=(tr.anim_flags & avatar_flag_crouching)!=0u;
+        const bool swimming=(tr.anim_flags & avatar_flag_swimming)!=0u;
         out.push_back(evaluate_avatar_kinematics(
             player.id,pos_now,cur_yaw(),cur_pitch(),
-            hspeed,tr.vy,grounded,tr.walk_phase,swing_prog,tr.body_yaw,dt,true
+            hspeed,tr.vy,grounded,tr.walk_phase,swing_prog,tr.body_yaw,dt,true,
+            crouching,swimming
         ));
     }
     for(auto it=avatar_tracks_.begin();it!=avatar_tracks_.end();)

@@ -658,6 +658,101 @@ int main() {
         CHECK(f4[0]->pose6d()->com_pos.x > f3[0]->pose6d()->com_pos.x);
     }
 
+    // 12. Large-Brush (R8) Tree Felling Preserves Intact Ground Anchor (No Floating Terrain Island!)
+    {
+        const auto tree_dir = base_dir / "world_r8_tree";
+        fs::create_directories(tree_dir);
+        World w(4096);
+        Storage s(tree_dir);
+        s.load(w);
+        w.set_terrain_version(TerrainVersion::realistic);
+        w.set_seed(777u);
+        s.set_fast_io(true);
+        std::string err;
+        // Find ground height at (32, 32)
+        int gy = 0;
+        for (int y = 900; y >= -64; --y) {
+            const Voxel v = w.get({32, y, 32});
+            if (v != air && v != water && v != oak_leaves) { gy = y; break; }
+        }
+        // Build a sturdy 2x2 oak trunk + leafy canopy rooted in natural ground at (32, gy+1..gy+18, 32)
+        for (int dy = 1; dy <= 14; ++dy)
+            for (int dx = 0; dx <= 1; ++dx)
+                for (int dz = 0; dz <= 1; ++dz)
+                    CHECK(s.set(w, {32 + dx, gy + dy, 32 + dz}, oak_wood, err));
+        for (int dy = 11; dy <= 17; ++dy)
+            for (int dx = -3; dx <= 4; ++dx)
+                for (int dz = -3; dz <= 4; ++dz)
+                    if (dx * dx + dz * dz <= 14 && w.get({32 + dx, gy + dy, 32 + dz}) == air)
+                        CHECK(s.set(w, {32 + dx, gy + dy, 32 + dz}, oak_leaves, err));
+
+        Scene scene(w, s);
+        scene.set_rigid6d_mode(true);
+        // Cut base of tree & crater with large R6 brush: trunk+canopy must detach as 6-DOF,
+        // while surrounding natural hillside terrain stays firmly anchored in the static world!
+        const std::string res = scene.break_blocks({32, gy + 2, 32}, 6, false);
+        CHECK(res.starts_with("OK "));
+        bool saw_tree_body = false;
+        for (const auto& b : scene.bodies()) {
+            CHECK(b.rigid6d.has_value());
+            // Ensure no huge terrain slab of stone/dirt (> 400 ground blocks) was ripped into the sky!
+            int ground_cells = 0, wood_cells = 0;
+            for (const auto& [lp, mv] : b.body.cells()) {
+                (void)lp;
+                if (mv == stone || mv == dirt || mv == grass) ++ground_cells;
+                if (mv == oak_wood) ++wood_cells;
+            }
+            CHECK(ground_cells < 64);
+            if (wood_cells > 0) saw_tree_body = true;
+        }
+        CHECK(saw_tree_body);
+    }
+
+    // 13. Hydrostatic Reservoir Refill: Shoreline Trench & Underwater Pit Fill Smoothly Without Draining Lake
+    {
+        const auto trench_dir = base_dir / "world_hydro_trench";
+        fs::create_directories(trench_dir);
+        World w(2048);
+        Storage s(trench_dir);
+        s.load(w);
+        w.set_terrain_version(TerrainVersion::flat);
+        s.set_fast_io(true);
+        std::string err;
+        // Carve a 7x7x4 static water lake in an anchored stone-rimmed shore (surface y = 0, floor y = -4, anchored down to y = -14)
+        {
+            std::unordered_map<Vec3, Chunk, Vec3Hash> lake_chunks;
+            auto put = [&](Vec3 p, Voxel v) {
+                const auto a = address_of(p);
+                auto it = lake_chunks.find(a.chunk);
+                if (it == lake_chunks.end()) it = lake_chunks.emplace(a.chunk, w.chunk(a.chunk)).first;
+                it->second[index(a.x, a.y, a.z)] = v;
+            };
+            for (int x = -1; x <= 11; ++x)
+                for (int z = -1; z <= 7; ++z)
+                    for (int y = -14; y <= 0; ++y) {
+                        if (x >= 0 && x <= 6 && z >= 0 && z <= 6 && y >= -3) put({x, y, z}, water);
+                        else put({x, y, z}, stone);
+                    }
+            std::vector<std::pair<Vec3, Chunk>> updates(lake_chunks.begin(), lake_chunks.end());
+            CHECK(s.set_chunks(w, updates, err));
+        }
+
+        Scene scene(w, s);
+        scene.set_rigid6d_mode(true);
+        // Dig a 2-voxel-deep dry trench right next to the lake shore at (7..9, -1..0, 3)
+        CHECK(scene.break_blocks({8, -1, 3}, 2, false).starts_with("OK "));
+        CHECK(w.get({7, 0, 3}) == air && w.get({8, -1, 3}) == air);
+
+        for (int step = 0; step < 30; ++step) {
+            scene.tick(0.02, [](Vec3) { return false; });
+        }
+        // Trench must fill up to the lake's y=0 water level AND the lake itself must remain full!
+        CHECK(w.get({7, 0, 3}) == water && w.get({8, -1, 3}) == water && w.get({8, 0, 3}) == water);
+        CHECK(w.get({3, 0, 3}) == water && w.get({0, 0, 0}) == water);
+        // Water must never rise above the y=0 surface level!
+        CHECK(w.get({7, 1, 3}) == air && w.get({3, 1, 3}) == air);
+    }
+
     fs::remove_all(base_dir);
     std::cout << "6-DOF rigid body physics, granular tree crumbling, VGO03 persistence, v12 streaming and articulated avatars verified\n";
     return 0;

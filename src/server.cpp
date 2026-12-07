@@ -368,7 +368,7 @@ std::string entity_request(voxgie::Scene& scene,const std::string& line,bool ena
     if(t[0]=="ENTITY_BREAK") {
         std::uint64_t id=0,revision=0;std::int64_t x=0,y=0,z=0,radius=0;
         if(t.size()!=7 || !parse(t[1],id) || !parse(t[2],revision) || !parse(t[3],x) || !parse(t[4],y) || !parse(t[5],z) || !parse(t[6],radius))return "ERR arguments\n";
-        if(radius<0 || radius>5)return "ERR radius\n";
+        if(radius<0 || radius>voxgie::max_brush_radius)return "ERR radius\n";
         return scene.break_entity(id,revision,{x,y,z},static_cast<int>(radius));
     }
     return "ERR command\n";
@@ -555,7 +555,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             input>>cmd;std::int64_t x=0,y=0,z=0,r=0;
             auto parse=[](const std::string& s,std::int64_t& value){auto [end,ec]=std::from_chars(s.data(),s.data()+s.size(),value);return ec==std::errc{} && end==s.data()+s.size();};
             if(cmd=="BREAK" && input>>sx>>sy>>sz>>sr && !(input>>extra) && parse(sx,x) && parse(sy,y) && parse(sz,z) && parse(sr,r)) {
-                if(r<0 || r>5)response="ERR radius\n";
+                if(r<0 || r>voxgie::max_brush_radius)response="ERR radius\n";
                 else {
                     sync_rigid6d_state();
                     response=scene->break_blocks({x,y,z},static_cast<int>(r),!c.entity_mode);
@@ -966,7 +966,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         // Network readiness may have produced output or an incoming connection.
         // Poll it again immediately instead of imposing a mailbox wait on every
         // read/write step. The local request is still checked on every loop.
-        if(local_active && ready==0 && !buffered_work && !buffered_tls) local->wait_for_request(std::chrono::milliseconds(5));
+        if(local_active && ready==0 && !buffered_work && !buffered_tls && !(physics_enabled && scene->has_activity())) local->wait_for_request(std::chrono::milliseconds(2));
         for(std::size_t k=0;k<(lan_listener==invalid_socket?1u:2u);++k) if (fds[k].revents & POLLIN) {
             sockaddr_in peer{};NetSockLen peer_size=sizeof(peer);
             Socket fd = accept(k==0?listener:lan_listener, reinterpret_cast<sockaddr*>(&peer), &peer_size);

@@ -596,7 +596,15 @@ class Network {
                         if(changes>>extra) { fail("REVISION ERROR"); break; }
                         if(sky_supported)for(auto c:cached_sky_keys())queue_sky(c);
                         for(auto& [coord,sky]:pending_sky)sky.dirty=true;
-                        for(auto& [coord,entry]:chunks) if(entry.updated!=Clock::time_point{}) { entry.updated=Clock::time_point{}; refresh.push_back(coord); }
+                        std::vector<Vec3> reset_list;
+                        reset_list.reserve(chunks.size());
+                        for(auto& [coord,entry]:chunks) if(entry.updated!=Clock::time_point{}) { entry.updated=Clock::time_point{}; reset_list.push_back(coord); }
+                        std::sort(reset_list.begin(),reset_list.end(),[&](Vec3 a,Vec3 b){
+                            const auto ax=a.x-scan_centre.x,ay=a.y-scan_centre.y,az=a.z-scan_centre.z;
+                            const auto bx=b.x-scan_centre.x,by=b.y-scan_centre.y,bz=b.z-scan_centre.z;
+                            return (ax*ax+ay*ay*3+az*az)<(bx*bx+by*by*3+bz*bz);
+                        });
+                        for(auto c:reset_list) refresh.push_back(c);
                     } else if(tag=="OK") {
                         unsigned count=0; if(!(changes>>count) || count>change_history_limit) { fail("REVISION ERROR"); break; }
                         std::vector<Vec3> changed; changed.reserve(count); bool valid=true;
@@ -684,6 +692,13 @@ class Network {
                     cursor=0;
                 }
                 { std::lock_guard lock(mutex_); order_snapshot_=order; }
+                // Drop out-of-range refresh & sky_refresh items so flying away after heavy destruction
+                // never stalls streaming of newly entered terrain chunks!
+                std::erase_if(refresh,[&](Vec3 c){
+                    return std::abs(c.x-scan_centre.x)>scan_radius ||
+                           std::abs(c.y-scan_centre.y)>scan_radius ||
+                           std::abs(c.z-scan_centre.z)>scan_radius;
+                });
                 {
                     std::lock_guard clock_guard(cache_mutex_);
                     prune_cached_chunks(chunks,old_centre,old_radius,scan_centre,scan_radius,[&](Vec3 c) {
@@ -697,15 +712,27 @@ class Network {
                 publish_cache_snapshot(false);
             }
             const int scan_budget = local_ ? 32768 : 4096;
+            const std::size_t near_core_window = 256u;
             const std::size_t near_window = 1536u;
             auto pull_next_missing = [&](Vec3& out_t) -> bool {
+                int scanned=0;
+                // 1) Immediate core around the player (radius ~3 chunks) ALWAYS streams first when flying fast!
+                const std::size_t core_limit=std::min<std::size_t>(order->size(),near_core_window);
+                while (near_cursor<core_limit && scanned++<scan_budget) {
+                    out_t=(*order)[near_cursor++];
+                    auto it=chunks.find(out_t);
+                    if(it==chunks.end() || it->second.updated==Clock::time_point{}) return true;
+                }
+                // 2) Server-reported dirty chunks (`CHANGES`), pruned to active view
                 while (!refresh.empty()) {
                     out_t=refresh.front(); refresh.pop_front();
+                    if(std::abs(out_t.x-scan_centre.x)>scan_radius ||
+                       std::abs(out_t.y-scan_centre.y)>scan_radius ||
+                       std::abs(out_t.z-scan_centre.z)>scan_radius) continue;
                     auto it=chunks.find(out_t);
                     if(it!=chunks.end() && it->second.updated==Clock::time_point{}) return true;
                 }
                 const std::size_t near_limit=std::min<std::size_t>(order->size(),near_window);
-                int scanned=0;
                 while (near_cursor<near_limit && scanned++<scan_budget) {
                     out_t=(*order)[near_cursor++];
                     auto it=chunks.find(out_t);

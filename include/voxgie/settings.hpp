@@ -2,6 +2,7 @@
 #include <filesystem>
 #include <array>
 #include <algorithm>
+#include <cstdint>
 #include <string>
 namespace voxgie {
 inline constexpr std::array<int,26> distance_steps = {3,4,5,6,7,8,9,10,12,14,16,18,20,24,28,32,48,64,86,128,192,256,384,512,768,1024};
@@ -15,6 +16,63 @@ inline int effective_total_distance(int native_distance, int total_distance, boo
     const int base = std::max(effective_distance(native_distance), total_distance);
     return lod_distant_x2 ? std::min(base * 2, 4096) : base;
 }
+
+enum class ControlAction : std::size_t {
+    move_forward = 0,
+    move_back,
+    move_left,
+    move_right,
+    jump,
+    sneak,
+    sprint,
+    attack_break,
+    place_block,
+    pick_block,
+    inventory,
+    camera_mode,
+    debug_overlay,
+    count
+};
+
+inline constexpr std::size_t control_action_count = static_cast<std::size_t>(ControlAction::count);
+
+// Binding code convention (SDL2-compatible without requiring SDL headers here):
+//   > 0 : SDL_Keycode (ASCII lowercase or (1<<30)|SDL_Scancode)
+//   < 0 : -SDL_MouseButton (-1 = Left, -2 = Middle, -3 = Right, -4 = X1, -5 = X2)
+//   == 0: unbound
+inline constexpr std::int32_t sdlk_scancode_mask = (1 << 30);
+inline constexpr std::array<std::int32_t, control_action_count> default_control_bindings = {
+    static_cast<std::int32_t>('w'),                 // move_forward
+    static_cast<std::int32_t>('s'),                 // move_back
+    static_cast<std::int32_t>('a'),                 // move_left
+    static_cast<std::int32_t>('d'),                 // move_right
+    static_cast<std::int32_t>(' '),                 // jump (double-tap toggles creative flight)
+    sdlk_scancode_mask | 225,                       // sneak (SDLK_LSHIFT)
+    sdlk_scancode_mask | 224,                       // sprint (SDLK_LCTRL)
+    -1,                                             // attack_break (SDL_BUTTON_LEFT)
+    -3,                                             // place_block (SDL_BUTTON_RIGHT)
+    -2,                                             // pick_block (SDL_BUTTON_MIDDLE)
+    static_cast<std::int32_t>('e'),                 // inventory / block catalog
+    sdlk_scancode_mask | 62,                        // camera_mode (SDLK_F5)
+    sdlk_scancode_mask | 60                         // debug_overlay (SDLK_F3)
+};
+
+inline constexpr std::array<const char*, control_action_count> control_action_keys = {
+    "bind_forward",
+    "bind_back",
+    "bind_left",
+    "bind_right",
+    "bind_jump",
+    "bind_sneak",
+    "bind_sprint",
+    "bind_attack",
+    "bind_place",
+    "bind_pick",
+    "bind_inventory",
+    "bind_camera",
+    "bind_debug"
+};
+
 struct GraphicsSettings {
     std::string nickname; // empty: server assigns a unique name
     std::string language = "en"; // UI language code: en, ru, de, es, zh, zoomer
@@ -35,6 +93,22 @@ struct GraphicsSettings {
 #else
     int renderer = 1; // only OpenGL is available in the game
 #endif
+    int mouse_sensitivity_pct = 100; // 15..300%
+    std::array<std::int32_t, control_action_count> controls = default_control_bindings;
+
+    std::int32_t binding(ControlAction a) const noexcept {
+        return controls[static_cast<std::size_t>(a)];
+    }
+    void set_binding(ControlAction a, std::int32_t code) noexcept {
+        controls[static_cast<std::size_t>(a)] = code;
+    }
+    void reset_controls() noexcept {
+        mouse_sensitivity_pct = 100;
+        controls = default_control_bindings;
+    }
+    double mouse_sensitivity_scale() const noexcept {
+        return static_cast<double>(std::clamp(mouse_sensitivity_pct, 15, 300)) * 0.01;
+    }
 };
 inline int effective_total_distance(const GraphicsSettings& s) {
     return effective_total_distance(s.distance, s.total_distance, s.lod_distant_x2);

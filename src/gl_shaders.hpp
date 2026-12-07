@@ -1,4 +1,16 @@
 #pragma once
+static constexpr const char* gl_shadow_vert=R"GLSL(
+#version 120
+uniform vec3 shadow_chunk_offset;
+void main() {
+    gl_Position=gl_ModelViewProjectionMatrix*vec4(gl_Vertex.xyz+shadow_chunk_offset,1.0);
+}
+)GLSL";
+static constexpr const char* gl_shadow_frag=R"GLSL(
+#version 120
+void main() {
+}
+)GLSL";
 static constexpr const char* gl_scene_vert=R"GLSL(
 #version 120
 uniform vec3 phase;
@@ -6,8 +18,12 @@ uniform vec3 chunk_offset;
 uniform vec3 pitch_trig;
 uniform vec3 biome_uv_transform;
 uniform vec3 eye_rel_origin;
+uniform mat3 view_to_world_rot;
+uniform mat4 sun_shadow_mvp;
 varying vec3 position;
 varying vec3 normal;
+varying vec3 world_normal;
+varying vec4 shadow_coord;
 varying float material;
 varying float distance_to_eye;
 varying float horiz_distance;
@@ -27,9 +43,14 @@ void main() {
     seam_blend=1.0-gl_Color.b;
     block_light=gl_MultiTexCoord0.xyz;
     material=gl_Color.a*255.0;
-    biome_uv=local_position.xz*biome_uv_transform.z+biome_uv_transform.xy;
-    world_rel_eye=local_position.xyz-eye_rel_origin;
     vec3 eye_pos=(gl_ModelViewMatrix*local_position).xyz;
+    vec3 w_rel_eye=view_to_world_rot*eye_pos;
+    vec3 w_pos_rel=eye_rel_origin+w_rel_eye;
+    vec3 w_norm=normalize(view_to_world_rot*(gl_NormalMatrix*gl_Normal));
+    world_normal=w_norm;
+    world_rel_eye=w_rel_eye;
+    biome_uv=w_pos_rel.xz*biome_uv_transform.z+biome_uv_transform.xy;
+    shadow_coord=sun_shadow_mvp*vec4(w_pos_rel+w_norm*0.24,1.0);
     distance_to_eye=length(eye_pos);
     float horiz_z=eye_pos.y*pitch_trig.x+eye_pos.z*pitch_trig.y;
     horiz_distance=length(vec2(eye_pos.x,horiz_z));
@@ -39,6 +60,9 @@ static constexpr const char* gl_scene_frag=R"GLSL(
 #version 120
 uniform sampler2D atlas;
 uniform sampler2D biome_map;
+uniform sampler2D shadow_map;
+uniform float has_shadow_map;
+uniform float shadow_texel;
 uniform float biome_tint_strength;
 uniform float max_distance;
 uniform float pixel_world_scale;
@@ -51,6 +75,8 @@ uniform vec3 sun_world_dir;
 uniform float water_time;
 varying vec3 position;
 varying vec3 normal;
+varying vec3 world_normal;
+varying vec4 shadow_coord;
 varying float material;
 varying float distance_to_eye;
 varying float horiz_distance;
@@ -67,6 +93,24 @@ vec3 sample_atlas_mip_scale(float u, float v, float layer, float scale) {
     float x_off=128.0-128.0*scale;
     vec2 uv=vec2((x_off+tx+0.5)/128.0,(layer*64.0+ty+0.5)/2368.0);
     return texture2D(atlas,uv).rgb;
+}
+float sample_sun_shadow(vec3 sc, float ndotl) {
+    if(has_shadow_map<0.5) return 1.0;
+    vec2 edge_d=abs(sc.xy*2.0-1.0);
+    float max_e=max(edge_d.x,edge_d.y);
+    if(max_e>=0.99 || sc.z<=0.001 || sc.z>=0.999) return 1.0;
+    float bias=clamp(0.00065+(1.0-ndotl)*0.0018,0.0005,0.0032);
+    float ref_z=sc.z-bias;
+    float sum=0.0;
+    for(int dy=-1; dy<=1; ++dy) {
+        for(int dx=-1; dx<=1; ++dx) {
+            float d=texture2D(shadow_map,sc.xy+vec2(float(dx),float(dy))*shadow_texel).r;
+            sum+=(ref_z<=d)?1.0:0.0;
+        }
+    }
+    float lit=sum*(1.0/9.0);
+    float border_fade=smoothstep(0.84,0.985,max_e);
+    return mix(lit,1.0,border_fade);
 }
 void main() {
     if(unified_fog>0.5) {
@@ -94,17 +138,24 @@ void main() {
         vec3 btint=texture2D(biome_map,clamp(biome_uv,0.002,0.998)).rgb*2.0;
         color*=mix(vec3(1.0),btint,biome_tint_strength);
     }
-    float dir_shade=normal.y>0.5?1.0:(abs(normal.x)>0.5?0.72:0.84);
-    if(lod_scale>=1.5) {
-        if(normal.y<-0.5) dir_shade=0.62;
-        else if(normal.y>-0.1) dir_shade=mix(dir_shade,0.93,clamp((lod_scale-1.5)/12.0,0.0,0.55));
-    }
-    if(seam_blend>0.5) {
-        dir_shade=0.97;
-    }
-    color*=dir_shade*ambient;
+    vec3 wn=normalize(world_normal);
+    float hemi_shade=0.70+0.30*clamp(wn.y*0.5+0.5,0.0,1.0);
+    if(abs(wn.x)>0.5) hemi_shade*=0.94;
+    if(seam_blend>0.5) hemi_shade=max(hemi_shade,0.88);
+    color*=hemi_shade*ambient;
+
+    float sun_above=smoothstep(-0.04,0.14,sun_world_dir.y);
+    float ndotl=max(dot(wn,sun_world_dir),0.0);
+    float is_foliage_mat=(id==8 || id==11 || id==14 || id==17 || id==20)?1.0:0.0;
+    float eff_ndotl=mix(ndotl,max(ndotl,0.42),is_foliage_mat);
+    float sh_vis=(sun_above>0.01 && eff_ndotl>0.005)?sample_sun_shadow(shadow_coord.xyz,eff_ndotl):0.0;
+    // Sky dome fill (cool ambient daylight even in shadow) + crisp moving directional sun beam!
+    float sky_dome=sunlight*mix(1.0,0.34,sun_above);
+    float sun_beam=sunlight*sun_above*sh_vis*(0.16+0.96*eff_ndotl);
+
     float lamp_gain=0.85+max(0.0,0.92-sun_light_color.g)*0.18;
-    color*=vec3(ambient_floor)+sun_light_color*sunlight+block_light*lamp_gain;
+    vec3 sky_tint=mix(sun_light_color,mix(sun_light_color,sky_fog_color*1.18,0.35),1.0-sh_vis*sun_above);
+    color*=vec3(ambient_floor)+sky_tint*sky_dome+sun_light_color*sun_beam+block_light*lamp_gain;
     float out_alpha=1.0;
     if(id==25) {
         vec2 wp=position.xz;
@@ -120,7 +171,7 @@ void main() {
         if(sun_world_dir.y>0.01) {
             vec3 H=normalize(sun_world_dir+V);
             float spec=pow(max(dot(N,H),0.0),44.0);
-            color+=sun_light_color*(spec*0.60*sunlight);
+            color+=sun_light_color*(spec*0.60*sunlight*sh_vis);
         }
         out_alpha=clamp(0.68+fresnel*0.24,0.68,0.92);
     }

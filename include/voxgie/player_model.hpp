@@ -259,6 +259,7 @@ enum AvatarAnimFlags : std::uint32_t {
     avatar_flag_swing     = 1u << 2,
     avatar_flag_crouching = 1u << 3,
     avatar_flag_oriented  = 1u << 4,
+    avatar_flag_swimming  = 1u << 5,
 };
 
 struct AvatarPose {
@@ -273,6 +274,8 @@ struct AvatarPose {
     double left_arm_roll = 0.0;
     double right_leg_pitch = 0.0;
     double left_leg_pitch = 0.0;
+    double crouch_amount = 0.0;
+    bool swimming = false;
     bool oriented = false;
 
     static AvatarPose from_point(Point p, std::uint64_t pid = 0) noexcept {
@@ -290,6 +293,7 @@ struct AvatarPose {
                right_arm_pitch == o.right_arm_pitch && right_arm_roll == o.right_arm_roll &&
                left_arm_pitch == o.left_arm_pitch && left_arm_roll == o.left_arm_roll &&
                right_leg_pitch == o.right_leg_pitch && left_leg_pitch == o.left_leg_pitch &&
+               crouch_amount == o.crouch_amount && swimming == o.swimming &&
                oriented == o.oriented;
     }
 };
@@ -305,11 +309,14 @@ inline double wrap_angle_rad(double a) noexcept {
 inline AvatarPose evaluate_avatar_kinematics(std::uint64_t id, Point pos, double yaw, double pitch,
                                              double horiz_speed, double vy, bool grounded,
                                              double walk_phase, double swing_progress,
-                                             double& io_body_yaw, double dt, bool oriented = true) noexcept {
+                                             double& io_body_yaw, double dt, bool oriented = true,
+                                             bool crouching = false, bool swimming = false) noexcept {
     AvatarPose pose{};
     pose.id = id;
     pose.position = pos;
     pose.oriented = oriented;
+    pose.crouch_amount = crouching ? 1.0 : 0.0;
+    pose.swimming = swimming;
     if (!oriented) return pose;
 
     // Smooth torso follow: aligns quickly while moving, allows +/-42 deg head look when standing still
@@ -339,15 +346,26 @@ inline AvatarPose evaluate_avatar_kinematics(std::uint64_t id, Point pos, double
 
     const double speed_norm = std::clamp(horiz_speed / 44.0, 0.0, 1.35);
     const double s = std::sin(walk_phase);
-    if (grounded) {
-        const double leg_amp = 0.72 * std::min(speed_norm, 1.15);
-        const double arm_amp = 0.62 * std::min(speed_norm, 1.15);
-        pose.right_leg_pitch =  s * leg_amp;
-        pose.left_leg_pitch  = -s * leg_amp;
-        pose.right_arm_pitch = -s * arm_amp;
-        pose.left_arm_pitch  =  s * arm_amp;
-        pose.right_arm_roll  =  0.04;
-        pose.left_arm_roll   = -0.04;
+    const double c = std::cos(walk_phase);
+    if (swimming) {
+        // Rhythmic breaststroke / freestyle water treading & swimming motion
+        const double swim_act = std::clamp(0.35 + speed_norm * 0.85 + std::abs(vy) / 55.0, 0.35, 1.25);
+        pose.right_leg_pitch =  s * 0.52 * swim_act - 0.14;
+        pose.left_leg_pitch  = -s * 0.52 * swim_act - 0.14;
+        pose.right_arm_pitch =  0.72 * swim_act + s * 0.68 * swim_act;
+        pose.left_arm_pitch  =  0.72 * swim_act - s * 0.68 * swim_act;
+        pose.right_arm_roll  =  0.22 + 0.18 * std::max(0.0, c);
+        pose.left_arm_roll   = -0.22 - 0.18 * std::max(0.0, -c);
+    } else if (grounded) {
+        const double crouch_scale = crouching ? 0.68 : 1.0;
+        const double leg_amp = 0.72 * std::min(speed_norm, 1.15) * crouch_scale;
+        const double arm_amp = 0.62 * std::min(speed_norm, 1.15) * crouch_scale;
+        pose.right_leg_pitch =  s * leg_amp + (crouching ? -0.18 : 0.0);
+        pose.left_leg_pitch  = -s * leg_amp + (crouching ? -0.18 : 0.0);
+        pose.right_arm_pitch = -s * arm_amp + (crouching ?  0.34 : 0.0);
+        pose.left_arm_pitch  =  s * arm_amp + (crouching ?  0.34 : 0.0);
+        pose.right_arm_roll  =  0.04 + (crouching ? 0.06 : 0.0);
+        pose.left_arm_roll   = -0.04 - (crouching ? 0.06 : 0.0);
     } else {
         // Natural airborne / jump / fall posture
         const double air_k = std::clamp(std::abs(vy) / 60.0, 0.25, 1.0);
@@ -973,33 +991,50 @@ struct PlayerVoxelModel {
         }
 
         // Joint pivot & local rotation angles in avatar space (front = -Z, right arm = -X, up = +Y)
+        const double crouch = std::clamp(pose.crouch_amount, 0.0, 1.0);
+        const double swim   = pose.swimming ? 1.0 : 0.0;
         double px = 0.0, py = 0.0, pz = 0.0;
+        double shift_y = 0.0, shift_z = 0.0;
         double pitch_a = 0.0, roll_z = 0.0, yaw_y = 0.0;
         switch (src.anim_group) {
             case 1u: // Head + HairOuter
                 px = 0.0; py = 14.5; pz = 0.0;
+                shift_y = -2.2 * crouch - 2.6 * swim;
+                shift_z = -1.6 * crouch - 2.4 * swim;
                 pitch_a = pose.head_pitch;
                 yaw_y = pose.head_yaw_rel;
                 break;
             case 2u: // RightArm
                 px = -2.25; py = 12.6; pz = 0.0;
+                shift_y = -1.8 * crouch - 2.1 * swim;
+                shift_z = -1.1 * crouch - 1.8 * swim;
                 pitch_a = pose.right_arm_pitch;
                 roll_z = pose.right_arm_roll;
                 break;
             case 3u: // LeftArm
                 px = 2.25; py = 12.6; pz = 0.0;
+                shift_y = -1.8 * crouch - 2.1 * swim;
+                shift_z = -1.1 * crouch - 1.8 * swim;
                 pitch_a = pose.left_arm_pitch;
                 roll_z = pose.left_arm_roll;
                 break;
             case 4u: // RightLeg
                 px = -0.80; py = 7.8; pz = 0.0;
+                shift_y = -0.4 * crouch - 0.8 * swim;
+                shift_z =  1.1 * crouch + 1.4 * swim;
                 pitch_a = pose.right_leg_pitch;
                 break;
             case 5u: // LeftLeg
                 px = 0.80; py = 7.8; pz = 0.0;
+                shift_y = -0.4 * crouch - 0.8 * swim;
+                shift_z =  1.1 * crouch + 1.4 * swim;
                 pitch_a = pose.left_leg_pitch;
                 break;
-            default:
+            default: // Torso + Neck
+                px = 0.0; py = 11.0; pz = 0.0;
+                shift_y = -1.5 * crouch - 1.9 * swim;
+                shift_z = -0.4 * crouch - 0.9 * swim;
+                pitch_a = -0.44 * crouch - 0.52 * swim; // lean forward when sneaking or breaststroke swimming!
                 break;
         }
 
@@ -1017,10 +1052,10 @@ struct PlayerVoxelModel {
             double x2 = x1 * cr - y1 * sr;
             double y2 = x1 * sr + y1 * cr;
             double z2 = z1;
-            // 3. Head relative yaw around Y
-            //    When yaw increases, look(yaw) = (sin, 0, cos) turns right (+X -> -Z in world, which is -lx -> +lz in local)
-            double x3 =  x2 * cy_h - z2 * sy_h;
-            double z3 =  x2 * sy_h + z2 * cy_h;
+            // 3. Head relative yaw around Y:
+            //    When yaw increases (turning camera right), face at local z2 = -1 must map to +sin(yaw) in world X!
+            double x3 =  x2 * cy_h + z2 * sy_h;
+            double z3 = -x2 * sy_h + z2 * cy_h;
             // 4. Body yaw to world (det = +1: local -Z -> +look(body_yaw), local -X -> +right(body_yaw))
             double wx = -x3 * cb - z3 * sb;
             double wz =  x3 * sb - z3 * cb;
@@ -1029,12 +1064,14 @@ struct PlayerVoxelModel {
 
         auto rot_point = [&](double lx, double ly, double lz) noexcept -> std::array<float, 3> {
             const auto d = rot_vec(lx - px, ly - py, lz - pz);
-            // Transform pivot itself by body_yaw only
-            const double pwx = -px * cb - pz * sb;
-            const double pwz =  px * sb - pz * cb;
+            // Transform shifted pivot by body_yaw
+            const double spx = px;
+            const double spz = pz + shift_z;
+            const double pwx = -spx * cb - spz * sb;
+            const double pwz =  spx * sb - spz * cb;
             return {
                 static_cast<float>(ox + pwx + d[0]),
-                static_cast<float>(oy + py  + d[1]),
+                static_cast<float>(oy + py + shift_y + d[1]),
                 static_cast<float>(oz + pwz + d[2])
             };
         };

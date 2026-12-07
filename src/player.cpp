@@ -9,16 +9,35 @@ constexpr double min_horiz_feet = -double(player_coordinate_barrier) + radius + 
 constexpr double max_vert_feet  = double(player_vertical_barrier) - height - 0.01;
 constexpr double min_vert_feet  = -double(player_vertical_barrier) + 0.01;
 
-void clamp_feet_to_barrier(Point& feet, double* vy = nullptr) noexcept {
-    if (!std::isfinite(feet.x)) feet.x = 0.0;
+void clamp_feet_to_barrier(Point& feet, double* vy = nullptr, double* vx = nullptr, double* vz = nullptr) noexcept {
+    if (!std::isfinite(feet.x)) { feet.x = 0.0; if (vx) *vx = 0.0; }
     if (!std::isfinite(feet.y)) { feet.y = 0.0; if (vy) *vy = 0.0; }
-    if (!std::isfinite(feet.z)) feet.z = 0.0;
-    feet.x = std::clamp(feet.x, min_horiz_feet, max_horiz_feet);
-    feet.z = std::clamp(feet.z, min_horiz_feet, max_horiz_feet);
+    if (!std::isfinite(feet.z)) { feet.z = 0.0; if (vz) *vz = 0.0; }
+    if (feet.x > max_horiz_feet) { feet.x = max_horiz_feet; if (vx && *vx > 0.0) *vx = 0.0; }
+    if (feet.x < min_horiz_feet) { feet.x = min_horiz_feet; if (vx && *vx < 0.0) *vx = 0.0; }
+    if (feet.z > max_horiz_feet) { feet.z = max_horiz_feet; if (vz && *vz > 0.0) *vz = 0.0; }
+    if (feet.z < min_horiz_feet) { feet.z = min_horiz_feet; if (vz && *vz < 0.0) *vz = 0.0; }
     if (feet.y > max_vert_feet) { feet.y = max_vert_feet; if (vy && *vy > 0.0) *vy = 0.0; }
     if (feet.y < min_vert_feet) { feet.y = min_vert_feet; if (vy && *vy < 0.0) *vy = 0.0; }
 }
+
+double sample_player_submergence(Point feet, const WaterQuery& water_at) {
+    if (!water_at) return 0.0;
+    const std::int64_t cx = static_cast<std::int64_t>(std::floor(feet.x));
+    const std::int64_t cz = static_cast<std::int64_t>(std::floor(feet.z));
+    int submerged_samples = 0;
+    constexpr int kSamples = 6;
+    for (int i = 0; i < kSamples; ++i) {
+        const double sy = feet.y + 1.0 + double(i) * 3.0; // heights +1, +4, +7, +10, +13, +16
+        const Vec3 cell{cx, static_cast<std::int64_t>(std::floor(sy)), cz};
+        if (valid_voxel_position(cell) && water_at(cell)) {
+            ++submerged_samples;
+        }
+    }
+    return double(submerged_samples) / double(kSamples);
 }
+}
+
 bool player_collides(Point p, const SolidQuery& solid) {
     if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return true;
     const double eps = std::max(epsilon, std::max({std::abs(p.x), std::abs(p.y), std::abs(p.z)}) * 1e-15);
@@ -40,6 +59,7 @@ bool player_collides(Point p, const SolidQuery& solid) {
         if (solid({x,y,z})) return true;
     return false;
 }
+
 bool player_jump(Player& p, const SolidQuery& solid) {
     if (p.flying || p.velocity_y > 0) return false;
     Point below=p.feet; below.y-=0.02;
@@ -47,6 +67,7 @@ bool player_jump(Player& p, const SolidQuery& solid) {
     p.velocity_y=40.0; // 4 m/s; approximately 0.8 m maximum height under gravity
     return true;
 }
+
 void move_player(Player& p, double dx, double dz, double vertical, double dt, const SolidQuery& solid) {
     if (!std::isfinite(dx)) dx = 0.0;
     if (!std::isfinite(dz)) dz = 0.0;
@@ -89,5 +110,215 @@ void move_player(Player& p, double dx, double dz, double vertical, double dt, co
         p.feet=next;
     }
     clamp_feet_to_barrier(p.feet, &p.velocity_y);
+}
+
+void step_player_movement(Player& p, const PlayerMoveInput& input, double dt,
+                          const SolidQuery& solid, const WaterQuery& water_at) {
+    if (!std::isfinite(dt) || dt <= 0.0) return;
+    if (!std::isfinite(p.velocity_x)) p.velocity_x = 0.0;
+    if (!std::isfinite(p.velocity_y)) p.velocity_y = 0.0;
+    if (!std::isfinite(p.velocity_z)) p.velocity_z = 0.0;
+    clamp_feet_to_barrier(p.feet, &p.velocity_y, &p.velocity_x, &p.velocity_z);
+    dt = std::clamp(dt, 0.0, 0.05);
+
+    double wx = std::isfinite(input.wish_dir_x) ? input.wish_dir_x : 0.0;
+    double wz = std::isfinite(input.wish_dir_z) ? input.wish_dir_z : 0.0;
+    const double wlen = std::hypot(wx, wz);
+    if (wlen > 1.0001) { wx /= wlen; wz /= wlen; }
+    const bool has_wish = (wlen > 0.01);
+
+    const double submergence = p.flying ? 0.0 : sample_player_submergence(p.feet, water_at);
+    const bool in_water = (!p.flying && submergence >= 0.16);
+    Point probe_ground = p.feet;
+    probe_ground.y -= 0.04;
+    const bool on_ground = (!p.flying && p.velocity_y <= 0.05 && player_collides(probe_ground, solid));
+
+    p.swimming = in_water && (!on_ground || submergence >= 0.45);
+    p.sneaking = (!p.flying && !p.swimming && input.sneak_held);
+    p.sprinting = has_wish && input.sprint_held && !p.sneaking;
+
+    // Smooth camera eye-height transition (16.2 standing -> 13.6 sneaking -> 14.8 swimming)
+    const double target_eye = p.sneaking ? 13.6 : (p.swimming ? 14.8 : 16.2);
+    const double eye_blend = 1.0 - std::exp(-16.0 * dt);
+    p.eye_offset_y += (target_eye - p.eye_offset_y) * eye_blend;
+
+    // 1. Horizontal acceleration & natural friction / inertia
+    double max_speed = 38.0;
+    double accel = 320.0;
+    double drag = 13.5;
+
+    if (p.flying) {
+        max_speed = p.sprinting ? 150.0 : 72.0;
+        accel = 420.0;
+        drag = 8.5;
+    } else if (in_water) {
+        max_speed = p.sprinting ? 46.0 : 27.0;
+        accel = 165.0;
+        drag = 6.2;
+    } else if (p.sneaking) {
+        max_speed = 14.5;
+        accel = 260.0;
+        drag = 16.0;
+    } else if (p.sprinting) {
+        max_speed = 64.0;
+        accel = on_ground ? 360.0 : 95.0;
+        drag = on_ground ? 12.0 : 1.6;
+    } else if (!on_ground) {
+        accel = 85.0;
+        drag = 1.6;
+    }
+
+    const double target_vx = wx * max_speed;
+    const double target_vz = wz * max_speed;
+    if (has_wish) {
+        const double dvx = target_vx - p.velocity_x;
+        const double dvz = target_vz - p.velocity_z;
+        const double dv_len = std::hypot(dvx, dvz);
+        const double max_dv = accel * dt;
+        if (dv_len <= max_dv || dv_len < 1e-6) {
+            p.velocity_x = target_vx;
+            p.velocity_z = target_vz;
+        } else {
+            p.velocity_x += (dvx / dv_len) * max_dv;
+            p.velocity_z += (dvz / dv_len) * max_dv;
+        }
+    } else {
+        const double decay = std::exp(-drag * dt);
+        p.velocity_x *= decay;
+        p.velocity_z *= decay;
+        if (std::hypot(p.velocity_x, p.velocity_z) < 0.15) {
+            p.velocity_x = 0.0;
+            p.velocity_z = 0.0;
+        }
+    }
+
+    // 2. Vertical velocity: free-fall acceleration, jump, buoyant swimming, or flight
+    if (p.flying) {
+        const double vert_in = double(input.jump_held) - double(input.sneak_held);
+        const double target_vy = vert_in * (p.sprinting ? 115.0 : 58.0);
+        const double dvy = target_vy - p.velocity_y;
+        const double max_dvy = 420.0 * dt;
+        if (std::abs(dvy) <= max_dvy) p.velocity_y = target_vy;
+        else p.velocity_y += std::copysign(max_dvy, dvy);
+    } else if (in_water) {
+        // Hydrodynamic drag + buoyant treading + swim ascend/dive + shoreline hop
+        p.velocity_y *= std::exp(-5.4 * dt);
+        if (input.jump_held || input.jump_pressed) {
+            // Near surface + touching wall or shallow floor -> crisp hop onto shore!
+            if (submergence <= 0.52 && (on_ground || p.velocity_y > 8.0)) {
+                p.velocity_y = std::max(p.velocity_y + 165.0 * dt, 34.0);
+                p.velocity_y = std::min(p.velocity_y, 41.0);
+            } else {
+                p.velocity_y = std::min(p.velocity_y + 145.0 * dt, p.sprinting ? 38.0 : 30.0);
+            }
+        } else if (input.sneak_held) {
+            p.velocity_y = std::max(p.velocity_y - 135.0 * dt, -34.0);
+        } else {
+            // Gentle sink when submerged, gentle float equilibrium at chest/neck water line
+            const double buoy_target = (submergence > 0.72) ? 6.5 : -7.5;
+            p.velocity_y += (buoy_target - p.velocity_y) * std::min(1.0, 4.0 * dt);
+        }
+    } else {
+        if ((input.jump_pressed || (input.jump_held && on_ground)) && on_ground && p.velocity_y <= 0.05) {
+            p.velocity_y = 41.5;
+            if (p.sprinting) {
+                p.velocity_x += wx * 7.5;
+                p.velocity_z += wz * 7.5;
+            }
+        }
+        // Realistic gravitational acceleration (9.8 m/s^2 = 98 vox/s^2) up to 26 m/s terminal velocity
+        constexpr double gravity = 98.0;
+        constexpr double terminal_vy = -260.0;
+        p.velocity_y = std::max(p.velocity_y - gravity * dt, terminal_vy);
+        // Subtle aerodynamic drag at very high fall speed
+        if (p.velocity_y < -120.0) {
+            p.velocity_y *= std::exp(-0.22 * dt);
+        }
+    }
+
+    // 3. Sweep horizontal movement with 1-voxel step-up AND Minecraft-style Sneak Ledge Protection!
+    const bool guard_ledge = (p.sneaking && on_ground);
+    auto sweep_axis = [&](double delta, bool is_x) {
+        if (std::abs(delta) < 1e-9) return;
+        const int steps = std::max(1, static_cast<int>(std::ceil(std::abs(delta) / 0.35)));
+        const double step_d = delta / steps;
+        for (int i = 0; i < steps; ++i) {
+            Point next = p.feet;
+            if (is_x) next.x += step_d;
+            else      next.z += step_d;
+
+            if (guard_ledge) {
+                // Prevent stepping off an edge when sneaking: require solid support within 0.65 voxels below feet!
+                Point ledge_probe = next;
+                ledge_probe.y -= 0.65;
+                if (!player_collides(ledge_probe, solid)) {
+                    if (is_x) p.velocity_x = 0.0;
+                    else      p.velocity_z = 0.0;
+                    break;
+                }
+            }
+
+            if (!player_collides(next, solid)) {
+                p.feet = next;
+                continue;
+            }
+
+            // Try 1-voxel (10 cm) step-up when grounded or swimming out onto a bank
+            Point below = p.feet;
+            below.y -= 0.08;
+            if (!p.flying && (player_collides(below, solid) || in_water)) {
+                Point up = p.feet;
+                bool clear = true;
+                for (int j = 0; j < 4; ++j) {
+                    up.y += 0.26;
+                    if (player_collides(up, solid)) { clear = false; break; }
+                }
+                up.x = next.x;
+                up.z = next.z;
+                if (clear && !player_collides(up, solid)) {
+                    p.feet = up;
+                    continue;
+                }
+            }
+
+            // Blocked against wall: zero velocity along blocked axis
+            if (is_x) p.velocity_x = 0.0;
+            else      p.velocity_z = 0.0;
+            break;
+        }
+    };
+
+    sweep_axis(p.velocity_x * dt, true);
+    sweep_axis(p.velocity_z * dt, false);
+
+    // 4. Sweep vertical movement with exact binary-search surface contact
+    const double dy = p.velocity_y * dt;
+    if (std::abs(dy) > 1e-9) {
+        const int vsteps = std::max(1, static_cast<int>(std::ceil(std::abs(dy) / 0.4)));
+        const double step_dy = dy / vsteps;
+        for (int i = 0; i < vsteps; ++i) {
+            Point next = p.feet;
+            next.y += step_dy;
+            if (player_collides(next, solid)) {
+                double low = 0.0, high = 1.0;
+                for (int j = 0; j < 16; ++j) {
+                    const double mid = (low + high) * 0.5;
+                    Point probe = p.feet;
+                    probe.y += step_dy * mid;
+                    if (player_collides(probe, solid)) high = mid;
+                    else low = mid;
+                }
+                p.feet.y += step_dy * low;
+                // Landing while flying + sneaking softly exits flight mode!
+                if (p.flying && step_dy < 0.0 && input.sneak_held) {
+                    p.flying = false;
+                }
+                p.velocity_y = 0.0;
+                break;
+            }
+            p.feet = next;
+        }
+    }
+    clamp_feet_to_barrier(p.feet, &p.velocity_y, &p.velocity_x, &p.velocity_z);
 }
 }

@@ -34,16 +34,17 @@ BondStrength realistic_bond_strength(Voxel raw) noexcept {
     switch(material_of(raw)) {
     case snow: return {3600, 700};
     case oak_leaves: case spruce_leaves: case pine_leaves: case birch_leaves: case maple_leaves:
-        return {3200, 1600};
+        return {22000, 11000};
     case peat: case moss: return {7500, 1800};
     case sand: case gravel: case silt: return {18000, 1500};
     case grass: case dirt: case podzol: return {28000, 3200};
     case clay: return {38000, 5600};
     case red_lamp: case green_lamp: case blue_lamp: return {36000, 9600};
     case ice: return {65000, 14000};
-    case oak_bark: case oak_wood: case birch_bark: case birch_wood: case maple_bark: case maple_wood:
-    case spruce_bark: case spruce_wood: case pine_bark: case pine_wood:
-        return {115000, 24000};
+    case birch_bark: case birch_wood: case spruce_bark: case spruce_wood: case pine_bark: case pine_wood:
+        return {160000, 65000};
+    case oak_bark: case oak_wood: case maple_bark: case maple_wood:
+        return {185000, 74000};
     case limestone: case sandstone: case terracotta:
         return {1400000, 320000};
     case stone: case slate: case granite: case basalt:

@@ -519,24 +519,38 @@ void Scene::refresh_view() {
 }
 std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
     if(!valid_voxel_position(centre))return "ERR range\n";
-    if(radius<0 || radius>5)return "ERR radius\n";
+    if(radius<0 || radius>max_brush_radius)return "ERR radius\n";
     if(include_bodies && has_rotation())return "ERR moving\n";
-    std::unordered_map<Vec3,Chunk,Vec3Hash> changed,read_cache;
+    std::unordered_map<Vec3,Chunk,Vec3Hash> changed;
     auto read=[&](Vec3 p)->Voxel {
         auto a=address_of(p);auto it=changed.find(a.chunk);if(it!=changed.end())return it->second[index(a.x,a.y,a.z)];
-        auto old=read_cache.find(a.chunk);if(old==read_cache.end())old=read_cache.emplace(a.chunk,world_.chunk(a.chunk)).first;
-        return old->second[index(a.x,a.y,a.z)];
+        return world_.chunk_ref(a.chunk)[index(a.x,a.y,a.z)];
     };
     auto write=[&](Vec3 p,Voxel v) {
         auto a=address_of(p);auto it=changed.find(a.chunk);
-        if(it==changed.end())it=changed.emplace(a.chunk,world_.chunk(a.chunk)).first;
+        if(it==changed.end())it=changed.emplace(a.chunk,world_.chunk_ref(a.chunk)).first;
         it->second[index(a.x,a.y,a.z)]=v;
     };
+    auto is_anchor=[&](Vec3 p,Voxel raw_v)->bool {
+        if(!rigid6d_mode_)return world_.is_ground_anchor(p,raw_v);
+        const auto a=address_of(p);
+        if(!world_.has_chunk(a.chunk) && !changed.contains(a.chunk)) {
+            return world_.is_intact_ground_anchor(p,raw_v);
+        }
+        return p.y<=-vertical_coordinate_limit+2;
+    };
     int removed=0;std::vector<Vec3> removed_positions;
+    bool removed_load_bearing=false;
     for(int y=-radius;y<=radius;++y)for(int z=-radius;z<=radius;++z)for(int x=-radius;x<=radius;++x) {
         if(x*x+y*y+z*z>radius*radius)continue;
         Vec3 p{centre.x+x,centre.y+y,centre.z+z};
-        if(valid_voxel_position(p)){auto cur=read(p);if(cur!=air && cur!=water){write(p,air);removed_positions.push_back(p);++removed;}}
+        if(valid_voxel_position(p)){
+            auto cur=read(p);
+            if(cur!=air && cur!=water){
+                if(!is_foliage(material_of(cur)) && !is_grain(cur))removed_load_bearing=true;
+                write(p,air);removed_positions.push_back(p);++removed;
+            }
+        }
     }
     std::vector<StoredBody> next;next.reserve(bodies_.size());bool changed_bodies=false;std::uint64_t next_id=next_id_;
     std::vector<std::pair<Vec3,Voxel>> grain_cells;
@@ -652,19 +666,20 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
         if(!valid_voxel_position(seed) || extracted.contains(seed) || examined_supported.contains(seed))continue;
         const Voxel seed_raw=read(seed);
         if(is_grain(seed_raw) || !structural_material(seed_raw))continue;
-        if(world_.is_ground_anchor(seed,seed_raw))continue;
+        if(is_anchor(seed,seed_raw))continue;
 
         const bool seed_is_foliage=is_foliage(material_of(seed_raw));
         std::unordered_set<Vec3,Vec3Hash> examined;
+        const std::size_t detach_cap=rigid6d_mode_?std::size_t(4096):VoxelBody::max_voxels;
         auto component=find_structure(seed,[&](Vec3 p) {
             auto v=read(p);
             if(v==sand || v==gravel || is_grain(v))return rigid6d_mode_ ? StructureCell::empty : StructureCell::anchor;
             if(!structural_material(v))return StructureCell::empty;
             // In 6-DOF mode, fragile foliage cannot anchor heavy wood/stone/soil across touching tree crowns!
             if(rigid6d_mode_ && !seed_is_foliage && is_foliage(material_of(v)))return StructureCell::empty;
-            if(world_.is_ground_anchor(p,v))return StructureCell::anchor;
+            if(is_anchor(p,v))return StructureCell::anchor;
             examined.insert(p);return StructureCell::rigid;
-        },VoxelBody::max_voxels);
+        },detach_cap);
 
         if(component.status==StructureStatus::detached && !component.cells.empty()) {
             std::vector<Vec3> full_cells=component.cells;
@@ -674,34 +689,35 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
             continue;
         }
 
-        // Universal bond-overload fracture in 6-DOF mode: gather the local superstructure at/above
-        // the cut (`p.y >= broken_min_y`) so underlying floors act as the true root anchor plane!
-        if(rigid6d_mode_ && seed.y>=broken_min_y) {
+        // Universal bond-overload fracture in 6-DOF mode when a load-bearing voxel was cut:
+        // gather the local superstructure at/above the cut (`p.y >= broken_min_y`) so underlying floors
+        // act as the true root anchor plane without shattering healthy tree crowns from breaking 1 leaf!
+        if(rigid6d_mode_ && removed_load_bearing && !seed_is_foliage && seed.y>=broken_min_y) {
             std::unordered_set<Vec3,Vec3Hash> in_sub;
             std::vector<Vec3> sub_q{seed};
             in_sub.insert(seed);
-            for(std::size_t qi=0;qi<sub_q.size() && in_sub.size()<4096;++qi) {
+            for(std::size_t qi=0;qi<sub_q.size() && in_sub.size()<3072;++qi) {
                 const Vec3 cur=sub_q[qi];
                 for(auto nd:dirs) {
                     const Vec3 nb{cur.x+nd.x,cur.y+nd.y,cur.z+nd.z};
                     if(nb.y<broken_min_y || !valid_voxel_position(nb) || in_sub.contains(nb) || extracted.contains(nb))continue;
-                    if(std::abs(nb.x-seed.x)>40 || std::abs(nb.z-seed.z)>40)continue;
+                    if(std::abs(nb.x-seed.x)>36 || std::abs(nb.z-seed.z)>36)continue;
                     const Voxel nv=read(nb);
                     if(nv==air || nv==water || is_water(nv) || is_grain(nv) || is_loose_granular(nv))continue;
-                    if(!structural_material(nv) || world_.is_ground_anchor(nb,nv))continue;
+                    if(!structural_material(nv) || is_anchor(nb,nv))continue;
                     if(!seed_is_foliage && is_foliage(material_of(nv)))continue;
                     in_sub.insert(nb);
                     sub_q.push_back(nb);
-                    if(in_sub.size()>=4096)break;
+                    if(in_sub.size()>=3072)break;
                 }
             }
             const std::unordered_set<Vec3,Vec3Hash> core_sub=in_sub;
-            if(!seed_is_foliage && in_sub.size()<4096) {
+            if(!seed_is_foliage && in_sub.size()<3072) {
                 std::vector<Vec3> core_vec(in_sub.begin(),in_sub.end());
                 attach_bound_foliage(core_vec,extracted);
                 for(auto fp:core_vec)in_sub.insert(fp);
             }
-            if(!in_sub.empty() && in_sub.size()<=6144) {
+            if(!in_sub.empty() && in_sub.size()<=4608) {
                 const Vec3 lorig=seed;
                 std::vector<BodyCell> local_cells;
                 local_cells.reserve(in_sub.size());
@@ -720,34 +736,46 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
                     },
                     [](Vec3,Voxel mv){return default_voxel_mass_grams(mv);},
                     realistic_bond_strength,
-                    6144
+                    4608
                 );
                 if(load_res.fractured) {
-                    std::unordered_set<Vec3,Vec3Hash> detached_world;
-                    for(const auto& dcomp:load_res.detached_components) {
-                        std::vector<Vec3> wcomp;wcomp.reserve(dcomp.size());
-                        for(const auto& bc:dcomp) {
-                            const Vec3 wp{lorig.x+bc.position.x,lorig.y+bc.position.y,lorig.z+bc.position.z};
-                            wcomp.push_back(wp);
-                            detached_world.insert(wp);
-                            extracted.insert(wp);
-                        }
-                        if(!emit_detached_cells(wcomp))return "ERR capacity\n";
-                    }
-                    std::size_t neck_chips=0;
+                    // Only fracture when the overloaded neck is actually near the player's cut (`<= radius + 5`),
+                    // preventing untouched natural tree branches far up in the canopy from self-snapping!
+                    bool fracture_near_cut=false;
+                    const std::int64_t near_r=std::int64_t(radius)+5;
+                    const std::int64_t near_r2=near_r*near_r;
                     for(const auto& flp:load_res.fracture_cells) {
-                        if(neck_chips>=24)break;
                         const Vec3 wp{lorig.x+flp.x,lorig.y+flp.y,lorig.z+flp.z};
-                        if(detached_world.contains(wp) || extracted.contains(wp))continue;
-                        const Voxel rv=read(wp);
-                        if(rv!=air && rv!=water && !is_water(rv) && !world_.is_ground_anchor(wp,rv)) {
-                            write(wp,make_grain(soil_grain_material(rv)));
-                            spawned_grains.push_back(wp);
-                            extracted.insert(wp);
-                            ++neck_chips;
-                        }
+                        const auto dx=wp.x-centre.x, dy=wp.y-centre.y, dz=wp.z-centre.z;
+                        if(dx*dx+dy*dy+dz*dz<=near_r2) { fracture_near_cut=true; break; }
                     }
-                    continue;
+                    if(fracture_near_cut) {
+                        std::unordered_set<Vec3,Vec3Hash> detached_world;
+                        for(const auto& dcomp:load_res.detached_components) {
+                            std::vector<Vec3> wcomp;wcomp.reserve(dcomp.size());
+                            for(const auto& bc:dcomp) {
+                                const Vec3 wp{lorig.x+bc.position.x,lorig.y+bc.position.y,lorig.z+bc.position.z};
+                                wcomp.push_back(wp);
+                                detached_world.insert(wp);
+                                extracted.insert(wp);
+                            }
+                            if(!emit_detached_cells(wcomp))return "ERR capacity\n";
+                        }
+                        std::size_t neck_chips=0;
+                        for(const auto& flp:load_res.fracture_cells) {
+                            if(neck_chips>=24)break;
+                            const Vec3 wp{lorig.x+flp.x,lorig.y+flp.y,lorig.z+flp.z};
+                            if(detached_world.contains(wp) || extracted.contains(wp))continue;
+                            const Voxel rv=read(wp);
+                            if(rv!=air && rv!=water && !is_water(rv) && !is_anchor(wp,rv)) {
+                                write(wp,make_grain(soil_grain_material(rv)));
+                                spawned_grains.push_back(wp);
+                                extracted.insert(wp);
+                                ++neck_chips;
+                            }
+                        }
+                        continue;
+                    }
                 }
                 examined_supported.insert(core_sub.begin(),core_sub.end());
             }
@@ -784,7 +812,7 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
                 }
                 if(is_grain(qv)) {
                     spawned_grains.push_back(q);
-                } else if(rigid6d_mode_ && is_cohesive_soil(material_of(qv)) && !world_.is_ground_anchor(q,qv)) {
+                } else if(rigid6d_mode_ && is_cohesive_soil(material_of(qv)) && !is_anchor(q,qv)) {
                     wake_soil.push_back(q);
                 }
             }
@@ -793,9 +821,14 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
     }
     std::vector<std::pair<Vec3,Chunk>> updates;updates.reserve(changed.size());for(auto& entry:changed)updates.push_back(entry);
     std::string error;
-    const bool snapshot=changed_bodies || (!bodies_.empty() && !updates.empty());
-    if(snapshot ? !storage_.set_scene(world_,updates,next,error) : !storage_.set_chunks(world_,updates,error))return "ERR "+(error.empty()?std::string("storage"):error)+"\n";
-    if(snapshot)dirty_=false;
+    if(storage_.fast_io() && !changed_bodies) {
+        if(!updates.empty() && !storage_.set_chunks(world_,updates,error))return "ERR "+(error.empty()?std::string("storage"):error)+"\n";
+        if(!bodies_.empty() && !updates.empty())dirty_=true;
+    } else {
+        const bool snapshot=changed_bodies || (!bodies_.empty() && !updates.empty());
+        if(snapshot ? !storage_.set_scene(world_,updates,next,error) : !storage_.set_chunks(world_,updates,error))return "ERR "+(error.empty()?std::string("storage"):error)+"\n";
+        if(snapshot)dirty_=false;
+    }
     finite_water_settled_=false;
     for(auto gp:spawned_grains)active_grains_.insert(gp);
     for(auto sp:wake_soil)soil_slump_frontier_.insert(sp);
@@ -805,7 +838,7 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
     return "OK "+std::to_string(removed)+"\n";
 }
 std::string Scene::break_entity(std::uint64_t id,std::uint64_t revision,Vec3 local,int radius) {
-    if(radius<0 || radius>5)return "ERR radius\n";
+    if(radius<0 || radius>max_brush_radius)return "ERR radius\n";
     const auto* geometry=entity_geometry(id);if(!geometry)return "ERR entity\n";
     if(geometry->revision!=revision)return "ERR stale\n";
     auto it=std::find_if(bodies_.begin(),bodies_.end(),[&](const StoredBody& b){return b.id==id;});
@@ -2428,7 +2461,11 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
             }
             if(!valid_voxel_position(p) || world_.has_body_voxel(p) || external_blocked(p))continue;
             const Voxel rv=sl_read(p);
-            if(is_grain(rv) || !is_cohesive_soil(material_of(rv)) || world_.is_ground_anchor(p,rv))continue;
+            const auto sl_a=address_of(p);
+            const bool sl_anchored=(!world_.has_chunk(sl_a.chunk) && !sl_changed.contains(sl_a.chunk))
+                ? world_.is_intact_ground_anchor(p,rv)
+                : (p.y<=-vertical_coordinate_limit+2);
+            if(is_grain(rv) || !is_cohesive_soil(material_of(rv)) || sl_anchored)continue;
 
             unsigned solid_lat=0;
             for(auto d:lateral) {
@@ -2505,14 +2542,13 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
     if(!active_grains_.empty()) {
         std::vector<Vec3> grains(active_grains_.begin(),active_grains_.end());
         std::sort(grains.begin(),grains.end(),[](Vec3 a,Vec3 b){if(a.y!=b.y)return a.y<b.y;if(a.z!=b.z)return a.z<b.z;return a.x<b.x;});
-        std::unordered_map<Vec3,Chunk,Vec3Hash> changed,cache;
+        std::unordered_map<Vec3,Chunk,Vec3Hash> changed;
         auto read=[&](Vec3 p) {
             auto a=address_of(p);auto it=changed.find(a.chunk);if(it!=changed.end())return it->second[index(a.x,a.y,a.z)];
-            auto old=cache.find(a.chunk);if(old==cache.end())old=cache.emplace(a.chunk,world_.chunk(a.chunk)).first;
-            return old->second[index(a.x,a.y,a.z)];
+            return world_.chunk_ref(a.chunk)[index(a.x,a.y,a.z)];
         };
         auto write=[&](Vec3 p,Voxel v) {
-            auto a=address_of(p);auto it=changed.find(a.chunk);if(it==changed.end())it=changed.emplace(a.chunk,world_.chunk(a.chunk)).first;
+            auto a=address_of(p);auto it=changed.find(a.chunk);if(it==changed.end())it=changed.emplace(a.chunk,world_.chunk_ref(a.chunk)).first;
             it->second[index(a.x,a.y,a.z)]=v;
         };
         auto free=[&](Vec3 p){auto rv=valid_voxel_position(p)?read(p):Voxel(stone);return valid_voxel_position(p) && (rv==air || rv==water) && !world_.has_body_voxel(p) && !external_blocked(p);};
@@ -2641,17 +2677,38 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
             if(pv==air && !world_.has_body_voxel(p) && !external_blocked(p)) {
                 const Vec3 below{p.x,p.y-1,p.z};
                 const Vec3 above{p.x,p.y+1,p.z};
-                if(valid_voxel_position(below) && sw_read(below)==water &&
-                   (!valid_voxel_position(above) || sw_read(above)==air)) {
-                    unsigned adj_w=0;
-                    for(auto d:lateral) {
-                        const Vec3 nb{p.x+d.x,p.y,p.z+d.z};
-                        if(valid_voxel_position(nb) && sw_read(nb)==water)++adj_w;
-                    }
-                    if(adj_w>=2) {
-                        sw_write(p,water);
-                        wake_around(p);
-                        ++sw_moves;
+                if(valid_voxel_position(below) && (!valid_voxel_position(above) || sw_read(above)==air)) {
+                    const Voxel bv=sw_read(below);
+                    const bool supported_below=(bv==water) || is_solid_material(material_of(bv));
+                    if(supported_below) {
+                        unsigned adj_w=0;
+                        bool reservoir_fed=false;
+                        for(auto d:lateral) {
+                            const Vec3 nb{p.x+d.x,p.y,p.z+d.z};
+                            if(!valid_voxel_position(nb) || sw_read(nb)!=water)continue;
+                            ++adj_w;
+                            const Vec3 nb_above{nb.x,nb.y+1,nb.z};
+                            if(valid_voxel_position(nb_above) && sw_read(nb_above)==water) {
+                                reservoir_fed=true; // submerged below surface head
+                            } else {
+                                const Vec3 nb_below{nb.x,nb.y-1,nb.z};
+                                if(valid_voxel_position(nb_below) && sw_read(nb_below)==water) {
+                                    reservoir_fed=true; // fed by >=2-deep water body at surface level
+                                } else {
+                                    unsigned nb_adj=0;
+                                    for(auto d2:lateral) {
+                                        const Vec3 n2{nb.x+d2.x,nb.y,nb.z+d2.z};
+                                        if(valid_voxel_position(n2) && sw_read(n2)==water)++nb_adj;
+                                    }
+                                    if(nb_adj>=2)reservoir_fed=true;
+                                }
+                            }
+                        }
+                        if(adj_w>=2 || reservoir_fed) {
+                            sw_write(p,water);
+                            wake_around(p);
+                            ++sw_moves;
+                        }
                     }
                 }
                 continue;
