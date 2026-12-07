@@ -187,14 +187,23 @@ struct MassProps6D {
 };
 
 struct HullProxy6D {
+    static constexpr std::uint8_t kSoftCanopy = 1;
+    static constexpr std::uint8_t kThinLimb = 2;
+
     Vec3 cell{};
     Vec3d local_offset{}; // (cell + 0.5) - local_com
     Voxel material = stone;
+    std::uint8_t flags = 0;
+
+    constexpr bool soft_canopy() const noexcept { return (flags & kSoftCanopy) != 0; }
+    constexpr bool thin_limb() const noexcept { return (flags & kThinLimb) != 0; }
 };
 
 struct BodyCollider6D {
     MassProps6D mass;
     std::vector<HullProxy6D> proxies;
+    std::vector<Vec3> interior_cells;
+    std::vector<Vec3> boundary_cells;
     std::size_t surface_count = 0;
 
     static BodyCollider6D build(const VoxelBody::Cells& cells);
@@ -212,8 +221,14 @@ struct PlayerActor6D {
 struct RigidStepImpact6D {
     std::uint64_t body_id = 0;
     double normal_speed = 0.0;
+    double normal_impulse = 0.0; // accumulated normal impulse (kg * vox/s)
     Vec3d contact_world{};
+    Vec3d impact_dir{0.0, -1.0, 0.0};
     bool hit_terrain = false;
+    Vec3 hit_terrain_cell{};
+    bool hit_body = false;
+    std::uint64_t other_body_id = 0;
+    std::vector<Vec3> stressed_local_cells;
 };
 
 struct RigidBodySlot6D {

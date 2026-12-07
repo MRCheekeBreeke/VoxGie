@@ -137,6 +137,13 @@ class VulkanScene {
     }
     static std::vector<Vertex> encode_entity(const EntityMesh& mesh) {return encode_mesh(mesh.quads);}
     void install_entity(std::uint64_t id,std::uint64_t revision,Vec3 anchor,std::vector<Vertex> vertices) {
+        auto old=entity_meshes_.find(id);
+        if(old!=entity_meshes_.end()) {
+            auto old_bytes=old->second.vertices.size()*sizeof(Vertex);
+            mesh_bytes_-=old_bytes;if(old_bytes)++memory_generation_;
+            if(old->second.rejected)--rejected_entities_;
+            entity_meshes_.erase(old);
+        }
         EntityMeshCache out{revision,anchor,{}};auto bytes=vertices.size()*sizeof(Vertex);
         if(bytes<=max_mesh_bytes_-mesh_bytes_) {out.vertices=std::move(vertices);mesh_bytes_+=bytes;}
         else {out.rejected=true;out.memory_generation=memory_generation_;++rejected_entities_;}
@@ -428,7 +435,7 @@ public:
             entity_revisions.reserve(entities.size());for(const auto& e:entities)entity_revisions[e->id()]=e->revision();
             for(auto it=entity_meshes_.begin();it!=entity_meshes_.end();) {
                 auto found=entity_revisions.find(it->first);
-                if(found==entity_revisions.end() || found->second!=it->second.revision) {auto bytes=it->second.vertices.size()*sizeof(Vertex);mesh_bytes_-=bytes;if(bytes)++memory_generation_;if(it->second.rejected)--rejected_entities_;it=entity_meshes_.erase(it);}else ++it;
+                if(found==entity_revisions.end() || (!entity_worker_ && found->second!=it->second.revision)) {auto bytes=it->second.vertices.size()*sizeof(Vertex);mesh_bytes_-=bytes;if(bytes)++memory_generation_;if(it->second.rejected)--rejected_entities_;it=entity_meshes_.erase(it);}else ++it;
             }
             if(entity_worker_) {
                 entity_worker_->discard_stale(entity_revisions);
@@ -439,19 +446,28 @@ public:
                     if(found!=entity_revisions.end() && found->second==result.revision)install_entity(result.id,result.revision,result.anchor,std::move(result.vertices));
                 }
             }
-            bool built_entity=false;std::vector<EntityPoseKey> poses;poses.reserve(entities.size());
+            int submitted_entities=0;
+            bool sync_built_entity=false;
+            std::vector<EntityPoseKey> poses;poses.reserve(entities.size());
             for(const auto& e:entities) {
                 auto it=entity_meshes_.find(e->id());
-                if(it!=entity_meshes_.end() && it->second.rejected && it->second.memory_generation!=memory_generation_ && !built_entity) {
+                if(it!=entity_meshes_.end() && it->second.rejected && it->second.memory_generation!=memory_generation_ && !sync_built_entity) {
                     --rejected_entities_;entity_meshes_.erase(it);it=entity_meshes_.end();
                 }
-                if(it==entity_meshes_.end() && !built_entity) {
-                    if(entity_worker_) {if(entity_worker_->submit(e))built_entity=true;}
-                    else {built_entity=true;auto mesh=mesh_entity(*e);install_entity(e->id(),e->revision(),mesh.anchor,encode_entity(mesh));it=entity_meshes_.find(e->id());}
+                const bool needs_build=(it==entity_meshes_.end() || it->second.revision!=e->revision());
+                if(needs_build) {
+                    if(entity_worker_) {
+                        if(submitted_entities<8 && entity_worker_->submit(e))++submitted_entities;
+                    } else if(!sync_built_entity) {
+                        sync_built_entity=true;
+                        auto mesh=mesh_entity(*e);
+                        install_entity(e->id(),e->revision(),mesh.anchor,encode_entity(mesh));
+                        it=entity_meshes_.find(e->id());
+                    }
                 }
                 auto pivot=e->rotation_pivot();
                 const auto& p6=e->pose6d();
-                poses.push_back({e->id(),e->revision(),e->origin(),pivot?pivot->pivot:Vec3{},e->offset_y(),e->rotation_angle(),pivot?pivot->axis:0,pivot?pivot->sign:0,it==entity_meshes_.end()?0:it->second.vertices.size(),bool(pivot),bool(p6),p6?p6->com_pos:Vec3d{},p6?p6->local_com:Vec3d{},p6?p6->orient:Quatd{}});
+                poses.push_back({e->id(),it==entity_meshes_.end()?0:it->second.revision,e->origin(),pivot?pivot->pivot:Vec3{},e->offset_y(),e->rotation_angle(),pivot?pivot->axis:0,pivot?pivot->sign:0,it==entity_meshes_.end()?0:it->second.vertices.size(),bool(pivot),bool(p6),p6?p6->com_pos:Vec3d{},p6?p6->local_com:Vec3d{},p6?p6->orient:Quatd{}});
             }
             bool entity_geometry_changed=!entity_frame_valid_ || origin_changed || poses!=cached_entity_poses_;
             if(entity_geometry_changed) {
@@ -460,15 +476,35 @@ public:
                     auto it=entity_meshes_.find(e->id());if(it==entity_meshes_.end())continue;
                     const auto& m=it->second;auto o=e->origin();auto first=entity_frame_.size();
                     entity_frame_.insert(entity_frame_.end(),m.vertices.begin(),m.vertices.end());
-                    float dx=float(double(o.x+m.anchor.x)-x_origin),dy=float(double(o.y+m.anchor.y)-y_origin+e->offset_y()),dz=float(double(o.z+m.anchor.z)-z_origin);
-                    for(std::size_t i=first;i<entity_frame_.size();++i) {
-                        auto& v=entity_frame_[i];
-                        if(e->rotation_pivot() || e->pose6d()) {
+                    if(const auto& p6=e->pose6d()) {
+                        const Mat3d rot=p6->orient.to_mat3();
+                        const double off_lx=double(m.anchor.x)-p6->local_com.x;
+                        const double off_ly=double(m.anchor.y)-p6->local_com.y;
+                        const double off_lz=double(m.anchor.z)-p6->local_com.z;
+                        const double base_wx=p6->com_pos.x-x_origin;
+                        const double base_wy=p6->com_pos.y-y_origin;
+                        const double base_wz=p6->com_pos.z-z_origin;
+                        for(std::size_t i=first;i<entity_frame_.size();++i) {
+                            auto& v=entity_frame_[i];
+                            const Vec3d wp=rot.mul({off_lx+double(v.x),off_ly+double(v.y),off_lz+double(v.z)});
+                            const Vec3d wn=rot.mul({double(v.nx),double(v.ny),double(v.nz)});
+                            v.x=float(base_wx+wp.x);v.y=float(base_wy+wp.y);v.z=float(base_wz+wp.z);
+                            v.nx=float(wn.x);v.ny=float(wn.y);v.nz=float(wn.z);
+                        }
+                    } else if(e->rotation_pivot()) {
+                        for(std::size_t i=first;i<entity_frame_.size();++i) {
+                            auto& v=entity_frame_[i];
                             auto point=e->world_point({double(m.anchor.x)+v.x,double(m.anchor.y)+v.y,double(m.anchor.z)+v.z});
                             auto normal=e->world_direction({v.nx,v.ny,v.nz});
                             v.x=float(point.x-x_origin);v.y=float(point.y-y_origin);v.z=float(point.z-z_origin);
                             v.nx=float(normal.x);v.ny=float(normal.y);v.nz=float(normal.z);
-                        } else {v.x+=dx;v.y+=dy;v.z+=dz;}
+                        }
+                    } else {
+                        float dx=float(double(o.x+m.anchor.x)-x_origin),dy=float(double(o.y+m.anchor.y)-y_origin+e->offset_y()),dz=float(double(o.z+m.anchor.z)-z_origin);
+                        for(std::size_t i=first;i<entity_frame_.size();++i) {
+                            auto& v=entity_frame_[i];
+                            v.x+=dx;v.y+=dy;v.z+=dz;
+                        }
                     }
                 }
                 cached_entity_poses_=std::move(poses);entity_frame_valid_=true;

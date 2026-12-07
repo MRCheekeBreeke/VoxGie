@@ -1505,11 +1505,13 @@ public:
         uniform3f_(chunk_offset_,0,0,0);
         // Entity VBOs are keyed by immutable geometry revision; the worker
         // prepares geometry while the render thread owns all GL resources.
+        // Keep the previous revision's VBO alive while entity_worker_ builds a
+        // fresh revision so large fracturing 6-DOF bodies never blink out!
         std::unordered_map<std::uint64_t,std::uint64_t> entity_revisions;
         entity_revisions.reserve(entities.size());for(const auto& e:entities)entity_revisions[e->id()]=e->revision();
         for(auto it=entity_meshes_.begin();it!=entity_meshes_.end();) {
             auto found=entity_revisions.find(it->first);
-            if(found==entity_revisions.end() || found->second!=it->second.revision) {auto old=it++;erase_entity(old);} else ++it;
+            if(found==entity_revisions.end() || (!entity_worker_ && found->second!=it->second.revision)) {auto old=it++;erase_entity(old);} else ++it;
         }
         if(entity_worker_) {
             entity_worker_->discard_stale(entity_revisions);
@@ -1520,15 +1522,23 @@ public:
                 if(found!=entity_revisions.end() && found->second==result.revision)install_entity(result.id,result.revision,result.anchor,result.vertices);
             }
         }
-        bool built_entity=false;
+        int submitted_entities=0;
+        bool sync_built_entity=false;
         for(const auto& e:entities) {
             auto it=entity_meshes_.find(e->id());
-            if(it!=entity_meshes_.end() && it->second.rejected && it->second.memory_generation!=memory_generation_ && !built_entity) {
+            if(it!=entity_meshes_.end() && it->second.rejected && it->second.memory_generation!=memory_generation_ && !sync_built_entity) {
                 erase_entity(it);it=entity_meshes_.end();
             }
-            if(it==entity_meshes_.end() && !built_entity) {
-                if(entity_worker_) {if(entity_worker_->submit(e))built_entity=true;}
-                else {built_entity=true;auto mesh=mesh_entity(*e);install_entity(e->id(),e->revision(),mesh.anchor,encode_entity(mesh));it=entity_meshes_.find(e->id());}
+            const bool needs_build=(it==entity_meshes_.end() || it->second.revision!=e->revision());
+            if(needs_build) {
+                if(entity_worker_) {
+                    if(submitted_entities<8 && entity_worker_->submit(e))++submitted_entities;
+                } else if(!sync_built_entity) {
+                    sync_built_entity=true;
+                    auto mesh=mesh_entity(*e);
+                    install_entity(e->id(),e->revision(),mesh.anchor,encode_entity(mesh));
+                    it=entity_meshes_.find(e->id());
+                }
             }
             if(it==entity_meshes_.end() || !it->second.buffer)continue;
             const auto& m=it->second;auto o=e->origin();

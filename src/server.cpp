@@ -437,7 +437,8 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
     std::size_t next_client_start=0;
     int result=0;
     using SimClock=std::chrono::steady_clock;
-    auto next_tick=SimClock::now()+std::chrono::milliseconds(50),last_checkpoint=SimClock::now();
+    auto last_tick_tp=SimClock::now();
+    auto next_tick=last_tick_tp+std::chrono::milliseconds(20),last_checkpoint=last_tick_tp;
     auto sync_rigid6d_state=[&]() {
         bool any_v12=false,any_non_v12=false;
         std::vector<voxgie::PlayerActor6D> actors;
@@ -563,13 +564,26 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         }
         // Terrain writes must not be committed against an older
         // body snapshot (e.g. placing into its previous position).
+        bool is_place=false;
+        voxgie::Vec3 place_pos{};
         if(response.empty()) {
             std::istringstream cmdline(c.input);std::string cmd;cmdline>>cmd;
             if(cmd=="SET" || cmd=="PLACE") {
                 std::string error;if(!scene->checkpoint(error))response="ERR storage\n";
+                if(cmd=="PLACE") {
+                    std::int64_t px=0,py=0,pz=0;
+                    if(cmdline>>px>>py>>pz) { is_place=true; place_pos={px,py,pz}; }
+                }
             }
         }
-        return response.empty() ? voxgie::handle_request(world, c.input, storage.get(),!c.entity_mode) : response;
+        if(response.empty()) {
+            response=voxgie::handle_request(world, c.input, storage.get(),!c.entity_mode);
+            if(is_place && response.starts_with("OK")) {
+                sync_rigid6d_state();
+                scene->notify_voxel_placed(place_pos);
+            }
+        }
+        return response;
     };
     auto dispatch=[&](Client& c) {
         std::string response;
@@ -809,7 +823,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         if(local_active && !buffered_tls && !buffered_work && fds.size()<=1) {
             local->wait_for_request(std::chrono::milliseconds(throttled_work?1:2));
         }
-        int ready = net_poll(fds.data(), fds.size(), (local_active || buffered_tls || buffered_work)?0:throttled_work?10:(physics_enabled && scene->has_activity())?50:250);
+        int ready = net_poll(fds.data(), fds.size(), (local_active || buffered_tls || buffered_work)?0:throttled_work?10:(physics_enabled && scene->has_activity())?((scene->rigid6d_mode() || scene->has_rigid6d())?10:50):250);
         if (ready < 0) { if (net_retry(net_error())) continue; log.write("error",{{"message","poll failed"},{"code",std::to_string(net_error())}}); std::perror("poll"); result=1; break; }
         const auto existing = clients.size();
         // Rotate the starting peer to avoid a busy first connection monopolizing
@@ -911,24 +925,32 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         else next_client_start=0;
         if(storage->poisoned()) {log.write("error",{{"message","transaction recovery required"}});std::cerr<<"Stopping server; transaction recovery required"<<std::endl;break;}
         auto now=SimClock::now();
+        const bool fast_tick=(scene->rigid6d_mode() || scene->has_rigid6d());
+        const auto tick_period=std::chrono::milliseconds(fast_tick?20:50);
         if(physics_enabled && scene->has_activity() && now>=next_tick) {
           try {
             sync_rigid6d_state();
+            const double raw_dt=std::chrono::duration<double>(now-last_tick_tp).count();
+            last_tick_tp=now;
+            const double step_dt=fast_tick?std::clamp(raw_dt,0.005,0.05):0.05;
             bool any_modern=false,any_legacy=false,small_angular_only=false;
             for(const auto& c:clients)if(c.alive && !c.read_closed) {if(c.angular_mode){any_modern=true;if(!c.large_angular)small_angular_only=true;}else any_legacy=true;}
             const bool angular_enabled=!any_legacy && (any_modern || scene->has_rotation());
-            scene->tick(.05,[&](voxgie::Vec3 p) {
+            scene->tick(step_dt,[&](voxgie::Vec3 p) {
                 for(const auto& player:clients) if(player.joined && player.alive && !player.read_closed &&
                     p.x+1.0>player.x-3 && p.x<player.x+3 && p.y+1.0>player.y && p.y<player.y+18 && p.z+1.0>player.z-3 && p.z<player.z+3)return true;
                 return false;
             },angular_enabled,small_angular_only?4096:voxgie::VoxelBody::max_rotating_voxels);
           } catch(const std::exception& e) {log.write("error",{{"message","scene tick failed"},{"detail",e.what()}});std::cerr<<"Scene tick failed: "<<e.what()<<std::endl;result=1;break;}
-            next_tick=now+std::chrono::milliseconds(50);
+            next_tick=now+tick_period;
             if(now-last_checkpoint>=std::chrono::seconds(1)) {
                 std::string error;if(!scene->checkpoint(error)){log.write("error",{{"message","body checkpoint failed"},{"detail",error}});std::cerr<<"Body checkpoint failed: "<<error<<std::endl;result=1;break;}
                 last_checkpoint=now;
             }
-        } else if(!scene->has_activity()) next_tick=now+std::chrono::milliseconds(50);
+        } else if(!scene->has_activity()) {
+            last_tick_tp=now;
+            next_tick=now+tick_period;
+        }
         for (auto it = clients.begin(); it != clients.end();) {
             if (!it->alive) { log.write("disconnect",{{"peer",it->peer}}); if(it->fd!=invalid_socket) net_close(it->fd); it = clients.erase(it); } else ++it;
         }

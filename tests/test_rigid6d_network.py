@@ -138,11 +138,25 @@ with tempfile.TemporaryDirectory() as directory:
             assert tilted_rec is not None, "6-DOF body did not tilt over ledge"
 
             eid, erev, cell_total = int(tilted_rec[0]), int(tilted_rec[1]), int(tilted_rec[18])
-            assert cell_total == 181, cell_total
+            # The 1-voxel protruding tip at (200,197,0) may honestly chip into a grain under the 108-kg beam's impact!
+            assert cell_total in (180, 181), cell_total
 
-            # Single ENTITY_PAGE request up to 2048 cells fetches all 181 cells at once!
+            # Single ENTITY_PAGE request up to 2048 cells fetches all cells (>128 old cap) at once!
             page = req(client_a, sa, f"ENTITY_PAGE {eid} {erev} 0 2048").split()
-            assert page[:6] == ["OK", str(eid), str(erev), "0", "181", "181"], page[:6]
+            assert page[:6] == ["OK", str(eid), str(erev), "0", str(cell_total), str(cell_total)], page[:6]
+
+            # Wait briefly for any settling chip so cell_total stabilizes before server restart
+            time.sleep(0.15)
+            settled_ents = entities_v12(client_a, sa)
+            assert len(settled_ents) == 1, settled_ents
+            saved_cell_total = int(settled_ents[0][18])
+            assert saved_cell_total in (180, 181), saved_cell_total
+
+            # Verify live `PLACE` cantilever overload over TCP: building an 11-voxel red_lamp (22) cantilever snaps!
+            for lx in range(199, 188, -1):
+                assert req(client_a, sa, f"PLACE {lx} 195 0 22") == "OK"
+            time.sleep(0.20)
+            assert req(client_a, sa, "GET 189 195 0") == "OK 0"
 
             # Legacy clients (< v12) must be rejected once +rigid6d-1 is active
             for legacy_hello in ("HELLO", "HELLO 9", "HELLO 10", "HELLO 11"):
@@ -163,7 +177,7 @@ with tempfile.TemporaryDirectory() as directory:
             sc = client_c.makefile("rb")
             assert req(client_c, sc, "HELLO 12") == "OK VOXGIE 12"
             reloaded = entities_v12(client_c, sc)
-            assert len(reloaded) == 1 and int(reloaded[0][18]) == 181, reloaded
+            assert len(reloaded) == 1 and int(reloaded[0][18]) == saved_cell_total, reloaded
             qw_r = float(reloaded[0][8])
             assert 2.0 * math.acos(min(1.0, abs(qw_r))) > 0.20, reloaded[0]
 

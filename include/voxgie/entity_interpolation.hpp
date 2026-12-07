@@ -19,8 +19,10 @@ private:
         Vec3d from_pos{},to_pos{};
         Quatd from_orient{},to_orient{};
         Vec3d local_com{};
+        Vec3d lin_vel{},ang_vel{};
         double started{};
-        double duration=.062;
+        double last_packet{};
+        double duration=.034;
     };
     std::unordered_map<std::uint64_t,Motion> motions_;
     std::unordered_map<std::uint64_t,Angular> angular_;

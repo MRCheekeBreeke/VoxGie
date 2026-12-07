@@ -19,7 +19,9 @@ public:
     const EntityGeometry* entity_geometry(std::uint64_t id) const;
     void set_rigid6d_mode(bool enabled);
     bool rigid6d_mode() const noexcept {return rigid6d_mode_;}
-    void set_player_actors(std::vector<PlayerActor6D> actors) {player_actors_=std::move(actors);}
+    void set_player_actors(std::vector<PlayerActor6D> actors);
+    void notify_voxel_placed(Vec3 pos);
+    void wake_region(Vec3 centre,int radius=2);
     bool tick(double dt,const std::function<bool(Vec3)>& external_blocked,bool angular_enabled=false,std::size_t max_angular_voxels=VoxelBody::max_rotating_voxels);
     bool step_player_footprint(double old_x,double old_y,double old_z,double new_x,double new_y,double new_z,bool& right_foot);
     bool checkpoint(std::string& error);
@@ -28,7 +30,7 @@ public:
     bool has_rigid6d() const noexcept;
     bool physics_enabled() const noexcept {return physics_enabled_;}
     bool has_bodies() const noexcept {return !bodies_.empty();}
-    bool has_activity() const noexcept {return !bodies_.empty() || !world_.grains().empty() || !world_.waters().empty() || !static_water_frontier_.empty();}
+    bool has_activity() const noexcept;
     const std::vector<StoredBody>& bodies() const noexcept {return bodies_;}
     const BodyCollider6D& body_collider_6d(const StoredBody& b);
 private:
@@ -45,7 +47,14 @@ private:
     std::unordered_map<std::uint64_t,std::uint64_t> impact_energy_spent_;
     struct BodyDynamics {double omega=0.0;double tilted_vy=0.0;double tilted_fall_accum=0.0;};
     std::unordered_map<std::uint64_t,BodyDynamics> body_dynamics_;
+    std::unordered_set<Vec3,Vec3Hash> active_grains_;
+    std::size_t last_grain_count_=0;
+    bool grains_seeded_=false;
+    std::unordered_set<Vec3,Vec3Hash> soil_slump_frontier_;
+    std::unordered_set<Vec3,Vec3Hash> structural_check_frontier_;
     std::unordered_set<Vec3,Vec3Hash> static_water_frontier_;
+    bool finite_water_settled_=false;
+    std::size_t last_water_count_=0;
     std::uint64_t grain_tick_=0;
     std::uint64_t next_geometry_revision_=1;
     std::unordered_map<std::uint64_t,EntityGeometry> entity_geometry_;

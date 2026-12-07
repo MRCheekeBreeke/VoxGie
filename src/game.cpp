@@ -369,6 +369,23 @@ int main(int argc, char** argv) {
         save_config();
     };
 
+    const bool initial_external = external;
+    const std::string initial_host = host;
+    const unsigned initial_port = port;
+    const std::filesystem::path initial_world_path = world_path;
+    const bool can_return_to_menu = screenshot.empty() && !initial_external && !has_cli_world;
+
+    int result=0;
+    while(running) {
+    external = initial_external;
+    host = initial_host;
+    port = initial_port;
+    world_path = initial_world_path;
+    paused = false; graphics = false; experimental = false; jump_requested = false;
+    dragging_slider = 0;
+    yaw = 0; pitch = -0.12;
+    player = Player{};
+    bool return_to_menu = false;
     std::string active_world_title;
 
     // Interactive front end. CLI --port and automated direct smoke runs retain direct launch.
@@ -946,7 +963,13 @@ int main(int argc, char** argv) {
             const auto srv_wait_start = Clock::now();
             local_server=std::thread([&] { run_server(0,world_path,[&]{return server_running.load();},&ready,&lan,local_transport,session_logging); });
             while(future.wait_for(std::chrono::milliseconds(16))!=std::future_status::ready) {
-                SDL_Event event;while(SDL_PollEvent(&event)) if(event.type==SDL_QUIT || (event.type==SDL_KEYDOWN && event.key.keysym.sym==SDLK_ESCAPE)) {running=false;server_running=false;}
+                SDL_Event event;while(SDL_PollEvent(&event)) {
+                    if(event.type==SDL_QUIT) {running=false;server_running=false;}
+                    else if(event.type==SDL_KEYDOWN && event.key.keysym.sym==SDLK_ESCAPE) {
+                        if(can_return_to_menu) return_to_menu=true;
+                        running=false; server_running=false;
+                    }
+                }
                 const double wt = std::chrono::duration<double>(Clock::now() - srv_wait_start).count();
                 draw_menu_backdrop(renderer, wt);
                 ui_panel(renderer, 210, 172, 540, 196);
@@ -956,7 +979,11 @@ int main(int argc, char** argv) {
                 SDL_RenderPresent(renderer);
             }
             auto started=future.get();
-            if(!running) {server_running=false; if(local_server.joinable()) local_server.join();gl_scene.reset();SDL_DestroyTexture(tex);SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();return 0;}
+            if(!running) {
+                server_running=false; if(local_server.joinable()) local_server.join();
+                if(can_return_to_menu && return_to_menu) { running=true; SDL_SetRelativeMouseMode(SDL_FALSE); continue; }
+                gl_scene.reset();SDL_DestroyTexture(tex);SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();return 0;
+            }
             if (!started.error.empty()) {
                 if(screenshot.empty()) {
                     SDL_SetRelativeMouseMode(SDL_FALSE);
@@ -984,7 +1011,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    int result=0;
     {
     Network network(port,host,local_transport,&session_log,settings.nickname,secure);
     EntityInterpolation interpolation; PlayerInterpolation player_interpolation; EntitySnapshot visual_entities;
@@ -1035,7 +1061,7 @@ int main(int argc, char** argv) {
     if (debug_smoke) { SDL_Event key{}; key.type=SDL_KEYDOWN; key.key.keysym.sym=SDLK_F3; SDL_PushEvent(&key); }
     if (third_person_smoke) { SDL_Event key{}; key.type=SDL_KEYDOWN; key.key.keysym.sym=SDLK_F5; SDL_PushEvent(&key); }
 
-    while(running) {
+    while(running && !return_to_menu) {
         auto now=Clock::now(); double dt=std::chrono::duration<double>(now-last).count();last=now;
         if (dt>0) { frame_ms=frame_ms==0?dt*1000:frame_ms*0.9+dt*100; fps=1000.0/frame_ms; if(frames>0) { max_frame_ms=std::max(max_frame_ms,dt*1000); if(dt>0.1) ++slow_frames; } }
         if (exercise && !sent_click && now-started>std::chrono::milliseconds(1400)) {
@@ -1125,7 +1151,10 @@ int main(int argc, char** argv) {
             if(e.type==SDL_WINDOWEVENT && e.window.event==SDL_WINDOWEVENT_FOCUS_LOST)show_players=false;
             if(e.type==SDL_KEYUP && e.key.keysym.sym==SDLK_TAB)show_players=false;
             if(loading) {
-                if(e.type==SDL_KEYDOWN && e.key.keysym.sym==SDLK_ESCAPE) running=false;
+                if(e.type==SDL_KEYDOWN && e.key.keysym.sym==SDLK_ESCAPE) {
+                    if(can_return_to_menu) return_to_menu=true;
+                    else running=false;
+                }
                 continue;
             }
             if(chat_active) {
@@ -1176,7 +1205,10 @@ int main(int argc, char** argv) {
                 if(!paused && key>=SDLK_1 && key<=SDLK_4) { selected_lamp=static_cast<Voxel>(red_lamp+(key-SDLK_1)); continue; }
                 if(!paused && key==SDLK_SPACE && !player.flying) { jump_requested=true; continue; }
                 if(!paused && key==SDLK_f) { player.flying=!player.flying; player.velocity_y=0; }
-                else if(paused && key==SDLK_q) running=false;
+                else if(paused && key==SDLK_q) {
+                    if(can_return_to_menu) return_to_menu=true;
+                    else running=false;
+                }
             }
             if(!paused && e.type==SDL_MOUSEMOTION) { yaw+=e.motion.xrel*0.0025; pitch=std::clamp(pitch-e.motion.yrel*0.0025,-1.54,1.54); }
             if (paused && graphics && !experimental && dragging_slider && e.type==SDL_MOUSEMOTION) {
@@ -1210,7 +1242,10 @@ int main(int argc, char** argv) {
                     } else if(mx>=350 && mx<=610) {
                         if(my>=260 && my<=300) { paused=false;SDL_SetRelativeMouseMode(SDL_TRUE); }
                         else if(my>=316 && my<=356) graphics=true;
-                        else if(my>=372 && my<=412) running=false;
+                        else if(my>=372 && my<=412) {
+                            if(can_return_to_menu) return_to_menu=true;
+                            else running=false;
+                        }
                         else if(my>=422 && my<=462 && !external) {
                             if(lan.status==1 || lan.requested) {lan.requested=false;lan_confirm=false;}
                             else if(lan_confirm) {lan.requested=true;lan_confirm=false;}
@@ -1251,7 +1286,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        if (!running) break;
+        if (!running || return_to_menu) break;
 
         const double now_sec=std::chrono::duration<double>(now.time_since_epoch()).count();
         Point spawn;
@@ -1347,7 +1382,7 @@ int main(int argc, char** argv) {
                 const double pull=cam_hit.voxel?std::max(3.5,cam_hit.dist-2.2):max_cam_dist;
                 render_eye={cam_pivot.x+back_dir.x*pull,cam_pivot.y+back_dir.y*pull,cam_pivot.z+back_dir.z*pull};
             } else {
-                const Vector front_dir=look(yaw,-pitch);
+                const Vector front_dir=look(yaw,pitch);
                 const auto cam_hit=trace_scene(cache,visual_entities,cam_pivot,front_dir,max_cam_dist,true);
                 const double pull=cam_hit.voxel?std::max(3.5,cam_hit.dist-2.2):max_cam_dist;
                 render_eye={cam_pivot.x+front_dir.x*pull,cam_pivot.y+front_dir.y*pull,cam_pivot.z+front_dir.z*pull};
@@ -1806,6 +1841,21 @@ int main(int argc, char** argv) {
     }
     server_running=false;
     if (local_server.joinable()) local_server.join();
+    if (return_to_menu && running) {
+        SDL_SetRelativeMouseMode(SDL_FALSE);
+        SDL_StopTextInput();
+        if (gl_scene) {
+            gl_scene.reset();
+            auto candidate=std::make_unique<GLScene>(win,512u*1024u*1024u,true);
+            if(candidate->init()) {
+                candidate->reload_material_pixels(material_atlas.packed_pixels().data());
+                gl_scene=std::move(candidate);
+            }
+        }
+        continue;
+    }
+    break;
+    }
     gl_scene.reset(); SDL_DestroyTexture(tex);SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();
     session_log.write("client_stop",{{"result",std::to_string(result)}});
     return result;

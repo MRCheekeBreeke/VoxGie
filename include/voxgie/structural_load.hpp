@@ -11,6 +11,10 @@ namespace voxgie {
 struct BondStrength { std::uint64_t vertical_grams=0, horizontal_grams=0; };
 using MaterialStrength=std::function<BondStrength(Voxel)>;
 BondStrength default_bond_strength(Voxel material) noexcept;
+// Physically scaled 6-DOF bond capacities (per 10x10 cm voxel face, in grams)
+// calibrated for tree undercutting, limb snapping, soil overhangs, and stone cantilevers.
+BondStrength realistic_bond_strength(Voxel material) noexcept;
+
 // Approximate inelastic impact load with a one-voxel stopping distance.
 // Returns load multiplier in thousandths, or zero for invalid speed. This is
 // a bounded heuristic, not a stress wave/contact solver.
@@ -32,4 +36,22 @@ struct LoadPlan {
 LoadPlan plan_static_load(const VoxelBody& body,const VoxelBody::Blocked& blocked,
     const std::function<std::uint64_t(Voxel)>& mass,const MaterialStrength& strength,
     std::size_t max_voxels=VoxelBody::max_rotating_voxels);
+
+struct AnchoredLoadResult {
+    bool fractured=false;
+    std::vector<std::vector<BodyCell>> detached_components;
+    std::vector<std::vector<BodyCell>> anchored_components;
+    std::vector<Vec3> fracture_cells;
+};
+// Progressive multi-directional bond-overload solver for terrain cantilevers,
+// undercut trunks, arches, and stressed 6-DOF bodies. Supports bottom, lateral,
+// and ceiling anchors with cantilever bending-moment amplification and up to 4
+// load-redistribution cascade passes.
+AnchoredLoadResult plan_anchored_load(
+    Vec3 origin,
+    const std::vector<BodyCell>& input_cells,
+    const std::function<Voxel(Vec3)>& external_anchor_material,
+    const std::function<std::uint64_t(Vec3, Voxel)>& cell_load_grams,
+    const MaterialStrength& strength,
+    std::size_t max_voxels=8192);
 }

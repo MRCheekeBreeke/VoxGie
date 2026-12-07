@@ -192,135 +192,284 @@ BodyCollider6D BodyCollider6D::build(const VoxelBody::Cells& cells) {
         Vec3{1, 0, 0}, Vec3{-1, 0, 0}, Vec3{0, 1, 0}, Vec3{0, -1, 0}, Vec3{0, 0, 1}, Vec3{0, 0, -1}
     };
 
+    auto is_soft_shell_mat = [](Voxel m) noexcept {
+        return is_foliage(m) || m == snow || m == moss || m == peat ||
+               m == red_lamp || m == green_lamp || m == blue_lamp;
+    };
+
     struct SurfCand {
         Vec3 p;
         Voxel mat;
         int adj_count;
+        int solid_adj;
+        std::uint8_t flags;
     };
-    std::vector<SurfCand> surface;
-    surface.reserve(cells.size());
+    std::vector<SurfCand> solid_surface;
+    std::vector<SurfCand> soft_surface;
+    solid_surface.reserve(cells.size());
+    col.boundary_cells.reserve(cells.size() / 2 + 8);
+    col.interior_cells.reserve(cells.size() / 2 + 8);
 
-    for (const auto& [p, mat] : cells) {
+    const bool can_have_limbs = cells.size() >= 24;
+    for (const auto& [p, raw_mat] : cells) {
+        const Voxel mat = material_of(raw_mat);
         int adj = 0;
+        int solid_adj = 0;
         for (const auto& d : kDirs) {
-            if (cells.contains({p.x + d.x, p.y + d.y, p.z + d.z})) ++adj;
+            auto it = cells.find({p.x + d.x, p.y + d.y, p.z + d.z});
+            if (it != cells.end()) {
+                ++adj;
+                if (!is_soft_shell_mat(material_of(it->second))) ++solid_adj;
+            }
         }
         if (adj < 6) {
-            surface.push_back({p, material_of(mat), adj});
+            col.boundary_cells.push_back(p);
+            const bool soft = is_soft_shell_mat(mat);
+            std::uint8_t fl = 0;
+            if (soft) fl |= HullProxy6D::kSoftCanopy;
+            else if (can_have_limbs && solid_adj <= 2) fl |= HullProxy6D::kThinLimb;
+            if (soft) soft_surface.push_back({p, mat, adj, solid_adj, fl});
+            else solid_surface.push_back({p, mat, adj, solid_adj, fl});
+        } else {
+            col.interior_cells.push_back(p);
         }
     }
-    col.surface_count = surface.size();
-    std::sort(surface.begin(), surface.end(), [](const SurfCand& a, const SurfCand& b) {
+
+    // If a body consists solely of soft voxels, treat them as its structural hull so it doesn't ghost through floors.
+    if (solid_surface.empty() && !soft_surface.empty()) {
+        for (auto& s : soft_surface) s.flags &= ~HullProxy6D::kSoftCanopy;
+        solid_surface = std::move(soft_surface);
+        soft_surface.clear();
+    }
+
+    auto cand_less = [](const SurfCand& a, const SurfCand& b) {
         if (a.p.y != b.p.y) return a.p.y < b.p.y;
         if (a.p.z != b.p.z) return a.p.z < b.p.z;
         return a.p.x < b.p.x;
-    });
+    };
+    std::sort(solid_surface.begin(), solid_surface.end(), cand_less);
+    std::sort(soft_surface.begin(), soft_surface.end(), cand_less);
+    col.surface_count = solid_surface.size() + soft_surface.size();
 
-    constexpr std::size_t kMaxProxies = 256;
     auto make_proxy = [&](const SurfCand& s) -> HullProxy6D {
         const Vec3d center{double(s.p.x) + 0.5, double(s.p.y) + 0.5, double(s.p.z) + 0.5};
-        return HullProxy6D{s.p, center - col.mass.local_com, s.mat};
+        return HullProxy6D{s.p, center - col.mass.local_com, s.mat, s.flags};
     };
 
-    if (surface.size() <= kMaxProxies) {
-        col.proxies.reserve(surface.size());
-        for (const auto& s : surface) col.proxies.push_back(make_proxy(s));
-        return col;
-    }
+    auto sample_hull_set = [&](const std::vector<SurfCand>& surf, std::size_t budget) {
+        if (surf.empty() || budget == 0) return;
+        if (surf.size() <= budget) {
+            for (const auto& s : surf) col.proxies.push_back(make_proxy(s));
+            return;
+        }
+        std::vector<std::uint8_t> chosen(surf.size(), 0);
+        std::size_t added = 0;
 
-    std::vector<std::uint8_t> chosen(surface.size(), 0);
-    col.proxies.reserve(kMaxProxies);
-
-    // 1. Always include extremal hull vertices along all 26 3D directions so
-    //    bounding corners, base rims, and outer branch tips are exact.
-    for (int dx = -1; dx <= 1; ++dx) {
-        for (int dy = -1; dy <= 1; ++dy) {
-            for (int dz = -1; dz <= 1; ++dz) {
-                if (dx == 0 && dy == 0 && dz == 0) continue;
-                std::size_t best_idx = 0;
-                double best_proj = -std::numeric_limits<double>::infinity();
-                for (std::size_t i = 0; i < surface.size(); ++i) {
-                    const double proj = double(surface[i].p.x * dx + surface[i].p.y * dy + surface[i].p.z * dz);
-                    if (proj > best_proj) {
-                        best_proj = proj;
-                        best_idx = i;
+        // 1. Extremal hull vertices along all 26 3D directions
+        for (int dx = -1; dx <= 1; ++dx) {
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dz = -1; dz <= 1; ++dz) {
+                    if (dx == 0 && dy == 0 && dz == 0) continue;
+                    std::size_t best_idx = 0;
+                    double best_proj = -std::numeric_limits<double>::infinity();
+                    for (std::size_t i = 0; i < surf.size(); ++i) {
+                        const double proj = double(surf[i].p.x * dx + surf[i].p.y * dy + surf[i].p.z * dz);
+                        if (proj > best_proj) {
+                            best_proj = proj;
+                            best_idx = i;
+                        }
+                    }
+                    if (!chosen[best_idx] && added < budget) {
+                        chosen[best_idx] = 1;
+                        col.proxies.push_back(make_proxy(surf[best_idx]));
+                        ++added;
                     }
                 }
-                if (!chosen[best_idx] && col.proxies.size() < kMaxProxies) {
-                    chosen[best_idx] = 1;
-                    col.proxies.push_back(make_proxy(surface[best_idx]));
+            }
+        }
+
+        // 2. Sharp tips/limbs (solid_adj <= 2) evenly across the structure
+        std::vector<std::size_t> corners;
+        for (std::size_t i = 0; i < surf.size(); ++i) {
+            if (!chosen[i] && surf[i].solid_adj <= 2) corners.push_back(i);
+        }
+        const std::size_t corner_budget = std::min<std::size_t>(corners.size(), budget / 2);
+        if (corner_budget > 0) {
+            for (std::size_t k = 0; k < corner_budget && added < budget; ++k) {
+                const std::size_t idx = corners[(k * corners.size()) / corner_budget];
+                if (!chosen[idx]) {
+                    chosen[idx] = 1;
+                    col.proxies.push_back(make_proxy(surf[idx]));
+                    ++added;
                 }
             }
         }
-    }
 
-    // 2. Prioritize sharp tips/edges (adj_count <= 2) evenly across the structure.
-    std::vector<std::size_t> corners;
-    for (std::size_t i = 0; i < surface.size(); ++i) {
-        if (!chosen[i] && surface[i].adj_count <= 2) corners.push_back(i);
-    }
-    const std::size_t corner_budget = std::min<std::size_t>(corners.size(), 96);
-    if (corner_budget > 0) {
-        for (std::size_t k = 0; k < corner_budget && col.proxies.size() < kMaxProxies; ++k) {
-            const std::size_t idx = corners[(k * corners.size()) / corner_budget];
-            if (!chosen[idx]) {
-                chosen[idx] = 1;
-                col.proxies.push_back(make_proxy(surface[idx]));
-            }
-        }
-    }
-
-    // 3. Fill remaining slots uniformly across the sorted surface shell.
-    const std::size_t rem = kMaxProxies - col.proxies.size();
-    if (rem > 0) {
-        for (std::size_t k = 0; k < rem; ++k) {
-            std::size_t idx = (k * surface.size()) / rem;
-            for (std::size_t step = 0; step < surface.size(); ++step) {
-                const std::size_t probe = (idx + step) % surface.size();
-                if (!chosen[probe]) {
-                    chosen[probe] = 1;
-                    col.proxies.push_back(make_proxy(surface[probe]));
-                    break;
+        // 3. Uniform coverage across remaining hull cells
+        const std::size_t rem = budget - added;
+        if (rem > 0) {
+            for (std::size_t k = 0; k < rem; ++k) {
+                std::size_t idx = (k * surf.size()) / rem;
+                for (std::size_t step = 0; step < surf.size(); ++step) {
+                    const std::size_t probe = (idx + step) % surf.size();
+                    if (!chosen[probe]) {
+                        chosen[probe] = 1;
+                        col.proxies.push_back(make_proxy(surf[probe]));
+                        ++added;
+                        break;
+                    }
                 }
             }
         }
-    }
+    };
+
+    const std::size_t soft_budget = soft_surface.empty() ? 0u : std::min<std::size_t>(48, soft_surface.size());
+    const std::size_t solid_budget = 256u - soft_budget;
+    col.proxies.reserve(std::min<std::size_t>(256, col.surface_count));
+    sample_hull_set(solid_surface, solid_budget);
+    sample_hull_set(soft_surface, soft_budget);
     return col;
 }
 
 std::vector<Vec3> compute_occupied_cells_6d(const VoxelBody::Cells& cells, const RigidState6D& state) {
-    std::unordered_set<Vec3, Vec3Hash> seen;
-    seen.reserve(cells.size() * 2 + 8);
+    if (cells.empty()) return {};
     const Mat3d rot = state.orient.to_mat3();
+
+    // Compute tight world-space integer bounding box from local bounds
+    std::int64_t lmin_x = std::numeric_limits<std::int64_t>::max();
+    std::int64_t lmin_y = std::numeric_limits<std::int64_t>::max();
+    std::int64_t lmin_z = std::numeric_limits<std::int64_t>::max();
+    std::int64_t lmax_x = std::numeric_limits<std::int64_t>::min();
+    std::int64_t lmax_y = std::numeric_limits<std::int64_t>::min();
+    std::int64_t lmax_z = std::numeric_limits<std::int64_t>::min();
     for (const auto& [p, _] : cells) {
-        const Vec3d center_local{double(p.x) + 0.5, double(p.y) + 0.5, double(p.z) + 0.5};
-        const Vec3d cw = state.com_pos + rot.mul(center_local - state.local_com);
-        // Sample center + 8 octant sub-centers so tilted voxels never leave holes in occupancy
-        seen.insert({static_cast<std::int64_t>(std::floor(cw.x)),
-                     static_cast<std::int64_t>(std::floor(cw.y)),
-                     static_cast<std::int64_t>(std::floor(cw.z))});
-        for (double ox : {-0.32, 0.32}) {
-            for (double oy : {-0.32, 0.32}) {
-                for (double oz : {-0.32, 0.32}) {
-                    const Vec3d q = cw + rot.mul({ox, oy, oz});
-                    const Vec3 cell{
-                        static_cast<std::int64_t>(std::floor(q.x)),
-                        static_cast<std::int64_t>(std::floor(q.y)),
-                        static_cast<std::int64_t>(std::floor(q.z))
-                    };
-                    if (valid_voxel_position(cell)) seen.insert(cell);
-                }
+        lmin_x = std::min(lmin_x, p.x); lmax_x = std::max(lmax_x, p.x + 1);
+        lmin_y = std::min(lmin_y, p.y); lmax_y = std::max(lmax_y, p.y + 1);
+        lmin_z = std::min(lmin_z, p.z); lmax_z = std::max(lmax_z, p.z + 1);
+    }
+
+    double wmin_xd = std::numeric_limits<double>::infinity();
+    double wmin_yd = std::numeric_limits<double>::infinity();
+    double wmin_zd = std::numeric_limits<double>::infinity();
+    double wmax_xd = -std::numeric_limits<double>::infinity();
+    double wmax_yd = -std::numeric_limits<double>::infinity();
+    double wmax_zd = -std::numeric_limits<double>::infinity();
+    for (int cx = 0; cx < 2; ++cx) {
+        for (int cy = 0; cy < 2; ++cy) {
+            for (int cz = 0; cz < 2; ++cz) {
+                const Vec3d lc{
+                    double(cx ? lmax_x : lmin_x),
+                    double(cy ? lmax_y : lmin_y),
+                    double(cz ? lmax_z : lmin_z)
+                };
+                const Vec3d wc = state.com_pos + rot.mul(lc - state.local_com);
+                wmin_xd = std::min(wmin_xd, wc.x); wmax_xd = std::max(wmax_xd, wc.x);
+                wmin_yd = std::min(wmin_yd, wc.y); wmax_yd = std::max(wmax_yd, wc.y);
+                wmin_zd = std::min(wmin_zd, wc.z); wmax_zd = std::max(wmax_zd, wc.z);
             }
         }
     }
-    std::vector<Vec3> out(seen.begin(), seen.end());
-    return out;
+
+    const std::int64_t bx0 = static_cast<std::int64_t>(std::floor(wmin_xd)) - 1;
+    const std::int64_t by0 = static_cast<std::int64_t>(std::floor(wmin_yd)) - 1;
+    const std::int64_t bz0 = static_cast<std::int64_t>(std::floor(wmin_zd)) - 1;
+    const std::int64_t sx = static_cast<std::int64_t>(std::ceil(wmax_xd)) - bx0 + 2;
+    const std::int64_t sy = static_cast<std::int64_t>(std::ceil(wmax_yd)) - by0 + 2;
+    const std::int64_t sz = static_cast<std::int64_t>(std::ceil(wmax_zd)) - bz0 + 2;
+
+    // Precompute the 8 rotated octant offsets once per body instead of per voxel!
+    Vec3d oct_offsets[8];
+    int oi = 0;
+    for (double ox : {-0.32, 0.32})
+        for (double oy : {-0.32, 0.32})
+            for (double oz : {-0.32, 0.32})
+                oct_offsets[oi++] = rot.mul({ox, oy, oz});
+
+    // Zero-allocation flat bit/byte grid path whenever the oriented AABB volume <= 1M cells
+    if (sx > 0 && sy > 0 && sz > 0 && sx <= 256 && sy <= 256 && sz <= 256 &&
+        static_cast<std::uint64_t>(sx) * static_cast<std::uint64_t>(sy) * static_cast<std::uint64_t>(sz) <= 1048576ull) {
+        const std::size_t stride_y = static_cast<std::size_t>(sx);
+        const std::size_t stride_z = static_cast<std::size_t>(sx) * static_cast<std::size_t>(sy);
+        std::vector<std::uint8_t> grid(stride_z * static_cast<std::size_t>(sz), 0u);
+        std::vector<Vec3> out;
+        out.reserve(cells.size() * 2 + 16);
+
+        auto mark_world = [&](const Vec3d& w) {
+            const Vec3 cell{
+                static_cast<std::int64_t>(std::floor(w.x)),
+                static_cast<std::int64_t>(std::floor(w.y)),
+                static_cast<std::int64_t>(std::floor(w.z))
+            };
+            const std::int64_t gx = cell.x - bx0;
+            const std::int64_t gy = cell.y - by0;
+            const std::int64_t gz = cell.z - bz0;
+            if (gx >= 0 && gx < sx && gy >= 0 && gy < sy && gz >= 0 && gz < sz) {
+                const std::size_t flat = static_cast<std::size_t>(gx) +
+                                         static_cast<std::size_t>(gy) * stride_y +
+                                         static_cast<std::size_t>(gz) * stride_z;
+                if (!grid[flat]) {
+                    grid[flat] = 1u;
+                    if (valid_voxel_position(cell)) out.push_back(cell);
+                }
+            }
+        };
+
+        for (const auto& [p, _] : cells) {
+            const Vec3d center_local{double(p.x) + 0.5, double(p.y) + 0.5, double(p.z) + 0.5};
+            const Vec3d cw = state.com_pos + rot.mul(center_local - state.local_com);
+            mark_world(cw);
+            // Interior voxels whose 6 faces are enclosed only need center + 2 diagonal probes;
+            // boundary voxels check all 8 octants for watertight occupancy.
+            const bool enclosed = cells.contains({p.x + 1, p.y, p.z}) && cells.contains({p.x - 1, p.y, p.z}) &&
+                                  cells.contains({p.x, p.y + 1, p.z}) && cells.contains({p.x, p.y - 1, p.z}) &&
+                                  cells.contains({p.x, p.y, p.z + 1}) && cells.contains({p.x, p.y, p.z - 1});
+            if (enclosed) {
+                mark_world(cw + oct_offsets[0]);
+                mark_world(cw + oct_offsets[7]);
+            } else {
+                for (int k = 0; k < 8; ++k) mark_world(cw + oct_offsets[k]);
+            }
+        }
+        return out;
+    }
+
+    // Fallback hash-set path for sparse ultra-wide structures
+    std::unordered_set<Vec3, Vec3Hash> seen;
+    seen.reserve(cells.size() * 2 + 8);
+    for (const auto& [p, _] : cells) {
+        const Vec3d center_local{double(p.x) + 0.5, double(p.y) + 0.5, double(p.z) + 0.5};
+        const Vec3d cw = state.com_pos + rot.mul(center_local - state.local_com);
+        const Vec3 c0{static_cast<std::int64_t>(std::floor(cw.x)),
+                      static_cast<std::int64_t>(std::floor(cw.y)),
+                      static_cast<std::int64_t>(std::floor(cw.z))};
+        if (valid_voxel_position(c0)) seen.insert(c0);
+        for (int k = 0; k < 8; ++k) {
+            const Vec3d q = cw + oct_offsets[k];
+            const Vec3 cell{
+                static_cast<std::int64_t>(std::floor(q.x)),
+                static_cast<std::int64_t>(std::floor(q.y)),
+                static_cast<std::int64_t>(std::floor(q.z))
+            };
+            if (valid_voxel_position(cell)) seen.insert(cell);
+        }
+    }
+    return std::vector<Vec3>(seen.begin(), seen.end());
 }
 
 namespace {
 
 constexpr bool is_solid_terrain_voxel(Voxel v) noexcept {
     return v != air && v != water && !is_water(v);
+}
+
+constexpr bool is_soft_crushable_voxel(Voxel v) noexcept {
+    const Voxel m = material_of(v);
+    return is_foliage(m) || m == snow || m == moss ||
+           m == red_lamp || m == green_lamp || m == blue_lamp;
+}
+
+constexpr bool is_liquid_voxel(Voxel v) noexcept {
+    return v == water || is_water(v);
 }
 
 void build_tangent_basis(const Vec3d& n, Vec3d& t1, Vec3d& t2) noexcept {
@@ -344,6 +493,8 @@ struct ContactConstraint6D {
     double bias = 0.0;
     double eff_n = 0.0, eff_t1 = 0.0, eff_t2 = 0.0;
     double jn = 0.0, jt1 = 0.0, jt2 = 0.0;
+    double max_jn = std::numeric_limits<double>::infinity();
+    bool soft_canopy_contact = false;
 };
 
 void select_representative_contacts(std::vector<ContactConstraint6D>& raw, std::size_t max_keep) {
@@ -413,7 +564,7 @@ bool step_rigid6d_simulation(
 {
     if (bodies.empty() || !std::isfinite(dt) || dt <= 0.0) return false;
     const double clamped_dt = std::min(dt, 0.05);
-    constexpr int kSubsteps = 8;
+    const int num_substeps = std::clamp(static_cast<int>(std::ceil(clamped_dt / 0.00625)), 3, 8);
     constexpr int kVelocityIters = 10;
     constexpr int kPositionIters = 3;
     constexpr double kGravity = 98.0; // voxels / s^2 (9.8 m/s^2 at 10 vox/m)
@@ -421,10 +572,10 @@ bool step_rigid6d_simulation(
     constexpr double kSlop = 0.012;
     constexpr double kBaumgarte = 0.20;
 
-    const double sub_dt = clamped_dt / double(kSubsteps);
+    const double sub_dt = clamped_dt / double(num_substeps);
     const std::size_t nb = bodies.size();
 
-    // Fast cached terrain sampler across all 8 substeps of this tick
+    // Fast cached terrain sampler across all substeps of this tick
     std::unordered_map<Vec3, Voxel, Vec3Hash> terrain_cache;
     terrain_cache.reserve(2048);
     auto get_terrain = [&](Vec3 p) -> Voxel {
@@ -437,6 +588,10 @@ bool step_rigid6d_simulation(
     };
     auto solid_terrain = [&](Vec3 p) -> bool {
         return is_solid_terrain_voxel(get_terrain(p));
+    };
+    auto hard_terrain = [&](Vec3 p) -> bool {
+        const Voxel v = get_terrain(p);
+        return is_solid_terrain_voxel(v) && !is_soft_crushable_voxel(v);
     };
 
     struct InitialPose {
@@ -451,9 +606,14 @@ bool step_rigid6d_simulation(
         start_poses[i] = {st.com_pos, st.orient, st.sleeping};
     }
 
-    // Track strongest impact per body across substeps
+    // Track strongest impact & stressed cells per body across substeps
     std::vector<RigidStepImpact6D> best_impacts(nb);
     for (std::size_t i = 0; i < nb; ++i) best_impacts[i].body_id = bodies[i].id;
+    auto record_stressed = [&](std::size_t bi, Vec3 lp) {
+        auto& vec = best_impacts[bi].stressed_local_cells;
+        if (vec.size() >= 64) return;
+        if (std::find(vec.begin(), vec.end(), lp) == vec.end()) vec.push_back(lp);
+    };
 
     // Wake sleeping bodies if terrain support disappeared or if a player walks into them!
     for (std::size_t i = 0; i < nb; ++i) {
@@ -468,8 +628,8 @@ bool step_rigid6d_simulation(
 
             const Mat3d rot = st.orient.to_mat3();
             for (const auto& pr : col.proxies) {
+                if (pr.soft_canopy()) continue;
                 const Vec3d wp = st.com_pos + rot.mul(pr.local_offset);
-                // Closest point on player box [feet.x-hw..+hw] x [feet.y..feet.y+h] x [feet.z-hw..+hw]
                 const Vec3d closest{
                     std::clamp(wp.x, pl.feet.x - pl.half_width, pl.feet.x + pl.half_width),
                     std::clamp(wp.y, pl.feet.y, pl.feet.y + pl.height),
@@ -485,7 +645,6 @@ bool step_rigid6d_simulation(
 
                     const Vec3d r_arm = wp - st.com_pos;
                     const Vec3d body_v_at = st.lin_vel + st.ang_vel.cross(r_arm);
-                    // Effective player push velocity: even gentle walking nudges objects out of overlap
                     Vec3d eff_pl_vel = pl.velocity;
                     const double pen = (kProxyRadius + 0.35) - dist;
                     if (pen > 0.02) {
@@ -510,18 +669,19 @@ bool step_rigid6d_simulation(
             }
         }
 
-        // Support check for sleeping bodies: if ground beneath was dug away, wake immediately!
+        // Support check for sleeping bodies: only hard structural hull proxies can support a sleeping body!
         if (st.sleeping) {
             const Mat3d rot = st.orient.to_mat3();
             bool has_support = false;
             for (const auto& pr : col.proxies) {
+                if (pr.soft_canopy()) continue;
                 const Vec3d wp = st.com_pos + rot.mul(pr.local_offset);
                 const Vec3 below{
                     static_cast<std::int64_t>(std::floor(wp.x)),
-                    static_cast<std::int64_t>(std::floor(wp.y - kProxyRadius - 0.12)),
+                    static_cast<std::int64_t>(std::floor(wp.y - kProxyRadius - 0.14)),
                     static_cast<std::int64_t>(std::floor(wp.z))
                 };
-                if (solid_terrain(below)) { has_support = true; break; }
+                if (hard_terrain(below) || is_liquid_voxel(get_terrain(below))) { has_support = true; break; }
             }
             if (!has_support) {
                 for (std::size_t j = 0; j < nb; ++j) {
@@ -544,7 +704,7 @@ bool step_rigid6d_simulation(
     std::vector<Mat3d> world_inv_i(nb);
     std::vector<Vec3d> aabb_min(nb), aabb_max(nb);
 
-    for (int sub = 0; sub < kSubsteps; ++sub) {
+    for (int sub = 0; sub < num_substeps; ++sub) {
         bool any_awake = false;
         for (std::size_t i = 0; i < nb; ++i) {
             auto& st = *bodies[i].state;
@@ -563,6 +723,38 @@ bool step_rigid6d_simulation(
             const Mat3d inv_i0 = bodies[i].collider->mass.world_inv_inertia(rot0);
             const Vec3d gyro = inv_i0.mul(st.ang_vel.cross(i_world.mul(st.ang_vel)));
             st.ang_vel = (st.ang_vel - gyro * sub_dt) * ang_damp;
+
+            // Archimedes buoyancy & hydrodynamic drag when proxies are submerged in water
+            const auto& col = *bodies[i].collider;
+            if (!col.proxies.empty()) {
+                std::size_t submerged = 0;
+                Vec3d buoy_center{};
+                for (const auto& pr : col.proxies) {
+                    const Vec3d wp = st.com_pos + rot0.mul(pr.local_offset);
+                    const Vec3 wc{
+                        static_cast<std::int64_t>(std::floor(wp.x)),
+                        static_cast<std::int64_t>(std::floor(wp.y)),
+                        static_cast<std::int64_t>(std::floor(wp.z))
+                    };
+                    if (is_liquid_voxel(get_terrain(wc))) {
+                        ++submerged;
+                        buoy_center += wp;
+                    }
+                }
+                if (submerged > 0) {
+                    const double sub_frac = double(submerged) / double(col.proxies.size());
+                    buoy_center *= (1.0 / double(submerged));
+                    // 1 voxel = 1 liter = 1.0 kg displaced water; total displaced mass = cells.size() * 1.0 kg * sub_frac
+                    const double displaced_kg = double(bodies[i].cells->size()) * 1.0 * sub_frac;
+                    const Vec3d f_buoy{0.0, displaced_kg * kGravity, 0.0};
+                    st.lin_vel += f_buoy * (col.mass.inv_mass * sub_dt);
+                    const Vec3d r_buoy = buoy_center - st.com_pos;
+                    st.ang_vel += inv_i0.mul(r_buoy.cross(f_buoy * sub_dt));
+                    // Hydrodynamic drag proportional to submerged fraction
+                    st.lin_vel *= std::max(0.0, 1.0 - 2.6 * sub_frac * sub_dt);
+                    st.ang_vel *= std::max(0.0, 1.0 - 3.2 * sub_frac * sub_dt);
+                }
+            }
 
             const double lv = st.lin_vel.norm();
             if (lv > RigidState6D::max_linear_speed) st.lin_vel *= (RigidState6D::max_linear_speed / lv);
@@ -583,13 +775,15 @@ bool step_rigid6d_simulation(
         std::vector<ContactConstraint6D> contacts;
         contacts.reserve(nb * 12);
 
-        // 1. Body vs Voxel World narrowphase (with internal-edge seam filtering)
-        std::vector<ContactConstraint6D> body_world_raw;
+        // 1. Body vs Voxel World narrowphase (with internal-edge seam filtering & soft canopy crush)
+        std::vector<ContactConstraint6D> body_world_hard;
+        std::vector<ContactConstraint6D> body_world_soft;
         for (std::size_t i = 0; i < nb; ++i) {
             auto& st = *bodies[i].state;
             if (st.sleeping) continue;
             const auto& col = *bodies[i].collider;
-            body_world_raw.clear();
+            body_world_hard.clear();
+            body_world_soft.clear();
 
             for (const auto& pr : col.proxies) {
                 const Vec3d wp = st.com_pos + rot_mats[i].mul(pr.local_offset);
@@ -602,6 +796,7 @@ bool step_rigid6d_simulation(
 
                 double best_cell_depth = 0.0;
                 ContactConstraint6D best_cell_contact{};
+                Vec3 best_tcell{};
                 bool found_cell = false;
 
                 for (std::int64_t cz = z0; cz <= z1; ++cz) {
@@ -610,6 +805,9 @@ bool step_rigid6d_simulation(
                             const Vec3 tcell{cx, cy, cz};
                             const Voxel tv = get_terrain(tcell);
                             if (!is_solid_terrain_voxel(tv)) continue;
+
+                            const bool tv_soft = is_soft_crushable_voxel(tv);
+                            const bool contact_soft = pr.soft_canopy() || tv_soft;
 
                             const Vec3d bmin{double(cx), double(cy), double(cz)};
                             const Vec3d bmax{double(cx + 1), double(cy + 1), double(cz + 1)};
@@ -630,25 +828,26 @@ bool step_rigid6d_simulation(
                                 n = diff * (1.0 / dist);
                                 depth = kProxyRadius - dist;
 
-                                // Eliminate internal voxel-grid seam normals between adjacent solid blocks!
+                                // Eliminate internal voxel-grid seam normals between adjacent blocks!
                                 Vec3d filtered = n;
-                                if (filtered.x > 1e-4 && solid_terrain({cx + 1, cy, cz})) filtered.x = 0.0;
-                                else if (filtered.x < -1e-4 && solid_terrain({cx - 1, cy, cz})) filtered.x = 0.0;
-                                if (filtered.y > 1e-4 && solid_terrain({cx, cy + 1, cz})) filtered.y = 0.0;
-                                else if (filtered.y < -1e-4 && solid_terrain({cx, cy - 1, cz})) filtered.y = 0.0;
-                                if (filtered.z > 1e-4 && solid_terrain({cx, cy, cz + 1})) filtered.z = 0.0;
-                                else if (filtered.z < -1e-4 && solid_terrain({cx, cy, cz - 1})) filtered.z = 0.0;
+                                auto seam_solid = [&](Vec3 nb_p) {
+                                    return contact_soft ? solid_terrain(nb_p) : hard_terrain(nb_p);
+                                };
+                                if (filtered.x > 1e-4 && seam_solid({cx + 1, cy, cz})) filtered.x = 0.0;
+                                else if (filtered.x < -1e-4 && seam_solid({cx - 1, cy, cz})) filtered.x = 0.0;
+                                if (filtered.y > 1e-4 && seam_solid({cx, cy + 1, cz})) filtered.y = 0.0;
+                                else if (filtered.y < -1e-4 && seam_solid({cx, cy - 1, cz})) filtered.y = 0.0;
+                                if (filtered.z > 1e-4 && seam_solid({cx, cy, cz + 1})) filtered.z = 0.0;
+                                else if (filtered.z < -1e-4 && seam_solid({cx, cy, cz - 1})) filtered.z = 0.0;
 
                                 const double fn = filtered.norm();
-                                if (fn <= 1e-6) continue; // Completely internal shared edge/corner
+                                if (fn <= 1e-6) continue;
                                 if (std::abs(fn - 1.0) > 1e-4) {
                                     n = filtered * (1.0 / fn);
-                                    // Project penetration onto the exposed face normal
                                     depth *= n.dot(diff * (1.0 / dist));
                                     if (depth <= 1e-6) continue;
                                 }
                             } else {
-                                // Proxy center is inside the terrain voxel: find nearest exposed face!
                                 struct FaceEscape { Vec3 nb; Vec3d normal; double dist_to_face; };
                                 const FaceEscape faces[6] = {
                                     {{cx, cy + 1, cz}, {0.0, 1.0, 0.0}, bmax.y - wp.y},
@@ -661,7 +860,8 @@ bool step_rigid6d_simulation(
                                 double min_face = std::numeric_limits<double>::infinity();
                                 Vec3d best_n{0.0, 1.0, 0.0};
                                 for (const auto& f : faces) {
-                                    if (!solid_terrain(f.nb) && f.dist_to_face < min_face) {
+                                    const bool open_nb = contact_soft ? !solid_terrain(f.nb) : !hard_terrain(f.nb);
+                                    if (open_nb && f.dist_to_face < min_face) {
                                         min_face = f.dist_to_face;
                                         best_n = f.normal;
                                     }
@@ -675,7 +875,11 @@ bool step_rigid6d_simulation(
                                 cpoint = wp + n * min_face;
                             }
 
-                            if (depth > best_cell_depth) {
+                            // Prefer hard structural contacts over soft canopy contacts at the same proxy
+                            const double eff_score = contact_soft ? (depth * 0.25) : (depth + 2.0);
+                            const double prev_score = !found_cell ? -1.0
+                                : (best_cell_contact.soft_canopy_contact ? (best_cell_depth * 0.25) : (best_cell_depth + 2.0));
+                            if (eff_score > prev_score) {
                                 double mu_a = 0.58, e_a = 0.16, mu_b = 0.64, e_b = 0.15;
                                 material_surface_props(pr.material, mu_a, e_a);
                                 material_surface_props(tv, mu_b, e_b);
@@ -685,8 +889,13 @@ bool step_rigid6d_simulation(
                                 best_cell_contact.point = cpoint;
                                 best_cell_contact.normal = n;
                                 best_cell_contact.depth = depth;
-                                best_cell_contact.friction = std::sqrt(mu_a * mu_b);
-                                best_cell_contact.restitution = std::max(e_a, e_b);
+                                best_cell_contact.friction = contact_soft ? 0.22 : std::sqrt(mu_a * mu_b);
+                                best_cell_contact.restitution = contact_soft ? 0.0 : std::max(e_a, e_b);
+                                best_cell_contact.soft_canopy_contact = contact_soft;
+                                best_cell_contact.max_jn = contact_soft
+                                    ? (0.42 * kGravity * sub_dt)
+                                    : std::numeric_limits<double>::infinity();
+                                best_tcell = tcell;
                                 found_cell = true;
                             }
                         }
@@ -694,20 +903,33 @@ bool step_rigid6d_simulation(
                 }
 
                 if (found_cell) {
+                    if (pr.soft_canopy() || pr.thin_limb() || best_cell_depth > 0.08) {
+                        record_stressed(i, pr.cell);
+                    }
                     const Vec3d r_a = best_cell_contact.point - st.com_pos;
-                    const double vn = (st.lin_vel + st.ang_vel.cross(r_a)).dot(best_cell_contact.normal);
-                    if (-vn > best_impacts[i].normal_speed) {
-                        best_impacts[i].normal_speed = -vn;
-                        best_impacts[i].contact_world = best_cell_contact.point;
-                        best_impacts[i].hit_terrain = true;
+                    const Vec3d v_at = st.lin_vel + st.ang_vel.cross(r_a);
+                    const double vn = v_at.dot(best_cell_contact.normal);
+                    if (-vn > best_impacts[i].normal_speed || (!best_impacts[i].hit_terrain && best_cell_depth > 0.02)) {
+                        if (-vn > best_impacts[i].normal_speed) {
+                            best_impacts[i].normal_speed = -vn;
+                            best_impacts[i].impact_dir = v_at.normalized(-best_cell_contact.normal);
+                        }
+                        if (!best_cell_contact.soft_canopy_contact || !best_impacts[i].hit_terrain) {
+                            best_impacts[i].contact_world = best_cell_contact.point;
+                            best_impacts[i].hit_terrain = true;
+                            best_impacts[i].hit_terrain_cell = best_tcell;
+                        }
                     }
                     build_tangent_basis(best_cell_contact.normal, best_cell_contact.t1, best_cell_contact.t2);
-                    body_world_raw.push_back(best_cell_contact);
+                    if (best_cell_contact.soft_canopy_contact) body_world_soft.push_back(best_cell_contact);
+                    else body_world_hard.push_back(best_cell_contact);
                 }
             }
 
-            select_representative_contacts(body_world_raw, 16);
-            contacts.insert(contacts.end(), body_world_raw.begin(), body_world_raw.end());
+            select_representative_contacts(body_world_hard, 16);
+            select_representative_contacts(body_world_soft, 6);
+            contacts.insert(contacts.end(), body_world_hard.begin(), body_world_hard.end());
+            contacts.insert(contacts.end(), body_world_soft.begin(), body_world_soft.end());
         }
 
         // 2. Body vs Body 3D narrowphase (exact hull proxies vs rotated local voxel hash maps)
@@ -720,6 +942,8 @@ bool step_rigid6d_simulation(
                     aabb_max[i].z < aabb_min[j].z || aabb_min[i].z > aabb_max[j].z) {
                     continue;
                 }
+                const double rsum = bodies[i].collider->mass.bounding_radius + bodies[j].collider->mass.bounding_radius + 1.2;
+                if ((bodies[i].state->com_pos - bodies[j].state->com_pos).norm_sq() > rsum * rsum) continue;
                 pair_raw.clear();
 
                 auto test_one_way = [&](std::size_t probe_idx, std::size_t grid_idx, double sign_flip) {
@@ -770,6 +994,10 @@ bool step_rigid6d_simulation(
                                         depth = kProxyRadius;
                                     }
 
+                                    const bool soft_pair = pr.soft_canopy() || is_soft_crushable_voxel(git->second);
+                                    record_stressed(probe_idx, pr.cell);
+                                    record_stressed(grid_idx, {cx, cy, cz});
+
                                     // World normal from B (j) toward A (i)
                                     const Vec3d nw = rot_mats[grid_idx].mul(nl) * sign_flip;
                                     const Vec3d cpw = st_g.com_pos + rot_mats[grid_idx].mul(closest_l - st_g.local_com);
@@ -784,8 +1012,10 @@ bool step_rigid6d_simulation(
                                     c.point = cpw;
                                     c.normal = nw.normalized({0.0, 1.0, 0.0});
                                     c.depth = depth;
-                                    c.friction = std::sqrt(mu_a * mu_b);
-                                    c.restitution = std::max(e_a, e_b);
+                                    c.friction = soft_pair ? 0.22 : std::sqrt(mu_a * mu_b);
+                                    c.restitution = soft_pair ? 0.0 : std::max(e_a, e_b);
+                                    c.soft_canopy_contact = soft_pair;
+                                    c.max_jn = soft_pair ? (0.45 * kGravity * sub_dt) : std::numeric_limits<double>::infinity();
                                     build_tangent_basis(c.normal, c.t1, c.t2);
                                     pair_raw.push_back(c);
                                 }
@@ -802,18 +1032,27 @@ bool step_rigid6d_simulation(
                     bodies[i].state->sleep_time = 0.0;
                     bodies[j].state->sleeping = false;
                     bodies[j].state->sleep_time = 0.0;
-                    select_representative_contacts(pair_raw, 8);
+                    select_representative_contacts(pair_raw, 10);
                     for (const auto& pc : pair_raw) {
                         const auto& sa = *bodies[i].state;
                         const auto& sb = *bodies[j].state;
-                        const Vec3d vrel = (sa.lin_vel + sa.ang_vel.cross(pc.point - sa.com_pos)) -
-                                           (sb.lin_vel + sb.ang_vel.cross(pc.point - sb.com_pos));
+                        const Vec3d va = sa.lin_vel + sa.ang_vel.cross(pc.point - sa.com_pos);
+                        const Vec3d vb = sb.lin_vel + sb.ang_vel.cross(pc.point - sb.com_pos);
+                        const Vec3d vrel = va - vb;
                         const double closing = -vrel.dot(pc.normal);
                         if (closing > best_impacts[i].normal_speed) {
-                            best_impacts[i] = {bodies[i].id, closing, pc.point, false};
+                            best_impacts[i].normal_speed = closing;
+                            best_impacts[i].contact_world = pc.point;
+                            best_impacts[i].impact_dir = vrel.normalized(-pc.normal);
+                            best_impacts[i].hit_body = true;
+                            best_impacts[i].other_body_id = bodies[j].id;
                         }
                         if (closing > best_impacts[j].normal_speed) {
-                            best_impacts[j] = {bodies[j].id, closing, pc.point, false};
+                            best_impacts[j].normal_speed = closing;
+                            best_impacts[j].contact_world = pc.point;
+                            best_impacts[j].impact_dir = (-vrel).normalized(pc.normal);
+                            best_impacts[j].hit_body = true;
+                            best_impacts[j].other_body_id = bodies[i].id;
                         }
                     }
                     contacts.insert(contacts.end(), pair_raw.begin(), pair_raw.end());
@@ -821,11 +1060,11 @@ bool step_rigid6d_simulation(
             }
         }
 
-        // 2b. Immediate positional projection for any deep overlaps (> 0.20 vox) before velocity solve
+        // 2b. Immediate positional projection for deep hard overlaps (> 0.20 vox) before velocity solve
         for (int piter = 0; piter < kPositionIters && !contacts.empty(); ++piter) {
             bool any_deep = false;
             for (auto& c : contacts) {
-                if (c.depth <= 0.20) continue;
+                if (c.soft_canopy_contact || c.depth <= 0.20) continue;
                 any_deep = true;
                 const double corr_depth = std::min(0.30, (c.depth - 0.20) * 0.45);
                 auto& sa = *bodies[c.a].state;
@@ -886,11 +1125,15 @@ bool step_rigid6d_simulation(
             c.eff_t1 = eff_mass_along(c.t1);
             c.eff_t2 = eff_mass_along(c.t2);
 
-            const Vec3d va_at = sa.lin_vel + sa.ang_vel.cross(ra);
-            const double vn = (va_at - vb_at).dot(c.normal);
-            const double bounce = (vn < -9.0) ? (-c.restitution * vn) : 0.0;
-            const double baumgarte = (kBaumgarte / sub_dt) * std::max(0.0, c.depth - kSlop);
-            c.bias = std::max(bounce, baumgarte);
+            if (c.soft_canopy_contact) {
+                c.bias = 0.0;
+            } else {
+                const Vec3d va_at = sa.lin_vel + sa.ang_vel.cross(ra);
+                const double vn = (va_at - vb_at).dot(c.normal);
+                const double bounce = (vn < -9.0) ? (-c.restitution * vn) : 0.0;
+                const double baumgarte = (kBaumgarte / sub_dt) * std::max(0.0, c.depth - kSlop);
+                c.bias = std::max(bounce, baumgarte);
+            }
         }
 
         // 4. Projected Gauss-Seidel (Sequential Impulse) solver with isotropic 2D Coulomb friction cone
@@ -920,10 +1163,10 @@ bool step_rigid6d_simulation(
                     }
                 };
 
-                // Normal non-penetration impulse
+                // Normal non-penetration impulse (soft canopy contacts yield smoothly above max_jn)
                 const double vn = rel_vel().dot(c.normal);
                 double djn = (-vn + c.bias) * c.eff_n;
-                const double new_jn = std::max(0.0, c.jn + djn);
+                const double new_jn = std::clamp(c.jn + djn, 0.0, c.max_jn);
                 djn = new_jn - c.jn;
                 c.jn = new_jn;
                 if (std::abs(djn) > 1e-12) {
@@ -953,17 +1196,27 @@ bool step_rigid6d_simulation(
             }
         }
 
+        // Accumulate total normal impulse per body for static-weight limb snapping & foliage crush
+        for (const auto& c : contacts) {
+            if (c.jn > 0.0) {
+                best_impacts[c.a].normal_impulse += c.jn;
+                if (c.b >= 0) best_impacts[c.b].normal_impulse += c.jn;
+            }
+        }
+
         // 5. Symplectic pose integration
         for (std::size_t i = 0; i < nb; ++i) {
             auto& st = *bodies[i].state;
             if (st.sleeping) continue;
 
-            // Rolling & resting contact micro-damping when supported
-            bool in_contact = false;
+            bool in_hard_contact = false;
             for (const auto& c : contacts) {
-                if ((c.a == int(i) || c.b == int(i)) && c.jn > 0.0) { in_contact = true; break; }
+                if (!c.soft_canopy_contact && (c.a == int(i) || c.b == int(i)) && c.jn > 0.0) {
+                    in_hard_contact = true;
+                    break;
+                }
             }
-            if (in_contact) {
+            if (in_hard_contact) {
                 st.ang_vel *= std::max(0.0, 1.0 - 1.15 * sub_dt);
                 st.lin_vel *= std::max(0.0, 1.0 - 0.35 * sub_dt);
             }
@@ -971,7 +1224,6 @@ bool step_rigid6d_simulation(
             st.com_pos += st.lin_vel * sub_dt;
             st.orient = st.orient.integrate(st.ang_vel, sub_dt);
 
-            // Clamp inside valid world bounds
             const double r_lim = bodies[i].collider->mass.bounding_radius + 2.0;
             const double max_xz = double(coordinate_limit) - r_lim;
             const double max_y = double(vertical_coordinate_limit) - r_lim;
@@ -1012,8 +1264,10 @@ bool step_rigid6d_simulation(
 
     if (out_impacts) {
         out_impacts->clear();
-        for (const auto& imp : best_impacts) {
-            if (imp.normal_speed > 1.0) out_impacts->push_back(imp);
+        for (auto& imp : best_impacts) {
+            if (imp.normal_speed > 1.0 || imp.normal_impulse > 0.5 || !imp.stressed_local_cells.empty()) {
+                out_impacts->push_back(std::move(imp));
+            }
         }
     }
     return any_moved;

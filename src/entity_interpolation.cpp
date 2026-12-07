@@ -6,7 +6,7 @@ namespace voxgie {
 EntityInterpolation::Snapshot EntityInterpolation::sample(const Snapshot& authoritative,double now) {
     if(!std::isfinite(now))return authoritative;
     Snapshot result;result.reserve(authoritative.size());std::unordered_set<std::uint64_t> live;
-    constexpr double duration=.1,duration_6d=.062,teleport_limit=32;
+    constexpr double duration=.1,default_duration_6d=.034,teleport_limit=32;
     for(const auto& entity:authoritative) {
         live.insert(entity->id());
         if(const auto& p6=entity->pose6d()) {
@@ -15,44 +15,92 @@ EntityInterpolation::Snapshot EntityInterpolation::sample(const Snapshot& author
             const EntityPose6D& target=*p6;
             auto [it,inserted]=tracks6d_.try_emplace(
                 entity->id(),
-                Track6D{entity->revision(),target.com_pos,target.com_pos,target.orient,target.orient,target.local_com,now,duration_6d}
+                Track6D{entity->revision(),target.com_pos,target.com_pos,target.orient,target.orient,
+                        target.local_com,target.lin_vel,target.ang_vel,now,now,default_duration_6d}
             );
             auto& tr=it->second;
-            auto eval_pos=[&]() {
-                const double t=std::clamp((now-tr.started)/tr.duration,0.0,1.0);
-                return tr.from_pos+(tr.to_pos-tr.from_pos)*t;
+            auto eval_pos=[&]() -> Vec3d {
+                const double elapsed=now-tr.started;
+                if(elapsed<=0.0)return tr.from_pos;
+                if(!(tr.from_pos==tr.to_pos)) {
+                    if(elapsed<tr.duration) {
+                        const double t=elapsed/tr.duration;
+                        return tr.from_pos+(tr.to_pos-tr.from_pos)*t;
+                    }
+                    const double over=std::min(elapsed-tr.duration,0.055);
+                    if(over<=1e-6 || tr.lin_vel.norm_sq()<=1e-4)return tr.to_pos;
+                    const double eff=over*std::exp(-14.0*over);
+                    return tr.to_pos+tr.lin_vel*eff;
+                }
+                const double over=std::min(elapsed,0.055);
+                if(over<=1e-6 || tr.lin_vel.norm_sq()<=1e-4)return tr.to_pos;
+                const double eff=over*std::exp(-14.0*over);
+                return tr.to_pos+tr.lin_vel*eff;
             };
-            auto eval_orient=[&]() {
-                const double t=std::clamp((now-tr.started)/tr.duration,0.0,1.0);
-                return Quatd::slerp(tr.from_orient,tr.to_orient,t);
+            auto eval_orient=[&]() -> Quatd {
+                const double elapsed=now-tr.started;
+                if(elapsed<=0.0)return tr.from_orient;
+                if(!(tr.from_orient==tr.to_orient)) {
+                    if(elapsed<tr.duration) {
+                        const double t=elapsed/tr.duration;
+                        return Quatd::slerp(tr.from_orient,tr.to_orient,t);
+                    }
+                    const double over=std::min(elapsed-tr.duration,0.055);
+                    if(over<=1e-6 || tr.ang_vel.norm_sq()<=1e-5)return tr.to_orient;
+                    const double eff=over*std::exp(-14.0*over);
+                    return tr.to_orient.integrate(tr.ang_vel,eff);
+                }
+                const double over=std::min(elapsed,0.055);
+                if(over<=1e-6 || tr.ang_vel.norm_sq()<=1e-5)return tr.to_orient;
+                const double eff=over*std::exp(-14.0*over);
+                return tr.to_orient.integrate(tr.ang_vel,eff);
             };
             if(!inserted) {
+                auto adapt_duration=[&]() -> double {
+                    const double gap=now-tr.last_packet;
+                    if(gap>=0.008 && gap<=0.12) {
+                        return std::clamp(tr.duration*0.60+(gap+0.005)*0.40,0.022,0.080);
+                    }
+                    return tr.duration;
+                };
                 if(now<tr.started) {
-                    tr={entity->revision(),target.com_pos,target.com_pos,target.orient,target.orient,target.local_com,now,duration_6d};
+                    tr={entity->revision(),target.com_pos,target.com_pos,target.orient,target.orient,
+                        target.local_com,target.lin_vel,target.ang_vel,now,now,default_duration_6d};
                 } else if(tr.revision!=entity->revision()) {
                     const Quatd cur_q=eval_orient();
                     const Vec3d cur_p=eval_pos()+cur_q.rotate(target.local_com-tr.local_com);
+                    const double next_dur=adapt_duration();
                     if((cur_p-target.com_pos).norm()<=teleport_limit) {
-                        tr={entity->revision(),cur_p,target.com_pos,cur_q,target.orient,target.local_com,now,duration_6d};
+                        tr={entity->revision(),cur_p,target.com_pos,cur_q,target.orient,
+                            target.local_com,target.lin_vel,target.ang_vel,now,now,next_dur};
                     } else {
-                        tr={entity->revision(),target.com_pos,target.com_pos,target.orient,target.orient,target.local_com,now,duration_6d};
+                        tr={entity->revision(),target.com_pos,target.com_pos,target.orient,target.orient,
+                            target.local_com,target.lin_vel,target.ang_vel,now,now,default_duration_6d};
                     }
                 } else {
-                    const bool changed=!(tr.to_pos==target.com_pos) || !(tr.to_orient==target.orient) || !(tr.local_com==target.local_com);
-                    if(changed) {
+                    const bool pose_changed=!(tr.to_pos==target.com_pos) || !(tr.to_orient==target.orient) || !(tr.local_com==target.local_com);
+                    if(pose_changed) {
                         const Vec3d cur_p=eval_pos();
                         const Quatd cur_q=eval_orient();
+                        const double next_dur=adapt_duration();
                         if((cur_p-target.com_pos).norm()>teleport_limit) {
-                            tr={entity->revision(),target.com_pos,target.com_pos,target.orient,target.orient,target.local_com,now,duration_6d};
+                            tr={entity->revision(),target.com_pos,target.com_pos,target.orient,target.orient,
+                                target.local_com,target.lin_vel,target.ang_vel,now,now,default_duration_6d};
                         } else {
                             tr.from_pos=cur_p;
                             tr.from_orient=cur_q;
                             tr.to_pos=target.com_pos;
                             tr.to_orient=target.orient;
                             tr.local_com=target.local_com;
+                            tr.lin_vel=target.lin_vel;
+                            tr.ang_vel=target.ang_vel;
                             tr.started=now;
-                            tr.duration=duration_6d;
+                            tr.last_packet=now;
+                            tr.duration=next_dur;
                         }
+                    } else {
+                        tr.lin_vel=target.lin_vel;
+                        tr.ang_vel=target.ang_vel;
                     }
                 }
             }

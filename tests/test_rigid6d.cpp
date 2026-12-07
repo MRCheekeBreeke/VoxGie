@@ -7,6 +7,7 @@
 #include "voxgie/player_interpolation.hpp"
 #include "voxgie/player_model.hpp"
 #include "voxgie/scene.hpp"
+#include "voxgie/water.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -396,6 +397,265 @@ int main() {
         const auto sampled1 = pinterp.sample_avatars(parsed2, 10.03);
         CHECK(sampled1.size() == 1);
         CHECK(sampled1[0].right_arm_pitch > 0.4); // remote arm swing active!
+    }
+
+    // 7. Soft Canopy Crushing Under Trunk Weight (Leaves Never Act Like Concrete Wheels!)
+    //    & Two Adjacent Trees With Touching Crowns + Domino Tree Felling!
+    {
+        const auto dom_dir = base_dir / "domino_trees";
+        fs::create_directories(dom_dir);
+        World w;
+        Storage s(dom_dir);
+        s.load(w);
+        s.set_fast_io(true);
+        std::string err;
+
+        // Grounded solid stone foundation up to y=190
+        for (int y = 0; y <= 190; ++y) CHECK(s.set(w, {0, y, 0}, stone, err));
+        for (int x = -12; x <= 32; ++x)
+            for (int z = -14; z <= 14; ++z)
+                CHECK(s.set(w, {x, 190, z}, stone, err));
+
+        // Tree 1 at x = 0..1, z = 0..1, height y = 191..210 (2x2x20 = 80 wood voxels + heavy +X limb & crown)
+        for (int y = 191; y <= 210; ++y)
+            for (int x = 0; x <= 1; ++x)
+                for (int z = 0; z <= 1; ++z)
+                    CHECK(s.set(w, {x, y, z}, oak_wood, err));
+        // Heavy asymmetric bough toward +X so Tree 1 tips strongly into Tree 2!
+        for (int x = 2; x <= 6; ++x)
+            for (int y = 207; y <= 209; ++y)
+                for (int z = 0; z <= 1; ++z)
+                    CHECK(s.set(w, {x, y, z}, oak_wood, err));
+        // Wide leaf crown around Tree 1 (x = -3..7, z = -4..5, y = 205..212)
+        for (int y = 205; y <= 212; ++y)
+            for (int x = -3; x <= 7; ++x)
+                for (int z = -4; z <= 5; ++z)
+                    if (w.get({x, y, z}) == air && (x * x + z * z) <= 34)
+                        CHECK(s.set(w, {x, y, z}, oak_leaves, err));
+
+        // Tree 2 standing directly in the fall path at x = 11, z = 0..1 (slender 1x2x16 stem + crown)
+        // WITH ITS LEAF CROWN DIRECTLY TOUCHING TREE 1's CROWN at x = 7..8!
+        for (int y = 191; y <= 206; ++y)
+            for (int z = 0; z <= 1; ++z)
+                CHECK(s.set(w, {11, y, z}, birch_wood, err));
+        for (int y = 203; y <= 209; ++y)
+            for (int x = 7; x <= 14; ++x)
+                for (int z = -3; z <= 4; ++z)
+                    if (w.get({x, y, z}) == air)
+                        CHECK(s.set(w, {x, y, z}, birch_leaves, err));
+
+        Scene scene(w, s);
+        scene.set_rigid6d_mode(true);
+        // Chop the base of Tree 1 cleanly across y = 191:
+        // Touching birch_leaves MUST NOT hold Tree 1 suspended in mid-air, and heavy +X bough tips it into Tree 2!
+        for (int x = 0; x <= 1; ++x)
+            for (int z = 0; z <= 1; ++z)
+                if (w.get({x, 191, z}) != air)
+                    CHECK(scene.break_blocks({x, 191, z}, 0, false) == "OK 1\n");
+        CHECK(scene.bodies().size() >= 1);
+        const std::size_t tree1_initial_cells = scene.bodies()[0].body.cells().size();
+
+        bool felled_second_tree = false;
+        for (int step = 0; step < 120; ++step) {
+            scene.tick(0.025, [](Vec3) { return false; });
+            if (scene.bodies().size() >= 2) felled_second_tree = true;
+        }
+        // Tree 1 smashed through Tree 2's crown & stem, felling Tree 2 as a second 6-DOF body!
+        CHECK(felled_second_tree);
+        // Leaves crushed into granular debris on impact instead of holding the trunk high in the air!
+        CHECK(!w.grains().empty());
+        CHECK(scene.bodies()[0].body.cells().size() < tree1_initial_cells);
+        CHECK(scene.bodies()[0].rigid6d->com_pos.y < 197.5);
+    }
+
+    // 8. Progressive Structural Bond Overload (Undercut Tree Neck & Cantilevered Soil/Wood Beams)
+    {
+        const auto load_dir = base_dir / "bond_overload";
+        fs::create_directories(load_dir);
+        World w;
+        Storage s(load_dir);
+        s.load(w);
+        s.set_fast_io(true);
+        std::string err;
+
+        for (int y = 0; y <= 190; ++y) CHECK(s.set(w, {0, y, 0}, stone, err));
+        for (int x = -8; x <= 28; ++x)
+            for (int z = -8; z <= 8; ++z)
+                CHECK(s.set(w, {x, 190, z}, stone, err));
+
+        // Heavy timber tower + overhanging crown (total > 220 wood voxels = > 132 kg)
+        // supported at y = 191 by 2 wood voxels (0,191,0) and (1,191,0)
+        CHECK(s.set(w, {0, 191, 0}, oak_wood, err));
+        CHECK(s.set(w, {1, 191, 0}, oak_wood, err));
+        for (int y = 192; y <= 202; ++y)
+            for (int x = 0; x <= 4; ++x)
+                for (int z = -2; z <= 2; ++z)
+                    CHECK(s.set(w, {x, y, z}, oak_wood, err));
+
+        Scene scene(w, s);
+        scene.set_rigid6d_mode(true);
+        // Chop ONLY (1, 191, 0): the remaining single wood neck (0, 191, 0) cannot hold >160 kg eccentric load
+        // and MUST snap immediately via `plan_anchored_load` without needing to break every voxel!
+        CHECK(scene.break_blocks({1, 191, 0}, 0, false) == "OK 1\n");
+        CHECK(!scene.bodies().empty());
+
+        // Also place an excessively long dirt cantilever via `notify_voxel_placed` and verify it snaps!
+        for (int y = 191; y <= 196; ++y) CHECK(s.set(w, {-4, y, 0}, stone, err));
+        for (int x = -3; x <= 4; ++x) {
+            CHECK(s.set(w, {x, 196, 0}, dirt, err));
+            scene.notify_voxel_placed({x, 196, 0});
+        }
+        for (int i = 0; i < 10; ++i) scene.tick(0.025, [](Vec3) { return false; });
+        CHECK(w.get({4, 196, 0}) != dirt); // cantilevered dirt snapped off!
+    }
+
+    // 9. Cohesive Soil Pit Slumping (`dirt` / `grass`) & Undermined Boulder Collapse
+    {
+        const auto soil_dir = base_dir / "soil_slump";
+        fs::create_directories(soil_dir);
+        World w;
+        Storage s(soil_dir);
+        s.load(w);
+        s.set_fast_io(true);
+        std::string err;
+
+        for (int y = 0; y <= 186; ++y) CHECK(s.set(w, {0, y, 0}, stone, err));
+        for (int x = -8; x <= 8; ++x)
+            for (int z = -8; z <= 8; ++z) {
+                CHECK(s.set(w, {x, 186, z}, stone, err));
+                for (int y = 187; y <= 193; ++y)
+                    CHECK(s.set(w, {x, y, z}, (y == 193) ? grass : dirt, err));
+            }
+        // Place a 4x4x3 stone boulder (48 voxels) resting purely on a thin dirt lip at x=1..4, y=194..196, z=-1..2
+        for (int x = 1; x <= 4; ++x)
+            for (int y = 194; y <= 196; ++y)
+                for (int z = -1; z <= 2; ++z)
+                    CHECK(s.set(w, {x, y, z}, stone, err));
+
+        Scene scene(w, s);
+        scene.set_rigid6d_mode(true);
+        // Excavate a steep pit at (-1..1, 189..193, 0) & undermine under the dirt lip!
+        CHECK(scene.break_blocks({0, 191, 0}, 2, false).starts_with("OK "));
+        for (int step = 0; step < 40; ++step) {
+            scene.tick(0.025, [](Vec3) { return false; });
+        }
+        // Steep dirt pit walls slumped into granular clumps at the bottom of the pit!
+        CHECK(!w.grains().empty());
+        // Once grains and collapsed boulder settle, scene reaches full sleep at zero CPU!
+        for (int step = 0; step < 140; ++step) {
+            if (!scene.has_activity()) break;
+            scene.tick(0.025, [](Vec3) { return false; });
+        }
+        CHECK(!scene.has_activity());
+    }
+
+    // 10. Hydrostatic Buoyancy in Water (Wood Floats, Stone Sinks) & Diagonal Finite-Water Equalization
+    {
+        const auto water_dir = base_dir / "water_buoyancy";
+        fs::create_directories(water_dir);
+        World w;
+        Storage s(water_dir);
+        s.load(w);
+        s.set_fast_io(true);
+        std::string err;
+
+        for (int y = 0; y <= 185; ++y) CHECK(s.set(w, {0, y, 0}, stone, err));
+        // Stone basin x = -8..8, z = -8..8, floor y = 185, walls y = 186..196, filled with water y = 186..194
+        {
+            std::unordered_map<Vec3, Chunk, Vec3Hash> basin_chunks;
+            auto put = [&](Vec3 p, Voxel v) {
+                auto a = address_of(p);
+                auto it = basin_chunks.find(a.chunk);
+                if (it == basin_chunks.end()) it = basin_chunks.emplace(a.chunk, w.chunk(a.chunk)).first;
+                it->second[index(a.x, a.y, a.z)] = v;
+            };
+            for (int x = -8; x <= 8; ++x)
+                for (int z = -8; z <= 8; ++z) {
+                    put({x, 185, z}, stone);
+                    for (int y = 186; y <= 196; ++y) {
+                        if (std::abs(x) == 8 || std::abs(z) == 8) put({x, y, z}, stone);
+                        else if (y <= 194) put({x, y, z}, water);
+                    }
+                }
+            std::vector<std::pair<Vec3, Chunk>> updates(basin_chunks.begin(), basin_chunks.end());
+            CHECK(s.set_chunks(w, updates, err));
+        }
+
+        // Wood log (4x3x3 = 36 oak_wood voxels, density 0.6 < water 1.0) suspended on 1 lamp at (-4, 196, 0)
+        CHECK(s.set(w, {-4, 196, 0}, red_lamp, err));
+        for (int x = -5; x <= -2; ++x)
+            for (int y = 197; y <= 199; ++y)
+                for (int z = -1; z <= 1; ++z)
+                    CHECK(s.set(w, {x, y, z}, oak_wood, err));
+
+        // Stone boulder (4x3x3 = 36 stone voxels, density 2.6 > water 1.0) suspended on 1 lamp at (3, 196, 0)
+        CHECK(s.set(w, {3, 196, 0}, red_lamp, err));
+        for (int x = 2; x <= 5; ++x)
+            for (int y = 197; y <= 199; ++y)
+                for (int z = -1; z <= 1; ++z)
+                    CHECK(s.set(w, {x, y, z}, stone, err));
+
+        Scene scene(w, s);
+        scene.set_rigid6d_mode(true);
+        CHECK(scene.break_blocks({-4, 196, 0}, 0, false) == "OK 1\n");
+        CHECK(scene.break_blocks({3, 196, 0}, 0, false) == "OK 1\n");
+        CHECK(scene.bodies().size() == 2);
+
+        for (int step = 0; step < 120; ++step) {
+            scene.tick(0.025, [](Vec3) { return false; });
+        }
+        const double wood_y = scene.bodies()[0].rigid6d->com_pos.y;
+        const double stone_y = scene.bodies()[1].rigid6d->com_pos.y;
+        // Wood log floats near the y=195 water surface, while stone boulder sinks to the y=186 floor!
+        CHECK(wood_y > 192.2);
+        CHECK(stone_y < 188.5);
+
+        // Diagonal finite-water flow check through a diagonal corner gap
+        WaterField wf(1);
+        wf.set({0, 10, 0}, 8);
+        const bool moved_diag = wf.tick([](Vec3 p) {
+            if (p.y == 9) return true; // solid floor
+            // Block both cardinal neighbors (1,10,0) and (0,10,1), leaving (1,10,1) & (-1,10,0) open:
+            return (p == Vec3{1, 10, 0}) || (p == Vec3{-1, 10, 0}) || (p == Vec3{0, 10, -1});
+        });
+        CHECK(moved_diag);
+        CHECK(wf.units() == 8);
+    }
+
+    // 11. Smooth Velocity-Extrapolated 6-DOF Client Interpolation (Zero Inter-Packet Stutter)
+    {
+        std::vector<BodyCell> cells;
+        for (int x = 0; x < 4; ++x)
+            for (int y = 0; y < 4; ++y)
+                for (int z = 0; z < 4; ++z)
+                    cells.push_back({{x, y, z}, oak_wood});
+        EntityPose6D p0{};
+        p0.com_pos = {0.0, 50.0, 0.0};
+        p0.local_com = {2.0, 2.0, 2.0};
+        p0.orient = Quatd{};
+        p0.lin_vel = {20.0, -10.0, 0.0};
+        p0.ang_vel = {0.0, 0.0, 2.0};
+        auto r0 = std::make_shared<const EntityReplica>(*EntityReplica::create_6d(501, 1, p0, cells));
+
+        EntityInterpolation interp;
+        EntityInterpolation::Snapshot snap{r0};
+        (void)interp.sample(snap, 1.000);
+        // Even before the next packet arrives at t=1.020, 120 Hz frames at 1.008 & 1.016 advance smoothly!
+        const auto f1 = interp.sample(snap, 1.008);
+        const auto f2 = interp.sample(snap, 1.016);
+        CHECK(f1[0]->pose6d()->com_pos.x > 0.05);
+        CHECK(f2[0]->pose6d()->com_pos.x > f1[0]->pose6d()->com_pos.x);
+
+        // Next 50 Hz packet arrives at t=1.020: transition must remain C^0 continuous with zero backward snap!
+        EntityPose6D p1 = p0;
+        p1.com_pos = {0.42, 49.78, 0.0};
+        p1.orient = Quatd::from_axis_angle({0.0, 0.0, 1.0}, 0.04);
+        auto r1 = std::make_shared<const EntityReplica>(*EntityReplica::create_6d(501, 1, p1, cells));
+        EntityInterpolation::Snapshot snap1{r1};
+        const auto f3 = interp.sample(snap1, 1.020);
+        const auto f4 = interp.sample(snap1, 1.028);
+        CHECK(std::abs(f3[0]->pose6d()->com_pos.x - f2[0]->pose6d()->com_pos.x) < 0.12);
+        CHECK(f4[0]->pose6d()->com_pos.x > f3[0]->pose6d()->com_pos.x);
     }
 
     fs::remove_all(base_dir);
