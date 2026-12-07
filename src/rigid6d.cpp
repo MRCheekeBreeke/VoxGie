@@ -350,6 +350,12 @@ BodyCollider6D BodyCollider6D::build(const VoxelBody::Cells& cells) {
     col.proxies.reserve(std::min<std::size_t>(256, col.surface_count));
     sample_hull_set(solid_surface, solid_budget);
     sample_hull_set(soft_surface, soft_budget);
+    std::sort(col.proxies.begin(), col.proxies.end(), [](const HullProxy6D& a, const HullProxy6D& b) {
+        if (a.soft_canopy() != b.soft_canopy()) return !a.soft_canopy();
+        if (a.cell.y != b.cell.y) return a.cell.y < b.cell.y;
+        if (a.cell.z != b.cell.z) return a.cell.z < b.cell.z;
+        return a.cell.x < b.cell.x;
+    });
     return col;
 }
 
@@ -629,7 +635,6 @@ bool step_rigid6d_simulation(
 {
     if (bodies.empty() || !std::isfinite(dt) || dt <= 0.0) return false;
     const double clamped_dt = std::min(dt, 0.05);
-    const int num_substeps = std::clamp(static_cast<int>(std::ceil(clamped_dt / 0.00625)), 3, 8);
     constexpr int kVelocityIters = 10;
     constexpr int kPositionIters = 3;
     constexpr double kGravity = 98.0; // voxels / s^2 (9.8 m/s^2 at 10 vox/m)
@@ -637,7 +642,6 @@ bool step_rigid6d_simulation(
     constexpr double kSlop = 0.012;
     constexpr double kBaumgarte = 0.20;
 
-    const double sub_dt = clamped_dt / double(num_substeps);
     const std::size_t nb = bodies.size();
 
     // Zero-allocation 2-way set-associative terrain probe cache across all substeps of this tick
@@ -788,17 +792,40 @@ bool step_rigid6d_simulation(
         }
     }
 
-    std::vector<Mat3d> rot_mats(nb);
-    std::vector<Mat3d> world_inv_i(nb);
-    std::vector<Vec3d> aabb_min(nb), aabb_max(nb);
-    std::vector<ContactConstraint6D> contacts;
-    contacts.reserve(nb * 12);
-    std::vector<ContactConstraint6D> body_world_hard;
-    body_world_hard.reserve(128);
-    std::vector<ContactConstraint6D> body_world_soft;
-    body_world_soft.reserve(64);
-    std::vector<ContactConstraint6D> pair_raw;
-    pair_raw.reserve(128);
+    bool any_awake_init = false;
+    double max_surf_spd = 0.0;
+    for (std::size_t i = 0; i < nb; ++i) {
+        const auto& st = *bodies[i].state;
+        if (!st.sleeping) {
+            any_awake_init = true;
+            const double spd = st.lin_vel.norm() + st.ang_vel.norm() * bodies[i].collider->mass.bounding_radius;
+            if (spd > max_surf_spd) max_surf_spd = spd;
+        }
+    }
+    if (!any_awake_init) {
+        if (out_impacts) out_impacts->clear();
+        return false;
+    }
+
+    const int num_substeps = std::clamp(static_cast<int>(std::ceil(clamped_dt / 0.00625)), 3, 8);
+    const double sub_dt = clamped_dt / double(num_substeps);
+
+    thread_local std::vector<Mat3d> rot_mats;
+    thread_local std::vector<Mat3d> world_inv_i;
+    thread_local std::vector<Vec3d> aabb_min, aabb_max;
+    thread_local std::vector<ContactConstraint6D> contacts;
+    thread_local std::vector<ContactConstraint6D> body_world_hard;
+    thread_local std::vector<ContactConstraint6D> body_world_soft;
+    thread_local std::vector<ContactConstraint6D> pair_raw;
+    rot_mats.resize(nb);
+    world_inv_i.resize(nb);
+    aabb_min.resize(nb);
+    aabb_max.resize(nb);
+    contacts.clear();
+    if (contacts.capacity() < nb * 12) contacts.reserve(nb * 12);
+    if (body_world_hard.capacity() < 128) body_world_hard.reserve(128);
+    if (body_world_soft.capacity() < 64) body_world_soft.reserve(64);
+    if (pair_raw.capacity() < 128) pair_raw.reserve(128);
 
     for (int sub = 0; sub < num_substeps; ++sub) {
         bool any_awake = false;
@@ -1230,7 +1257,8 @@ bool step_rigid6d_simulation(
         }
 
         // 4. Projected Gauss-Seidel (Sequential Impulse) solver with isotropic 2D Coulomb friction cone
-        for (int iter = 0; iter < kVelocityIters; ++iter) {
+        for (int iter = 0; iter < kVelocityIters && !contacts.empty(); ++iter) {
+            double max_delta = 0.0;
             for (auto& c : contacts) {
                 auto& sa = *bodies[c.a].state;
                 const double inv_ma = bodies[c.a].collider->mass.inv_mass;
@@ -1262,7 +1290,9 @@ bool step_rigid6d_simulation(
                 const double new_jn = std::clamp(c.jn + djn, 0.0, c.max_jn);
                 djn = new_jn - c.jn;
                 c.jn = new_jn;
-                if (std::abs(djn) > 1e-12) {
+                const double adn = std::abs(djn);
+                if (adn > max_delta) max_delta = adn;
+                if (adn > 1e-12) {
                     apply_impulse(c.normal * djn);
                 }
 
@@ -1283,10 +1313,13 @@ bool step_rigid6d_simulation(
                 const double djt2 = next_jt2 - c.jt2;
                 c.jt1 = next_jt1;
                 c.jt2 = next_jt2;
-                if (std::abs(djt1) > 1e-12 || std::abs(djt2) > 1e-12) {
+                const double adt = std::max(std::abs(djt1), std::abs(djt2));
+                if (adt > max_delta) max_delta = adt;
+                if (adt > 1e-12) {
                     apply_impulse(c.t1 * djt1 + c.t2 * djt2);
                 }
             }
+            if (iter >= 2 && max_delta < 1e-4) break;
         }
 
         // Accumulate total normal impulse per body for static-weight limb snapping & foliage crush

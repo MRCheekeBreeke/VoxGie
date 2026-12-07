@@ -6,6 +6,7 @@
 #include "voxgie/splashes.hpp"
 #include "voxgie/ui_glyphs.hpp"
 #include "voxgie/player.hpp"
+#include "voxgie/protocol.hpp"
 #include "voxgie/player_model.hpp"
 #include "voxgie/player_interpolation.hpp"
 #include "voxgie/server.hpp"
@@ -224,7 +225,7 @@ int main(int argc, char** argv) {
     session_log.write("hardware",{{"platform",SDL_GetPlatform()},{"cpu_cores",std::to_string(SDL_GetCPUCount())},{"system_ram_mb",std::to_string(SDL_GetSystemRAM())},{"cpu_cache_line",std::to_string(SDL_GetCPUCacheLineSize())}});
     if(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_TIMER)!=0) { session_log.write("error",{{"message","SDL init failed"},{"detail",SDL_GetError()}}); std::cerr<<"SDL: "<<SDL_GetError()<<'\n';return 1; }
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE,24);
-    SDL_Window* win=SDL_CreateWindow("VoxGie 0.0.6 - prototype",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,960,540,SDL_WINDOW_RESIZABLE);
+    SDL_Window* win=SDL_CreateWindow("VoxGie 0.0.7 - prototype",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,960,540,SDL_WINDOW_RESIZABLE);
     if(!win) { session_log.write("error",{{"message","window creation failed"},{"detail",SDL_GetError()}}); std::cerr<<"Window: "<<SDL_GetError()<<'\n';SDL_Quit();return 1; }
 
     int rw=settings.resolution, rh=rw*9/16;
@@ -1566,10 +1567,25 @@ int main(int argc, char** argv) {
                             else network.remove(hit.cell,brush_radius);
                         } else if(!(hit.entity && (hit.entity->rotation_pivot() || hit.entity->pose6d()))) {
                             const Voxel active_mat = hotbar_slots[static_cast<std::size_t>(hotbar_slot)];
-                            Vec3 place{hit.cell.x+std::int64_t(hit.normal.x),hit.cell.y+std::int64_t(hit.normal.y),hit.cell.z+std::int64_t(hit.normal.z)};
-                            auto a=address_of(place);
-                            const Voxel cur_place=sample(*cache,place,false);
-                            if(valid_voxel_position(place) && cache->get(a.chunk) && (cur_place==air || cur_place==water) && !entity_solid(*entities,place) && !entity_solid(picking,place) && (active_mat==water || !player_collides(player.feet,[&](Vec3 p){return p==place;}))) network.place(place,active_mat);
+                            const Vec3 place{
+                                hit.cell.x+static_cast<std::int64_t>(std::lround(hit.normal.x)),
+                                hit.cell.y+static_cast<std::int64_t>(std::lround(hit.normal.y)),
+                                hit.cell.z+static_cast<std::int64_t>(std::lround(hit.normal.z))
+                            };
+                            const auto a=address_of(place);
+                            if(valid_voxel_position(place) && cache->get(a.chunk)) {
+                                if(brush_radius == 0) {
+                                    const Voxel cur_place=sample(*cache,place,false);
+                                    if((cur_place==air || cur_place==water) &&
+                                       !entity_solid(*entities,place) &&
+                                       !entity_solid(picking,place) &&
+                                       (active_mat==water || !make_player_block_box(player.feet.x,player.feet.y,player.feet.z).contains(place))) {
+                                        network.place(place,active_mat,0);
+                                    }
+                                } else {
+                                    network.place(place,active_mat,brush_radius);
+                                }
+                            }
                         }
                     }
                 }
@@ -2041,7 +2057,7 @@ int main(int argc, char** argv) {
             const std::uint64_t dbg_seed = network.world_seed();
 
             // Left column
-            draw_dbg_left(0, "VOXGIE 0.0.6 (" + std::to_string(int(std::lround(fps))) + " FPS, " + fmt1(frame_ms) + " MS, SCENE " + fmt1(render_ms) + " MS)", {172, 244, 204, 255});
+            draw_dbg_left(0, "VOXGIE 0.0.7 (" + std::to_string(int(std::lround(fps))) + " FPS, " + fmt1(frame_ms) + " MS, SCENE " + fmt1(render_ms) + " MS)", {172, 244, 204, 255});
             draw_dbg_left(1, "C: " + std::to_string(gl_scene ? gl_scene->drawable_mesh_count() : cache.size()) + "/" + std::to_string(cache.size()) +
                              "  D: " + std::to_string(native_dist) + " (LOD " + std::to_string(total_dist) + ")  E: " + std::to_string(visual_entities.size()) +
                              "  P: " + std::to_string(others.size() + 1));

@@ -34,7 +34,8 @@ inline void append_int(std::string& dst, Int val) {
     if (ec == std::errc{}) dst.append(buf, static_cast<std::size_t>(ptr - buf));
 }
 }
-std::string handle_request(World& w, std::string_view line, Storage* storage, bool include_body_view) {
+std::string handle_request(World& w, std::string_view line, Storage* storage, bool include_body_view,
+                           const std::vector<PlayerBlockBox>* player_boxes) {
     std::array<std::string_view, 8> t{};
     const std::size_t tc = split_tokens(line, t);
     if (tc == 1 && t[0] == "HELLO") return include_body_view?"OK VOXGIE 8\n":"OK VOXGIE 9\n";
@@ -109,10 +110,15 @@ std::string handle_request(World& w, std::string_view line, Storage* storage, bo
         return out;
     }
     if (tc == 0 || (t[0] != "GET" && t[0] != "WATER" && t[0] != "SET" && t[0] != "CHUNK" && t[0] != "CHUNK_IF" && t[0] != "CHUNK_PACK" && t[0] != "BREAK" && t[0] != "PLACE")) return "ERR command\n";
-    if (tc != ((t[0] == "SET" || t[0] == "CHUNK_IF" || t[0] == "CHUNK_PACK" || t[0] == "BREAK" || t[0] == "PLACE") ? 5u : 4u)) return "ERR arguments\n";
-    Vec3 p; std::int64_t material = 0;
+    if (t[0] == "PLACE") {
+        if (tc != 5u && tc != 6u) return "ERR arguments\n";
+    } else if (tc != ((t[0] == "SET" || t[0] == "CHUNK_IF" || t[0] == "CHUNK_PACK" || t[0] == "BREAK") ? 5u : 4u)) {
+        return "ERR arguments\n";
+    }
+    Vec3 p; std::int64_t material = 0, place_radius = 0;
     if (!number(t[1], p.x) || !number(t[2], p.y) || !number(t[3], p.z) ||
-        ((t[0] == "SET" || t[0] == "CHUNK_IF" || t[0] == "CHUNK_PACK" || t[0] == "BREAK" || t[0] == "PLACE") && !number(t[4], material))) return "ERR arguments\n";
+        ((t[0] == "SET" || t[0] == "CHUNK_IF" || t[0] == "CHUNK_PACK" || t[0] == "BREAK" || t[0] == "PLACE") && !number(t[4], material)) ||
+        (t[0] == "PLACE" && tc == 6u && !number(t[5], place_radius))) return "ERR arguments\n";
     if (t[0] == "CHUNK" || t[0] == "CHUNK_IF" || t[0] == "CHUNK_PACK") {
         if (!valid_chunk_position(p)) return "ERR range\n";
         if (t[0] != "CHUNK" && material < -1) return "ERR arguments\n";
@@ -192,12 +198,112 @@ std::string handle_request(World& w, std::string_view line, Storage* storage, bo
     if (t[0] == "GET") return "OK " + std::to_string(include_body_view?w.view_get(p):material_of(w.get(p))) + "\n";
     if (t[0] == "WATER") return "OK " + std::to_string(water_amount(w.get(p))) + "\n";
     if (t[0] == "PLACE") {
-        if(material < red_lamp || material > water) return "ERR material\n";
-        if((w.view_get(p)!=air && w.get(p)!=water) || w.has_body_voxel(p)) return "ERR occupied\n";
-    } else {
-        if (material < 0 || material > max_material) return "ERR material\n";
-        if (w.has_body_voxel(p)) return "ERR occupied\n";
+        if (material <= air || material > max_material) return "ERR material\n";
+        if (place_radius < 0 || place_radius > max_brush_radius) return "ERR radius\n";
+        if (place_radius == 0) {
+            if ((w.view_get(p) != air && material_of(w.get(p)) != water) || w.has_body_voxel(p)) return "ERR occupied\n";
+            if (material != water && player_boxes) {
+                for (const auto& pb : *player_boxes) if (pb.contains(p)) return "ERR occupied\n";
+            }
+            if (material == water) {
+                if (w.water_units() - water_amount(w.get(p)) + 8 > max_water_units) return "ERR capacity\n";
+                auto a = address_of(p); auto chunk = w.chunk(a.chunk); chunk[index(a.x, a.y, a.z)] = make_water(8);
+                if (storage) { std::string error; return storage->set_chunks(w, {{a.chunk, chunk}}, error) ? "OK\n" : "ERR " + error + "\n"; }
+                return w.load_chunk(a.chunk, chunk) ? "OK\n" : "ERR capacity\n";
+            }
+            if (storage && storage->fast_io()) {
+                const auto a = address_of(p);
+                if (!w.can_modify(a.chunk)) return "ERR capacity\n";
+                Chunk chunk = w.chunk_ref(a.chunk);
+                chunk[index(a.x, a.y, a.z)] = static_cast<Voxel>(material);
+                std::string error;
+                return storage->stage_fast_chunks(w, {{a.chunk, chunk}}, error)
+                    ? "OK\n"
+                    : "ERR " + (error.empty() ? std::string("capacity") : error) + "\n";
+            }
+            if (storage) {
+                std::string error;
+                return storage->set(w, p, static_cast<Voxel>(material), error) ? "OK\n" : "ERR " + error + "\n";
+            }
+            return w.set(p, static_cast<Voxel>(material)) ? "OK\n" : "ERR capacity\n";
+        }
+        // Brush-radius placement (1..max_brush_radius): fill unoccupied sphere cells atomically.
+        const int r = static_cast<int>(place_radius);
+        const int r2 = r * r;
+        const Voxel placed_vox = (material == water) ? make_water(8) : static_cast<Voxel>(material);
+        std::unordered_map<Vec3, Chunk, Vec3Hash> changed;
+        changed.reserve(27);
+        int placed_count = 0;
+        std::uint64_t added_water = 0;
+        bool water_cap_hit = false;
+        const std::uint64_t cur_water_total = (material == water) ? w.water_units() : 0;
+        Vec3 last_chunk{std::numeric_limits<std::int64_t>::max(), 0, 0};
+        Chunk* last_mut = nullptr;
+        bool last_valid = false;
+
+        for (int dy = -r; dy <= r; ++dy) {
+            for (int dz = -r; dz <= r; ++dz) {
+                for (int dx = -r; dx <= r; ++dx) {
+                    if (dx * dx + dy * dy + dz * dz > r2) continue;
+                    const Vec3 q{p.x + dx, p.y + dy, p.z + dz};
+                    if (!valid_voxel_position(q) || w.has_body_voxel(q)) continue;
+                    if (material != water && player_boxes) {
+                        bool hit_player = false;
+                        for (const auto& pb : *player_boxes) if (pb.contains(q)) { hit_player = true; break; }
+                        if (hit_player) continue;
+                    }
+                    const auto a = address_of(q);
+                    if (!last_valid || !(a.chunk == last_chunk)) {
+                        last_chunk = a.chunk;
+                        last_valid = true;
+                        auto it = changed.find(a.chunk);
+                        last_mut = (it != changed.end()) ? &it->second : nullptr;
+                    }
+                    const std::size_t idx = index(a.x, a.y, a.z);
+                    const Chunk& raw_ref = last_mut ? *last_mut : w.chunk_ref(a.chunk);
+                    const Voxel cur = raw_ref[idx];
+                    const Voxel cur_mat = material_of(cur);
+                    if (material == water) {
+                        if (cur_mat != air && cur_mat != water) continue;
+                        if (cur == water || water_amount(cur) >= 8) continue;
+                        const std::uint64_t delta_u = 8u - water_amount(cur);
+                        if (cur_water_total + added_water + delta_u > max_water_units) {
+                            water_cap_hit = true;
+                            continue;
+                        }
+                        added_water += delta_u;
+                    } else {
+                        if (cur_mat != air && cur_mat != water) continue;
+                    }
+                    if (!last_mut) {
+                        auto [it, _] = changed.emplace(a.chunk, raw_ref);
+                        last_mut = &it->second;
+                    }
+                    (*last_mut)[idx] = placed_vox;
+                    ++placed_count;
+                }
+            }
+        }
+        if (placed_count == 0) return water_cap_hit ? "ERR capacity\n" : "ERR occupied\n";
+        std::size_t new_chunks = 0;
+        for (const auto& [c, chunk] : changed) { (void)chunk; if (!w.has_chunk(c)) ++new_chunks; }
+        if (new_chunks > w.remaining_chunks()) return "ERR capacity\n";
+        if (storage) {
+            std::vector<std::pair<Vec3, Chunk>> updates;
+            updates.reserve(changed.size());
+            for (const auto& item : changed) updates.push_back(item);
+            std::string error;
+            const bool ok = (storage->fast_io() && material != water)
+                ? storage->stage_fast_chunks(w, updates, error)
+                : storage->set_chunks(w, updates, error);
+            if (!ok) return "ERR " + (error.empty() ? std::string("capacity") : error) + "\n";
+        } else {
+            for (const auto& [c, chunk] : changed) if (!w.load_chunk(c, chunk)) return "ERR capacity\n";
+        }
+        return "OK\n";
     }
+    if (material < 0 || material > max_material) return "ERR material\n";
+    if (w.has_body_voxel(p)) return "ERR occupied\n";
     if(material==water) {
         if(w.water_units()-water_amount(w.get(p))+8>max_water_units)return "ERR capacity\n";
         auto a=address_of(p);auto chunk=w.chunk(a.chunk);chunk[index(a.x,a.y,a.z)]=make_water(8);

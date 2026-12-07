@@ -140,13 +140,51 @@ struct Client {
     // Heap allocation remains stable if the client vector moves during a pending TLS write.
     std::unique_ptr<std::string> tls_pending_write;std::chrono::steady_clock::time_point tls_deadline{};
     std::chrono::steady_clock::time_point last_progress{},partial_since{};
-    voxgie::RateBucket edit_budget{20,20},request_budget{1024,512};
+    voxgie::RateBucket edit_budget{40,40},request_budget{1024,512};
     bool pending_command=false,can_edit=true;std::string auth_identity;
 };
+template<class Int>
+inline void srv_append_int(std::string& dst, Int v) {
+    char buf[32];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    if (ec == std::errc{}) dst.append(buf, static_cast<std::size_t>(ptr - buf));
+}
+inline void srv_append_double(std::string& dst, double v, int prec) {
+    char buf[48];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v, std::chars_format::general, prec);
+    if (ec == std::errc{}) dst.append(buf, static_cast<std::size_t>(ptr - buf));
+    else dst.append("0");
+}
+inline void srv_append_fixed6(std::string& dst, double v) {
+    char buf[48];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v, std::chars_format::fixed, 6);
+    if (ec == std::errc{}) dst.append(buf, static_cast<std::size_t>(ptr - buf));
+    else dst.append("0.000000");
+}
+constexpr bool srv_space(char c) noexcept {
+    return c == ' ' || static_cast<unsigned>(static_cast<unsigned char>(c) - '\t') < 5u;
+}
+template<std::size_t N>
+std::size_t srv_split_tokens(std::string_view line, std::array<std::string_view, N>& out) noexcept {
+    std::size_t count = 0, i = 0;
+    while (i < line.size()) {
+        while (i < line.size() && srv_space(line[i])) ++i;
+        if (i >= line.size()) break;
+        std::size_t end = i + 1;
+        while (end < line.size() && !srv_space(line[end])) ++end;
+        if (count < out.size()) out[count] = line.substr(i, end - i);
+        ++count;
+        i = end;
+    }
+    return count;
+}
 std::string player_request(Client& client, const std::vector<Client>& clients, const std::string& line, std::uint64_t& next_id, const voxgie::World& world, voxgie::Scene* scene=nullptr) {
-    std::istringstream in(line); std::string cmd,extra; in >> cmd;
+    std::array<std::string_view, 12> toks{};
+    const std::size_t tc = srv_split_tokens(line, toks);
+    if (tc == 0) return {};
+    const std::string_view cmd = toks[0];
     if (cmd=="JOIN") {
-        if (in >> extra) return "ERR arguments\n";
+        if (tc != 1) return "ERR arguments\n";
         if (client.joined) return "ERR joined\n";
         client.joined=true; client.id=next_id++;
         client.nickname=client.auth_identity.empty()?"P"+std::to_string(client.id):client.auth_identity;
@@ -184,32 +222,29 @@ std::string player_request(Client& client, const std::vector<Client>& clients, c
         return "OK " + std::to_string(client.id) + " " + std::to_string(client.x) + " " + std::to_string(client.y) + " " + std::to_string(client.z) + "\n";
     }
     if (cmd!="STATE") return {};
-    std::vector<std::string> args;
-    for(std::string tok;in>>tok;) {
-        args.push_back(std::move(tok));
-        if(args.size()>10)return "ERR arguments\n";
-    }
-    if (args.size()!=3 && args.size()!=9) return "ERR arguments\n";
-    auto parse_d=[](const std::string& s,double& v)->bool {
-        std::istringstream ss(s); std::string ex;
-        return bool(ss>>v) && !(ss>>ex) && std::isfinite(v);
+    if (tc != 4 && tc != 10) return "ERR arguments\n";
+    auto parse_d=[](std::string_view s,double& v)->bool {
+        if(!s.empty() && s.front()=='+') s.remove_prefix(1);
+        if(s.empty()) return false;
+        auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+        return ec == std::errc{} && ptr == s.data() + s.size() && std::isfinite(v);
     };
     double x=0,y=0,z=0;
-    if (!parse_d(args[0],x) || !parse_d(args[1],y) || !parse_d(args[2],z)) return "ERR arguments\n";
+    if (!parse_d(toks[1],x) || !parse_d(toks[2],y) || !parse_d(toks[3],z)) return "ERR arguments\n";
     double yaw=0,pitch=0,vx=0,vy=0,vz=0;
     std::uint32_t flags=0;
-    if (args.size()==9) {
-        if(!parse_d(args[3],yaw) || !parse_d(args[4],pitch) ||
-           !parse_d(args[5],vx)  || !parse_d(args[6],vy)    || !parse_d(args[7],vz)) return "ERR arguments\n";
-        auto [fe,fec]=std::from_chars(args[8].data(),args[8].data()+args[8].size(),flags);
-        if(fec!=std::errc{} || fe!=args[8].data()+args[8].size()) return "ERR arguments\n";
+    if (tc == 10) {
+        if(!parse_d(toks[4],yaw) || !parse_d(toks[5],pitch) ||
+           !parse_d(toks[6],vx)  || !parse_d(toks[7],vy)    || !parse_d(toks[8],vz)) return "ERR arguments\n";
+        auto [fe,fec]=std::from_chars(toks[9].data(),toks[9].data()+toks[9].size(),flags);
+        if(fec!=std::errc{} || fe!=toks[9].data()+toks[9].size()) return "ERR arguments\n";
         if(std::abs(yaw)>1000.0 || std::abs(pitch)>4.0 ||
            std::abs(vx)>2000.0 || std::abs(vy)>2000.0 || std::abs(vz)>2000.0) return "ERR arguments\n";
     }
     if (!client.joined) return "ERR join\n";
     if (x < -double(voxgie::coordinate_limit) || x >= double(voxgie::coordinate_limit) || z < -double(voxgie::coordinate_limit) || z >= double(voxgie::coordinate_limit) || y < -double(voxgie::vertical_coordinate_limit) || y >= double(voxgie::vertical_coordinate_limit)) return "ERR range\n";
     const auto now_tp=std::chrono::steady_clock::now();
-    if (args.size()==9) {
+    if (tc == 10) {
         client.yaw=yaw; client.pitch=pitch;
         client.vx=vx; client.vy=vy; client.vz=vz;
         client.anim_flags=flags | voxgie::avatar_flag_oriented;
@@ -240,21 +275,30 @@ std::string player_request(Client& client, const std::vector<Client>& clients, c
             }
         }
     }
-    std::ostringstream body;
-    body<<std::fixed<<std::setprecision(6);
     unsigned count=0;
+    for (const auto& other:clients) if (other.joined && other.alive && !other.read_closed && other.id!=client.id) ++count;
+    if (count == 0) return "OK 0\n";
+    std::string out;
+    out.reserve(16 + count * 96);
+    out.append("OK ");
+    srv_append_int(out, count);
     for (const auto& other:clients) if (other.joined && other.alive && !other.read_closed && other.id!=client.id) {
-        ++count;
+        out.push_back(' '); srv_append_int(out, other.id);
+        out.push_back(' '); srv_append_fixed6(out, other.x);
+        out.push_back(' '); srv_append_fixed6(out, other.y);
+        out.push_back(' '); srv_append_fixed6(out, other.z);
         if(client.rigid6d_mode) {
             const std::uint32_t out_flags=other.has_pose?(other.anim_flags|voxgie::avatar_flag_oriented):0u;
-            body<<' '<<other.id<<' '<<other.x<<' '<<other.y<<' '<<other.z
-                <<' '<<other.yaw<<' '<<other.pitch
-                <<' '<<other.vx<<' '<<other.vy<<' '<<other.vz<<' '<<out_flags;
-        } else {
-            body<<' '<<other.id<<' '<<std::to_string(other.x)<<' '<<std::to_string(other.y)<<' '<<std::to_string(other.z);
+            out.push_back(' '); srv_append_fixed6(out, other.yaw);
+            out.push_back(' '); srv_append_fixed6(out, other.pitch);
+            out.push_back(' '); srv_append_fixed6(out, other.vx);
+            out.push_back(' '); srv_append_fixed6(out, other.vy);
+            out.push_back(' '); srv_append_fixed6(out, other.vz);
+            out.push_back(' '); srv_append_int(out, out_flags);
         }
     }
-    return "OK " + std::to_string(count) + body.str() + "\n";
+    out.push_back('\n');
+    return out;
 }
 struct SocialRoom {std::uint64_t sequence=0;std::deque<voxgie::SocialMessage> messages;};
 std::string social_request(Client& client,const std::vector<Client>& clients,SocialRoom& room,const std::string& line) {
@@ -289,34 +333,6 @@ std::string social_request(Client& client,const std::vector<Client>& clients,Soc
     for(const auto& c:clients)if(c.joined && c.alive && !c.read_closed) {++pc;players+=" "+std::to_string(c.id)+" "+voxgie::social_hex(c.nickname)+" "+std::to_string(c.ping);}
     for(const auto& m:room.messages)if(m.sequence>cursor) {++mc;messages+=" "+std::to_string(m.sequence)+" "+std::to_string(m.id)+" "+voxgie::social_hex(m.nickname)+" "+voxgie::social_hex(m.text);}
     return "OK "+std::to_string(room.sequence)+" "+(reset?"1":"0")+" "+std::to_string(pc)+players+" "+std::to_string(mc)+messages+"\n";
-}
-template<class Int>
-inline void srv_append_int(std::string& dst, Int v) {
-    char buf[32];
-    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
-    if (ec == std::errc{}) dst.append(buf, static_cast<std::size_t>(ptr - buf));
-}
-inline void srv_append_double(std::string& dst, double v, int prec) {
-    char buf[48];
-    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v, std::chars_format::general, prec);
-    if (ec == std::errc{}) dst.append(buf, static_cast<std::size_t>(ptr - buf));
-    else dst.append("0");
-}
-constexpr bool srv_space(char c) noexcept {
-    return c == ' ' || static_cast<unsigned>(static_cast<unsigned char>(c) - '\t') < 5u;
-}
-std::size_t srv_split_tokens(std::string_view line, std::array<std::string_view, 8>& out) noexcept {
-    std::size_t count = 0, i = 0;
-    while (i < line.size()) {
-        while (i < line.size() && srv_space(line[i])) ++i;
-        if (i >= line.size()) break;
-        std::size_t end = i + 1;
-        while (end < line.size() && !srv_space(line[end])) ++end;
-        if (count < out.size()) out[count] = line.substr(i, end - i);
-        ++count;
-        i = end;
-    }
-    return count;
 }
 std::string entity_request(voxgie::Scene& scene,const std::string& line,bool enabled,bool angular=false,bool rigid6d=false) {
     std::array<std::string_view, 8> t{};
@@ -546,7 +562,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
     if(local) {clients.push_back({invalid_socket, {}, {}, true, false});clients.back().peer="local";log.write("connect",{{"peer","local"}});}
     std::uint64_t next_id=0;
     SocialRoom social;
-    RateBucket global_edit_budget{80,80},global_request_budget{4096,4096};
+    RateBucket global_edit_budget{120,120},global_request_budget{4096,4096};
     std::size_t next_client_start=0;
     int result=0;
     using SimClock=std::chrono::steady_clock;
@@ -679,21 +695,43 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         // body snapshot (e.g. placing into its previous position).
         bool is_place=false;
         voxgie::Vec3 place_pos{};
+        int place_radius=0;
+        std::vector<voxgie::PlayerBlockBox> place_player_boxes;
         if(response.empty()) {
-            std::istringstream cmdline(c.input);std::string cmd;cmdline>>cmd;
-            if(cmd=="SET" || cmd=="PLACE") {
-                std::string error;if(!scene->checkpoint(error))response="ERR storage\n";
-                if(cmd=="PLACE") {
-                    std::int64_t px=0,py=0,pz=0;
-                    if(cmdline>>px>>py>>pz) { is_place=true; place_pos={px,py,pz}; }
+            std::array<std::string_view, 8> ptoks{};
+            const std::size_t ptc = srv_split_tokens(c.input, ptoks);
+            if(ptc > 0 && (ptoks[0]=="SET" || ptoks[0]=="PLACE")) {
+                if(ptoks[0]=="SET" || !storage->fast_io()) {
+                    std::string error;if(!scene->checkpoint(error))response="ERR storage\n";
+                }
+                if(ptoks[0]=="PLACE" && (ptc==5 || ptc==6)) {
+                    auto p_i64=[](std::string_view s, std::int64_t& n){
+                        auto [ep,ec]=std::from_chars(s.data(),s.data()+s.size(),n);
+                        return ec==std::errc{} && ep==s.data()+s.size();
+                    };
+                    std::int64_t px=0,py=0,pz=0,pm=0,pr=0;
+                    if(p_i64(ptoks[1],px) && p_i64(ptoks[2],py) && p_i64(ptoks[3],pz) && p_i64(ptoks[4],pm) &&
+                       (ptc==5 || p_i64(ptoks[5],pr))) {
+                        is_place=true;
+                        place_pos={px,py,pz};
+                        place_radius=static_cast<int>(std::clamp<std::int64_t>(pr,0,voxgie::max_brush_radius));
+                        if(place_radius > 0 && pm != voxgie::water) {
+                            for(const auto& cl:clients) {
+                                if(cl.joined && cl.alive && !cl.read_closed) {
+                                    place_player_boxes.push_back(voxgie::make_player_block_box(cl.x, cl.y, cl.z));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
         if(response.empty()) {
-            response=voxgie::handle_request(world, c.input, storage.get(),!c.entity_mode);
+            response=voxgie::handle_request(world, c.input, storage.get(), !c.entity_mode,
+                                            place_player_boxes.empty() ? nullptr : &place_player_boxes);
             if(is_place && response.starts_with("OK")) {
                 sync_rigid6d_state();
-                scene->notify_voxel_placed(place_pos);
+                scene->notify_region_placed(place_pos, place_radius);
             }
         }
         return response;
@@ -933,11 +971,17 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             }
         }
         const bool local_active=local && !clients.empty() && clients[0].fd==invalid_socket && clients[0].alive;
+        const bool local_pending=local_active && local->has_pending();
         const bool tick_due=physics_enabled && scene->has_activity() && SimClock::now()>=next_tick;
-        if(local_active && !buffered_tls && !buffered_work && !tick_due && fds.size()<=1) {
+        if(local_active && !local_pending && !buffered_tls && !buffered_work && !tick_due && fds.size()<=1) {
             local->wait_for_request(std::chrono::milliseconds(throttled_work?1:2));
         }
-        int ready = net_poll(fds.data(), fds.size(), (local_active || buffered_tls || buffered_work || tick_due)?0:throttled_work?10:(physics_enabled && scene->has_activity())?((scene->rigid6d_mode() || scene->has_rigid6d())?10:50):250);
+        const int poll_ms = (local_pending || buffered_tls || buffered_work || tick_due) ? 0
+                          : local_active ? 1
+                          : throttled_work ? 10
+                          : (physics_enabled && scene->has_activity()) ? ((scene->rigid6d_mode() || scene->has_rigid6d()) ? 10 : 50)
+                          : 250;
+        int ready = net_poll(fds.data(), fds.size(), poll_ms);
         if (ready < 0) { if (net_retry(net_error())) continue; log.write("error",{{"message","poll failed"},{"code",std::to_string(net_error())}}); std::perror("poll"); result=1; break; }
         const auto existing = clients.size();
         // Rotate the starting peer to avoid a busy first connection monopolizing

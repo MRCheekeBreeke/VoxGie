@@ -52,6 +52,80 @@ BondStrength realistic_bond_strength(Voxel raw) noexcept {
     default: return {};
     }
 }
+struct FastCellIndex {
+    struct Scratch {
+        std::vector<std::uint32_t> stamp;
+        std::vector<std::size_t> value;
+        std::uint32_t gen = 1;
+    };
+    Vec3 min_p{}, max_p{};
+    std::size_t sx = 0, sy = 0, sz = 0;
+    bool dense = false;
+    Scratch* scratch = nullptr;
+    const std::vector<BodyCell>* sorted_cells = nullptr;
+
+    void build(const std::vector<BodyCell>& cells) {
+        sorted_cells = &cells;
+        dense = false;
+        if (cells.empty()) return;
+        min_p = max_p = cells[0].position;
+        for (std::size_t i = 1; i < cells.size(); ++i) {
+            const Vec3 p = cells[i].position;
+            min_p.x = std::min(min_p.x, p.x); max_p.x = std::max(max_p.x, p.x);
+            min_p.y = std::min(min_p.y, p.y); max_p.y = std::max(max_p.y, p.y);
+            min_p.z = std::min(min_p.z, p.z); max_p.z = std::max(max_p.z, p.z);
+        }
+        const std::int64_t dx = max_p.x - min_p.x + 1;
+        const std::int64_t dy = max_p.y - min_p.y + 1;
+        const std::int64_t dz = max_p.z - min_p.z + 1;
+        if (dx > 0 && dy > 0 && dz > 0 && dx <= 256 && dy <= 256 && dz <= 256) {
+            const std::size_t vol = static_cast<std::size_t>(dx) * static_cast<std::size_t>(dy) * static_cast<std::size_t>(dz);
+            if (vol <= 524288u) {
+                thread_local Scratch tls{};
+                if (tls.stamp.size() < vol) {
+                    tls.stamp.resize(vol, 0u);
+                    tls.value.resize(vol, 0u);
+                }
+                if (++tls.gen == 0u) {
+                    std::fill(tls.stamp.begin(), tls.stamp.end(), 0u);
+                    tls.gen = 1u;
+                }
+                sx = static_cast<std::size_t>(dx);
+                sy = static_cast<std::size_t>(dy);
+                sz = static_cast<std::size_t>(dz);
+                scratch = &tls;
+                dense = true;
+                for (std::size_t i = 0; i < cells.size(); ++i) {
+                    const Vec3 p = cells[i].position;
+                    const std::size_t flat = (static_cast<std::size_t>(p.y - min_p.y) * sz +
+                                              static_cast<std::size_t>(p.z - min_p.z)) * sx +
+                                              static_cast<std::size_t>(p.x - min_p.x);
+                    tls.stamp[flat] = tls.gen;
+                    tls.value[flat] = i;
+                }
+            }
+        }
+    }
+
+    std::size_t find(Vec3 p, std::size_t none_val) const noexcept {
+        if (p.x < min_p.x || p.x > max_p.x || p.y < min_p.y || p.y > max_p.y || p.z < min_p.z || p.z > max_p.z) {
+            return none_val;
+        }
+        if (dense) {
+            const std::size_t flat = (static_cast<std::size_t>(p.y - min_p.y) * sz +
+                                      static_cast<std::size_t>(p.z - min_p.z)) * sx +
+                                      static_cast<std::size_t>(p.x - min_p.x);
+            return (scratch->stamp[flat] == scratch->gen) ? scratch->value[flat] : none_val;
+        }
+        const auto& cells = *sorted_cells;
+        auto it = std::lower_bound(cells.begin(), cells.end(), p,
+                                   [](const BodyCell& a, Vec3 b) { return less(a.position, b); });
+        return (it != cells.end() && it->position == p)
+            ? static_cast<std::size_t>(it - cells.begin())
+            : none_val;
+    }
+};
+
 std::uint32_t impact_load_multiplier(double speed) noexcept {
     if(!std::isfinite(speed) || speed<0 || speed>VoxelBody::fall_terminal_speed)return 0;
     // One voxel of stopping distance: kinetic energy / (mass * g * distance),
@@ -67,12 +141,13 @@ LoadPlan plan_static_load(const VoxelBody& body,const VoxelBody::Blocked& blocke
     std::vector<BodyCell> cells;cells.reserve(n);
     for(auto [p,v]:body.cells())cells.push_back({p,v});
     std::sort(cells.begin(),cells.end(),[](const BodyCell& a,const BodyCell& b){return less(a.position,b.position);});
-    std::unordered_map<Vec3,std::size_t,Vec3Hash> index;index.reserve(n);
     std::vector<std::uint64_t> loads(n);std::vector<BondStrength> strengths(n);
     for(std::size_t i=0;i<n;++i) {
-        index.emplace(cells[i].position,i);loads[i]=mass(cells[i].material);strengths[i]=strength(cells[i].material);
+        loads[i]=mass(cells[i].material);strengths[i]=strength(cells[i].material);
         if(!loads[i] || !strengths[i].vertical_grams || !strengths[i].horizontal_grams)return {};
     }
+    FastCellIndex fast_idx;
+    fast_idx.build(cells);
     // Build adjacency once so work is linear in cells and face bonds.
     constexpr auto none=std::numeric_limits<std::size_t>::max();
     std::vector<std::array<std::size_t,6>> neighbors(n);std::vector<int> distance(n,-1);
@@ -80,8 +155,8 @@ LoadPlan plan_static_load(const VoxelBody& body,const VoxelBody::Blocked& blocke
     for(std::size_t i=0;i<n;++i) {
         neighbors[i].fill(none);auto p=cells[i].position;
         for(std::size_t d=0;d<dirs.size();++d) {
-            auto v=dirs[d];auto it=index.find({p.x+v.x,p.y+v.y,p.z+v.z});
-            if(it!=index.end())neighbors[i][d]=it->second;
+            auto v=dirs[d];
+            neighbors[i][d]=fast_idx.find({p.x+v.x,p.y+v.y,p.z+v.z},none);
         }
         if(neighbors[i][3]==none) {
             Vec3 below{origin.x+p.x,origin.y+p.y-1,origin.z+p.z};
@@ -146,18 +221,17 @@ AnchoredLoadResult plan_anchored_load(
     std::vector<BodyCell> cells=input_cells;
     std::sort(cells.begin(),cells.end(),[](const BodyCell& a,const BodyCell& b){return less(a.position,b.position);});
 
-    std::unordered_map<Vec3,std::size_t,Vec3Hash> idx_map;
-    idx_map.reserve(n*2+8);
     std::vector<std::uint64_t> base_mass(n,0);
     std::vector<BondStrength> strengths(n);
     for(std::size_t i=0;i<n;++i) {
         cells[i].material=material_of(cells[i].material);
-        idx_map.emplace(cells[i].position,i);
         base_mass[i]=cell_load_grams(cells[i].position,cells[i].material);
         strengths[i]=strength(cells[i].material);
         if(!base_mass[i] || !strengths[i].vertical_grams || !strengths[i].horizontal_grams)return res;
     }
 
+    FastCellIndex fast_idx;
+    fast_idx.build(cells);
     constexpr auto none=std::numeric_limits<std::size_t>::max();
     std::vector<std::array<std::size_t,6>> neighbors(n);
     std::vector<std::uint64_t> ext_cap(n,0);
@@ -166,9 +240,9 @@ AnchoredLoadResult plan_anchored_load(
         const Vec3 p=cells[i].position;
         for(std::size_t d=0;d<6;++d) {
             const Vec3 nb{p.x+dirs[d].x,p.y+dirs[d].y,p.z+dirs[d].z};
-            auto it=idx_map.find(nb);
-            if(it!=idx_map.end()) {
-                neighbors[i][d]=it->second;
+            const std::size_t ni=fast_idx.find(nb,none);
+            if(ni!=none) {
+                neighbors[i][d]=ni;
             } else {
                 const Vec3 wp{origin.x+nb.x,origin.y+nb.y,origin.z+nb.z};
                 const Voxel ext=material_of(external_anchor_material(wp));

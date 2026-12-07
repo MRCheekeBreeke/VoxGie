@@ -1,4 +1,4 @@
-VoxGie 0.0.6 development build (prototype, Windows x64)
+VoxGie 0.0.7 development build (prototype, Windows x64)
 
 1. Extract the ENTIRE archive to a folder you can write to (not Program Files).
 2. Run PLAY.bat and choose Singleplayer, Servers, Settings, Language or Quit.
@@ -19,19 +19,21 @@ VoxGie 0.0.6 development build (prototype, Windows x64)
    worlds\my_world --generator islands), then PLAY.bat --port 27020.
    Do not open the same save simultaneously in singleplayer and a server.
 
-Controls:
-- WASD move, Ctrl sprint, mouse look, Space jump (walk mode).
-- F toggle flight (Space up, Shift down while flying).
-- Left click break blocks, Shift + mouse wheel changes break radius (0-5).
-- 1 / 2 / 3 select red / green / blue lamp, 4 selects water; right click places.
+Controls (fully customizable under Settings / Pause -> Controls):
+- WASD move with smooth inertia & swimming, Ctrl sprint, C crouch, Space jump.
+- F toggle flight (Space up, Shift down while flying), F5 cycle camera perspective.
+- Left click breaks blocks; right click places the selected block/sphere.
+- Shift + mouse wheel adjusts spherical brush radius (R0..R10) for both break & place.
+- 1..9 or mouse wheel selects hotbar slot; E opens full 37-block material picker;
+  middle click picks the targeted block into the active slot.
 - N steps time of day (dawn, day, sunset, night); time also advances smoothly.
-- T opens chat, Tab shows player list & ping, F3 toggles debug HUD & block inspector.
-- Esc pause, Q quit while paused.
+- T opens chat, Tab shows player list & ping, F3 toggles debug HUD & diagnostics.
+- Esc pause (Return to Main Menu or Quit), Q quit while paused.
 
-Graphics & Distant LOD:
+Graphics, Solar Shadows & Distant LOD:
 - Open Pause -> Graphics (or Settings in the main menu).
-- OpenGL 2.1 is the active game renderer (legacy RayCast/Vulkan settings migrate
-  automatically to OpenGL). VSync is off by default (press T in Graphics to toggle).
+- Real-time directional solar/lunar shadow mapping (2048x2048 PCF) casts crisp terrain,
+  tree and dynamic rigid-body shadows across the world.
 - D / Native Detail sets full-resolution voxel streaming radius (up to 63 chunks).
 - L / Total View enables multi-level Clipmap LOD rings (LOD 1..6, up to 2048 chunks)
   with watertight inter-ring skirts, hydrological water surfaces, distant trees/canopies
@@ -39,33 +41,20 @@ Graphics & Distant LOD:
 - E / Experimental -> X toggles LOD_DISTANT_X2 (doubles clipmap horizon up to
   4096 chunks / ~6.5 km using LOD 7). High distances increase RAM/VRAM/GPU load.
 
-World Generation, 12 Biomes, Hydrology & 12 New Natural Blocks:
-- New worlds (generator biomes-7) feature cave-free planetary relief at 1 voxel = 10 cm
-  (player height 18 voxels = 1.8 m): continental valleys, rolling hills & sopki, sheer
-  limestone/badlands escarpments, ravines, hummocks, sinkholes, high mountain ranges
-  with snowline and glaciers, meandering rivers, lowland lakes and alpine tarns.
-- 12 biomes: Temperate, Forest, Birch Grove, Taiga, Tundra, Steppe, Desert, Wetland,
-  Karst, Badlands, Alpine and Glacier, with smooth GPU turf tinting and 5 tree species
-  (oak, birch, maple, spruce, pine).
-- 12 new natural geological blocks (IDs 26..37): clay (26), silt (27), peat (28),
-  moss (29), podzol (30), limestone (31), sandstone (32), terracotta (33), slate (34),
-  granite (35), basalt (36) and glacial blue ice (37), plus translucent static water (25)
-  with specular sun reflections and underwater fog.
-- High-altitude volumetric 3D cumulus & cirrus clouds drift across the sky and respond
-  to dawn, noon, sunset and night lighting alongside sun, moon and stars.
-- Existing worlds keep their pinned generator in generator.txt. Create a new world
-  directory to explore the overhauled terrain, e.g.: PLAY.bat --world worlds\new
-  Make backups before upgrading; older builds cannot open saves containing new block IDs.
-
-World Physics & Saves:
-- World saves default to worlds\default beside the game executable. The X/Z boundary is
-  1048576 x 1048576 chunks; Y has a distant numeric guard. Multi-chunk edits use a
-  recovery journal; do not copy a running world.
-- Dynamic world physics remains disabled in gameplay: structures, sand, gravel and water
-  stay static (players can wade/swim through static water and break/place blocks in it).
+World Physics, Hydrostatics & Saves:
+- Full 50 Hz 6-DOF rigid body physics: undercut structures, boulders and felled trees
+  fracture along overloaded bonds, topple and roll with full 3D orientation, crush soft
+  canopy foliage on impact, slump cohesive/loose soils into granular debris, and float
+  in water according to material buoyancy. Dynamic bodies persist in VGO03 format.
+- Hydrostatic water refill: digging trenches or basins connected to rivers, lakes or
+  oceans smoothly floods them up to the natural water table.
+- World saves default to worlds\default beside the game executable. Make backups before
+  upgrading; older builds cannot open VGO03 6-DOF saves or new block IDs.
 
 Session Logs & Networking:
-- This build negotiates protocol v11, with v10/v9/v8 fallback when compatible.
+- This build negotiates protocol v12 (50 Hz 6-DOF entity poses, spherical PLACE R0..R10,
+  articulated 3D player avatars with nameplates & C1 Hermite interpolation), with
+  backward fallback to v11/v10/v9/v8 when compatible.
 - Session logs are stored locally under %LOCALAPPDATA%\VoxGie\logs (up to 32 x 8 MiB
   segments) and can record IP addresses, nicknames and chat; pass --no-session-log to
   disable. Never share keys with logs. See docs/session-logs.md and docs/protocol.md.

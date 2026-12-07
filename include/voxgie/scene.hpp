@@ -22,6 +22,7 @@ public:
     bool rigid6d_mode() const noexcept {return rigid6d_mode_;}
     void set_player_actors(std::vector<PlayerActor6D> actors);
     void notify_voxel_placed(Vec3 pos);
+    void notify_region_placed(Vec3 centre,int radius);
     void wake_region(Vec3 centre,int radius=2);
     bool tick(double dt,const std::function<bool(Vec3)>& external_blocked,bool angular_enabled=false,std::size_t max_angular_voxels=VoxelBody::max_rotating_voxels);
     bool step_player_footprint(double old_x,double old_y,double old_z,double new_x,double new_y,double new_z,bool& right_foot);
@@ -44,7 +45,7 @@ private:
     std::uint64_t next_id_=1;
     bool dirty_=false;
     std::size_t grain_cursor_=0,rotation_cursor_=0,load_cursor_=0;
-    std::unordered_map<std::uint64_t,std::uint64_t> next_topple_,next_load_check_;
+    std::unordered_map<std::uint64_t,std::uint64_t> next_topple_,next_load_check_,next_canopy_crush_;
     // Transient impacts wait their turn for the bounded structural solver.
     std::unordered_map<std::uint64_t,std::uint32_t> pending_impacts_;
     std::unordered_map<std::uint64_t,std::uint64_t> impact_energy_spent_;

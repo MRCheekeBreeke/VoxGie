@@ -6,6 +6,7 @@
 #include "voxgie/entity_stream.hpp"
 #include "voxgie/player_interpolation.hpp"
 #include "voxgie/player_model.hpp"
+#include "voxgie/protocol.hpp"
 #include "voxgie/scene.hpp"
 #include "voxgie/water.hpp"
 #include <algorithm>
@@ -751,6 +752,75 @@ int main() {
         CHECK(w.get({3, 0, 3}) == water && w.get({0, 0, 0}) == water);
         // Water must never rise above the y=0 surface level!
         CHECK(w.get({7, 1, 3}) == air && w.get({3, 1, 3}) == air);
+    }
+
+    // 14. Spherical PLACE Brush (R0..R10) + PlayerBlockBox Safety + Region Physics Wakeup
+    {
+        const auto sp_dir = base_dir / "world_sphere_place";
+        fs::create_directories(sp_dir);
+        World w(2048);
+        Storage s(sp_dir);
+        s.load(w);
+        w.set_terrain_version(TerrainVersion::flat);
+        s.set_fast_io(true);
+        Scene scene(w, s);
+        scene.set_rigid6d_mode(true);
+
+        // Stand a player right next to the sphere so part of R3 overlaps their hitbox
+        const std::vector<PlayerBlockBox> players{make_player_block_box(4.5, 19.0, 0.5)};
+        const std::string r3 = handle_request(w, "PLACE 0 20 0 " + std::to_string(int(stone)) + " 3", &s, true, &players);
+        CHECK(r3 == "OK\n");
+        // Centre & opposite side of R3 sphere placed, outside R3 remains air, player feet cell (x=2..3) stays clear!
+        CHECK(w.get({0, 20, 0}) == stone);
+        CHECK(w.get({-3, 20, 0}) == stone);
+        CHECK(w.get({-4, 20, 0}) == air);
+        CHECK(w.get({2, 20, 0}) == air);
+
+        // Place an R2 sand sphere suspended in mid-air and wake physics via notify_region_placed
+        const std::string rsand = handle_request(w, "PLACE 20 25 0 " + std::to_string(int(sand)) + " 2", &s, true, nullptr);
+        CHECK(rsand == "OK\n");
+        CHECK(w.get({20, 25, 0}) == sand);
+        scene.notify_region_placed({20, 25, 0}, 2);
+        for (int step = 0; step < 35; ++step) {
+            scene.tick(0.02, [](Vec3) { return false; });
+        }
+        // Suspended sand sphere must detach/crumble downward instead of hanging frozen at y=25!
+        CHECK(w.get({20, 25, 0}) == air);
+    }
+
+    // 15. Large-Brush (R6) Break + 6-DOF Tick Throughput Guard (Zero Multi-Second Stalls)
+    {
+        const auto perf_dir = base_dir / "world_perf_guard";
+        fs::create_directories(perf_dir);
+        World w(4096);
+        Storage s(perf_dir);
+        s.load(w);
+        w.set_terrain_version(TerrainVersion::realistic);
+        w.set_seed(1337u);
+        s.set_fast_io(true);
+        std::string err;
+        int gy = 0;
+        for (int y = 900; y >= -64; --y) {
+            const Voxel v = w.get({0, y, 0});
+            if (v != air && v != water && v != oak_leaves) { gy = y; break; }
+        }
+        for (int dy = 1; dy <= 12; ++dy)
+            CHECK(s.set(w, {0, gy + dy, 0}, oak_wood, err));
+        for (int dy = 9; dy <= 14; ++dy)
+            for (int dx = -3; dx <= 3; ++dx)
+                for (int dz = -3; dz <= 3; ++dz)
+                    if (dx * dx + dz * dz <= 10 && w.get({dx, gy + dy, dz}) == air)
+                        CHECK(s.set(w, {dx, gy + dy, dz}, oak_leaves, err));
+
+        Scene scene(w, s);
+        scene.set_rigid6d_mode(true);
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK(scene.break_blocks({0, gy + 1, 0}, 6, false).starts_with("OK "));
+        for (int step = 0; step < 30; ++step) {
+            scene.tick(0.02, [](Vec3) { return false; });
+        }
+        const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(elapsed_ms < 1500.0);
     }
 
     fs::remove_all(base_dir);

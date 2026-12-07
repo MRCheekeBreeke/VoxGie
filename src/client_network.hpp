@@ -57,7 +57,8 @@ class Network {
         for(const auto& oe:optimistic_edits_) if(chunk_in_box(c,oe.min_c,oe.max_c)) return true;
         return false;
     }
-    void apply_optimistic_edit(Vec3 p, int radius, Voxel material, std::uint64_t seq) {
+    void apply_optimistic_edit(Vec3 p, int radius, Voxel material, std::uint64_t seq,
+                               const std::vector<PlayerBlockBox>* player_boxes = nullptr) {
         const Vec3 lo_v{std::max<std::int64_t>(-coordinate_limit, p.x-radius),
                         std::max<std::int64_t>(-vertical_coordinate_limit, p.y-radius),
                         std::max<std::int64_t>(-coordinate_limit, p.z-radius)};
@@ -105,6 +106,13 @@ class Network {
                                     if(material==air) {
                                         if(cell!=air && cell!=water) { cell=air; chunk_modified=true; }
                                     } else {
+                                        if(cell!=air && cell!=water) continue;
+                                        if(material!=water && player_boxes) {
+                                            const Vec3 q{wx,wy,wz};
+                                            bool hit_player=false;
+                                            for(const auto& pb:*player_boxes) if(pb.contains(q)) { hit_player=true; break; }
+                                            if(hit_player) continue;
+                                        }
                                         if(cell!=material) { cell=material; chunk_modified=true; }
                                     }
                                 }
@@ -145,9 +153,13 @@ class Network {
                                 const int lx=int(wx-cx*chunk_edge), lz=int(wz-cz*chunk_edge);
                                 const std::size_t col_i=std::size_t(lx+16*lz);
                                 if(material!=air) {
-                                    if(p.y>new_sky->heights[col_i]) { new_sky->heights[col_i]=p.y; sky_mod=true; }
-                                    if(new_sky->filtered && !is_sky_translucent(material) && p.y>new_sky->solid[col_i]) {
-                                        new_sky->solid[col_i]=p.y; sky_mod=true;
+                                    const std::int64_t dx=wx-p.x, dz=wz-p.z;
+                                    const std::int64_t rem2=r2-dx*dx-dz*dz;
+                                    if(rem2<0) continue;
+                                    const std::int64_t col_top=std::min<std::int64_t>(hi_v.y, p.y+static_cast<std::int64_t>(std::sqrt(double(rem2))));
+                                    if(col_top>new_sky->heights[col_i]) { new_sky->heights[col_i]=col_top; sky_mod=true; }
+                                    if(new_sky->filtered && !is_sky_translucent(material) && col_top>new_sky->solid[col_i]) {
+                                        new_sky->solid[col_i]=col_top; sky_mod=true;
                                     }
                                 } else {
                                     if(hi_v.y>=new_sky->heights[col_i] || (new_sky->filtered && hi_v.y>=new_sky->solid[col_i])) {
@@ -559,13 +571,12 @@ class Network {
                 p=std::to_chars(p,buf+sizeof(buf),flags).ptr;
                 return std::string(buf,static_cast<std::size_t>(p-buf));
             };
-            const auto entity_period=rigid6d_mode?std::chrono::milliseconds(50):std::chrono::milliseconds(100);
+            const auto entity_period=rigid6d_mode?std::chrono::milliseconds(20):std::chrono::milliseconds(100);
             const auto state_period=rigid6d_mode?std::chrono::milliseconds(20):std::chrono::milliseconds(100);
             const auto now=Clock::now();
             const bool entity_due=entity_stream.refresh_needed() || now-last_entities>=entity_period;
             const bool state_due=now-last_state>=state_period;
-            if(state_entity_supported && ((entity_due && now-last_state>=(rigid6d_mode?std::chrono::milliseconds(18):std::chrono::milliseconds(50))) ||
-                                          (state_due && now-last_entities>=(rigid6d_mode?std::chrono::milliseconds(40):std::chrono::milliseconds(50))))) {
+            if(state_entity_supported && (state_due || (entity_due && now-last_state>=(rigid6d_mode?std::chrono::milliseconds(16):std::chrono::milliseconds(50))))) {
                 auto args=format_state_args();
                 if(!request("STATE_ENTITY"+args,response)) {fail("CONNECTION LOST");break;}
                 if(response=="ERR command" || response=="ERR capacity")state_entity_supported=false;
@@ -584,8 +595,9 @@ class Network {
             }
             if(entity_mode) {
                 bool page_failed=false;
-                const int page_burst=rigid6d_mode?12:4;
+                const int page_burst=rigid6d_mode?16:4;
                 for(int pi=0;pi<page_burst;++pi) {
+                    if(pi>0 && Clock::now()-last_state>=state_period)break;
                     auto cmd=entity_stream.next_page();
                     if(!cmd)break;
                     if(!request(*cmd,response) || !entity_stream.apply_page(response)) {page_failed=true;break;}
@@ -979,7 +991,7 @@ class Network {
                         std::lock_guard lock(mutex_);
                         edits_waiting=!edits_.empty() || !(centre_==scan_centre) || radius_!=scan_radius;
                     }
-                    if(edits_waiting || !refresh.empty() || cursor>=order->size()) break;
+                    if(edits_waiting || !refresh.empty() || cursor>=order->size() || Clock::now()-last_state>=state_period) break;
                     const Vec3 cand=(*order)[cursor];
                     if(sky_supported && !has_cached_sky(cand)) break;
                     ++cursor;
@@ -1242,21 +1254,29 @@ public:
         if(predict) apply_optimistic_edit(p,radius,air,seq);
         if(queued) wake_cv_.notify_one();
     }
-    void place(Vec3 p,Voxel material) {
+    void place(Vec3 p,Voxel material,int radius=0) {
+        radius=std::clamp(radius,0,max_brush_radius);
         std::uint64_t seq=0;
         bool predict=false, queued=false;
+        std::vector<PlayerBlockBox> pboxes;
         {
             std::lock_guard lock(mutex_);
             if(edits_.size()<32) {
                 seq=++next_edit_seq_;
-                edits_.push_back({p,0,material,0,0,seq});
+                edits_.push_back({p,radius,material,0,0,seq});
                 queued=true;
                 predict=connected_;
+                if(predict && material!=water) {
+                    pboxes.push_back(make_player_block_box(position_.x, position_.y, position_.z));
+                    for(const auto& rp:players_) {
+                        pboxes.push_back(make_player_block_box(rp.position.x, rp.position.y, rp.position.z));
+                    }
+                }
             } else {
                 message_="EDIT QUEUE FULL";
             }
         }
-        if(predict) apply_optimistic_edit(p,0,material,seq);
+        if(predict) apply_optimistic_edit(p,radius,material,seq,pboxes.empty()?nullptr:&pboxes);
         if(queued) wake_cv_.notify_one();
     }
     int terrain_version() {std::lock_guard lock(mutex_);return terrain_version_;}
