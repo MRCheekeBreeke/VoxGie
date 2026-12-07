@@ -1924,8 +1924,8 @@ public:
                 double min_extent;
             };
             static constexpr std::array<CloudDeckSpec,2> decks={{
-                {0,  7600.0, 11000.0, 168.0, 102.0,  0.0085, 0.0042, -0.0065, 0.96f,  92000.0},
-                {1, 26500.0, 28800.0, 252.0, 134.0,  0.0062, 0.0030,  0.0052, 0.72f, 140000.0}
+                {0,  7600.0, 11000.0, 114.4,  72.6,  0.0075, 0.0038, -0.0058, 0.96f,  92000.0},
+                {1, 26500.0, 28800.0, 184.8,  92.4,  0.0055, 0.0028,  0.0048, 0.72f, 140000.0}
             }};
             // Back-to-front vertical sort so high cirrus sits behind lower 3D cumulus when viewed from ground,
             // and lower 3D cumulus sea sits below high cirrus when flying at high altitude!
