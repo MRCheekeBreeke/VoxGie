@@ -814,7 +814,17 @@ class Network {
             }
             std::vector<Vec3> edit_sync_chunks;
             if (editing) {
-                auto cmd=edit_entity ? "ENTITY_BREAK "+std::to_string(edit_entity)+" "+std::to_string(edit_revision)+" "+std::to_string(target.x)+" "+std::to_string(target.y)+" "+std::to_string(target.z)+" "+std::to_string(edit_radius) : std::string(edit_material==air?"BREAK ":"PLACE ")+std::to_string(target.x)+" "+std::to_string(target.y)+" "+std::to_string(target.z)+" "+std::to_string(edit_material==air?edit_radius:int(edit_material));
+                const int clamped_er = std::clamp(edit_radius, 0, max_brush_radius);
+                auto cmd = edit_entity
+                    ? "ENTITY_BREAK " + std::to_string(edit_entity) + " " + std::to_string(edit_revision) + " " +
+                          std::to_string(target.x) + " " + std::to_string(target.y) + " " + std::to_string(target.z) + " " +
+                          std::to_string(clamped_er)
+                    : (edit_material == air
+                          ? ("BREAK " + std::to_string(target.x) + " " + std::to_string(target.y) + " " +
+                             std::to_string(target.z) + " " + std::to_string(clamped_er))
+                          : ("PLACE " + std::to_string(target.x) + " " + std::to_string(target.y) + " " +
+                             std::to_string(target.z) + " " + std::to_string(int(edit_material)) +
+                             (clamped_er > 0 ? (" " + std::to_string(clamped_er)) : "")));
                 if (!request(cmd,response)) { fail("CONNECTION LOST"); break; }
                 if(entity_mode) last_entities=Clock::time_point{};
                 if(!edit_entity) {
@@ -822,7 +832,7 @@ class Network {
                         std::lock_guard clock_guard(cache_mutex_);
                         std::erase_if(optimistic_edits_,[&](const ActiveOptimisticEdit& oe){return oe.seq==edit_seq;});
                     }
-                    const int er=(edit_material==air)?edit_radius:0;
+                    const int er = clamped_er;
                     const Vec3 lo_v{std::max<std::int64_t>(-coordinate_limit, target.x-er),
                                     std::max<std::int64_t>(-vertical_coordinate_limit, target.y-er),
                                     std::max<std::int64_t>(-coordinate_limit, target.z-er)};

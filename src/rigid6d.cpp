@@ -533,8 +533,15 @@ constexpr bool is_solid_terrain_voxel(Voxel v) noexcept {
     return v != air && v != water && !is_water(v);
 }
 
+constexpr bool is_wood_or_bark(Voxel v) noexcept {
+    return v == oak_bark || v == oak_wood || v == spruce_bark || v == spruce_wood ||
+           v == pine_bark || v == pine_wood || v == birch_bark || v == birch_wood ||
+           v == maple_bark || v == maple_wood;
+}
+
 constexpr bool is_soft_crushable_voxel(Voxel v) noexcept {
     const Voxel m = material_of(v);
+    if (is_grain(v) && (is_foliage(m) || is_wood_or_bark(m) || m == snow || m == moss)) return true;
     return is_foliage(m) || m == snow || m == moss ||
            m == red_lamp || m == green_lamp || m == blue_lamp;
 }
@@ -925,6 +932,16 @@ bool step_rigid6d_simulation(
                             const Vec3 tcell{cx, cy, cz};
                             const Voxel tv = get_terrain(tcell);
                             if (!is_solid_terrain_voxel(tv)) continue;
+                            if (is_grain(tv)) {
+                                const Voxel tm = material_of(tv);
+                                // Airborne falling grains of ANY material and settled organic/wood-chip/leaf
+                                // grains never block or bounce 6-DOF bodies; settled mineral ground grains
+                                // resting on solid support cushion impacts inelastically (zero restitution).
+                                if (is_foliage(tm) || is_wood_or_bark(tm) || tm == snow || tm == moss ||
+                                    !is_solid_terrain_voxel(get_terrain({cx, cy - 1, cz}))) {
+                                    continue;
+                                }
+                            }
 
                             const bool tv_soft = is_soft_crushable_voxel(tv);
                             const bool contact_soft = pr.soft_canopy() || tv_soft;
@@ -1010,7 +1027,7 @@ bool step_rigid6d_simulation(
                                 best_cell_contact.normal = n;
                                 best_cell_contact.depth = depth;
                                 best_cell_contact.friction = contact_soft ? 0.22 : std::sqrt(mu_a * mu_b);
-                                best_cell_contact.restitution = contact_soft ? 0.0 : std::max(e_a, e_b);
+                                best_cell_contact.restitution = (contact_soft || is_grain(tv)) ? 0.0 : std::max(e_a, e_b);
                                 best_cell_contact.soft_canopy_contact = contact_soft;
                                 best_cell_contact.max_jn = contact_soft
                                     ? (0.42 * kGravity * sub_dt)
@@ -1251,7 +1268,10 @@ bool step_rigid6d_simulation(
                 const Vec3d va_at = sa.lin_vel + sa.ang_vel.cross(ra);
                 const double vn = (va_at - vb_at).dot(c.normal);
                 const double bounce = (vn < -9.0) ? (-c.restitution * vn) : 0.0;
-                const double baumgarte = (kBaumgarte / sub_dt) * std::max(0.0, c.depth - kSlop);
+                // Cap velocity-level Baumgarte bias so voxel step edges and tree stumps
+                // never inject violent upward/lateral velocity spikes into tipping bodies;
+                // deep overlap is resolved inertia-free in the position projection pass below.
+                const double baumgarte = std::min(2.2, (kBaumgarte / sub_dt) * std::max(0.0, c.depth - kSlop));
                 c.bias = std::max(bounce, baumgarte);
             }
         }

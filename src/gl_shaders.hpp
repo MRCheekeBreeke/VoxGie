@@ -41,7 +41,9 @@ void main() {
     ambient=gl_Color.r;
     sunlight=gl_Color.g;
     seam_blend=1.0-gl_Color.b;
-    block_light=gl_MultiTexCoord0.xyz;
+    float lg_q=floor((gl_MultiTexCoord0.x+0.25)*0.0625);
+    float lr_q=gl_MultiTexCoord0.x-lg_q*16.0;
+    block_light=vec3(lr_q,lg_q,gl_MultiTexCoord0.y)*(1.0/15.0);
     material=gl_Color.a*255.0;
     vec3 eye_pos=(gl_ModelViewMatrix*local_position).xyz;
     vec3 w_rel_eye=view_to_world_rot*eye_pos;
@@ -135,8 +137,7 @@ float sample_sun_shadow(vec3 sc, float ndotl) {
 }
 void main() {
     if(unified_fog>0.5) {
-        float eff_d_early=max(horiz_distance,distance_to_eye*0.16);
-        if(eff_d_early>=max_distance*0.992) {
+        if(distance_to_eye>=max_distance*0.992) {
             gl_FragColor=vec4(sky_fog_color,1.0);
             return;
         }
@@ -221,7 +222,7 @@ void main() {
         vec3 hi_over=max(color-vec3(0.86),vec3(0.0));
         color=min(color,vec3(0.86))+hi_over/(vec3(1.0)+hi_over*4.5);
 
-        float eff_d=max(horiz_distance,distance_to_eye*0.16);
+        float eff_d=distance_to_eye;
         float d_norm=clamp(eff_d/max(max_distance,1.0),0.0,1.0);
         float aerial=smoothstep(0.18,0.90,d_norm)*0.24;
         float horizon=smoothstep(0.84,0.992,d_norm);

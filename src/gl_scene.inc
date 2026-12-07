@@ -25,16 +25,24 @@ struct GLSceneTiming {
     std::size_t lod_mesh_entries=0,lod_draws=0,lod_gpu_bytes=0;
 };
 class GLScene {
-    // Positions stay full precision for large/rotated entity geometry. Colour
-    // and axis normals use normalized bytes, shrinking terrain VBOs by 38%.
+    // Positions stay full precision for large/rotated entity geometry. Colour,
+    // axis normals, and packed 4+4+4-bit RGB block light compress VBOs to 24 B/vertex!
     struct Vertex {
-        float x,y,z;std::uint8_t r,g,b,a;std::int8_t nx,ny,nz,pad=0;float lr,lg,lb;
-        static std::uint8_t color(float v) {return static_cast<std::uint8_t>(std::lround(std::clamp(v,0.f,1.f)*255.f));}
-        static std::int8_t normal(float v) {return static_cast<std::int8_t>(std::lround(std::clamp(v,-1.f,1.f)*127.f));}
-        Vertex(float x_,float y_,float z_,float r_,float g_,float b_,float a_,float nx_,float ny_,float nz_,float lr_=0,float lg_=0,float lb_=0)
-            :x(x_),y(y_),z(z_),r(color(r_)),g(color(g_)),b(color(b_)),a(color(a_)),nx(normal(nx_)),ny(normal(ny_)),nz(normal(nz_)),lr(lr_),lg(lg_),lb(lb_) {}
+        float x,y,z;
+        std::uint8_t r,g,b,a;
+        std::int8_t nx,ny,nz,pad=0;
+        std::int16_t lx=0,ly=0;
+        static std::uint8_t color(float v) noexcept {return static_cast<std::uint8_t>(std::lround(std::clamp(v,0.f,1.f)*255.f));}
+        static std::int8_t normal(float v) noexcept {return static_cast<std::int8_t>(std::lround(std::clamp(v,-1.f,1.f)*127.f));}
+        static std::int16_t nibble(float v) noexcept {return static_cast<std::int16_t>(std::lround(std::clamp(v,0.f,1.f)*15.f));}
+        Vertex(float x_,float y_,float z_,float r_,float g_,float b_,float a_,float nx_,float ny_,float nz_,float lr_=0,float lg_=0,float lb_=0) noexcept
+            :x(x_),y(y_),z(z_),
+             r(color(r_)),g(color(g_)),b(color(b_)),a(color(a_)),
+             nx(normal(nx_)),ny(normal(ny_)),nz(normal(nz_)),
+             lx(static_cast<std::int16_t>(nibble(lr_)+nibble(lg_)*16)),
+             ly(nibble(lb_)) {}
     };
-    static_assert(sizeof(Vertex)==32);
+    static_assert(sizeof(Vertex)==24);
     struct Mesh { GLuint buffer=0; int count=0; std::array<std::uint64_t,36> signature{}; std::uint64_t checked_epoch=0; bool rejected=false; std::uint64_t memory_generation=0,priority_generation=0; std::size_t required_bytes=0,draw_index=no_drawable_mesh; };
     using LodSignature = typename LodMeshWorker<Vertex>::Signature;
     struct LodDrawable {
@@ -141,12 +149,17 @@ class GLScene {
     std::shared_ptr<const LodEditSnapshot> lod_edits_prev_;
     std::array<std::vector<LodTarget>,max_lod_level+1> lod_level_targets_{};
     std::array<std::size_t,max_lod_level+1> lod_ring_cursors_{};
+    std::array<std::size_t,max_lod_level+1> lod_frustum_cursors_{};
+    Vector lod_last_frustum_fwd_{};
+    bool lod_frustum_fwd_valid_=false;
     std::size_t lod_total_targets_=0;
     std::vector<LodCell> retiring_lod_cells_;
     std::size_t lod_cursor_=0, lod_frontier_idx_=0, lod_gpu_bytes_=0, lod_rejected_count_=0;
     std::uint64_t lod_memory_generation_=0, lod_checked_mem_gen_=0, lod_mesh_builds_=0;
     bool lod_scan_complete_=false;
+    std::size_t lod_base_budget_=384u*1024u*1024u;
     std::size_t lod_budget_=384u*1024u*1024u;
+    std::size_t detected_vram_mb_=0;
     std::unordered_set<Vec3,Vec3Hash> held_lod1_cells_;
     std::unordered_set<Vec3,Vec3Hash> held_lod2_cells_;
     std::unordered_set<LodCell,LodCellHash> suppressed_lod_cells_;
@@ -325,6 +338,8 @@ class GLScene {
         }
         for(auto& lt:lod_level_targets_)lt.clear();
         lod_ring_cursors_.fill(0);
+        lod_frustum_cursors_.fill(0);
+        lod_frustum_fwd_valid_=false;
         lod_total_targets_=0;
         retiring_lod_cells_.clear();
         lod_cursor_=0;
@@ -355,6 +370,8 @@ class GLScene {
         cands.reserve(lod_draw_meshes_.size());
         std::size_t reclaimable=0;
         for(const auto& m:lod_draw_meshes_) {
+            // Never evict an out-of-layout retiring parent VBO while its replacement children are still meshing!
+            if(!lod_layout_.contains_lod_cell(m.cell))continue;
             const double d2=lod_priority_distance(m.cell);
             if(d2>target_d2 && m.count>0) {
                 const std::size_t b=std::size_t(m.count)*sizeof(Vertex);
@@ -465,18 +482,20 @@ class GLScene {
            wz0>=coordinate_limit || wz0+cell_world<=-coordinate_limit) {
             return true;
         }
+        if(cell.level==lod_layout_.max_level) {
+            const double cx_world=double(lod_layout_.centre.x)*16.0+8.0;
+            const double cy_world=double(lod_layout_.centre.y)*16.0+8.0;
+            const double cz_world=double(lod_layout_.centre.z)*16.0+8.0;
+            const double wx=(double(cell.coord.x)+0.5)*double(cell_world)-cx_world;
+            const double wy=(double(cell.coord.y)+0.5)*double(cell_world)-cy_world;
+            const double wz=(double(cell.coord.z)+0.5)*double(cell_world)-cz_world;
+            const double max_r=double(lod_layout_.total_radius*16)+double(cell_world)*1.75;
+            if(wx*wx+wy*wy+wz*wz>max_r*max_r)return true;
+        }
         std::int64_t band_ly0=0, band_ly1=-1;
         lod_column_vertical_bounds(version,cell.level,cell.coord.x,cell.coord.z,band_ly0,band_ly1,world_seed);
         if((cell.coord.y<band_ly0 || cell.coord.y>band_ly1) && (!edits || edits->region_signature(cell)==0)) {
             return true;
-        }
-        if(cell.level==lod_layout_.max_level) {
-            const double cx_world=double(lod_layout_.centre.x)*16.0+8.0;
-            const double cz_world=double(lod_layout_.centre.z)*16.0+8.0;
-            const double wx=(double(cell.coord.x)+0.5)*double(cell_world)-cx_world;
-            const double wz=(double(cell.coord.z)+0.5)*double(cell_world)-cz_world;
-            const double max_r=double(lod_layout_.total_radius*16)+double(cell_world)*1.5;
-            if(wx*wx+wz*wz>max_r*max_r)return true;
         }
         return false;
     }
@@ -588,7 +607,7 @@ class GLScene {
         glVertexPointer_(3,GL_FLOAT,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,x)));
         glColorPointer_(4,GL_UNSIGNED_BYTE,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,r)));
         glNormalPointer_(GL_BYTE,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,nx)));
-        glTexCoordPointer_(3,GL_FLOAT,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,lr)));
+        glTexCoordPointer_(2,GL_SHORT,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,lx)));
         glDrawArrays_(GL_TRIANGLES,first,count);
     }
     void draw_vertices(GLuint buffer,int count) {
@@ -635,6 +654,28 @@ public:
         if(glGetString_) {
             if(const auto* r=glGetString_(GL_RENDERER)) gpu_renderer_str_=reinterpret_cast<const char*>(r);
             if(const auto* v=glGetString_(GL_VERSION))  gpu_version_str_=reinterpret_cast<const char*>(v);
+        }
+        if(glGetIntegerv_ && glGetError_) {
+            while(glGetError_()!=GL_NO_ERROR) {}
+            GLint nv_total_kb=0;
+            glGetIntegerv_(0x9048,&nv_total_kb); // GL_GPU_MEMORY_INFO_TOTAL_AVAILABLE_MEMORY_NVX
+            if(glGetError_()==GL_NO_ERROR && nv_total_kb>=131072) {
+                detected_vram_mb_=static_cast<std::size_t>(nv_total_kb)/1024u;
+            } else {
+                while(glGetError_()!=GL_NO_ERROR) {}
+                GLint ati_mem[4]={0,0,0,0};
+                glGetIntegerv_(0x87FB,ati_mem); // GL_VBO_FREE_MEMORY_ATI (AMD Radeon / RX series)
+                if(glGetError_()==GL_NO_ERROR && ati_mem[0]>=131072) {
+                    detected_vram_mb_=static_cast<std::size_t>(ati_mem[0])/1024u;
+                } else {
+                    while(glGetError_()!=GL_NO_ERROR) {}
+                    glGetIntegerv_(0x87FC,ati_mem); // GL_TEXTURE_FREE_MEMORY_ATI
+                    if(glGetError_()==GL_NO_ERROR && ati_mem[0]>=131072) {
+                        detected_vram_mb_=static_cast<std::size_t>(ati_mem[0])/1024u;
+                    }
+                }
+            }
+            while(glGetError_()!=GL_NO_ERROR) {}
         }
         auto load_fbo_proc=[](const char* core_name,const char* ext_name)->void* {
             void* p=SDL_GL_GetProcAddress(core_name);
@@ -820,6 +861,7 @@ public:
     std::size_t lod_mesh_count() const { return lod_meshes_.size(); }
     std::size_t lod_drawable_count() const { return lod_draw_meshes_.size(); }
     std::size_t lod_gpu_bytes() const { return lod_gpu_bytes_; }
+    std::size_t lod_budget_bytes() const noexcept { return lod_budget_; }
     int active_lod_levels() const { return lod_layout_.enabled ? lod_layout_.max_level : 0; }
     std::uint64_t lod_mesh_builds() const { return lod_mesh_builds_; }
     double current_fog_distance() const noexcept { return smooth_fog_dist_; }
@@ -829,6 +871,25 @@ public:
     std::uint64_t mesh_builds() const {return mesh_builds_;}
     std::size_t gpu_bytes() const {return gpu_bytes_;}
     std::size_t budget_bytes() const noexcept {return budget_;}
+    std::size_t detected_vram_mb() const noexcept {return detected_vram_mb_;}
+    void configure_auto_vram_budgets(int system_ram_mb) noexcept {
+        constexpr std::size_t mb = 1024ULL * 1024ULL;
+        std::size_t native_mb = 512;
+        std::size_t lod_mb = 512;
+        if (detected_vram_mb_ >= 6144) {
+            native_mb = 2048;
+            lod_mb = 2048;
+        } else if (detected_vram_mb_ >= 3400 || (detected_vram_mb_ == 0 && system_ram_mb >= 14000)) {
+            native_mb = 1536;
+            lod_mb = 1536;
+        } else if (detected_vram_mb_ >= 1700 || (detected_vram_mb_ == 0 && system_ram_mb >= 7500)) {
+            native_mb = 1024;
+            lod_mb = 1024;
+        }
+        budget_ = native_mb * mb;
+        lod_base_budget_ = lod_mb * mb;
+        lod_budget_ = lod_mb * mb;
+    }
     const std::string& gpu_renderer() const noexcept {return gpu_renderer_str_;}
     const std::string& gpu_version() const noexcept {return gpu_version_str_;}
     bool entity_budget_hit() const {return rejected_entities_>0;}
@@ -1130,6 +1191,19 @@ public:
                 clear_all_lod();
             }
         } else {
+            const std::size_t distance_lod_budget =
+                (total_chunks > 1024) ? (768ULL * 1024ULL * 1024ULL) :
+                ((total_chunks > 512) ? (512ULL * 1024ULL * 1024ULL) :
+                                        (384ULL * 1024ULL * 1024ULL));
+            const std::size_t desired_lod_budget = std::max(lod_base_budget_, distance_lod_budget);
+            if(desired_lod_budget != lod_budget_) {
+                const bool grew = (desired_lod_budget > lod_budget_);
+                lod_budget_ = desired_lod_budget;
+                if(grew && lod_rejected_count_ > 0) {
+                    ++lod_memory_generation_;
+                    lod_scan_complete_ = false;
+                }
+            }
             bool force_all_lod_levels=false;
             if(terrain_version!=lod_version_ || world_seed!=lod_seed_) {
                 lod_version_=terrain_version;
@@ -1202,10 +1276,11 @@ public:
                     if(ring_changed) {
                         lod_level_targets_[lvl]=build_lod_level_targets(lod_layout_,lvl,terrain_version,lod_edits.get(),world_seed);
                         lod_ring_cursors_[lvl]=0;
+                        lod_frustum_cursors_[lvl]=0;
                     }
                     total_targets+=lod_level_targets_[lvl].size();
                 }
-                for(int lvl=lod_layout_.max_level+1;lvl<=max_lod_level;++lvl){lod_level_targets_[lvl].clear();lod_ring_cursors_[lvl]=0;}
+                for(int lvl=lod_layout_.max_level+1;lvl<=max_lod_level;++lvl){lod_level_targets_[lvl].clear();lod_ring_cursors_[lvl]=0;lod_frustum_cursors_[lvl]=0;}
                 lod_total_targets_=total_targets;
                 lod_cursor_=0;
                 lod_frontier_idx_=0;
@@ -1223,7 +1298,7 @@ public:
             int lod_installed=0;
             if(lod_worker_ && (!lod_scan_complete_ || !lod_worker_->idle())) {
                 typename LodMeshWorker<Vertex>::Result result;
-                while(lod_installed<384 && Clock::now()-lod_start<std::chrono::milliseconds(4) && lod_worker_->pop(result)) {
+                while(lod_installed<512 && Clock::now()-lod_start<std::chrono::milliseconds(4) && lod_worker_->pop(result)) {
                     if(result.error)std::rethrow_exception(result.error);
                     if(!lod_layout_.contains_lod_cell(result.cell))continue;
                     const std::uint16_t bmask=lod_layout_.border_mask(result.cell.level,result.cell.coord);
@@ -1328,9 +1403,54 @@ public:
                         install_lod_mesh(target.cell,sig,encode_mesh(faces));
                     }
                 };
-                const int max_lod_builds=lod_worker_?256:32;
-                // Interleave across all clipmap LOD rings so distant mountain silhouettes (levels 3..max)
-                // stream in parallel instead of waiting behind thousands of near-ring LOD1 cells!
+                const int max_lod_builds=lod_worker_?384:32;
+                // Phase 1: Camera-frustum priority pass! Stream visible 3D octree cells directly in front
+                // of the player's gaze first (across all rings 1..max_level) before meshing off-screen backsides!
+                if(lod_worker_) {
+                    const Vector cam_fwd=look(yaw,pitch);
+                    const Vector cam_right{std::cos(yaw),0,-std::sin(yaw)};
+                    const Vector cam_up{-std::sin(yaw)*std::sin(pitch),std::cos(pitch),-std::cos(yaw)*std::sin(pitch)};
+                    const double fwd_dot=cam_fwd.x*lod_last_frustum_fwd_.x+cam_fwd.y*lod_last_frustum_fwd_.y+cam_fwd.z*lod_last_frustum_fwd_.z;
+                    if(!lod_frustum_fwd_valid_ || fwd_dot<0.978) {
+                        lod_frustum_cursors_.fill(0);
+                        lod_last_frustum_fwd_=cam_fwd;
+                        lod_frustum_fwd_valid_=true;
+                    }
+                    const ChunkFrustum prio_frustum(std::max(maxdist*1.08+256.0,1024.0),960.0/540.0);
+                    auto cell_in_frustum=[&](const LodCell& cell) noexcept {
+                        const double sc=double(std::int64_t{1}<<cell.level);
+                        const double ox=(double(cell.coord.x)+0.5)*16.0*sc-eye.x;
+                        const double oy=(double(cell.coord.y)+0.5)*16.0*sc-eye.y;
+                        const double oz=(double(cell.coord.z)+0.5)*16.0*sc-eye.z;
+                        const double vz=ox*cam_fwd.x+oy*cam_fwd.y+oz*cam_fwd.z;
+                        const double vx=ox*cam_right.x+oy*cam_right.y+oz*cam_right.z;
+                        const double vy=ox*cam_up.x+oy*cam_up.y+oz*cam_up.z;
+                        return prio_frustum.visible_scaled(vx,vy,vz,sc);
+                    };
+                    std::size_t frustum_probed=0;
+                    for(int pass=0;pass<64 && frustum_probed<3072 && lod_built<max_lod_builds && !lod_capacity.full();++pass) {
+                        if((pass&7)==0 && Clock::now()-lod_start>=std::chrono::milliseconds(2))break;
+                        bool any_vis=false;
+                        for(int lvl=1;lvl<=lod_layout_.max_level && lod_built<max_lod_builds && !lod_capacity.full();++lvl) {
+                            const auto& ring=lod_level_targets_[lvl];
+                            const int quota=(lvl==1)?3:((lvl==2)?2:1);
+                            int sent_lvl=0;
+                            while(lod_frustum_cursors_[lvl]<ring.size() && sent_lvl<quota && frustum_probed<3072 && !lod_capacity.full()) {
+                                const auto& tgt=ring[lod_frustum_cursors_[lvl]++];
+                                ++frustum_probed;
+                                any_vis=true;
+                                if(cell_in_frustum(tgt.cell)) {
+                                    const int prev_built=lod_built;
+                                    consider_lod(tgt);
+                                    if(lod_built>prev_built)++sent_lvl;
+                                    if(lod_built>=max_lod_builds)break;
+                                }
+                            }
+                        }
+                        if(!any_vis)break;
+                    }
+                }
+                // Phase 2: Interleave omnidirectional 360° background fill across all 3D LOD shells.
                 for(int pass=0;pass<64 && lod_built<max_lod_builds && !lod_capacity.full();++pass) {
                     if(!lod_worker_ && lod_built && Clock::now()-lod_start>=std::chrono::milliseconds(8))break;
                     if(lod_worker_ && (pass&7)==0 && Clock::now()-lod_start>=std::chrono::milliseconds(2))break;
@@ -1739,7 +1859,7 @@ public:
             const auto& m=native_items[di];
             const Vec3 c=m.coord;
             Vector offset{c.x*16.0+8-eye.x,c.y*16.0+8-eye.y,c.z*16.0+8-eye.z};
-            if(can_fog_cull && (offset.x*offset.x+offset.z*offset.z)>native_fog_r2 && (c.y*16+16)<7500)continue;
+            if(can_fog_cull && (offset.x*offset.x+offset.y*offset.y+offset.z*offset.z)>native_fog_r2 && (c.y*16+16)<7500)continue;
             double z=dot(offset,forward),x=dot(offset,right),y=dot(offset,up);
             if(!frustum.visible(x,y,z))continue;
             if(lod_layout_.enabled) {
@@ -1784,7 +1904,7 @@ public:
                 Vector offset{m.wx0+8.0*m.scale-eye.x,m.wy0+8.0*m.scale-eye.y,m.wz0+8.0*m.scale-eye.z};
                 if(can_fog_cull && (m.wy0+16.0*m.scale)<7500.0) {
                     const double r_lim=fog_cull_base+14.0*m.scale;
-                    if((offset.x*offset.x+offset.z*offset.z)>r_lim*r_lim)continue;
+                    if((offset.x*offset.x+offset.y*offset.y+offset.z*offset.z)>r_lim*r_lim)continue;
                 }
                 double z=dot(offset,forward),x=dot(offset,right),y=dot(offset,up);
                 if(!frustum.visible_scaled(x,y,z,m.scale))continue;

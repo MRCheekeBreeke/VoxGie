@@ -823,6 +823,129 @@ int main() {
         CHECK(elapsed_ms < 6000.0);
     }
 
+    // 16. Realistic Material-Dependent Grain Kinematics (Rock > Sand > Leaves)
+    {
+        const auto gkin_dir = base_dir / "world_grain_kinematics";
+        fs::create_directories(gkin_dir);
+        World w(2048);
+        Storage s(gkin_dir);
+        s.load(w);
+        w.set_terrain_version(TerrainVersion::flat);
+        s.set_fast_io(true);
+        std::string err;
+
+        auto put_grain = [](World& world, Storage& store, Vec3 p, Voxel mat) {
+            const auto a = address_of(p);
+            Chunk ch = world.chunk(a.chunk);
+            ch[index(a.x, a.y, a.z)] = make_grain(mat);
+            std::string e;
+            return store.set_chunks(world, {{a.chunk, ch}}, e);
+        };
+
+        // Drop stone, sand, and oak_leaves grains simultaneously from y = 260 in free air
+        CHECK(put_grain(w, s, {0, 260, 0}, stone));
+        CHECK(put_grain(w, s, {10, 260, 0}, sand));
+        CHECK(put_grain(w, s, {20, 260, 0}, oak_leaves));
+
+        Scene scene(w, s);
+        scene.set_rigid6d_mode(true);
+
+        // Advance 25 ticks of 20 ms (0.50 s of free fall)
+        for (int step = 0; step < 25; ++step) {
+            scene.tick(0.02, [](Vec3) { return false; });
+        }
+
+        auto find_grain_y = [&](std::int64_t x0, Voxel expected_mat) -> std::int64_t {
+            for (const Vec3 gp : w.grains()) {
+                if (std::abs(gp.x - x0) <= 4 && material_of(w.get(gp)) == expected_mat) {
+                    return gp.y;
+                }
+            }
+            return 9999;
+        };
+
+        const std::int64_t y_stone = find_grain_y(0, stone);
+        const std::int64_t y_sand = find_grain_y(10, sand);
+        const std::int64_t y_leaf = find_grain_y(20, oak_leaves);
+
+        // All three fell much faster than legacy, and dense rock outpaced sand which outpaced leaves!
+        CHECK(y_stone < 236);
+        CHECK(y_stone <= y_sand);
+        CHECK(y_sand < y_leaf);
+        CHECK(y_leaf < 245);
+    }
+
+    // 17. Smooth Tree Felling Through Loose Grains (Zero Grain Collisions/Bounces + Grain Displacement)
+    {
+        const auto smooth_dir = base_dir / "world_smooth_tree_fall";
+        fs::create_directories(smooth_dir);
+        World w(2048);
+        Storage s(smooth_dir);
+        s.load(w);
+        w.set_terrain_version(TerrainVersion::flat);
+        s.set_fast_io(true);
+        std::string err;
+
+        auto put_grain = [](World& world, Storage& store, Vec3 p, Voxel mat) {
+            const auto a = address_of(p);
+            Chunk ch = world.chunk(a.chunk);
+            ch[index(a.x, a.y, a.z)] = make_grain(mat);
+            std::string e;
+            return store.set_chunks(world, {{a.chunk, ch}}, e);
+        };
+
+        // Solid ground slab at y = 190
+        for (int x = -6; x <= 20; ++x)
+            for (int z = -6; z <= 6; ++z)
+                CHECK(s.set(w, {x, 190, z}, stone, err));
+
+        // Build a 12-voxel oak trunk at x=0, z=0, y=191..202 with an asymmetric +X canopy
+        for (int y = 191; y <= 202; ++y)
+            CHECK(s.set(w, {0, y, 0}, oak_wood, err));
+        for (int y = 199; y <= 203; ++y)
+            for (int x = 0; x <= 3; ++x)
+                for (int z = -1; z <= 1; ++z)
+                    if (w.get({x, y, z}) == air)
+                        CHECK(s.set(w, {x, y, z}, oak_leaves, err));
+
+        // Scatter loose crumbling bark, wood, sand, and leaf grains directly in the fall path & landing zone!
+        for (int x = 2; x <= 10; ++x) {
+            CHECK(put_grain(w, s, {x, 191, 0}, oak_bark));
+            CHECK(put_grain(w, s, {x, 195, 0}, oak_leaves));
+            CHECK(put_grain(w, s, {x, 198, 0}, sand));
+        }
+
+        Scene scene(w, s);
+        scene.set_rigid6d_mode(true);
+        // Chop base at (0, 191, 0) from (-1, 191, 0) so the tree tips smoothly toward +X
+        CHECK(scene.break_blocks({0, 191, 0}, 0, false).starts_with("OK "));
+        CHECK(!scene.bodies().empty());
+
+        int reversals = 0;
+        double prev_wz = 0.0;
+        for (int step = 0; step < 35; ++step) {
+            scene.tick(0.02, [](Vec3) { return false; });
+            if (scene.bodies().empty() || !scene.bodies()[0].rigid6d) break;
+            const auto& st = *scene.bodies()[0].rigid6d;
+            // Before hitting ground (com_pos.y > 193.5), tipping angular velocity around Z (-wz for +X lean)
+            // must never reverse sign from mid-air grain collisions!
+            if (st.com_pos.y > 194.0 && step >= 2) {
+                if (prev_wz < -0.05 && st.ang_vel.z > 0.05) ++reversals;
+                prev_wz = st.ang_vel.z;
+            }
+        }
+        CHECK(reversals == 0);
+
+        // Let tree finish landing and displacing settled grains
+        for (int step = 0; step < 90; ++step) {
+            if (!scene.tick(0.02, [](Vec3) { return false; })) break;
+        }
+        CHECK(!scene.bodies().empty());
+        CHECK(scene.bodies()[0].rigid6d.has_value());
+        // Trunk settled low onto the y=190 slab instead of perching on top of rigidified bark grains!
+        CHECK(scene.bodies()[0].rigid6d->com_pos.y < 193.0);
+    }
+
     fs::remove_all(base_dir);
     std::cout << "6-DOF rigid body physics, granular tree crumbling, VGO03 persistence, v12 streaming and articulated avatars verified\n";
     return 0;

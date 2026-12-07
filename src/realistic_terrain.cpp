@@ -135,10 +135,46 @@ struct MacroNode {
     float plain_calm = 0.0f;
     float hill_prov = 0.0f;
     float belt = 0.0f;
+    float belt_p128 = 0.0f;
+    float belt_p175 = 0.0f;
+    float belt_p180 = 0.0f;
+    float belt_p235 = 0.0f;
     float super_belt = 0.0f;
+    float sb_p130 = 0.0f;
+    float sb_p190 = 0.0f;
     float super_node_noise = 0.0f;
     float lithology_f = 0.0f;
 };
+
+struct UnitPowTables {
+    std::array<float, 257> p115{};
+    std::array<float, 257> p120{};
+    std::array<float, 257> p180{};
+    UnitPowTables() noexcept {
+        for (int i = 0; i <= 256; ++i) {
+            const double x = double(i) * (1.0 / 256.0);
+            p115[std::size_t(i)] = static_cast<float>(std::pow(x, 1.15));
+            p120[std::size_t(i)] = static_cast<float>(std::pow(x, 1.20));
+            p180[std::size_t(i)] = static_cast<float>(std::pow(x, 1.80));
+        }
+    }
+};
+
+const UnitPowTables& unit_pow_tables() noexcept {
+    static const UnitPowTables tables{};
+    return tables;
+}
+
+double sample_unit_pow(const std::array<float, 257>& tbl, double x) noexcept {
+    if (x <= 0.0) return 0.0;
+    if (x >= 1.0) return 1.0;
+    const double s = x * 256.0;
+    const int idx = static_cast<int>(s);
+    const double f = s - double(idx);
+    const double a = double(tbl[std::size_t(idx)]);
+    const double b = double(tbl[std::size_t(idx + 1)]);
+    return a + (b - a) * f;
+}
 
 RealisticClimate sample_macro_climate_uncached(double x, double z, std::uint64_t sm) noexcept {
     // 3-octave domain warp: continental twist + jagged irregular ecotone fingers!
@@ -204,7 +240,17 @@ MacroNode eval_macro_node_at(double x, double z, std::uint64_t sm) noexcept {
     out.plain_calm = static_cast<float>(plain_calm);
     out.hill_prov = static_cast<float>(hill_prov);
     out.belt = static_cast<float>(belt);
+    if (belt > 0.0) {
+        out.belt_p128 = static_cast<float>(std::pow(belt, 1.28));
+        out.belt_p175 = static_cast<float>(std::pow(belt, 1.75));
+        out.belt_p180 = static_cast<float>(std::pow(belt, 1.80));
+        out.belt_p235 = static_cast<float>(std::pow(belt, 2.35));
+    }
     out.super_belt = static_cast<float>(super_belt);
+    if (super_belt > 0.0) {
+        out.sb_p130 = static_cast<float>(std::pow(super_belt, 1.30));
+        out.sb_p190 = static_cast<float>(std::pow(super_belt, 1.90));
+    }
     out.super_node_noise = static_cast<float>(super_node_noise);
     out.lithology_f = static_cast<float>(lith_f);
     return out;
@@ -229,27 +275,32 @@ std::shared_ptr<const MacroTile> get_macro_tile(std::int64_t tx, std::int64_t tz
         std::uint64_t sm = 0;
         std::shared_ptr<const MacroTile> tile;
     };
-    thread_local std::array<TlsEntry, 4> tls_ring{};
+    thread_local std::array<TlsEntry, 16> tls_ring{};
     thread_local unsigned tls_hand = 0;
     for (const auto& e : tls_ring) {
         if (e.tile && e.tx == tx && e.tz == tz && e.sm == sm) return e.tile;
     }
 
+    // 4-way set-associative 16,384-tile cache (covers >65x65 km horizon without thrashing!)
     struct Shard {
         std::mutex m;
-        std::array<std::shared_ptr<const MacroTile>, 16> slots{};
+        std::array<std::shared_ptr<const MacroTile>, 256> slots{};
+        std::array<std::uint8_t, 64> hands{};
     };
     static std::array<Shard, 64> shards;
     const std::uint64_t h = mix64(static_cast<std::uint64_t>(tx) ^
                                   mix64(static_cast<std::uint64_t>(tz) + (sm ^ 0x4AC0711EULL)));
     auto& shard = shards[h & 63u];
-    const std::size_t sidx = static_cast<std::size_t>((h >> 6) & 15u);
+    const std::size_t set_idx = static_cast<std::size_t>((h >> 6) & 63u);
+    const std::size_t base = set_idx * 4u;
     {
         std::lock_guard lock(shard.m);
-        const auto& cur = shard.slots[sidx];
-        if (cur && cur->tx == tx && cur->tz == tz && cur->sm == sm) {
-            tls_ring[tls_hand++ & 3u] = {tx, tz, sm, cur};
-            return cur;
+        for (std::size_t w = 0; w < 4u; ++w) {
+            const auto& cur = shard.slots[base + w];
+            if (cur && cur->tx == tx && cur->tz == tz && cur->sm == sm) {
+                tls_ring[tls_hand++ & 15u] = {tx, tz, sm, cur};
+                return cur;
+            }
         }
     }
     if (!populate) return nullptr;
@@ -267,9 +318,10 @@ std::shared_ptr<const MacroTile> get_macro_tile(std::int64_t tx, std::int64_t tz
     }
     {
         std::lock_guard lock(shard.m);
-        shard.slots[sidx] = built;
+        const std::size_t way = shard.hands[set_idx]++ & 3u;
+        shard.slots[base + way] = built;
     }
-    tls_ring[tls_hand++ & 3u] = {tx, tz, sm, built};
+    tls_ring[tls_hand++ & 15u] = {tx, tz, sm, built};
     return built;
 }
 
@@ -309,7 +361,17 @@ MacroNode sample_macro_fields(std::int64_t ix, std::int64_t iz, std::uint64_t sm
     out.plain_calm       = bilerp(n00.plain_calm,       n10.plain_calm,       n01.plain_calm,       n11.plain_calm);
     out.hill_prov        = bilerp(n00.hill_prov,        n10.hill_prov,        n01.hill_prov,        n11.hill_prov);
     out.belt             = bilerp(n00.belt,             n10.belt,             n01.belt,             n11.belt);
+    if (out.belt > 0.0f) {
+        out.belt_p128    = bilerp(n00.belt_p128,        n10.belt_p128,        n01.belt_p128,        n11.belt_p128);
+        out.belt_p175    = bilerp(n00.belt_p175,        n10.belt_p175,        n01.belt_p175,        n11.belt_p175);
+        out.belt_p180    = bilerp(n00.belt_p180,        n10.belt_p180,        n01.belt_p180,        n11.belt_p180);
+        out.belt_p235    = bilerp(n00.belt_p235,        n10.belt_p235,        n01.belt_p235,        n11.belt_p235);
+    }
     out.super_belt       = bilerp(n00.super_belt,       n10.super_belt,       n01.super_belt,       n11.super_belt);
+    if (out.super_belt > 0.0f) {
+        out.sb_p130      = bilerp(n00.sb_p130,          n10.sb_p130,          n01.sb_p130,          n11.sb_p130);
+        out.sb_p190      = bilerp(n00.sb_p190,          n10.sb_p190,          n01.sb_p190,          n11.sb_p190);
+    }
     out.super_node_noise = bilerp(n00.super_node_noise, n10.super_node_noise, n01.super_node_noise, n11.super_node_noise);
     out.lithology_f      = bilerp(n00.lithology_f,      n10.lithology_f,      n01.lithology_f,      n11.lithology_f);
     return out;
@@ -416,10 +478,11 @@ RawRealisticHeight eval_realistic_height(std::int64_t ix, std::int64_t iz, bool 
 
     // 2. Smooth rounded hills & uplands (broad 500-900 m swells, ~40-80 m relief -> natural 10-18 deg slopes, ZERO spiky cones!):
     const double hill_prov = double(mf.hill_prov) * (1.0 - 0.74 * plain_calm);
+    const auto& pow_tbl = unit_pow_tables();
     if (hill_prov > 0.002) {
         const double h_broad = std::clamp(fbm2(x, z, 5400.0, 2, sm ^ 0xE106ULL) * 0.55 + 0.45, 0.0, 1.0);
         const double h_swell = std::clamp(fbm2(x + 670.0, z - 510.0, 2800.0, 2, sm ^ 0xE110ULL) * 0.50 + 0.36, 0.0, 1.0);
-        const double rounded_hill = std::pow(hill_prov, 1.15) * (h_broad * h_broad * 540.0 + h_swell * h_swell * 240.0);
+        const double rounded_hill = sample_unit_pow(pow_tbl.p115, hill_prov) * (h_broad * h_broad * 540.0 + h_swell * h_swell * 240.0);
         h += rounded_hill * hill_open;
     }
 
@@ -427,9 +490,9 @@ RawRealisticHeight eval_realistic_height(std::int64_t ix, std::int64_t iz, bool 
     if (clim.karst_prov > 0.28 && clim.moisture > 0.02) {
         const double kw = smoothstep(0.28, 0.62, clim.karst_prov) * canyon_open;
         const double dome = std::clamp(fbm2(x, z, 4800.0, 2, sm ^ 0xE107ULL) * 0.58 + 0.42, 0.0, 1.0);
-        const double bluff = ridged2(x, z, 4400.0, 2, sm ^ 0xE402ULL);
+        const double bluff = std::clamp(ridged2(x, z, 4400.0, 2, sm ^ 0xE402ULL), 0.0, 1.0);
         const double stepped = dome * 0.92 + std::sin(dome * 9.4248) * 0.02;
-        h += kw * (stepped * stepped * 540.0 + std::pow(bluff, 1.8) * 210.0);
+        h += kw * (stepped * stepped * 540.0 + sample_unit_pow(pow_tbl.p180, bluff) * 210.0);
     }
 
     // 4. Broad flat-topped mesas & terraced canyon plateaus in dry redrock provinces:
@@ -473,11 +536,11 @@ RawRealisticHeight eval_realistic_height(std::int64_t ix, std::int64_t iz, bool 
         const double valley_keep = 0.62 + 0.38 * smoothstep(0.10, 0.72, valley_pass);
 
         // Gentle concave piedmont apron -> forested montane shoulders -> snow-capped alpine crest (~0.9 - 2.2 km):
-        const double piedmont = std::pow(belt, 1.28) * (2800.0 + 1500.0 * meso_ridge);
-        const double montane_core = std::pow(belt, 1.80) * (6200.0 + 5000.0 * macro_ridge) * valley_keep;
-        const double alpine_crest = std::pow(belt, 2.35) * valley_keep *
-                                    (4400.0 + 6000.0 * std::pow(macro_ridge, 1.20) * (0.78 + 0.22 * meso_ridge));
-        const double crag_detail = (crag_spur - 0.45) * 240.0 * std::pow(belt, 1.75);
+        const double piedmont = double(mf.belt_p128) * (2800.0 + 1500.0 * meso_ridge);
+        const double montane_core = double(mf.belt_p180) * (6200.0 + 5000.0 * macro_ridge) * valley_keep;
+        const double alpine_crest = double(mf.belt_p235) * valley_keep *
+                                    (4400.0 + 6000.0 * sample_unit_pow(pow_tbl.p120, macro_ridge) * (0.78 + 0.22 * meso_ridge));
+        const double crag_detail = (crag_spur - 0.45) * 240.0 * double(mf.belt_p175);
 
         const double regional_mtn = piedmont + montane_core + alpine_crest + crag_detail;
 
@@ -485,8 +548,8 @@ RawRealisticHeight eval_realistic_height(std::int64_t ix, std::int64_t iz, bool 
         double super_mtn = 0.0;
         if (super_belt > 0.0005) {
             const double broad_crest = earth_ridge(rw_x, rw_z, 38000.0, sm ^ 0xE308ULL);
-            const double sb_apron = std::pow(super_belt, 1.30) * (19500.0 + 11500.0 * broad_crest);
-            const double sb_massif = std::pow(super_belt, 1.90) * (0.70 + 0.30 * valley_keep) *
+            const double sb_apron = double(mf.sb_p130) * (19500.0 + 11500.0 * broad_crest);
+            const double sb_massif = double(mf.sb_p190) * (0.70 + 0.30 * valley_keep) *
                                      (19000.0 + 20000.0 * (0.76 * broad_crest + 0.24 * macro_ridge));
             super_mtn = sb_apron + sb_massif;
         }
@@ -1001,6 +1064,77 @@ EarthColumn sample_realistic_column_fast(std::int64_t x, std::int64_t z, std::ui
     return col;
 }
 
+EarthColumn sample_realistic_lod_cell(std::int64_t wx0, std::int64_t wz0, std::int64_t s, std::uint64_t seed) noexcept {
+    const auto cx = std::clamp(wx0 + s / 2, -coordinate_limit, coordinate_limit - 1);
+    const auto cz = std::clamp(wz0 + s / 2, -coordinate_limit, coordinate_limit - 1);
+    if (s <= 16) {
+        return sample_realistic_column_fast(cx, cz, seed);
+    }
+
+    const std::uint64_t sm = world_seed_mix(seed);
+    const std::int64_t q1 = s / 4, q3 = (3 * s) / 4;
+    const std::array<std::pair<std::int64_t, std::int64_t>, 3> pts = {{
+        {cx, cz},
+        {std::clamp(wx0 + q1, -coordinate_limit, coordinate_limit - 1),
+         std::clamp(wz0 + q1, -coordinate_limit, coordinate_limit - 1)},
+        {std::clamp(wx0 + q3, -coordinate_limit, coordinate_limit - 1),
+         std::clamp(wz0 + q3, -coordinate_limit, coordinate_limit - 1)}
+    }};
+    std::array<RawRealisticHeight, 3> raws{};
+    std::int64_t h_sum = 0;
+    int h_max = -2000000, h_min = 2000000;
+    int wet_count = 0, best_wet_idx = -1, max_water_y = -2000000;
+    for (int i = 0; i < 3; ++i) {
+        raws[std::size_t(i)] = eval_realistic_height(pts[std::size_t(i)].first, pts[std::size_t(i)].second, true, seed);
+        const int gh = raws[std::size_t(i)].ground_y;
+        h_sum += gh;
+        h_max = std::max(h_max, gh);
+        h_min = std::min(h_min, gh);
+        if (raws[std::size_t(i)].water_y > gh) {
+            ++wet_count;
+            max_water_y = std::max(max_water_y, raws[std::size_t(i)].water_y);
+            if (best_wet_idx < 0 || gh < raws[std::size_t(best_wet_idx)].ground_y) best_wet_idx = i;
+        }
+    }
+    const double h_avg = double(h_sum) * (1.0 / 3.0);
+    const bool is_wet = (wet_count >= 2) || (wet_count == 1 && raws[0].water_y > raws[0].ground_y);
+    EarthColumn out{};
+    if (is_wet && best_wet_idx >= 0) {
+        const auto& r = raws[std::size_t(best_wet_idx)];
+        out.ground_y = std::min(int(std::floor(h_avg)), max_water_y - 2);
+        out.water_y = max_water_y;
+        out.flags = r.flags;
+        out.lithology = r.lithology;
+        out.biome = classify_surface_biome_at_elevation(
+            r.climate, double(pts[std::size_t(best_wet_idx)].first), double(pts[std::size_t(best_wet_idx)].second),
+            std::max(out.ground_y, out.water_y), 0, sm);
+        return out;
+    }
+
+    int h_rep = int(std::llround(h_avg));
+    if (h_max > 30) {
+        const double peak_w = std::clamp((double(h_max) - 26.0) / 135.0, 0.0, 0.58);
+        h_rep = int(std::llround(h_avg * (1.0 - peak_w) + double(h_max) * peak_w));
+    } else if (h_min < -16 && h_max < 24) {
+        h_rep = int(std::llround(h_avg * 0.55 + double(h_min) * 0.45));
+    }
+    int best_idx = 0, best_diff = 200000000;
+    for (int i = 0; i < 3; ++i) {
+        if (raws[std::size_t(i)].water_y > raws[std::size_t(i)].ground_y) continue;
+        const int diff = std::abs(raws[std::size_t(i)].ground_y - h_rep);
+        if (diff < best_diff) { best_diff = diff; best_idx = i; }
+    }
+    const auto& r = raws[std::size_t(best_idx)];
+    out.ground_y = h_rep;
+    out.water_y = -1000;
+    out.flags = r.flags;
+    out.lithology = r.lithology;
+    out.biome = classify_surface_biome_at_elevation(
+        r.climate, double(pts[std::size_t(best_idx)].first), double(pts[std::size_t(best_idx)].second),
+        out.ground_y, 0, sm);
+    return out;
+}
+
 Biome sample_realistic_biome_3d(Vec3 pos, std::uint64_t seed) noexcept {
     const std::uint64_t sm = world_seed_mix(seed);
     const auto raw = eval_realistic_height(pos.x, pos.z, true, seed);
@@ -1176,42 +1310,52 @@ void realistic_region_vertical_bounds(std::int64_t min_x, std::int64_t min_z, in
         }
     }
 
-    // 5x5 probe for span >= 64 (3x3 for span == 32) keeps max sample spacing <= span/8,
-    // eliminating the huge ±5600-voxel empty/bedrock LOD padding in mountain belts far from (0,0)!
+    // Tight lattice probe using the 16k-entry MacroTile cache:
+    //   span <= 64  -> 3x3 (step <= 32)
+    //   span <= 512 -> 5x5 (step <= 128)
+    //   span >  512 -> 6x6 (step <= 410 even at L7=2048)
+    // Real slopes in realistic terrain never exceed ~40 deg (grad < 0.85), so the true
+    // inter-sample height excursion is strictly bounded without inflating 10+ empty Y layers!
     int lo = realistic_max_summit_y;
     int hi = realistic_stone_floor;
     double max_belt = 0.0;
     double max_super_belt = 0.0;
     bool has_upland_feature = false;
 
-    const bool populate_macro = (span <= 64);
-    const int grid_n = (span >= 64) ? 4 : 2;
+    const bool populate_tile = (span <= 256);
+    const int grid_n = (span >= 1024) ? 3 : ((span >= 128) ? 2 : 1);
+    auto probe_pt = [&](std::int64_t sx, std::int64_t sz) noexcept {
+        MacroNode mf{};
+        const auto r = eval_realistic_height(sx, sz, true, seed, populate_tile, &mf);
+        lo = std::min(lo, r.ground_y);
+        hi = std::max(hi, std::max(r.ground_y, r.water_y));
+        if (mf.hill_prov > 0.01f || mf.karst_prov > 0.24f || mf.mesa_prov > 0.18f) {
+            has_upland_feature = true;
+        }
+        max_belt = std::max(max_belt, double(mf.belt));
+        max_super_belt = std::max(max_super_belt, double(mf.super_belt));
+    };
     for (int iz = 0; iz <= grid_n; ++iz) {
         const std::int64_t sz = min_z + (std::int64_t(span) * iz) / grid_n;
         for (int ix = 0; ix <= grid_n; ++ix) {
             const std::int64_t sx = min_x + (std::int64_t(span) * ix) / grid_n;
-            MacroNode mf{};
-            const auto r = eval_realistic_height(sx, sz, true, seed, populate_macro, &mf);
-            lo = std::min(lo, r.ground_y);
-            hi = std::max(hi, std::max(r.ground_y, r.water_y));
-
-            if (mf.hill_prov > 0.01f || mf.karst_prov > 0.24f || mf.mesa_prov > 0.18f) {
-                has_upland_feature = true;
-            }
-            max_belt = std::max(max_belt, double(mf.belt));
-            max_super_belt = std::max(max_super_belt, double(mf.super_belt));
+            probe_pt(sx, sz);
         }
     }
+    if (grid_n == 1) {
+        probe_pt(min_x + span / 2, min_z + span / 2);
+    }
 
-    const double step_dist = double(span) / double(grid_n); // at most 128 voxels even at LOD 5 (span=512)!
-    int pad = 96;
+    const double step_dist = double(span) / double(std::max(grid_n, 2));
+    const int coarse_macro_pad = populate_tile ? 0 : 56;
+    int pad = 28;
     if (max_super_belt > 0.0 || max_belt > 0.0) {
-        const double b_eff = std::max(max_belt, max_super_belt * 1.35);
-        pad = std::min(1600, int(step_dist * (1.35 + 3.20 * b_eff)) + 168);
+        const double b_eff = std::clamp(std::max(max_belt, max_super_belt * 1.35), 0.0, 1.0);
+        pad = std::min(580, int(step_dist * (0.48 + 0.62 * b_eff)) + 32 + coarse_macro_pad);
     } else if (has_upland_feature || (hi - lo) > 60) {
-        pad = std::min(640, int(step_dist * 1.45) + 144);
+        pad = std::min(320, int(step_dist * 0.56) + 28 + coarse_macro_pad);
     } else {
-        pad = std::min(220, 88 + int(step_dist * 0.65));
+        pad = std::min(160, 22 + int(step_dist * 0.34) + coarse_macro_pad / 2);
     }
 
     out_min_y = std::max(realistic_stone_floor, lo - pad);

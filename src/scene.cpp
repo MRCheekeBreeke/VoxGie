@@ -48,6 +48,43 @@ constexpr int soil_pit_repose_drop(Voxel v) noexcept {
 // water is a fluid, not a bonded rigid voxel.
 bool structural_material(Voxel v) {return is_solid_material(v) && !is_loose_granular(v);}
 
+struct GrainMaterialPhysics {
+    float accel;           // gravitational acceleration in air (vox/s^2; 98 = 9.8 m/s^2)
+    float terminal_air;    // terminal fall velocity in air (vox/s)
+    float terminal_water;  // terminal sink velocity in water (vox/s)
+    float initial_speed;   // initial velocity upon detachment (vox/s)
+    unsigned repose_bonds; // lateral same-material neighbors needed to hold steep face
+    int slide_steps;       // max lateral/diagonal tumble steps per tick on landing
+    bool air_flutter;      // aerodynamic lateral flutter in free fall (leaves/snow)
+};
+
+constexpr GrainMaterialPhysics grain_material_physics(Voxel raw) noexcept {
+    const Voxel m = material_of(raw);
+    if (is_foliage(m)) {
+        if (m == spruce_leaves || m == pine_leaves) {
+            return {68.0f, 92.0f, 14.0f, 20.0f, 3u, 1, true};
+        }
+        return {58.0f, 78.0f, 11.0f, 18.0f, 3u, 1, true};
+    }
+    if (m == snow || m == moss) {
+        return {74.0f, 112.0f, 16.0f, 22.0f, 3u, 2, true};
+    }
+    if (is_wood_or_bark(m)) {
+        return {88.0f, 175.0f, 22.0f, 26.0f, 3u, 1, false};
+    }
+    if (m == sand || m == silt) {
+        return {94.0f, 195.0f, 46.0f, 28.0f, 3u, 2, false};
+    }
+    if (m == gravel) {
+        return {98.0f, 245.0f, 62.0f, 30.0f, 3u, 2, false};
+    }
+    if (is_cohesive_soil(m)) {
+        return {95.0f, 210.0f, 50.0f, 28.0f, 2u, 1, false};
+    }
+    // Dense rock / stone / granite / basalt / slate / limestone / sandstone / terracotta / ice / lamps
+    return {98.0f, 290.0f, 74.0f, 32.0f, 2u, 1, false};
+}
+
 // Aggressive live debris conversion in 6-DOF mode: small chips, thin sticks,
 // and leafy/loose clusters crumble into cellular-automata grains so only real,
 // substantial structural chunks (trunks, logs, boulders, wall sections) spawn rigid bodies.
@@ -381,7 +418,7 @@ void Scene::notify_region_placed(Vec3 centre,int radius) {
                 if(d2<=r*r) {
                     if(v!=air && v!=water && !is_water(v)) {
                         if(!have_sample_placed) { sample_placed=p; have_sample_placed=true; }
-                        if(rigid6d_mode_ && is_soft_loose(v) && dy<=1 && loose_added<96) {
+                        if(rigid6d_mode_ && is_soft_loose(v) && (dy<=1 || d2>=r_in2) && loose_added<1024) {
                             structural_check_frontier_.insert(p);
                             ++loose_added;
                         }
@@ -398,7 +435,8 @@ void Scene::notify_region_placed(Vec3 centre,int radius) {
             }
         }
     }
-    if(rigid6d_mode_ && any_external_solid && have_sample_placed && loose_added==0) {
+    (void)any_external_solid;
+    if(rigid6d_mode_ && have_sample_placed && loose_added==0) {
         structural_check_frontier_.insert(sample_placed);
     }
     for(auto& b:bodies_) {
@@ -1627,19 +1665,26 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                 const double d2=(wp-imp.contact_world).norm_sq();
                 if(d2>64.0 && wp.y>imp.contact_world.y+2.5)return;
 
-                // Verify this voxel is actually near ground/obstacle or directly stressed
+                // Verify this voxel is actually touching solid non-grain terrain/obstacle
+                // (never shatter mid-air foliage just because the trunk butt rests on its stump,
+                // and never treat falling grains as rigid ground!).
+                auto solid_non_grain = [&](Vec3 p) noexcept -> bool {
+                    if(!valid_voxel_position(p))return true;
+                    const Voxel rv=read_raw_terrain(p);
+                    return rv!=air && rv!=water && !is_water(rv) && !is_grain(rv);
+                };
                 const Vec3 wcell{static_cast<std::int64_t>(std::floor(wp.x)),static_cast<std::int64_t>(std::floor(wp.y)),static_cast<std::int64_t>(std::floor(wp.z))};
                 const Vec3 wbelow{wcell.x,wcell.y-1,wcell.z};
-                const bool touching_ground=terrain(wcell) || terrain(wbelow);
-                if(!touching_ground && d2>25.0)return;
+                const bool touching_ground=solid_non_grain(wcell) || solid_non_grain(wbelow);
 
-                // Soft canopy / snow / lamps crush under almost any trunk weight (> 1.8 kg load)!
+                // Soft canopy / snow / lamps crush ONLY when actually pressed against solid ground/obstacles!
                 if(is_foliage(mv) || mv==snow || mv==moss || mv==red_lamp || mv==green_lamp || mv==blue_lamp) {
-                    if(contact_load_grams>=1800.0 || col.mass.mass_kg>=25.0) {
+                    if(touching_ground && (contact_load_grams>=1800.0 || col.mass.mass_kg>=25.0)) {
                         scands.push_back({lp,mv,0,d2});
                     }
                     return;
                 }
+                if(!touching_ground && d2>16.0)return;
 
                 // Protruding branches / thin limbs buckle when the trunk's weight or impact exceeds bond shear strength!
                 unsigned hard_adj=0;
@@ -1766,6 +1811,7 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
         }
         if(moved) {
             if(!world_.grains().empty()) {
+                std::unordered_set<Vec3,Vec3Hash> body_occ_set;
                 for(const auto& b:bodies_) {
                     if(b.rigid6d && !b.rigid6d->sleeping) {
                         const double r=body_collider_6d(b).mass.bounding_radius+2.5;
@@ -1775,6 +1821,85 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                                            double(gp.y)+0.5-b.rigid6d->com_pos.y,
                                            double(gp.z)+0.5-b.rigid6d->com_pos.z};
                             if(gd.norm_sq()<=r2) active_grains_.insert(gp);
+                        }
+                        for(const Vec3 q:body_occupancy(b)) body_occ_set.insert(q);
+                    }
+                }
+                // Displace any loose grains overlapped by moving 6-DOF bodies out to adjacent free cells
+                // so fallen trunks settle flush against solid terrain while pushing fallen leaves/chips aside!
+                if(!body_occ_set.empty()) {
+                    std::unordered_map<Vec3,Chunk,Vec3Hash> disp_ch;
+                    auto disp_read=[&](Vec3 p)->Voxel {
+                        const auto a=address_of(p);
+                        auto it=disp_ch.find(a.chunk);
+                        if(it!=disp_ch.end()) return it->second[index(a.x,a.y,a.z)];
+                        return world_.chunk_ref(a.chunk)[index(a.x,a.y,a.z)];
+                    };
+                    auto disp_write=[&](Vec3 p,Voxel v) {
+                        const auto a=address_of(p);
+                        auto it=disp_ch.find(a.chunk);
+                        if(it==disp_ch.end()) it=disp_ch.emplace(a.chunk,world_.chunk_ref(a.chunk)).first;
+                        it->second[index(a.x,a.y,a.z)]=v;
+                    };
+                    static constexpr std::array<Vec3,13> kPushDirs={
+                        Vec3{1,0,0},Vec3{-1,0,0},Vec3{0,0,1},Vec3{0,0,-1},
+                        Vec3{1,1,0},Vec3{-1,1,0},Vec3{0,1,1},Vec3{0,1,-1},
+                        Vec3{0,1,0},Vec3{2,0,0},Vec3{-2,0,0},Vec3{0,0,2},Vec3{0,0,-2}
+                    };
+                    std::vector<Vec3> pushed_from,pushed_to;
+                    std::size_t displaced_cnt=0;
+                    for(const Vec3 q:body_occ_set) {
+                        if(displaced_cnt>=256 || !valid_voxel_position(q)) continue;
+                        const Voxel gv=disp_read(q);
+                        if(!is_grain(gv)) continue;
+                        const Voxel gm=material_of(gv);
+                        const Voxel below_gv=valid_voxel_position({q.x,q.y-1,q.z})?disp_read({q.x,q.y-1,q.z}):Voxel(stone);
+                        const bool organic_or_airborne=(is_foliage(gm) || is_wood_or_bark(gm) || gm==snow || gm==moss ||
+                                                        below_gv==air || below_gv==water || is_water(below_gv));
+                        if(!organic_or_airborne) continue;
+                        const unsigned rot_off=static_cast<unsigned>((Vec3Hash{}(q)+grain_tick_)%4u);
+                        bool placed_aside=false;
+                        for(std::size_t di=0;di<kPushDirs.size();++di) {
+                            const std::size_t idx_d=(di<4)?((di+rot_off)&3u):di;
+                            const Vec3 cand{q.x+kPushDirs[idx_d].x,q.y+kPushDirs[idx_d].y,q.z+kPushDirs[idx_d].z};
+                            if(!valid_voxel_position(cand) || body_occ_set.contains(cand) || external_blocked(cand)) continue;
+                            if(disp_read(cand)==air) {
+                                disp_write(q,air);
+                                disp_write(cand,gv);
+                                pushed_from.push_back(q);
+                                pushed_to.push_back(cand);
+                                placed_aside=true;
+                                ++displaced_cnt;
+                                break;
+                            }
+                        }
+                        if(!placed_aside) {
+                            // Surrounded: crush minor trapped leaf/snow chip cleanly so it never ghosts inside wood
+                            const Voxel gm=material_of(gv);
+                            if(is_foliage(gm) || gm==snow || gm==moss) {
+                                disp_write(q,air);
+                                pushed_from.push_back(q);
+                                ++displaced_cnt;
+                            }
+                        }
+                    }
+                    if(!disp_ch.empty()) {
+                        std::size_t ncks=0;
+                        for(const auto& [ck,_]:disp_ch) if(!world_.has_chunk(ck)) ++ncks;
+                        if(ncks<=world_.remaining_chunks()) {
+                            std::vector<std::pair<Vec3,Chunk>> up;
+                            up.reserve(disp_ch.size());
+                            for(auto& e:disp_ch) up.push_back(e);
+                            std::string error;
+                            if(storage_.fast_io()) {
+                                (void)storage_.stage_fast_chunks(world_,up,error);
+                            } else {
+                                (void)storage_.set_scene(world_,up,bodies_,error);
+                            }
+                            reset_col_mru();
+                            for(auto pf:pushed_from) { active_grains_.erase(pf); grain_kinematics_.erase(pf); }
+                            for(auto pt:pushed_to) active_grains_.insert(pt);
+                            last_grain_count_=world_.grains().size();
                         }
                     }
                 }
@@ -2636,7 +2761,7 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
         std::vector<Vec3> slumped_cells;
         for(std::size_t idx=0;idx<sfront.size();++idx) {
             const Vec3 p=sfront[idx];
-            if(slumped_cells.size()>=96) {
+            if(slumped_cells.size()>=256) {
                 next_soil.insert(p);
                 continue;
             }
@@ -2750,46 +2875,187 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
             }
             (*gr_mru_mut)[index(a.x,a.y,a.z)]=v;
         };
-        auto free=[&](Vec3 p){auto rv=valid_voxel_position(p)?read(p):Voxel(stone);return valid_voxel_position(p) && (rv==air || rv==water) && !world_.has_body_voxel(p) && !external_blocked(p);};
-        const auto count=std::min<std::size_t>(grains.size(),rigid6d_mode_?std::size_t(2048):std::size_t(512));
-        grain_cursor_%=grains.size();
+        auto free=[&](Vec3 p){
+            if(!valid_voxel_position(p) || world_.has_body_voxel(p) || external_blocked(p)) return false;
+            const auto rv=read(p);
+            return rv==air || rv==water || (rigid6d_mode_ && is_water(rv));
+        };
+        const std::size_t max_grain_budget=rigid6d_mode_?std::size_t(4096):std::size_t(512);
+        const auto count=std::min<std::size_t>(grains.size(),max_grain_budget);
+        if(grains.size()<=max_grain_budget) grain_cursor_=0;
+        else grain_cursor_%=grains.size();
+        const float grain_dt=static_cast<float>(std::clamp(dt,0.005,0.1));
         std::vector<Vec3> settled_grains;
         std::vector<Vec3> woken_grains;
         settled_grains.reserve(count);
         for(std::size_t i=0;i<count;++i) {
             auto p=grains[(grain_cursor_+i)%grains.size()];
             auto value=read(p);
-            if(!is_grain(value)) { settled_grains.push_back(p); continue; }
-            Vec3 dest{p.x,p.y-1,p.z};
-            if(!free(dest)) {
-                // Cohesive soil grains hold slightly steeper repose (>=2 side bonds), sand/leaves slide freely unless hemmed in.
-                unsigned bonds=0;
-                for(auto d:lateral) {Vec3 q{p.x+d.x,p.y,p.z+d.z};if(valid_voxel_position(q) && read(q)==value)++bonds;}
-                if(bonds>=2) {
-                    if(!external_blocked(dest))settled_grains.push_back(p);
-                    continue;
-                }
-                bool found=false;auto start=static_cast<unsigned>((Vec3Hash{}(p)+grain_tick_)&3u);
-                for(unsigned j=0;j<4;++j) {auto d=lateral[(start+j)&3u];Vec3 side{p.x+d.x,p.y,p.z+d.z};Vec3 below{side.x,side.y-1,side.z};
-                    if(free(side) && free(below)){dest=below;found=true;break;}}
-                if(!found) {
-                    for(unsigned j=0;j<4;++j) {
-                        auto d=diagonal[(start+j)&3u];
-                        Vec3 diag_side{p.x+d.x,p.y,p.z+d.z}, diag_below{p.x+d.x,p.y-1,p.z+d.z};
-                        Vec3 flank_a{p.x+d.x,p.y,p.z}, flank_b{p.x,p.y,p.z+d.z};
-                        if(free(diag_side) && free(diag_below) && (free(flank_a) || free(flank_b))) {
-                            dest=diag_below;found=true;break;
+            if(!is_grain(value)) {
+                settled_grains.push_back(p);
+                grain_kinematics_.erase(p);
+                continue;
+            }
+            if(!rigid6d_mode_) {
+                Vec3 dest{p.x,p.y-1,p.z};
+                if(!free(dest)) {
+                    unsigned bonds=0;
+                    for(auto d:lateral) {Vec3 q{p.x+d.x,p.y,p.z+d.z};if(valid_voxel_position(q) && read(q)==value)++bonds;}
+                    if(bonds>=2) {
+                        if(!external_blocked(dest))settled_grains.push_back(p);
+                        continue;
+                    }
+                    bool found=false;auto start=static_cast<unsigned>((Vec3Hash{}(p)+grain_tick_)&3u);
+                    for(unsigned j=0;j<4;++j) {auto d=lateral[(start+j)&3u];Vec3 side{p.x+d.x,p.y,p.z+d.z};Vec3 below{side.x,side.y-1,side.z};
+                        if(free(side) && free(below)){dest=below;found=true;break;}}
+                    if(!found) {
+                        for(unsigned j=0;j<4;++j) {
+                            auto d=diagonal[(start+j)&3u];
+                            Vec3 diag_side{p.x+d.x,p.y,p.z+d.z}, diag_below{p.x+d.x,p.y-1,p.z+d.z};
+                            Vec3 flank_a{p.x+d.x,p.y,p.z}, flank_b{p.x,p.y,p.z+d.z};
+                            if(free(diag_side) && free(diag_below) && (free(flank_a) || free(flank_b))) {
+                                dest=diag_below;found=true;break;
+                            }
                         }
                     }
+                    if(!found) {
+                        if(!external_blocked(dest))settled_grains.push_back(p);
+                        continue;
+                    }
                 }
-                if(!found) {
-                    if(!external_blocked(dest))settled_grains.push_back(p);
+                write(p,air);write(dest,value);
+                settled_grains.push_back(p);
+                woken_grains.push_back(dest);
+                bool near_water=false;
+                for(auto d:dirs) {
+                    const Vec3 nb{p.x+d.x,p.y+d.y,p.z+d.z};
+                    if(!valid_voxel_position(nb))continue;
+                    const Voxel nv=read(nb);
+                    if(nv==water){static_water_frontier_.insert(nb);near_water=true;}
+                    else if(is_grain(nv))woken_grains.push_back(nb);
+                }
+                if(near_water)static_water_frontier_.insert(p);
+                Vec3 above{p.x,p.y+1,p.z};
+                if(valid_voxel_position(above)) {
+                    auto v=read(above);
+                    if(is_soft_loose(v)) {
+                        write(above,make_grain(v));
+                        woken_grains.push_back(above);
+                    }
+                }
+                continue;
+            }
+
+            // Realistic material-dependent kinematics in 6-DOF mode:
+            // rock/gravel accelerate rapidly to high terminal velocity, sand/soil pour fast
+            // and spread into natural repose cones, while leaves/snow flutter with aerodynamic drag!
+            const GrainMaterialPhysics phys=grain_material_physics(value);
+            GrainKinematics kin{phys.initial_speed,1.0f};
+            if(auto kit=grain_kinematics_.find(p);kit!=grain_kinematics_.end()) {
+                kin=kit->second;
+                grain_kinematics_.erase(kit);
+            }
+
+            auto try_slide_step=[&](Vec3 cur)->std::optional<Vec3> {
+                const auto start=static_cast<unsigned>((Vec3Hash{}(cur)+grain_tick_)&3u);
+                for(unsigned j=0;j<4;++j) {
+                    const auto d=lateral[(start+j)&3u];
+                    const Vec3 side{cur.x+d.x,cur.y,cur.z+d.z};
+                    const Vec3 below{side.x,side.y-1,side.z};
+                    if(free(side) && free(below)) return below;
+                }
+                for(unsigned j=0;j<4;++j) {
+                    const auto d=diagonal[(start+j)&3u];
+                    const Vec3 diag_side{cur.x+d.x,cur.y,cur.z+d.z};
+                    const Vec3 diag_below{cur.x+d.x,cur.y-1,cur.z+d.z};
+                    const Vec3 flank_a{cur.x+d.x,cur.y,cur.z};
+                    const Vec3 flank_b{cur.x,cur.y,cur.z+d.z};
+                    if(free(diag_side) && free(diag_below) && (free(flank_a) || free(flank_b))) return diag_below;
+                }
+                return std::nullopt;
+            };
+
+            Vec3 cur=p;
+            const Vec3 first_below{p.x,p.y-1,p.z};
+            if(free(first_below)) {
+                const Voxel below_v=read(first_below);
+                const bool in_water=(below_v==water || is_water(below_v));
+                if(in_water) {
+                    if(kin.speed>phys.terminal_water) {
+                        kin.speed+=((phys.terminal_water-kin.speed)*std::min(1.0f,9.0f*grain_dt));
+                    } else {
+                        kin.speed=std::min(phys.terminal_water,kin.speed+phys.accel*0.4f*grain_dt);
+                    }
+                } else {
+                    kin.speed=std::min(phys.terminal_air,kin.speed+phys.accel*grain_dt);
+                }
+                kin.accum+=kin.speed*grain_dt;
+                const int want_steps=std::clamp(static_cast<int>(kin.accum),1,8);
+                int dropped=0;
+                for(int s=0;s<want_steps;++s) {
+                    const Vec3 next_down{cur.x,cur.y-1,cur.z};
+                    if(!free(next_down)) break;
+                    cur=next_down;
+                    ++dropped;
+                    const Voxel entered_v=read(cur);
+                    if(entered_v==water) static_water_frontier_.insert(cur);
+                }
+                kin.accum=std::max(0.0f,kin.accum-static_cast<float>(dropped));
+
+                // Aerodynamic flutter for leaves/snow in free air
+                if(phys.air_flutter && !in_water && dropped>=1 && (((Vec3Hash{}(cur)^grain_tick_)&7u)==0u)) {
+                    const auto fdir=lateral[((Vec3Hash{}(cur)>>3)+grain_tick_)&3u];
+                    const Vec3 fcand{cur.x+fdir.x,cur.y,cur.z+fdir.z};
+                    if(free(fcand)) cur=fcand;
+                }
+
+                // If the falling grain hit a surface mid-tick, convert remaining momentum into lateral scatter!
+                if(dropped<want_steps && !free({cur.x,cur.y-1,cur.z})) {
+                    kin.accum=0.0f;
+                    kin.speed*=0.40f;
+                    if(auto slid=try_slide_step(cur)) cur=*slid;
+                }
+            } else {
+                unsigned bonds=0;
+                for(auto d:lateral) {
+                    const Vec3 q{p.x+d.x,p.y,p.z+d.z};
+                    if(valid_voxel_position(q) && material_of(read(q))==material_of(value))++bonds;
+                }
+                if(bonds>=phys.repose_bonds) {
+                    if(!external_blocked(first_below)) settled_grains.push_back(p);
                     continue;
                 }
+                bool any_slid=false;
+                for(int ss=0;ss<phys.slide_steps;++ss) {
+                    if(free({cur.x,cur.y-1,cur.z})) {
+                        cur.y-=1;
+                        any_slid=true;
+                        break;
+                    }
+                    auto slid=try_slide_step(cur);
+                    if(!slid) break;
+                    cur=*slid;
+                    any_slid=true;
+                }
+                if(!any_slid) {
+                    if(!external_blocked(first_below)) settled_grains.push_back(p);
+                    continue;
+                }
+                kin.speed=std::max(phys.initial_speed,kin.speed*0.55f);
+                kin.accum=0.35f;
             }
-            write(p,air);write(dest,value);
+
+            if(cur==p) {
+                if(!external_blocked(first_below)) settled_grains.push_back(p);
+                continue;
+            }
+
+            write(p,air);
+            write(cur,value);
+            grain_kinematics_[cur]=kin;
             settled_grains.push_back(p);
-            woken_grains.push_back(dest);
+            woken_grains.push_back(cur);
+
             bool near_water=false;
             for(auto d:dirs) {
                 const Vec3 nb{p.x+d.x,p.y+d.y,p.z+d.z};
@@ -2797,8 +3063,8 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                 const Voxel nv=read(nb);
                 if(nv==water){static_water_frontier_.insert(nb);near_water=true;}
                 else if(is_grain(nv))woken_grains.push_back(nb);
-                else if(rigid6d_mode_ && is_cohesive_soil(material_of(nv)))soil_slump_frontier_.insert(nb);
-                else if(rigid6d_mode_ && d.y>0 && structural_material(nv))structural_check_frontier_.insert(nb);
+                else if(is_cohesive_soil(material_of(nv)))soil_slump_frontier_.insert(nb);
+                else if(d.y>0 && structural_material(nv))structural_check_frontier_.insert(nb);
             }
             if(near_water)static_water_frontier_.insert(p);
             Vec3 above{p.x,p.y+1,p.z};
@@ -2806,13 +3072,19 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                 auto v=read(above);
                 if(is_soft_loose(v)) {
                     write(above,make_grain(v));
+                    grain_kinematics_[above]=GrainKinematics{std::max(phys.initial_speed,kin.speed*0.85f),0.8f};
+                    woken_grains.push_back(above);
+                } else if(is_grain(v)) {
+                    auto& akin=grain_kinematics_[above];
+                    akin.speed=std::max(akin.speed,kin.speed*0.9f);
                     woken_grains.push_back(above);
                 }
             }
         }
-        grain_cursor_=(grain_cursor_+count)%grains.size();
+        grain_cursor_=(grains.size()<=max_grain_budget)?0:((grain_cursor_+count)%grains.size());
         for(auto sp:settled_grains)active_grains_.erase(sp);
         for(auto wp:woken_grains)active_grains_.insert(wp);
+        if(active_grains_.empty()) grain_kinematics_.clear();
         if(!changed.empty()) {
             std::vector<std::pair<Vec3,Chunk>> updates;updates.reserve(changed.size());for(auto& e:changed)updates.push_back(e);
             std::string error;

@@ -51,7 +51,9 @@ private:
     std::unordered_map<std::uint64_t,std::uint64_t> impact_energy_spent_;
     struct BodyDynamics {double omega=0.0;double tilted_vy=0.0;double tilted_fall_accum=0.0;};
     std::unordered_map<std::uint64_t,BodyDynamics> body_dynamics_;
+    struct GrainKinematics {float speed=0.0f;float accum=0.0f;};
     std::unordered_set<Vec3,Vec3Hash> active_grains_;
+    std::unordered_map<Vec3,GrainKinematics,Vec3Hash> grain_kinematics_;
     std::size_t last_grain_count_=0;
     bool grains_seeded_=false;
     std::unordered_set<Vec3,Vec3Hash> soil_slump_frontier_;

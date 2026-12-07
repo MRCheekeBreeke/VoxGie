@@ -225,7 +225,7 @@ int main(int argc, char** argv) {
     session_log.write("hardware",{{"platform",SDL_GetPlatform()},{"cpu_cores",std::to_string(SDL_GetCPUCount())},{"system_ram_mb",std::to_string(SDL_GetSystemRAM())},{"cpu_cache_line",std::to_string(SDL_GetCPUCacheLineSize())}});
     if(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_TIMER)!=0) { session_log.write("error",{{"message","SDL init failed"},{"detail",SDL_GetError()}}); std::cerr<<"SDL: "<<SDL_GetError()<<'\n';return 1; }
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE,24);
-    SDL_Window* win=SDL_CreateWindow("VoxGie 0.0.7 - prototype",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,960,540,SDL_WINDOW_RESIZABLE);
+    SDL_Window* win=SDL_CreateWindow("VoxGie 0.0.7a - prototype",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,960,540,SDL_WINDOW_RESIZABLE);
     if(!win) { session_log.write("error",{{"message","window creation failed"},{"detail",SDL_GetError()}}); std::cerr<<"Window: "<<SDL_GetError()<<'\n';SDL_Quit();return 1; }
 
     int rw=settings.resolution, rh=rw*9/16;
@@ -258,6 +258,7 @@ int main(int argc, char** argv) {
         if(settings.renderer==1) {
             auto candidate=std::make_unique<GLScene>(win,512u*1024u*1024u,true);
             if(candidate->init()) {
+                candidate->configure_auto_vram_budgets(SDL_GetSystemRAM());
                 candidate->reload_material_pixels(material_atlas.packed_pixels().data());
                 gl_scene=std::move(candidate);
             } else {
@@ -2057,7 +2058,7 @@ int main(int argc, char** argv) {
             const std::uint64_t dbg_seed = network.world_seed();
 
             // Left column
-            draw_dbg_left(0, "VOXGIE 0.0.7 (" + std::to_string(int(std::lround(fps))) + " FPS, " + fmt1(frame_ms) + " MS, SCENE " + fmt1(render_ms) + " MS)", {172, 244, 204, 255});
+            draw_dbg_left(0, "VOXGIE 0.0.7a (" + std::to_string(int(std::lround(fps))) + " FPS, " + fmt1(frame_ms) + " MS, SCENE " + fmt1(render_ms) + " MS)", {172, 244, 204, 255});
             draw_dbg_left(1, "C: " + std::to_string(gl_scene ? gl_scene->drawable_mesh_count() : cache.size()) + "/" + std::to_string(cache.size()) +
                              "  D: " + std::to_string(native_dist) + " (LOD " + std::to_string(total_dist) + ")  E: " + std::to_string(visual_entities.size()) +
                              "  P: " + std::to_string(others.size() + 1));
@@ -2080,11 +2081,16 @@ int main(int argc, char** argv) {
             draw_dbg_right(0, "CPU: " + std::to_string(SDL_GetCPUCount()) + " CORES  RAM: " + std::to_string(SDL_GetSystemRAM()) + " MB");
             if (gl_scene) {
                 const std::size_t used_mb = (gl_scene->gpu_bytes() + gl_scene->lod_gpu_bytes()) / (1024u * 1024u);
-                const std::size_t bud_mb  = gl_scene->budget_bytes() / (1024u * 1024u);
+                const std::size_t lod_mb  = gl_scene->lod_gpu_bytes() / (1024u * 1024u);
+                const std::size_t lbud_mb = gl_scene->lod_budget_bytes() / (1024u * 1024u);
+                const std::size_t bud_mb  = (gl_scene->budget_bytes() + gl_scene->lod_budget_bytes()) / (1024u * 1024u);
                 draw_dbg_right(1, "VRAM MESHES: " + std::to_string(used_mb) + " / " + std::to_string(bud_mb) + " MB  (LOD " +
-                                  std::to_string(gl_scene->lod_gpu_bytes() / (1024u * 1024u)) + " MB)");
+                                  std::to_string(lod_mb) + "/" + std::to_string(lbud_mb) + " MB)");
                 draw_dbg_right(3, "DISPLAY: " + std::to_string(out_w) + "X" + std::to_string(out_h) + (settings.vsync ? " (VSYNC)" : ""));
-                if (!gl_scene->gpu_renderer().empty()) draw_dbg_right(4, "GPU: " + gl_scene->gpu_renderer());
+                if (!gl_scene->gpu_renderer().empty()) {
+                    const std::size_t vram_det = gl_scene->detected_vram_mb();
+                    draw_dbg_right(4, "GPU: " + gl_scene->gpu_renderer() + (vram_det > 0 ? (" (" + std::to_string(vram_det) + " MB)") : ""));
+                }
                 if (!gl_scene->gpu_version().empty())  draw_dbg_right(5, "OPENGL: " + gl_scene->gpu_version());
                 draw_dbg_right(6, "WORKERS: " + std::to_string(gl_scene->native_worker_threads()) + " NATIVE + " + std::to_string(gl_scene->lod_worker_threads()) + " LOD");
             } else {
@@ -2304,6 +2310,7 @@ int main(int argc, char** argv) {
             gl_scene.reset();
             auto candidate=std::make_unique<GLScene>(win,512u*1024u*1024u,true);
             if(candidate->init()) {
+                candidate->configure_auto_vram_budgets(SDL_GetSystemRAM());
                 candidate->reload_material_pixels(material_atlas.packed_pixels().data());
                 gl_scene=std::move(candidate);
             }

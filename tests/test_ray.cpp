@@ -2067,6 +2067,12 @@ int main(int argc, char** argv) {
                 auto center_only=std::make_shared<const ChunkOrderView>(std::vector<Vec3>{{0,0,0}});
                 SDL_RenderFlush(renderer);underground.render(buried,{},{},Vector{8,8,2},0,0,64,Hit{},0,center_only);
                 if(underground.mesh_count()!=1 || underground.drawable_mesh_count()!=0 || underground.has_chunk_geometry({0,0,0}))return 1;
+                underground.configure_auto_vram_budgets(16384);
+                if(underground.budget_bytes() < 1536ULL * 1024ULL * 1024ULL ||
+                   underground.lod_budget_bytes() < 1536ULL * 1024ULL * 1024ULL) {
+                    std::cerr<<"Auto VRAM budget did not scale up for 16 GB system\n";
+                    return 1;
+                }
             }
             // Rejected entity geometry recovers once another mesh releases the budget.
             {
@@ -2988,6 +2994,105 @@ int main(int argc, char** argv) {
         d=normalize(d); auto a=trace(group,p,d,210),b=reference(group,p,d,210);
         if(a.voxel!=b.voxel || (a.voxel && (!(a.cell==b.cell) || std::abs(a.dist-b.dist)>1e-6))) {
             std::cerr<<"Group ray mismatch "<<i<<"\n"; return 1;
+        }
+    }
+    // Client spherical PLACE brush (radius > 0) must transmit the radius to the server
+    // and resynchronize all touched chunks without carved-out chunk seams or reverting to 1 voxel.
+    {
+        World srv_world(2048);
+        srv_world.set_terrain_version(TerrainVersion::flat);
+        auto local = std::make_shared<LocalTransport>();
+        std::atomic<bool> saw_radius_place{false};
+        std::thread srv([&] {
+            while (!local->closed()) {
+                LocalRequest req;
+                if (!local->take(req)) {
+                    local->wait_for_request(std::chrono::milliseconds(5));
+                    continue;
+                }
+                if (auto cr = std::get_if<LocalChunkRequest>(&req)) {
+                    LocalChunkReply reply{};
+                    reply.revision = srv_world.revision(cr->coord);
+                    reply.same = (cr->known == reply.revision);
+                    if (!reply.same) {
+                        const Chunk ch = srv_world.chunk(cr->coord);
+                        auto cc = std::make_shared<CachedChunk>();
+                        cc->blocks = ch;
+                        cc->empty = std::all_of(ch.begin(), ch.end(), [](Voxel v) { return v == air; });
+                        reply.chunk = std::move(cc);
+                    }
+                    if (cr->sky) {
+                        auto col = std::make_shared<SkyOccluders>();
+                        col->all.fill(-1);
+                        col->solid.fill(-1);
+                        reply.sky = std::move(col);
+                    }
+                    reply.entities = "OK 0";
+                    local->respond(std::move(reply));
+                    continue;
+                }
+                const auto& cmd = std::get<std::string>(req);
+                if (cmd.starts_with("HELLO")) { local->respond("OK VOXGIE 12"); continue; }
+                if (cmd == "WORLD_INFO") { local->respond("OK 4 0"); continue; }
+                if (cmd.starts_with("JOIN")) { local->respond("OK 1 40 200 40"); continue; }
+                if (cmd.starts_with("STATE_ENTITY ")) { local->respond("P OK 0 | OK 0"); continue; }
+                if (cmd.starts_with("STATE ")) { local->respond("OK 0"); continue; }
+                if (cmd == "ENTITY_LIST") { local->respond("OK 0"); continue; }
+                if (cmd.starts_with("PLACE ")) {
+                    if (cmd == "PLACE 15 200 15 " + std::to_string(int(stone)) + " 4") {
+                        saw_radius_place.store(true, std::memory_order_release);
+                    }
+                    std::string r = handle_request(srv_world, cmd, nullptr, false, nullptr);
+                    if (!r.empty() && r.back() == '\n') r.pop_back();
+                    local->respond(std::move(r));
+                    continue;
+                }
+                std::string r = handle_request(srv_world, cmd);
+                if (!r.empty() && r.back() == '\n') r.pop_back();
+                local->respond(std::move(r));
+            }
+        });
+        struct LocalGuard {
+            std::shared_ptr<LocalTransport> t;
+            std::thread& th;
+            ~LocalGuard() { t->close(); if (th.joinable()) th.join(); }
+        } guard{local, srv};
+
+        Network client(0, "127.0.0.1", local);
+        client.update({1, 12, 1}, {40.0, 200.0, 40.0}, 3);
+        auto deadline = Clock::now() + std::chrono::seconds(10);
+        while (Clock::now() < deadline && !client.connected()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        if (!client.connected()) { std::cerr << "Brush PLACE test client failed to connect\n"; return 1; }
+
+        client.place({15, 200, 15}, stone, 4);
+        deadline = Clock::now() + std::chrono::seconds(10);
+        bool all_synced = false;
+        while (Clock::now() < deadline) {
+            client.update({1, 12, 1}, {40.0, 200.0, 40.0}, 3);
+            std::string status;
+            auto snap = client.snapshot(status);
+            if (saw_radius_place.load(std::memory_order_acquire) &&
+                srv_world.get({15, 200, 15}) == stone &&
+                srv_world.get({19, 200, 15}) == stone &&
+                srv_world.get({11, 200, 15}) == stone &&
+                srv_world.get({15, 204, 15}) == stone &&
+                srv_world.get({15, 196, 15}) == stone &&
+                srv_world.get({15, 200, 19}) == stone &&
+                sample(*snap, {19, 200, 15}, false) == stone &&
+                sample(*snap, {11, 200, 15}, false) == stone &&
+                sample(*snap, {15, 204, 15}, false) == stone &&
+                sample(*snap, {15, 196, 15}, false) == stone &&
+                sample(*snap, {15, 200, 19}, false) == stone) {
+                all_synced = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        if (!all_synced) {
+            std::cerr << "Spherical PLACE brush radius > 0 failed to persist or sync across chunk boundaries\n";
+            return 1;
         }
     }
     std::cout<<"25000 optimized rays and corner ties match reference traversal\n";

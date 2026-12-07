@@ -504,9 +504,9 @@ void draw_voxgie_hero(SDL_Renderer* r, int y, double t, std::string_view splash_
     text(r, tx, y, title, sc, {168, 246, shimmer, 255});
 
     // Version badge pill on the upper-left shoulder of the logo
-    rect(r, tx - 52, y + 4, 44, 15, {18, 42, 48, 225});
-    rect_outline(r, tx - 52, y + 4, 44, 15, {88, 172, 148, 195});
-    text_centered(r, tx - 52, 44, y + 8, "0.0.7", 1, {178, 238, 210, 255});
+    rect(r, tx - 58, y + 4, 50, 15, {18, 42, 48, 225});
+    rect_outline(r, tx - 58, y + 4, 50, 15, {88, 172, 148, 195});
+    text_centered(r, tx - 58, 50, y + 8, "0.0.7a", 1, {178, 238, 210, 255});
 
     // Classic voxel-sandbox tilted pulsing splash near the right side of the logo!
     if (show_splash && !splash_text.empty()) {
