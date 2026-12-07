@@ -2509,7 +2509,8 @@ int main(int argc, char** argv) {
                 if(!draw())return 1;auto total=cached.upload_bytes();
                 if(!draw() || cached.upload_bytes()-total!=6*40) {std::cerr<<"Vulkan reuploaded unchanged avatar\n";return 1;}
                 total=cached.upload_bytes();players[0].x+=1;
-                if(!draw() || cached.upload_bytes()-total!=42*40) {std::cerr<<"Vulkan missed avatar movement\n";return 1;}
+                const auto expected_avatar_bytes=(6u+active_player_voxel_model()->quads.size()*6u)*40u;
+                if(!draw() || cached.upload_bytes()-total!=expected_avatar_bytes) {std::cerr<<"Vulkan missed avatar movement\n";return 1;}
                 total=cached.upload_bytes();players.clear();if(!draw() || cached.upload_bytes()-total!=6*40)return 1;
             }
             // Two readback buffers overlap the next GPU frame with SDL's

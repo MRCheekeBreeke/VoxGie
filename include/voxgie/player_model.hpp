@@ -87,45 +87,48 @@ struct PlayerSkin {
         // Crown top (8..15, 0..7)
         for (int y = 0; y < 8; ++y)
             for (int x = 8; x < 16; ++x)
-                s.put(x, y, hair_col(x, y, 6));
+                s.put(x, y, hair_col(x, y, 8));
         // Back of head (24..31, 8..14)
         for (int y = 8; y < 15; ++y)
             for (int x = 24; x < 32; ++x)
                 s.put(x, y, hair_col(x, y, -4));
-        // Left & right sides/temples (0..7 and 16..23, rows 8..11 + sideburns)
-        for (int y = 8; y < 12; ++y) {
-            for (int x = 0; x < 8; ++x) if (y < 10 || x < 4) s.put(x, y, hair_col(x, y, 0));
-            for (int x = 16; x < 24; ++x) if (y < 10 || x >= 20) s.put(x, y, hair_col(x, y, 0));
+        // Left & right sides/temples (0..7 and 16..23, rows 8..12 + sideburns)
+        for (int y = 8; y < 13; ++y) {
+            for (int x = 0; x < 8; ++x) if (y < 10 || x < 5) s.put(x, y, hair_col(x, y, 0));
+            for (int x = 16; x < 24; ++x) if (y < 10 || x >= 19) s.put(x, y, hair_col(x, y, 0));
         }
         // Forehead fringe on front face (8..15, 8..9)
         for (int x = 8; x < 16; ++x) {
-            s.put(x, 8, hair_col(x, 8, 4));
-            if (x != 11 && x != 12) s.put(x, 9, hair_col(x, 9, 2));
+            s.put(x, 8, hair_col(x, 8, 6));
+            s.put(x, 9, hair_col(x, 9, 3));
         }
-        // Eyebrows (русые) at y = 10 on front face (x = 9..10 and 13..14)
-        s.put(9, 10, pack_rgba(124, 96, 64));
-        s.put(10, 10, pack_rgba(128, 100, 68));
-        s.put(13, 10, pack_rgba(128, 100, 68));
-        s.put(14, 10, pack_rgba(124, 96, 64));
-        // Blue-grey (серо-голубые) eyes with crisp sclera at y = 11..12
-        s.put(9, 11, pack_rgba(242, 245, 248));
-        s.put(10, 11, pack_rgba(86, 130, 166));
-        s.put(13, 11, pack_rgba(86, 130, 166));
-        s.put(14, 11, pack_rgba(242, 245, 248));
-        // Subtle nose shadow (11..12, 12..13) & natural warm lips (10..13, 14)
-        s.put(11, 12, pack_rgba(206, 156, 128));
-        s.put(12, 12, pack_rgba(206, 156, 128));
-        s.put(11, 14, pack_rgba(192, 128, 112));
-        s.put(12, 14, pack_rgba(192, 128, 112));
+        // Subtle natural forehead skin opening at hair part (x = 12..13, y = 9)
+        s.put(12, 9, pack_rgba(220, 172, 142));
+        // Eyebrows (русые) at y = 10..11 on front face: place eyebrows at y = 11, eyes at y = 12!
+        s.put(9, 11, pack_rgba(122, 94, 62));
+        s.put(10, 11, pack_rgba(128, 100, 66));
+        s.put(13, 11, pack_rgba(128, 100, 66));
+        s.put(14, 11, pack_rgba(122, 94, 62));
+        // Crisp expressive blue-grey eyes at y = 12 (balanced mid-head eye line!)
+        s.put(9, 12, pack_rgba(244, 247, 250));
+        s.put(10, 12, pack_rgba(56, 106, 150));
+        s.put(13, 12, pack_rgba(56, 106, 150));
+        s.put(14, 12, pack_rgba(244, 247, 250));
+        // Subtle nose shading (11..12, 13) & natural calm mouth line (10..13, 14)
+        s.put(11, 13, pack_rgba(204, 154, 126));
+        s.put(12, 13, pack_rgba(204, 154, 126));
+        s.put(10, 14, pack_rgba(204, 148, 124));
+        s.put(11, 14, pack_rgba(192, 132, 112));
+        s.put(12, 14, pack_rgba(192, 132, 112));
+        s.put(13, 14, pack_rgba(204, 148, 124));
 
-        // Outer 3D hair volume overlay (32..63, 0..15)
-        for (int y = 0; y < 8; ++y)
-            for (int x = 40; x < 48; ++x)
-                s.put(x, y, hair_col(x, y, 8));
-        for (int y = 8; y < 14; ++y)
-            for (int x = 56; x < 64; ++x)
-                s.put(x, y, hair_col(x, y, -2));
-        for (int x = 40; x < 48; ++x) s.put(x, 8, hair_col(x, 8, 6));
+        // Outer 3D hair volume overlay (32..63, 0..15) — fill all hair faces cleanly (zero black pixels!)
+        for (int y = 0; y < 16; ++y) {
+            for (int x = 32; x < 64; ++x) {
+                const int lift = (y < 8) ? 8 : ((x >= 56) ? -3 : 3);
+                s.put(x, y, hair_col(x, y, lift));
+            }
+        }
 
         // 2. Torso (16..39, 16..31): vibrant crimson-red T-shirt + belt at bottom row
         for (int y = 16; y < 32; ++y) {
@@ -262,6 +265,7 @@ struct PlayerVoxelModel {
     static constexpr int nx = 24;
     static constexpr int ny = 72;
     static constexpr int nz = 24;
+    static constexpr std::size_t volume = static_cast<std::size_t>(nx * ny * nz);
     static constexpr double micro_step = 0.25; // 0.25 voxels = 2.5 cm
 
     enum class Part : std::uint8_t {
@@ -277,10 +281,10 @@ struct PlayerVoxelModel {
     };
 
     std::uint64_t skin_revision = 0;
-    std::array<Part, nx * ny * nz> parts{};
+    std::vector<Part> parts;
     // Per-cell base RGBA (0xFFBBGGRR, 0 = empty) for fast ray-cast hit testing, plus per-face sampled colors
-    std::array<std::uint32_t, nx * ny * nz> cells{};
-    std::array<std::array<std::uint32_t, 6>, nx * ny * nz> face_colors{};
+    std::vector<std::uint32_t> cells;
+    std::vector<std::array<std::uint32_t, 6>> face_colors;
     std::vector<PlayerModelQuad> quads;
 
     static constexpr std::size_t cell_index(int ix, int iy, int iz) noexcept {
@@ -308,25 +312,30 @@ struct PlayerVoxelModel {
 
         auto sample_uv_box = [&](int bx, int by, int bw, int bh, int bd,
                                  int ox, int oy, bool use_outer) noexcept -> std::uint32_t {
+            const int ix_w = std::clamp(static_cast<int>(fx * bw), 0, bw - 1);
+            const int ix_w_inv = std::clamp(static_cast<int>((1.0 - fx) * bw), 0, bw - 1);
+            const int iy_h_inv = std::clamp(static_cast<int>((1.0 - fy) * bh), 0, bh - 1);
+            const int iz_d = std::clamp(static_cast<int>(fz * bd), 0, bd - 1);
+            const int iz_d_inv = std::clamp(static_cast<int>((1.0 - fz) * bd), 0, bd - 1);
             int u = 0, v = 0;
             if (dir == 3) { // +Y top
-                u = bd + static_cast<int>(fx * bw);
-                v = static_cast<int>(fz * bd);
+                u = bd + ix_w;
+                v = iz_d;
             } else if (dir == 2) { // -Y bottom
-                u = bd + bw + static_cast<int>(fx * bw);
-                v = static_cast<int>(fz * bd);
+                u = bd + bw + ix_w;
+                v = iz_d;
             } else if (dir == 4) { // -Z front
-                u = bd + static_cast<int>(fx * bw);
-                v = bd + static_cast<int>((1.0 - fy) * bh);
+                u = bd + ix_w;
+                v = bd + iy_h_inv;
             } else if (dir == 5) { // +Z back
-                u = bd + bw + bd + static_cast<int>((1.0 - fx) * bw);
-                v = bd + static_cast<int>((1.0 - fy) * bh);
+                u = bd + bw + bd + ix_w_inv;
+                v = bd + iy_h_inv;
             } else if (dir == 0) { // -X right side of character
-                u = static_cast<int>(fz * bd);
-                v = bd + static_cast<int>((1.0 - fy) * bh);
+                u = iz_d;
+                v = bd + iy_h_inv;
             } else { // +X left side of character
-                u = bd + bw + static_cast<int>((1.0 - fz) * bd);
-                v = bd + static_cast<int>((1.0 - fy) * bh);
+                u = bd + bw + iz_d_inv;
+                v = bd + iy_h_inv;
             }
             std::uint32_t base = skin.at(bx + u, by + v) | 0xFF000000u;
             if (use_outer) {
@@ -340,9 +349,7 @@ struct PlayerVoxelModel {
             case Part::Head:
                 return sample_uv_box(0, 0, 8, 8, 8, 32, 0, false);
             case Part::HairOuter: {
-                const std::uint32_t ov = sample_uv_box(32, 0, 8, 8, 8, 32, 0, false);
-                const std::uint32_t raw_check = skin.at(40, 2);
-                if (((raw_check >> 24) & 0xFFu) > 32u) return ov;
+                // Blend outer hair layer over head base so custom transparent PNG hair overlays never turn black!
                 return sample_uv_box(0, 0, 8, 8, 8, 32, 0, true);
             }
             case Part::Neck:
@@ -350,8 +357,10 @@ struct PlayerVoxelModel {
             case Part::Torso:
                 return sample_uv_box(16, 16, 8, 12, 4, 16, 32, true);
             case Part::RightArm:
+                if (dir == 3 && fy < 0.72) return sample_uv_box(40, 16, 4, 12, 4, 40, 32, true) == 0u ? 0u : (skin.at(46, 26) | 0xFF000000u);
                 return sample_uv_box(40, 16, 4, 12, 4, 40, 32, true);
             case Part::LeftArm:
+                if (dir == 3 && fy < 0.72) return skin.at(38, 58) | 0xFF000000u;
                 return sample_uv_box(32, 48, 4, 12, 4, 48, 48, true);
             case Part::RightLeg:
                 return sample_uv_box(0, 16, 4, 12, 4, 0, 32, true);
@@ -365,8 +374,9 @@ struct PlayerVoxelModel {
     static PlayerVoxelModel from_skin(const PlayerSkin& skin) {
         PlayerVoxelModel m;
         m.skin_revision = skin.revision;
-        m.parts.fill(Part::None);
-        m.cells.fill(0u);
+        m.parts.assign(volume, Part::None);
+        m.cells.assign(volume, 0u);
+        m.face_colors.assign(volume, std::array<std::uint32_t, 6>{});
 
         // Sculpt proportional 1.80 m human anatomy in 24 x 72 x 24 micro-voxels (1 unit = 2.5 cm):
         // Center X = 12.0 (ix 0..23 -> [-12..+11]), Center Z = 12.0 (iz 0..23 -> [-12..+11], -Z is front!).
@@ -451,52 +461,50 @@ struct PlayerVoxelModel {
                         }
                     }
 
-                    // 4. Cylindrical Anatomical Neck (iy = 54 .. 57)
-                    if (p == Part::None && iy >= 54 && iy <= 57) {
-                        const double dz = cz + 0.25;
+                    // 4. Cylindrical Anatomical Neck (iy = 54 .. 58)
+                    if (p == Part::None && iy >= 54 && iy <= 58) {
+                        const double dz = cz + 0.20;
                         if ((cx * cx) / (2.75 * 2.75) + (dz * dz) / (2.65 * 2.65) <= 1.0) {
                             p = Part::Neck;
                         }
                     }
 
-                    // 5. Sculpted Human Head, Jawline, Nose Bridge, Ears & Layered Hair (iy = 57 .. 71)
-                    if (iy >= 57 && iy <= 71) {
-                        const double hy = iy - 64.0; // [-7 .. +7]
-                        // Jaw tapers smoothly toward chin (iy 57..60), rounded cranium at crown (iy 69..71)
-                        double rx = 4.65, rz_f = 4.85, rz_b = 4.85;
+                    // 5. Sculpted Human Head, Jawline, Nose Bridge, Ears & Layered Hair (iy = 58 .. 70)
+                    if (iy >= 58 && iy <= 70) {
+                        // True 1:7.5 anatomical head proportions (32.5 cm head + hair height):
+                        double rx = 4.75, rz_f = 4.85, rz_b = 4.95;
                         if (iy <= 59) {
-                            const double jf = (iy - 57) / 2.0; // 0..1
-                            rx = 3.35 + 1.15 * jf;
-                            rz_f = 4.15 + 0.65 * jf;
-                            rz_b = 3.60 + 1.00 * jf;
-                        } else if (iy >= 69) {
-                            const double cf = (71 - iy) / 2.0; // 1..0
-                            rx = 3.55 + 1.05 * cf;
-                            rz_f = 3.75 + 1.05 * cf;
-                            rz_b = 3.85 + 0.95 * cf;
+                            const double jf = (iy - 58) / 1.5;
+                            rx = 3.85 + 0.85 * jf;
+                            rz_f = 4.35 + 0.45 * jf;
+                            rz_b = 4.00 + 0.80 * jf;
+                        } else if (iy >= 68) {
+                            const double cf = (70 - iy) / 2.0; // 1..0
+                            rx = 3.85 + 0.85 * cf;
+                            rz_f = 4.00 + 0.80 * cf;
+                            rz_b = 4.10 + 0.80 * cf;
                         }
                         const double rz = (cz < 0.0) ? rz_f : rz_b;
                         const double ell = (cx * cx) / (rx * rx) + (cz * cz) / (rz * rz);
-                        if (ell <= 1.14 && ax <= rx + 0.15 && cz >= -rz_f - 0.15 && cz <= rz_b + 0.15) {
+                        if (ell <= 1.15 && ax <= rx + 0.15 && cz >= -rz_f - 0.15 && cz <= rz_b + 0.15) {
                             p = Part::Head;
                         }
-                        // Sculpted 3D nose relief on front face (iy = 61..64)
-                        if (p == Part::None && iy >= 61 && iy <= 64 && ax <= 0.95 && cz >= -5.65 && cz <= -4.4) {
+                        // Subtle sculpted 3D nose bridge on front face (iy = 61..62)
+                        if (p == Part::None && iy >= 61 && iy <= 62 && ax <= 0.80 && cz >= -5.30 && cz <= -4.5) {
                             p = Part::Head;
                         }
-                        // Sculpted 3D ears on sides (iy = 62..65)
-                        if (p == Part::None && iy >= 62 && iy <= 65 && ax >= 4.4 && ax <= 5.35 && cz >= -0.9 && cz <= 1.2) {
+                        // Sculpted 3D ears on sides (iy = 61..64)
+                        if (p == Part::None && iy >= 61 && iy <= 64 && ax >= 4.5 && ax <= 5.35 && cz >= -0.7 && cz <= 1.2) {
                             p = Part::Head;
                         }
-                        // Volumetric 3D layered hair cap (crown, back, temples & subtle front fringe)
-                        if (p == Part::None && iy >= 60 && iy <= 71) {
-                            const bool top_cap = (iy >= 68 && (cx * cx) / (5.15 * 5.15) + (cz * cz) / (5.35 * 5.35) <= 1.08);
-                            const bool back_hair = (iy >= 60 && iy <= 68 && cz >= 3.2 && cz <= 5.55 && ax <= 5.05 &&
-                                                    (cx * cx) / (5.15 * 5.15) + (cz * cz) / (5.60 * 5.60) <= 1.08);
-                            const bool side_hair = (iy >= 64 && iy <= 68 && ax >= 4.3 && ax <= 5.35 && cz >= -2.4 && cz <= 4.2);
-                            const bool front_fringe = (iy >= 67 && iy <= 69 && cz >= -5.45 && cz <= -3.8 && ax <= 4.4 &&
-                                                       !(iy == 67 && ax <= 1.2));
-                            (void)hy;
+                        // Volumetric 3D layered ash-blonde/brown hair cap (crown, back, temples & parted fringe)
+                        if (p == Part::None && iy >= 60 && iy <= 70) {
+                            const bool top_cap = (iy >= 67 && (cx * cx) / (5.25 * 5.25) + (cz * cz) / (5.45 * 5.45) <= 1.10);
+                            const bool back_hair = (iy >= 60 && iy <= 67 && cz >= 3.0 && cz <= 5.65 && ax <= 5.15 &&
+                                                    (cx * cx) / (5.25 * 5.25) + (cz * cz) / (5.65 * 5.65) <= 1.10);
+                            const bool side_hair = (iy >= 65 && iy <= 68 && ax >= 4.4 && ax <= 5.40 && cz >= -1.8 && cz <= 4.4);
+                            const bool front_fringe = (iy >= 66 && iy <= 68 && cz >= -5.35 && cz <= -3.8 && ax <= 4.5 &&
+                                                       !(iy == 66 && cx >= 0.3 && cx <= 2.1));
                             if (top_cap || back_hair || side_hair || front_fringe) {
                                 p = Part::HairOuter;
                             }
@@ -523,13 +531,13 @@ struct PlayerVoxelModel {
                     switch (p) {
                         case Part::Head:
                         case Part::HairOuter:
-                            fx = (cx + 5.2) / 10.4;
-                            fy = (iy - 57.0) / 14.0;
-                            fz = (cz + 5.4) / 10.8;
+                            fx = (cx + 4.9) / 9.8;
+                            fy = (iy - 58.0) / 12.0;
+                            fz = (cz + 5.1) / 10.2;
                             break;
                         case Part::Neck:
                             fx = (cx + 3.0) / 6.0;
-                            fy = (iy - 54.0) / 4.0;
+                            fy = (iy - 54.0) / 5.0;
                             fz = (cz + 3.0) / 6.0;
                             break;
                         case Part::Torso:
