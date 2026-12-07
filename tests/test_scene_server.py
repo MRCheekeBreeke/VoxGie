@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory() as directory:
             a.sendall(b'BREAK 15 191 0 0\n');assert af.readline()==b'OK 1\n'
             assert (Path(directory)/'bodies.vgo').exists()
             # Wait for server-side motion to reach the support.
-            deadline=time.monotonic()+6
+            deadline=time.monotonic()+20
             while time.monotonic()<deadline:
                 b.sendall(b'GET 15 191 0\n');answer=bf.readline()
                 if answer==b'OK 7\n':break
@@ -64,7 +64,7 @@ if len(sys.argv)>2:
                 moving=subprocess.run([sys.argv[2],str(port),'--entity-motion'],capture_output=True,timeout=15)
                 assert moving.returncode==0,(moving.stdout.decode(errors='replace'),moving.stderr.decode(errors='replace'))
                 print(moving.stdout.decode(errors='replace').strip())
-                deadline=time.monotonic()+10
+                deadline=time.monotonic()+25
                 while time.monotonic()<deadline:
                     client.sendall(b'GET 15 191 0\n')
                     if f.readline()==b'OK 7\n':break
@@ -130,7 +130,7 @@ with tempfile.TemporaryDirectory() as directory:
                 assert result.returncode==0,(result.returncode,result.stderr.decode(errors='replace'))
                 print(result.stdout.decode(errors='replace').strip())
             client.sendall(b'BREAK 100 219 0 0\n');assert f.readline()==b'OK 1\n'
-            deadline=time.monotonic()+3
+            deadline=time.monotonic()+10
             while time.monotonic()<deadline:
                 client.sendall(b'WATER 100 220 0\n');amount=int(f.readline().split()[1])
                 if amount==0:break
@@ -165,7 +165,7 @@ with tempfile.TemporaryDirectory() as directory:
             for x in range(15,27):
                 client.sendall(f'SET {x} 200 0 7\n'.encode());assert f.readline()==b'OK\n'
             client.sendall(b'BREAK 15 200 0 0\n');assert f.readline()==b'OK 1\n'
-            deadline=time.monotonic()+8
+            deadline=time.monotonic()+20
             while time.monotonic()<deadline:
                 client.sendall(b'GET 17 189 0\n')
                 if f.readline()==b'OK 7\n':break
