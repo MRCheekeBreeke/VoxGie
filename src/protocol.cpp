@@ -211,16 +211,6 @@ std::string handle_request(World& w, std::string_view line, Storage* storage, bo
                 if (storage) { std::string error; return storage->set_chunks(w, {{a.chunk, chunk}}, error) ? "OK\n" : "ERR " + error + "\n"; }
                 return w.load_chunk(a.chunk, chunk) ? "OK\n" : "ERR capacity\n";
             }
-            if (storage && storage->fast_io()) {
-                const auto a = address_of(p);
-                if (!w.can_modify(a.chunk)) return "ERR capacity\n";
-                Chunk chunk = w.chunk_ref(a.chunk);
-                chunk[index(a.x, a.y, a.z)] = static_cast<Voxel>(material);
-                std::string error;
-                return storage->stage_fast_chunks(w, {{a.chunk, chunk}}, error)
-                    ? "OK\n"
-                    : "ERR " + (error.empty() ? std::string("capacity") : error) + "\n";
-            }
             if (storage) {
                 std::string error;
                 return storage->set(w, p, static_cast<Voxel>(material), error) ? "OK\n" : "ERR " + error + "\n";
@@ -293,10 +283,9 @@ std::string handle_request(World& w, std::string_view line, Storage* storage, bo
             updates.reserve(changed.size());
             for (const auto& item : changed) updates.push_back(item);
             std::string error;
-            const bool ok = (storage->fast_io() && material != water)
-                ? storage->stage_fast_chunks(w, updates, error)
-                : storage->set_chunks(w, updates, error);
-            if (!ok) return "ERR " + (error.empty() ? std::string("capacity") : error) + "\n";
+            if (!storage->set_chunks(w, updates, error)) {
+                return "ERR " + (error.empty() ? std::string("capacity") : error) + "\n";
+            }
         } else {
             for (const auto& [c, chunk] : changed) if (!w.load_chunk(c, chunk)) return "ERR capacity\n";
         }

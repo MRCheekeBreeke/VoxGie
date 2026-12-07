@@ -701,9 +701,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             std::array<std::string_view, 8> ptoks{};
             const std::size_t ptc = srv_split_tokens(c.input, ptoks);
             if(ptc > 0 && (ptoks[0]=="SET" || ptoks[0]=="PLACE")) {
-                if(ptoks[0]=="SET" || !storage->fast_io()) {
-                    std::string error;if(!scene->checkpoint(error))response="ERR storage\n";
-                }
+                std::string error;if(!scene->checkpoint(error))response="ERR storage\n";
                 if(ptoks[0]=="PLACE" && (ptc==5 || ptc==6)) {
                     auto p_i64=[](std::string_view s, std::int64_t& n){
                         auto [ep,ec]=std::from_chars(s.data(),s.data()+s.size(),n);

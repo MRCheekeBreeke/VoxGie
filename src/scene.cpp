@@ -981,14 +981,9 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
     }
     std::vector<std::pair<Vec3,Chunk>> updates;updates.reserve(changed.size());for(auto& entry:changed)updates.push_back(entry);
     std::string error;
-    if(storage_.fast_io()) {
-        const bool snapshot=changed_bodies || (!bodies_.empty() && !updates.empty());
-        if(snapshot) {
-            if(!storage_.stage_fast_scene(world_,updates,next,error))return "ERR "+(error.empty()?std::string("storage"):error)+"\n";
-        } else if(!updates.empty()) {
-            if(!storage_.stage_fast_chunks(world_,updates,error))return "ERR "+(error.empty()?std::string("storage"):error)+"\n";
-        }
-        if(snapshot || !updates.empty())dirty_=true;
+    if(storage_.fast_io() && !changed_bodies) {
+        if(!updates.empty() && !storage_.set_chunks(world_,updates,error))return "ERR "+(error.empty()?std::string("storage"):error)+"\n";
+        if(!bodies_.empty() && !updates.empty())dirty_=true;
     } else {
         const bool snapshot=changed_bodies || (!bodies_.empty() && !updates.empty());
         if(snapshot ? !storage_.set_scene(world_,updates,next,error) : !storage_.set_chunks(world_,updates,error))return "ERR "+(error.empty()?std::string("storage"):error)+"\n";
@@ -1079,13 +1074,10 @@ std::string Scene::break_entity(std::uint64_t id,std::uint64_t revision,Vec3 loc
         std::vector<std::pair<Vec3,Chunk>> updates;updates.reserve(changed.size());
         for(auto& entry:changed)updates.push_back(entry);
         std::string error;
-        if(storage_.fast_io() ? !storage_.stage_fast_scene(world_,updates,next,error)
-                              : !storage_.set_scene(world_,updates,next,error)) {
-            return "ERR "+(error.empty()?std::string("storage"):error)+"\n";
-        }
+        if(!storage_.set_scene(world_,updates,next,error))return "ERR "+(error.empty()?std::string("storage"):error)+"\n";
         for(auto gp:new_grains)active_grains_.insert(gp);
         finite_water_settled_=false;
-        bodies_=std::move(next);next_id_=next_id;dirty_=storage_.fast_io();refresh_entities();refresh_view();next_topple_.clear();
+        bodies_=std::move(next);next_id_=next_id;dirty_=false;refresh_entities();refresh_view();next_topple_.clear();
         return "OK "+std::to_string(edits.size())+"\n";
     }
     if(it->rotation) {

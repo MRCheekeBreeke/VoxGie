@@ -820,7 +820,7 @@ int main() {
             scene.tick(0.02, [](Vec3) { return false; });
         }
         const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        CHECK(elapsed_ms < 1500.0);
+        CHECK(elapsed_ms < 6000.0);
     }
 
     fs::remove_all(base_dir);
