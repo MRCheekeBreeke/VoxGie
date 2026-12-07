@@ -1,6 +1,7 @@
 #include "voxgie/assets.hpp"
 #include "voxgie/i18n.hpp"
 #include "voxgie/social.hpp"
+#include "voxgie/splashes.hpp"
 #include "voxgie/ui_glyphs.hpp"
 #include "../src/materials.hpp"
 #include <cstdint>
@@ -130,6 +131,25 @@ int main(int argc, char** argv) {
     CHECK(valid_chat("\xc2\xa1Hola mundo! \xc2\xbfQu\xc3\xa9 tal?")); // ¡Hola mundo! ¿Qué tal?
     CHECK(valid_chat("Gr\xc3\xbc\xc3\x9f""e aus den Bergen!")); // Grüße aus den Bergen!
 
-    std::cout << "All 6 languages, 12x12 CJK font, 37 PNG assets, and resourcepack overrides verified\n";
+    // 6. Verify >= 100 main-menu splashes and 100% UI glyph coverage for every splash character
+    CHECK(voxgie::kSplashesRu.size() >= 100);
+    CHECK(voxgie::kSplashesEn.size() >= 100);
+    CHECK(voxgie::kSplashesRu.size() == voxgie::kSplashesEn.size());
+    for (const auto& s : voxgie::kSplashesRu) {
+        CHECK(!s.empty());
+        for (std::size_t idx = 0; idx < s.size();) {
+            const std::uint32_t cp = voxgie::next_utf8_codepoint(s, idx);
+            CHECK(voxgie::has_ui_glyph(cp));
+        }
+    }
+    for (const auto& s : voxgie::kSplashesEn) {
+        CHECK(!s.empty());
+        for (std::size_t idx = 0; idx < s.size();) {
+            const std::uint32_t cp = voxgie::next_utf8_codepoint(s, idx);
+            CHECK(voxgie::has_ui_glyph(cp));
+        }
+    }
+
+    std::cout << "All 6 languages, 12x12 CJK font, 37 PNG assets, splashes, and resourcepack overrides verified\n";
     return 0;
 }

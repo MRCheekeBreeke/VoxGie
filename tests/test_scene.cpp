@@ -558,5 +558,112 @@ int main() {
         }
         {World w;Storage s(path);s.load(w);Scene scene(w,s);CHECK(scene.has_bodies());}
     }
+
+    // 1) Tree-on-tree knockdown: a heavy falling oak tree swings into a slender standing
+    // birch tree, shears its trunk, and fells it as a second physical VoxelBody!
+    {
+        auto pdir=dir/"tree-knockdown";fs::create_directories(pdir);
+        World w;Storage s(pdir);s.load(w);std::string error;
+        std::unordered_map<Vec3,Chunk,Vec3Hash> cmap;
+        auto put=[&](Vec3 p,Voxel v) {
+            auto a=address_of(p);auto it=cmap.find(a.chunk);
+            if(it==cmap.end())it=cmap.emplace(a.chunk,w.chunk(a.chunk)).first;
+            it->second[index(a.x,a.y,a.z)]=v;
+        };
+        // Anchored floor at y=220 (sand sub-layer at y=219 acts as ground anchor in high air)
+        for(int z=-6;z<=6;++z)for(int x=-4;x<=24;++x) {
+            put({1600+x,219,z},sand);
+            put({1600+x,220,z},stone);
+        }
+        // Standing slender birch tree B at x=1606, z=0: 17-high birch_wood trunk + leafy crown at top
+        for(int y=221;y<=237;++y)put({1606,y,0},birch_wood);
+        for(int y=234;y<=237;++y)for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x)if(x!=0||z!=0)put({1606+x,y,z},birch_leaves);
+        // Heavy falling oak tree A (radius ~10) resting on {1600,220,0..1} and striking tree B mid-trunk (~y=229)
+        std::vector<BodyCell> tree_a_cells;
+        for(int y=0;y<10;++y)for(int z=0;z<=1;++z)tree_a_cells.push_back({{0,y,z},oak_wood});
+        for(int y=6;y<10;++y)for(int z=0;z<=1;++z)for(int x=1;x<=2;++x)tree_a_cells.push_back({{x,y,z},oak_wood});
+        auto tree_a=VoxelBody::create({1600,221,0},tree_a_cells);
+        CHECK(tree_a.has_value());
+        std::vector<std::pair<Vec3,Chunk>> init;for(auto& e:cmap)init.push_back(e);
+        CHECK(s.set_scene(w,init,{{1,*tree_a}},error));
+        Scene scene(w,s);
+        CHECK(scene.bodies().size()==1);
+        for(int i=0;i<80;++i)scene.tick(.05,[](Vec3){return false;},true);
+        // Standing tree B was knocked down and detached into a second rigid body!
+        CHECK(scene.bodies().size()>=2);
+    }
+
+    // 2) Tree-on-sturdy-tree branch snapping & lodging: a smaller falling tree hits a thick
+    // 3x3 reinforced trunk surrounded by fragile foliage/twigs — snaps off branches/leaves
+    // into CA debris, then runs out of energy and lodges at an angle!
+    {
+        auto pdir=dir/"tree-lodge";fs::create_directories(pdir);
+        World w;Storage s(pdir);s.load(w);std::string error;
+        std::unordered_map<Vec3,Chunk,Vec3Hash> cmap;
+        auto put=[&](Vec3 p,Voxel v) {
+            auto a=address_of(p);auto it=cmap.find(a.chunk);
+            if(it==cmap.end())it=cmap.emplace(a.chunk,w.chunk(a.chunk)).first;
+            it->second[index(a.x,a.y,a.z)]=v;
+        };
+        for(int z=-5;z<=5;++z)for(int x=-3;x<=18;++x) {
+            put({1700+x,219,z},sand);
+            put({1700+x,220,z},stone);
+        }
+        // Thick 3x3 ancient trunk at x=1705..1707, z=-1..2 with fragile outer leaves & twigs at x=1703..1704
+        for(int y=221;y<=234;++y)for(int z=-1;z<=2;++z)for(int x=5;x<=7;++x)put({1700+x,y,z},oak_wood);
+        for(int y=224;y<=229;++y) {
+            put({1704,y,0},oak_leaves);
+            put({1704,y,1},oak_leaves);
+            put({1703,y,0},oak_leaves);
+        }
+        // Modest 28-cell falling tree at {1700,221,0} tipping +X: shatters leaves, then wedges against the thick trunk!
+        std::vector<BodyCell> small_tree_cells;
+        for(int z=0;z<=1;++z)for(int y=0;y<8;++y)small_tree_cells.push_back({{0,y,z},oak_wood});
+        for(int z=0;z<=1;++z)for(int x=1;x<=2;++x)for(int y=5;y<8;++y)small_tree_cells.push_back({{x,y,z},oak_wood});
+        auto small_tree=VoxelBody::create({1700,221,0},small_tree_cells);
+        CHECK(small_tree.has_value());
+        std::vector<std::pair<Vec3,Chunk>> init;for(auto& e:cmap)init.push_back(e);
+        CHECK(s.set_scene(w,init,{{1,*small_tree}},error));
+        Scene scene2(w,s);
+        CHECK(scene2.bodies().size()==1);
+        for(int i=0;i<60;++i)scene2.tick(.05,[](Vec3){return false;},true);
+        CHECK(scene2.bodies().size()==1);
+        CHECK(scene2.bodies()[0].rotation.has_value());
+        // Lodged mid-air against the thick trunk (stopped before reaching 90 deg)!
+        CHECK(scene2.bodies()[0].rotation->stopped());
+        CHECK(std::abs(scene2.bodies()[0].rotation->angle())>0.15);
+        CHECK(std::abs(scene2.bodies()[0].rotation->angle())<1.45);
+        // Fragile outer leaves at x=1703..1704 were shattered!
+        int remaining_front_leaves=0;
+        for(int y=224;y<=229;++y)if(w.get({1703,y,0})==oak_leaves)++remaining_front_leaves;
+        CHECK(remaining_front_leaves<6);
+    }
+
+    // 3) Snow footprints: walking across snow stamps alternating boot prints without removing solid ground beneath.
+    {
+        auto pdir=dir/"snow-footprints";fs::create_directories(pdir);
+        World w;Storage s(pdir);s.load(w);std::string error;
+        std::unordered_map<Vec3,Chunk,Vec3Hash> cmap;
+        for(int z=-6;z<=6;++z)for(int x=-6;x<=24;++x) {
+            Vec3 g{1800+x,220,z}, sn{1800+x,221,z};
+            auto ag=address_of(g);cmap.try_emplace(ag.chunk,w.chunk(ag.chunk)).first->second[index(ag.x,ag.y,ag.z)]=dirt;
+            auto as=address_of(sn);cmap.try_emplace(as.chunk,w.chunk(as.chunk)).first->second[index(as.x,as.y,as.z)]=snow;
+        }
+        std::vector<std::pair<Vec3,Chunk>> init;for(auto& e:cmap)init.push_back(e);
+        CHECK(s.set_chunks(w,init,error));
+        Scene scene(w,s);
+        bool right_foot=false;
+        CHECK(scene.step_player_footprint(1800.0,222.0,0.0, 1806.0,222.0,0.0, right_foot));
+        CHECK(right_foot==true);
+        CHECK(scene.step_player_footprint(1806.0,222.0,0.0, 1812.0,222.0,0.0, right_foot));
+        CHECK(right_foot==false);
+        int compressed_snow=0;
+        for(int z=-4;z<=4;++z)for(int x=-4;x<=12;++x) {
+            if(w.get({1800+x,221,z})==air)++compressed_snow;
+            CHECK(w.get({1800+x,220,z})==dirt); // dirt beneath snow untouched!
+        }
+        CHECK(compressed_snow>=4);
+    }
+
     fs::remove_all(dir);std::cout<<"Authoritative tree extraction, falling, splitting, view and restart verified\n";
 }

@@ -18,12 +18,18 @@ with tempfile.TemporaryDirectory() as directory:
                               '--smoke',str(Path(directory)/'brush.ppm'),'--brush-smoke'],
                               env={**os.environ,'SDL_VIDEODRIVER':'dummy'},capture_output=True,timeout=30)
             assert p.returncode==0,p.stderr.decode(errors='replace')
-            # The four voxels in the brush disappear; the connected fifth
-            # remains a terrain voxel because world physics is disabled.
+            # The four voxels in the brush disappear; the connected fifth single
+            # stone chip crumbles as a CA grain (never spawning an entity).
             client.sendall(b'HELLO 11\n');assert f.readline()==b'OK VOXGIE 11\n'
-            for index,(x,y,z) in enumerate(points):
+            for index,(x,y,z) in enumerate(points[:4]):
                 client.sendall(f'GET {x} {y} {z}\n'.encode())
-                assert f.readline()==(b'OK 3\n' if index==4 else b'OK 0\n')
+                assert f.readline()==b'OK 0\n'
+            found_settled_grain=False
+            for y in range(55,-32,-1):
+                client.sendall(f'GET 8 {y} 15\n'.encode())
+                if f.readline()==b'OK 3\n':
+                    found_settled_grain=True;break
+            assert found_settled_grain
             client.sendall(b'ENTITY_LIST\n');assert f.readline()==b'OK 0\n'
             print('Shift wheel radius, surviving material and spherical server brush passed')
     finally:

@@ -19,7 +19,7 @@ int main(int argc, char** argv) {
         std::cout<<"Certificate and private key created. Never share the private key.\n";return 0;
     }
     unsigned port=27020;
-    bool enable_log=true, lan_enabled=false;int positional=0;std::string world;std::filesystem::path secure_key,secure_users,cert_file,private_file,cert_users;
+    bool enable_log=true, lan_enabled=false, enable_physics=true;int positional=0;std::string world;std::filesystem::path secure_key,secure_users,cert_file,private_file,cert_users;
     std::optional<voxgie::WorldGeneratorPreset> requested_gen;
     std::optional<std::string> requested_seed;
     for(int i=1;i<argc;++i) {
@@ -53,6 +53,7 @@ int main(int argc, char** argv) {
         }
         else if(arg=="--lan") {if(lan_enabled) {std::cerr<<"Duplicate --lan\n";return 1;} lan_enabled=true;}
         else if(arg=="--no-session-log") enable_log=false;
+        else if(arg=="--no-physics") enable_physics=false;
         else if(arg.starts_with("--")) {std::cerr<<"Unknown option: "<<arg<<'\n';return 1;}
         else if(positional==0) {
             auto [end,ec]=std::from_chars(arg.data(),arg.data()+arg.size(),port);
@@ -82,6 +83,6 @@ int main(int argc, char** argv) {
             sout << voxgie::parse_world_seed_input(*requested_seed) << "\n";
         }
         voxgie::LanControl lan; if(lan_enabled) lan.requested=true;
-        return voxgie::run_server(port,path,[]{return running!=0;},nullptr,&lan,{},enable_log,secure);
+        return voxgie::run_server(port,path,[]{return running!=0;},nullptr,&lan,{},enable_log,secure,enable_physics);
     } catch(const std::exception& e) { std::cerr<<"Server failed: "<<e.what()<<'\n'; return 1; }
 }

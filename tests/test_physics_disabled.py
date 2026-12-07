@@ -2,7 +2,7 @@ import socket, subprocess, sys, tempfile, time
 
 
 def start(path, port):
-    server = subprocess.Popen([sys.argv[1], str(port), path], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    server = subprocess.Popen([sys.argv[1], str(port), path, '--no-physics'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     for _ in range(200):
         try:
             sock = socket.create_connection(('127.0.0.1', port), timeout=.2)

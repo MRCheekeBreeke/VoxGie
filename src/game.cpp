@@ -3,6 +3,7 @@
 #include "voxgie/world_catalog.hpp"
 #include "voxgie/assets.hpp"
 #include "voxgie/i18n.hpp"
+#include "voxgie/splashes.hpp"
 #include "voxgie/ui_glyphs.hpp"
 #include "voxgie/player.hpp"
 #include "voxgie/player_interpolation.hpp"
@@ -357,6 +358,9 @@ int main(int argc, char** argv) {
         bool chosen=false, editing_nickname=false, editing_world_name=false, editing_world_seed=false;
         std::string nickname_backup;
         int menu_stage=0; auto menu_start=Clock::now();
+        std::size_t splash_idx = static_cast<std::size_t>(
+            std::chrono::high_resolution_clock::now().time_since_epoch().count() / 1009ull) % splash_count();
+        int menu_mx = -1, menu_my = -1;
         std::string address="127.0.0.1:27022", menu_message;
         struct FoundServer { std::string ip; unsigned port; Clock::time_point seen; };
         std::vector<FoundServer> found;
@@ -491,6 +495,7 @@ int main(int argc, char** argv) {
             SDL_Event e;
             while(SDL_PollEvent(&e)) {
                 if(e.type==SDL_QUIT) running=false;
+                if(e.type==SDL_MOUSEMOTION) { menu_mx=e.motion.x; menu_my=e.motion.y; }
                 if(page==Menu::home && editing_nickname && e.type==SDL_TEXTINPUT) {
                     auto candidate=settings.nickname+std::string(e.text.text);
                     if(candidate.empty() || valid_nickname(candidate)) settings.nickname=std::move(candidate);
@@ -563,6 +568,9 @@ int main(int argc, char** argv) {
                 if(e.type==SDL_MOUSEBUTTONDOWN && e.button.button==SDL_BUTTON_LEFT) {
                     int x=e.button.x, y=e.button.y;
                     if(page==Menu::home) {
+                        if(x>=260 && x<=740 && y>=18 && y<118) {
+                            splash_idx = (splash_idx + 1 + std::size_t((x * 13 + y * 7) % 19)) % splash_count();
+                        }
                         if(x>=300 && x<=660) {
                             if(y>=170 && y<210) {if(!editing_nickname){nickname_backup=settings.nickname;editing_nickname=true;SDL_StartTextInput();}}
                             else if(y>=220 && y<260) {
@@ -695,166 +703,205 @@ int main(int argc, char** argv) {
                 }
             }
 
-            SDL_SetRenderDrawColor(renderer,12,28,31,255);SDL_RenderClear(renderer);
-            text_centered(renderer,0,960,42,"VOXGIE",6,{160,235,194,255});
+            const double menu_t = std::chrono::duration<double>(Clock::now() - menu_start).count();
+            draw_menu_backdrop(renderer, menu_t);
+            const std::string_view active_splash = pick_splash(settings.language, splash_idx);
+            draw_voxgie_hero(renderer, (page == Menu::home) ? 30 : 20, menu_t, active_splash, page == Menu::home);
 
             if(page==Menu::home) {
-                text_centered(renderer,0,960,136,i18n.str("menu.subtitle"),2,{210,230,214,255});
-                rect(renderer,300,170,360,40,editing_nickname?SDL_Color{56,96,84,255}:SDL_Color{40,68,61,255});
+                ui_panel(renderer, 274, 122, 412, 386);
+                text_centered(renderer, 284, 392, 136, i18n.str("menu.subtitle"), 2, {194, 232, 210, 255});
+                hgrad_rect(renderer, 304, 158, 176, 1, {96, 185, 148, 0}, {126, 224, 178, 130});
+                hgrad_rect(renderer, 480, 158, 176, 1, {126, 224, 178, 130}, {96, 185, 148, 0});
+
                 const std::string nick_label = i18n.str("menu.nick") + " " +
-                    (settings.nickname.empty()?i18n.str("menu.nick_auto"):settings.nickname) +
-                    (editing_nickname?"_":"");
-                text_fit(renderer,312,183,336,nick_label,2,{235,245,237,255});
-                for(int y:{220,280,340,400}) rect(renderer,300,y,360,40,{53,95,77,255});
-                rect(renderer,300,456,360,40,{44,78,92,255});
-                text_centered(renderer,300,360,233,i18n.str("menu.singleplayer"),2,{235,245,237,255});
-                text_centered(renderer,300,360,293,i18n.str("menu.servers"),2,{235,245,237,255});
-                text_centered(renderer,300,360,353,i18n.str("menu.settings"),2,{235,245,237,255});
-                text_centered(renderer,300,360,413,i18n.str("menu.quit"),2,{235,245,237,255});
-                text_centered(renderer,300,360,469,i18n.str("menu.language")+": "+i18n.language_name(),2,{210,238,255,255});
+                    (settings.nickname.empty() ? i18n.str("menu.nick_auto") : settings.nickname) +
+                    (editing_nickname ? "_" : "");
+                ui_button(renderer, 300, 170, 360, 40, nick_label, 2, UiBtnStyle::input,
+                          pt_in_rect(menu_mx, menu_my, 300, 170, 360, 40), editing_nickname);
+
+                ui_button(renderer, 300, 220, 360, 40, i18n.str("menu.singleplayer"), 2, UiBtnStyle::primary,
+                          pt_in_rect(menu_mx, menu_my, 300, 220, 360, 40));
+                ui_button(renderer, 300, 280, 360, 40, i18n.str("menu.servers"), 2, UiBtnStyle::secondary,
+                          pt_in_rect(menu_mx, menu_my, 300, 280, 360, 40));
+                ui_button(renderer, 300, 340, 360, 40, i18n.str("menu.settings"), 2, UiBtnStyle::secondary,
+                          pt_in_rect(menu_mx, menu_my, 300, 340, 360, 40));
+                ui_button(renderer, 300, 400, 360, 40, i18n.str("menu.quit"), 2, UiBtnStyle::danger,
+                          pt_in_rect(menu_mx, menu_my, 300, 400, 360, 40));
+                ui_button(renderer, 300, 456, 360, 40, i18n.str("menu.language") + ": " + i18n.language_name(), 2, UiBtnStyle::accent,
+                          pt_in_rect(menu_mx, menu_my, 300, 456, 360, 40));
             } else if(page==Menu::worlds) {
-                text_centered(renderer,160,640,100,i18n.str("worlds.title")+" ("+std::to_string(saved_worlds.size())+")",2,{225,240,226,255});
-                rect(renderer,154,122,652,272,{18,40,44,235});
+                ui_panel(renderer, 140, 84, 730, 428);
+                text_centered(renderer, 160, 640, 98, i18n.str("worlds.title") + " (" + std::to_string(saved_worlds.size()) + ")", 2, {226, 246, 232, 255});
+                rect(renderer, 154, 122, 652, 272, {10, 22, 27, 235});
+                rect_outline(renderer, 154, 122, 652, 272, {56, 98, 92, 185});
                 if(saved_worlds.empty()) {
-                    text_centered(renderer,160,640,248,i18n.str("worlds.empty"),1,{185,215,196,255});
+                    text_centered(renderer, 160, 640, 248, i18n.str("worlds.empty"), 2, {178, 212, 194, 255});
                 } else {
                     for(std::size_t row=0; row<5 && world_scroll+row<saved_worlds.size(); ++row) {
                         const std::size_t idx = world_scroll + row;
                         const auto& w = saved_worlds[idx];
                         const bool sel = (idx == selected_world_idx);
                         const int ry = 128 + int(row) * 52;
-                        rect(renderer,160,ry,640,46,sel?SDL_Color{68,128,98,255}:SDL_Color{36,62,58,255});
-                        if(sel) rect_outline(renderer,160,ry,640,46,{175,245,204,255});
-                        text_fit(renderer,174,ry+8,430,w.display_name,2,{240,250,242,255});
+                        const bool hov = pt_in_rect(menu_mx, menu_my, 160, ry, 640, 46);
+                        ui_button(renderer, 160, ry, 640, 46, "", 1, UiBtnStyle::secondary, hov, sel);
+                        const Voxel icon_mat = (w.terrain_version == TerrainVersion::islands)   ? oak_leaves
+                                             : (w.terrain_version == TerrainVersion::flat)      ? sandstone
+                                             : (w.terrain_version == TerrainVersion::realistic) ? grass : stone;
+                        draw_voxel_iso_icon(renderer, 184.0f, float(ry + 25), 11.5f, material_atlas, icon_mat);
+                        text_fit(renderer, 204, ry + 8, 410, w.display_name, 2, {242, 252, 245, 255});
                         const std::string gen_badge = i18n.str(terrain_version_name_key(w.terrain_version));
                         const std::string seed_badge = (w.seed != 0)
                             ? ("  /  " + i18n.str("worlds.seed") + " " + format_world_seed(w.seed))
                             : "";
                         const std::string meta = gen_badge + seed_badge + "  /  " + i18n.str("worlds.chunks_edited") + " " + std::to_string(w.modified_chunks) + "  /  " + w.folder_id;
-                        text_fit(renderer,174,ry+31,610,meta,1,{195,228,206,255});
+                        text_fit(renderer, 204, ry + 30, 584, meta, 1, {182, 224, 200, 255});
                     }
                     if(saved_worlds.size() > 5) {
-                        rect(renderer,812,128,44,44,world_scroll>0?SDL_Color{53,95,77,255}:SDL_Color{28,46,44,255});
-                        text_centered(renderer,812,44,143,"^",2,{235,245,237,255});
-                        rect(renderer,812,342,44,44,(world_scroll+5<saved_worlds.size())?SDL_Color{53,95,77,255}:SDL_Color{28,46,44,255});
-                        text_centered(renderer,812,44,357,"V",2,{235,245,237,255});
+                        ui_button(renderer, 812, 128, 44, 44, "^", 2, world_scroll > 0 ? UiBtnStyle::secondary : UiBtnStyle::locked,
+                                  pt_in_rect(menu_mx, menu_my, 812, 128, 44, 44));
+                        ui_button(renderer, 812, 342, 44, 44, "V", 2, (world_scroll + 5 < saved_worlds.size()) ? UiBtnStyle::secondary : UiBtnStyle::locked,
+                                  pt_in_rect(menu_mx, menu_my, 812, 342, 44, 44));
                     }
                 }
-                rect(renderer,160,406,235,40,{83,150,110,255});
-                text_centered(renderer,160,235,419,i18n.str("worlds.play"),2,{12,35,25,255});
-                rect(renderer,410,406,255,40,{53,95,77,255});
-                text_centered(renderer,410,255,419,i18n.str("worlds.create"),2,{235,245,237,255});
-                rect(renderer,680,406,120,40,saved_worlds.empty()?SDL_Color{32,48,48,255}:(delete_confirm?SDL_Color{168,64,58,255}:SDL_Color{82,52,54,255}));
-                text_centered(renderer,680,120,419,i18n.str(delete_confirm?"worlds.confirm_delete":"worlds.delete"),2,{245,235,235,255});
-                rect(renderer,300,458,360,40,{53,95,77,255});
-                text_centered(renderer,300,360,471,i18n.str("menu.back"),2,{235,245,237,255});
-                if(!menu_message.empty()) text_centered(renderer,160,640,504,menu_message,1,{255,190,170,255});
+                ui_button(renderer, 160, 406, 235, 40, i18n.str("worlds.play"), 2, UiBtnStyle::primary,
+                          pt_in_rect(menu_mx, menu_my, 160, 406, 235, 40));
+                ui_button(renderer, 410, 406, 255, 40, i18n.str("worlds.create"), 2, UiBtnStyle::secondary,
+                          pt_in_rect(menu_mx, menu_my, 410, 406, 255, 40));
+                ui_button(renderer, 680, 406, 120, 40, i18n.str(delete_confirm ? "worlds.confirm_delete" : "worlds.delete"), 2,
+                          saved_worlds.empty() ? UiBtnStyle::locked : UiBtnStyle::danger,
+                          pt_in_rect(menu_mx, menu_my, 680, 406, 120, 40), delete_confirm);
+                ui_button(renderer, 300, 458, 360, 40, i18n.str("menu.back"), 2, UiBtnStyle::secondary,
+                          pt_in_rect(menu_mx, menu_my, 300, 458, 360, 40));
+                if(!menu_message.empty()) text_centered(renderer, 160, 640, 502, menu_message, 1, {255, 195, 170, 255});
             } else if(page==Menu::create_world) {
-                text_centered(renderer,160,640,86,i18n.str("create.title"),2,{225,240,226,255});
-                text_fit(renderer,160,110,312,i18n.str("create.name_label"),1,{190,220,200,255});
-                rect(renderer,160,124,312,38,editing_world_name?SDL_Color{56,96,84,255}:SDL_Color{40,68,61,255});
-                if(editing_world_name) rect_outline(renderer,160,124,312,38,{185,248,210,255});
-                text_fit(renderer,172,136,288,new_world_name+(editing_world_name?"_":""),2,{235,245,237,255});
+                ui_panel(renderer, 140, 74, 680, 402);
+                text_centered(renderer, 160, 640, 86, i18n.str("create.title"), 2, {226, 246, 232, 255});
+                text_fit(renderer, 160, 110, 312, i18n.str("create.name_label"), 1, {188, 224, 204, 255});
+                ui_button(renderer, 160, 124, 312, 38, new_world_name + (editing_world_name ? "_" : ""), 2, UiBtnStyle::input,
+                          pt_in_rect(menu_mx, menu_my, 160, 124, 312, 38), editing_world_name);
 
-                text_fit(renderer,488,110,312,i18n.str("create.seed_label"),1,{190,220,200,255});
-                rect(renderer,488,124,214,38,editing_world_seed?SDL_Color{56,96,84,255}:SDL_Color{40,68,61,255});
-                if(editing_world_seed) rect_outline(renderer,488,124,214,38,{185,248,210,255});
+                text_fit(renderer, 488, 110, 312, i18n.str("create.seed_label"), 1, {188, 224, 204, 255});
+                ui_button(renderer, 488, 124, 214, 38, "", 2, UiBtnStyle::input,
+                          pt_in_rect(menu_mx, menu_my, 488, 124, 214, 38), editing_world_seed);
                 if(new_world_seed.empty() && !editing_world_seed) {
-                    text_fit(renderer,500,138,190,i18n.str("create.seed_random"),1,{152,190,170,255});
+                    text_fit(renderer, 500, 139, 190, i18n.str("create.seed_random"), 1, {144, 186, 168, 255});
                 } else {
-                    text_fit(renderer,500,136,190,new_world_seed+(editing_world_seed?"_":""),2,{235,245,237,255});
+                    text_fit(renderer, 500, 136, 190, new_world_seed + (editing_world_seed ? "_" : ""), 2, {236, 247, 240, 255});
                 }
-                rect(renderer,708,124,92,38,{53,95,77,255});
-                text_centered(renderer,708,92,138,i18n.str("create.seed_reroll"),1,{215,242,226,255});
+                ui_button(renderer, 708, 124, 92, 38, i18n.str("create.seed_reroll"), 1, UiBtnStyle::accent,
+                          pt_in_rect(menu_mx, menu_my, 708, 124, 92, 38));
 
-                text(renderer,160,171,i18n.str("create.generator"),1,{190,220,200,255});
+                text_shadowed(renderer, 160, 171, i18n.str("create.generator"), 1, {188, 224, 204, 255});
 
                 for(std::size_t gi=0; gi<4; ++gi) {
                     const auto preset = all_generator_presets[gi];
                     const bool active = (preset == new_world_preset);
                     const int gx = (gi % 2 == 0) ? 160 : 488;
                     const int gy = (gi < 2) ? 186 : 244;
-                    rect(renderer,gx,gy,312,50,active?SDL_Color{76,142,106,255}:SDL_Color{40,68,61,255});
-                    if(active) rect_outline(renderer,gx,gy,312,50,{185,248,210,255});
-                    text_centered(renderer,gx,312,gy+10,i18n.str(generator_name_key(preset)),2,{240,250,242,255});
-                    text_centered(renderer,gx,312,gy+33,std::string(terrain_version_tag(preset_to_terrain_version(preset))),1,{190,225,204,255});
+                    ui_button(renderer, gx, gy, 312, 50, "", 1, UiBtnStyle::secondary,
+                              pt_in_rect(menu_mx, menu_my, gx, gy, 312, 50), active);
+                    text_centered(renderer, gx, 312, gy + 10, i18n.str(generator_name_key(preset)), 2, {242, 252, 245, 255});
+                    text_centered(renderer, gx, 312, gy + 33, std::string(terrain_version_tag(preset_to_terrain_version(preset))), 1, {186, 228, 204, 255});
                 }
                 // Locked Custom ("Настраиваемый") generator card
-                rect(renderer,160,302,640,46,{28,40,44,235});
-                rect_outline(renderer,160,302,640,46,{78,96,102,255});
-                text_fit(renderer,176,311,430,i18n.str(generator_name_key(WorldGeneratorPreset::custom)),2,{152,172,176,255});
-                text_fit(renderer,176,332,450,i18n.str(generator_desc_key(WorldGeneratorPreset::custom)),1,{126,148,154,255});
-                rect(renderer,640,312,144,26,{62,56,42,255});
-                rect_outline(renderer,640,312,144,26,{165,142,88,255});
-                text_centered(renderer,640,144,321,i18n.str("gen.locked_badge"),1,{238,206,132,255});
+                ui_button(renderer, 160, 302, 640, 46, "", 1, UiBtnStyle::locked, false, false);
+                text_fit(renderer, 176, 311, 430, i18n.str(generator_name_key(WorldGeneratorPreset::custom)), 2, {154, 174, 180, 255});
+                text_fit(renderer, 176, 332, 450, i18n.str(generator_desc_key(WorldGeneratorPreset::custom)), 1, {126, 148, 154, 255});
+                rect(renderer, 640, 312, 144, 26, {56, 48, 34, 245});
+                rect_outline(renderer, 640, 312, 144, 26, {178, 152, 88, 235});
+                text_centered(renderer, 640, 144, 321, i18n.str("gen.locked_badge"), 1, {244, 212, 128, 255});
 
-                rect(renderer,160,356,640,44,{22,46,50,240});
-                text_centered(renderer,160,640,373,i18n.str(generator_desc_key(new_world_preset)),1,{210,238,220,255});
+                rect(renderer, 160, 356, 640, 44, {12, 28, 34, 235});
+                rect_outline(renderer, 160, 356, 640, 44, {64, 114, 104, 180});
+                text_centered(renderer, 160, 640, 374, i18n.str(generator_desc_key(new_world_preset)), 1, {212, 240, 222, 255});
 
-                rect(renderer,160,412,312,40,{83,150,110,255});
-                text_centered(renderer,160,312,425,i18n.str("create.start"),2,{12,35,25,255});
-                rect(renderer,488,412,312,40,{53,95,77,255});
-                text_centered(renderer,488,312,425,i18n.str("menu.back"),2,{235,245,237,255});
-                if(!menu_message.empty()) text_centered(renderer,160,640,466,menu_message,1,{255,205,155,255});
+                ui_button(renderer, 160, 412, 312, 40, i18n.str("create.start"), 2, UiBtnStyle::primary,
+                          pt_in_rect(menu_mx, menu_my, 160, 412, 312, 40));
+                ui_button(renderer, 488, 412, 312, 40, i18n.str("menu.back"), 2, UiBtnStyle::secondary,
+                          pt_in_rect(menu_mx, menu_my, 488, 412, 312, 40));
+                if(!menu_message.empty()) text_centered(renderer, 160, 640, 482, menu_message, 1, {255, 205, 155, 255});
             } else if(page==Menu::language) {
-                text_centered(renderer,190,580,104,i18n.str("menu.select_language"),2,{225,240,226,255});
+                ui_panel(renderer, 170, 86, 620, 402);
+                text_centered(renderer, 190, 580, 102, i18n.str("menu.select_language"), 2, {226, 246, 232, 255});
                 const auto langs = i18n.available_languages(asset_paths.assets_dir, asset_paths.resolve_pack_dir(settings.resource_pack));
                 for(std::size_t i=0; i<langs.size() && i<6; ++i) {
                     const int bx = (i % 2 == 0) ? 190 : 490;
                     const int by = 136 + int(i / 2) * 58;
                     const bool active = (langs[i].code == settings.language);
-                    rect(renderer,bx,by,280,46,active?SDL_Color{83,150,110,255}:SDL_Color{45,78,70,255});
-                    if(active) rect_outline(renderer,bx,by,280,46,{195,250,215,255});
-                    text_centered(renderer,bx,280,by+16,langs[i].display_name,2,active?SDL_Color{12,35,25,255}:SDL_Color{235,245,237,255});
+                    ui_button(renderer, bx, by, 280, 46, langs[i].display_name, 2,
+                              active ? UiBtnStyle::primary : UiBtnStyle::secondary,
+                              pt_in_rect(menu_mx, menu_my, bx, by, 280, 46), active);
                 }
-                rect(renderer,190,326,580,42,{44,78,92,255});
                 const std::string pack_disp = settings.resource_pack.empty() ? i18n.str("menu.pack_default") : settings.resource_pack;
-                text_centered(renderer,190,580,340,i18n.str("menu.resource_pack")+" "+pack_disp,2,{210,238,255,255});
-                text_centered(renderer,190,580,382,"ASSETS/ + RESOURCEPACKS/ ("+std::to_string(material_atlas.external_layers_loaded())+"/37 PNG)",1,{180,215,195,255});
-                rect(renderer,300,430,360,40,{53,95,77,255});
-                text_centered(renderer,300,360,442,i18n.str("menu.back"),2,{235,245,237,255});
+                ui_button(renderer, 190, 326, 580, 42, i18n.str("menu.resource_pack") + " " + pack_disp, 2, UiBtnStyle::accent,
+                          pt_in_rect(menu_mx, menu_my, 190, 326, 580, 42));
+                text_centered(renderer, 190, 580, 384, "ASSETS/ + RESOURCEPACKS/ (" + std::to_string(material_atlas.external_layers_loaded()) + "/37 PNG)", 1, {176, 218, 198, 255});
+                ui_button(renderer, 300, 430, 360, 40, i18n.str("menu.back"), 2, UiBtnStyle::secondary,
+                          pt_in_rect(menu_mx, menu_my, 300, 430, 360, 40));
             } else if(page==Menu::settings) {
                 const int eff_native=effective_distance(settings.distance);
                 const int eff_total=effective_total_distance(settings);
-                text_fit(renderer,260,110,185,i18n.str("settings.title"),2,{225,240,226,255});
-                rect(renderer,350,100,130,34,{44,78,92,255});
-                text_centered(renderer,350,130,110,i18n.language_name(),1,{210,238,255,255});
-                rect(renderer,490,100,210,34,{66,92,108,255});
-                text_centered(renderer,490,210,110,i18n.str("settings.experimental_btn"),2,{210,238,255,255});
-                for(int y:{145,255,330,380,430}) rect(renderer,260,y,440,40,{53,95,77,255});
+                ui_panel(renderer, 236, 86, 488, 412);
+                text_fit(renderer, 260, 108, 185, i18n.str("settings.title"), 2, {226, 246, 232, 255});
+                ui_button(renderer, 350, 100, 130, 34, i18n.language_name(), 1, UiBtnStyle::accent,
+                          pt_in_rect(menu_mx, menu_my, 350, 100, 130, 34));
+                ui_button(renderer, 490, 100, 210, 34, i18n.str("settings.experimental_btn"), 2, UiBtnStyle::accent,
+                          pt_in_rect(menu_mx, menu_my, 490, 100, 210, 34));
+
+                ui_button(renderer, 260, 145, 440, 40,
+                          i18n.str("settings.native_dist") + " " + std::to_string(eff_native) + " (" + std::to_string((eff_native * 16 + 5) / 10) + " M)",
+                          2, UiBtnStyle::secondary, pt_in_rect(menu_mx, menu_my, 260, 145, 440, 40));
 #ifdef VOXGIE_HEADLESS_TEST
-                rect(renderer,260,200,440,40,{53,95,77,255});
+                ui_button(renderer, 260, 200, 440, 40, i18n.str("settings.resolution") + " " + std::to_string(settings.resolution),
+                          2, UiBtnStyle::secondary, pt_in_rect(menu_mx, menu_my, 260, 200, 440, 40));
 #endif
-                text_fit(renderer,275,157,415,i18n.str("settings.native_dist")+" "+std::to_string(eff_native),2,{235,245,237,255});
-#ifdef VOXGIE_HEADLESS_TEST
-                text_fit(renderer,275,212,415,i18n.str("settings.resolution")+" "+std::to_string(settings.resolution),2,{235,245,237,255});
-#endif
-                text_fit(renderer,275,267,415,i18n.str(settings.fullscreen?"settings.fullscreen_on":"settings.fullscreen_off"),2,{235,245,237,255});
-                text_fit(renderer,275,342,415,i18n.str("settings.total_dist")+" "+std::to_string(eff_total)+(eff_total>eff_native?(settings.lod_distant_x2?" LOD X2":" LOD"):""),2,{235,245,237,255});
-                text_fit(renderer,275,392,415,i18n.str(settings.vsync?"settings.vsync_on":"settings.vsync_off"),2,{235,245,237,255});
-                text_centered(renderer,260,440,442,i18n.str("menu.back"),2,{235,245,237,255});
-                if(!graphics_message.empty()) text_fit(renderer,260,490,440,graphics_message,1,{255,190,170,255});
+                ui_button(renderer, 260, 255, 440, 40, i18n.str(settings.fullscreen ? "settings.fullscreen_on" : "settings.fullscreen_off"),
+                          2, UiBtnStyle::secondary, pt_in_rect(menu_mx, menu_my, 260, 255, 440, 40), settings.fullscreen);
+                ui_button(renderer, 260, 330, 440, 40,
+                          i18n.str("settings.total_dist") + " " + std::to_string(eff_total) + (eff_total > eff_native ? (settings.lod_distant_x2 ? " LOD X2" : " LOD") : ""),
+                          2, UiBtnStyle::secondary, pt_in_rect(menu_mx, menu_my, 260, 330, 440, 40));
+                ui_button(renderer, 260, 380, 440, 40, i18n.str(settings.vsync ? "settings.vsync_on" : "settings.vsync_off"),
+                          2, UiBtnStyle::secondary, pt_in_rect(menu_mx, menu_my, 260, 380, 440, 40), settings.vsync);
+                ui_button(renderer, 260, 430, 440, 40, i18n.str("menu.back"), 2, UiBtnStyle::primary,
+                          pt_in_rect(menu_mx, menu_my, 260, 430, 440, 40));
+                if(!graphics_message.empty()) text_fit(renderer, 260, 482, 440, graphics_message, 1, {255, 190, 170, 255});
             } else if(page==Menu::experimental) {
                 const int eff_total=effective_total_distance(settings);
-                text_fit(renderer,260,110,440,i18n.str("exp.title"),2,{210,238,255,255});
-                text_fit(renderer,260,144,480,i18n.str("exp.warning"),1,{255,205,165,255});
-                rect(renderer,260,185,440,40,settings.lod_distant_x2?SDL_Color{83,150,110,255}:SDL_Color{53,95,77,255});
-                text_fit(renderer,275,197,415,i18n.str(settings.lod_distant_x2?"exp.lod_x2_on":"exp.lod_x2_off"),2,{235,245,237,255});
-                text_fit(renderer,260,242,480,i18n.str("exp.desc1"),1,{190,220,200,255});
-                text_fit(renderer,260,260,480,i18n.str("exp.effective_view")+" "+std::to_string(eff_total)+" "+i18n.str("settings.chunks")+" ("+std::to_string((eff_total*16+5)/10)+" M)",1,{190,220,200,255});
-                rect(renderer,260,430,440,40,{53,95,77,255});
-                text_centered(renderer,260,440,442,i18n.str("exp.back_graphics"),2,{235,245,237,255});
+                ui_panel(renderer, 236, 86, 488, 404, {18, 38, 48, 240}, {11, 23, 31, 246}, {110, 198, 245, 140});
+                text_fit(renderer, 260, 108, 440, i18n.str("exp.title"), 2, {214, 240, 255, 255});
+                text_fit(renderer, 260, 144, 440, i18n.str("exp.warning"), 1, {255, 208, 152, 255});
+                ui_button(renderer, 260, 185, 440, 40, i18n.str(settings.lod_distant_x2 ? "exp.lod_x2_on" : "exp.lod_x2_off"),
+                          2, settings.lod_distant_x2 ? UiBtnStyle::primary : UiBtnStyle::secondary,
+                          pt_in_rect(menu_mx, menu_my, 260, 185, 440, 40), settings.lod_distant_x2);
+                text_fit(renderer, 260, 244, 440, i18n.str("exp.desc1"), 1, {188, 222, 204, 255});
+                text_fit(renderer, 260, 264, 440, i18n.str("exp.effective_view") + " " + std::to_string(eff_total) + " " + i18n.str("settings.chunks") + " (" + std::to_string((eff_total * 16 + 5) / 10) + " M)", 1, {164, 238, 198, 255});
+                ui_button(renderer, 260, 430, 440, 40, i18n.str("exp.back_graphics"), 2, UiBtnStyle::primary,
+                          pt_in_rect(menu_mx, menu_my, 260, 430, 440, 40));
             } else {
-                text_fit(renderer,220,116,520,i18n.str("servers.prompt"),1,{190,220,200,255});
-                rect(renderer,220,143,520,40,{40,68,61,255});text(renderer,232,155,address,2,{235,245,237,255});
-                rect(renderer,220,195,520,40,{83,150,110,255});text_centered(renderer,220,520,207,i18n.str("servers.connect"),2,{12,35,25,255});
-                text_fit(renderer,220,245,520,i18n.str("servers.local_title"),1,{190,220,200,255});
-                for(std::size_t i=0;i<found.size();++i) text(renderer,230,260+int(i)*24,found[i].ip+":"+std::to_string(found[i].port),2,{235,245,237,255});
-                if(found.empty()) text_fit(renderer,230,275,500,i18n.str("servers.searching"),1,{170,195,180,255});
-                rect(renderer,220,430,520,40,{53,95,77,255});text_centered(renderer,220,520,442,i18n.str("menu.back"),2,{235,245,237,255});
-                if(!menu_message.empty()) text_fit(renderer,220,490,520,menu_message,1,{255,190,170,255});
+                ui_panel(renderer, 200, 96, 560, 404);
+                text_fit(renderer, 220, 118, 520, i18n.str("servers.prompt"), 1, {188, 224, 204, 255});
+                ui_button(renderer, 220, 143, 520, 40, address + "_", 2, UiBtnStyle::input,
+                          pt_in_rect(menu_mx, menu_my, 220, 143, 520, 40), true);
+                ui_button(renderer, 220, 195, 520, 40, i18n.str("servers.connect"), 2, UiBtnStyle::primary,
+                          pt_in_rect(menu_mx, menu_my, 220, 195, 520, 40));
+                text_fit(renderer, 220, 244, 520, i18n.str("servers.local_title"), 1, {188, 224, 204, 255});
+                rect(renderer, 220, 258, 520, 154, {10, 22, 27, 225});
+                rect_outline(renderer, 220, 258, 520, 154, {56, 98, 92, 175});
+                for(std::size_t i=0; i<found.size() && i<6; ++i) {
+                    const int sy = 260 + int(i) * 24;
+                    if(pt_in_rect(menu_mx, menu_my, 222, sy, 516, 22)) rect(renderer, 222, sy, 516, 22, {48, 94, 82, 185});
+                    text_shadowed(renderer, 232, sy + 4, found[i].ip + ":" + std::to_string(found[i].port), 2, {236, 248, 240, 255});
+                }
+                if(found.empty()) text_fit(renderer, 234, 278, 492, i18n.str("servers.searching"), 1, {162, 196, 182, 255});
+                ui_button(renderer, 220, 430, 520, 40, i18n.str("menu.back"), 2, UiBtnStyle::secondary,
+                          pt_in_rect(menu_mx, menu_my, 220, 430, 520, 40));
+                if(!menu_message.empty()) text_fit(renderer, 220, 480, 520, menu_message, 1, {255, 190, 170, 255});
             }
-            text_centered(renderer,20,920,520,session_log.active()?i18n.str("hud.session_log_active"):session_logging?i18n.str("hud.session_log_unavail"):i18n.str("hud.session_log_off"),1,{255,190,170,255});
+            text_centered(renderer, 20, 920, 522,
+                          session_log.active() ? i18n.str("hud.session_log_active")
+                                               : session_logging ? i18n.str("hud.session_log_unavail") : i18n.str("hud.session_log_off"),
+                          1, {168, 204, 192, 215});
             SDL_RenderPresent(renderer);SDL_Delay(16);
         }
         SDL_StopTextInput();if(scan!=invalid_socket) net_close(scan);
@@ -875,13 +922,16 @@ int main(int argc, char** argv) {
                 }
             }
             std::promise<ServerStart> ready; auto future=ready.get_future();
+            const auto srv_wait_start = Clock::now();
             local_server=std::thread([&] { run_server(0,world_path,[&]{return server_running.load();},&ready,&lan,local_transport,session_logging); });
             while(future.wait_for(std::chrono::milliseconds(16))!=std::future_status::ready) {
                 SDL_Event event;while(SDL_PollEvent(&event)) if(event.type==SDL_QUIT || (event.type==SDL_KEYDOWN && event.key.keysym.sym==SDLK_ESCAPE)) {running=false;server_running=false;}
-                SDL_SetRenderDrawColor(renderer,12,28,31,255);SDL_RenderClear(renderer);
-                text_centered(renderer,0,960,210,i18n.str("loading.title"),4,{160,235,194,255});
-                text_centered(renderer,0,960,285,i18n.str("loading.starting_server"),2,{225,240,226,255});
-                text_centered(renderer,0,960,320,i18n.str("loading.esc_cancel"),1,{180,205,190,255});
+                const double wt = std::chrono::duration<double>(Clock::now() - srv_wait_start).count();
+                draw_menu_backdrop(renderer, wt);
+                ui_panel(renderer, 210, 172, 540, 196);
+                text_centered(renderer, 220, 520, 204, i18n.str("loading.title"), 4, {166, 244, 200, 255});
+                text_centered(renderer, 220, 520, 276, i18n.str("loading.starting_server"), 2, {226, 244, 232, 255});
+                text_centered(renderer, 220, 520, 322, i18n.str("loading.esc_cancel"), 1, {172, 206, 190, 255});
                 SDL_RenderPresent(renderer);
             }
             auto started=future.get();
@@ -1139,9 +1189,16 @@ int main(int argc, char** argv) {
                 }
                 continue;
             }
-            if(!paused && e.type==SDL_MOUSEWHEEL && (SDL_GetModState() & KMOD_SHIFT)) {
+            if(!paused && e.type==SDL_MOUSEWHEEL) {
                 int dy=e.wheel.direction==SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
-                brush_radius=std::clamp(brush_radius+dy,0,5); continue;
+                if(SDL_GetModState() & KMOD_SHIFT) {
+                    brush_radius=std::clamp(brush_radius+dy,0,5);
+                } else if(dy!=0) {
+                    int slot = int(selected_lamp) - int(red_lamp);
+                    slot = ((slot - (dy > 0 ? 1 : -1)) % 4 + 4) % 4;
+                    selected_lamp = static_cast<Voxel>(int(red_lamp) + slot);
+                }
+                continue;
             }
             if(!paused && e.type==SDL_MOUSEBUTTONDOWN && (e.button.button==SDL_BUTTON_LEFT || e.button.button==SDL_BUTTON_RIGHT) && network.connected()) {
                 std::string status;bool entities_ready=false;std::shared_ptr<const EntitySnapshot> entities;auto cache=network.snapshot(status,nullptr,nullptr,&entities,&entities_ready);
@@ -1256,33 +1313,133 @@ int main(int argc, char** argv) {
         }
 #endif
         render_ms=std::chrono::duration<double,std::milli>(Clock::now()-render_start).count();
-        rect(renderer,0,0,960,38,{13,27,31,210});
-        const std::string world_banner = "VOXGIE 0.0.6 / " + (active_world_title.empty() ? i18n.str("hud.world_default") : active_world_title);
-        text_fit(renderer,15,12,615,world_banner,2,{220,240,226,255});
-        text_fit(renderer,645,12,300,i18n.str(player.flying?"hud.mode_flight":"hud.mode_walk"),2,{160,235,194,255});
-        rect(renderer,8,490,944,42,{13,27,31,190});
-        text_fit(renderer,18,502,924,i18n.str("hud.controls"),1,{225,239,230,255});
-        const std::string hud_line2 = localized_status + "  /  " + i18n.str("hud.brush") + " " + std::to_string(brush_radius) + " " + i18n.str("hud.blocks") +
-            " / " + i18n.str("hud.place") + " " + i18n.block_name(selected_lamp) + " [1-4]" +
-            (gl_scene && gl_scene->budget_hit() ? (" / " + i18n.str("hud.mesh_limit")) : "");
-        text_fit(renderer,18,516,924,hud_line2,1,{175,220,190,255});
-        rect(renderer,477,261,6,18,{255,255,255,220}); rect(renderer,471,267,18,6,{255,255,255,220});
+
+        // Live logical mouse coordinates for Pause/Settings hover highlights
+        int ui_mx = -1, ui_my = -1;
+        if (paused) {
+            int win_mx = 0, win_my = 0;
+            SDL_GetMouseState(&win_mx, &win_my);
+            float lx = 0.f, ly = 0.f;
+            SDL_RenderWindowToLogical(renderer, win_mx, win_my, &lx, &ly);
+            ui_mx = int(lx); ui_my = int(ly);
+        }
+
+        if(!loading) {
+            // --- Top-Left Frosted Telemetry & Compass Pill ---
+            ui_panel(renderer, 8, 6, 444, 36, {15, 32, 39, 214}, {10, 21, 27, 224}, {94, 184, 150, 125});
+            const std::string world_banner = "VOXGIE 0.0.6  /  " + (active_world_title.empty() ? i18n.str("hud.world_default") : active_world_title);
+            text_fit(renderer, 20, 11, 310, world_banner, 1, {226, 246, 232, 255});
+
+            // Cardinal heading from yaw + compact meter coordinates + HH:MM clock
+            constexpr std::array<const char*, 8> kDirs = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+            const double norm_yaw = std::fmod(std::fmod(yaw, 6.283185307179586) + 6.283185307179586, 6.283185307179586);
+            const int dir_idx = static_cast<int>(std::lround(norm_yaw / 0.7853981633974483)) & 7;
+            const int tot_min = static_cast<int>(std::lround((day_phase - std::floor(day_phase)) * 1440.0) + 360) % 1440;
+            char coord_buf[96];
+            std::snprintf(coord_buf, sizeof(coord_buf), "[%s]  %.1f, %.1f, %.1f M   %02d:%02d",
+                          kDirs[std::size_t(dir_idx)],
+                          player.feet.x * voxel_meters, player.feet.y * voxel_meters, player.feet.z * voxel_meters,
+                          tot_min / 60, tot_min % 60);
+            text_fit(renderer, 20, 25, 420, coord_buf, 1, {164, 218, 194, 255});
+
+            // --- Top-Right Status, Flight Mode & Target Inspector Pill ---
+            ui_panel(renderer, 636, 6, 316, 36, {15, 32, 39, 214}, {10, 21, 27, 224},
+                     player.flying ? SDL_Color{110, 214, 250, 145} : SDL_Color{94, 184, 150, 125});
+            const bool net_ok = (status == "CONNECTED");
+            const SDL_Color dot_col = net_ok ? SDL_Color{92, 238, 152, 255}
+                                    : (status == "CONNECTING" || status == "SYNCING ENTITIES") ? SDL_Color{250, 208, 92, 255}
+                                                                                               : SDL_Color{248, 102, 92, 255};
+            rect(renderer, 648, 13, 6, 6, dot_col);
+            text_fit(renderer, 660, 12, 165, localized_status, 1, {214, 238, 224, 255});
+
+            // Mode badge inside top-right pill
+            const SDL_Color mode_bg = player.flying ? SDL_Color{34, 82, 104, 235} : SDL_Color{34, 74, 62, 235};
+            const SDL_Color mode_bd = player.flying ? SDL_Color{132, 224, 255, 220} : SDL_Color{124, 218, 168, 210};
+            rect(renderer, 830, 11, 114, 24, mode_bg);
+            rect_outline(renderer, 830, 11, 114, 24, mode_bd);
+            text_centered(renderer, 830, 114, 19, i18n.str(player.flying ? "hud.mode_flight" : "hud.mode_walk"), 1,
+                          player.flying ? SDL_Color{202, 244, 255, 255} : SDL_Color{196, 248, 216, 255});
+
+            const bool has_target = (selected.voxel != 0 && selected.voxel != 255);
+            if (has_target) {
+                const std::string tgt_txt = i18n.block_name(selected.voxel) + (selected.entity ? " *" : "");
+                text_fit(renderer, 668, 26, 156, tgt_txt, 1,
+                         selected.entity ? SDL_Color{255, 226, 124, 255} : SDL_Color{174, 228, 198, 255});
+                draw_voxel_iso_icon(renderer, 654.0f, 30.0f, 6.5f, material_atlas, selected.voxel);
+            } else if (gl_scene && gl_scene->budget_hit()) {
+                text_fit(renderer, 648, 26, 176, i18n.str("hud.mesh_limit"), 1, {255, 195, 150, 255});
+            }
+
+            // --- Dynamic Outlined Crosshair + Bottom Hotbar (hidden while Pause modal is open) ---
+            if (!paused) {
+                draw_hud_crosshair(renderer, has_target, selected.entity != nullptr);
+
+                // --- Bottom-Center 4-Slot Block Hotbar + Brush Radius Gauge ---
+                ui_panel(renderer, 256, 464, 448, 52, {14, 30, 37, 226}, {9, 19, 25, 236}, {96, 186, 150, 135});
+                constexpr std::array<Voxel, 4> kHotbarMats = {red_lamp, green_lamp, blue_lamp, water};
+                for (int si = 0; si < 4; ++si) {
+                    const int sx = 268 + si * 48;
+                    const int sy = 470;
+                    const bool sel = (selected_lamp == kHotbarMats[std::size_t(si)]);
+                    vgrad_rect(renderer, sx, sy, 42, 40,
+                               sel ? SDL_Color{54, 108, 88, 250} : SDL_Color{22, 42, 46, 238},
+                               sel ? SDL_Color{30, 68, 56, 252}  : SDL_Color{14, 27, 32, 244});
+                    rect_outline(renderer, sx, sy, 42, 40,
+                                 sel ? SDL_Color{255, 228, 102, 255} : SDL_Color{62, 104, 98, 195});
+                    if (sel) rect_outline(renderer, sx + 1, sy + 1, 40, 38, {168, 248, 204, 180});
+                    draw_voxel_iso_icon(renderer, float(sx + 22), float(sy + 23), sel ? 11.2f : 9.8f,
+                                        material_atlas, kHotbarMats[std::size_t(si)]);
+                    text_shadowed(renderer, sx + 4, sy + 4, std::to_string(si + 1), 1,
+                                  sel ? SDL_Color{255, 234, 118, 255} : SDL_Color{164, 198, 186, 230});
+                }
+
+                // Active item nameplate + Brush Radius 6-segment gauge inside right half of hotbar dock
+                text_fit(renderer, 468, 472, 224, i18n.str("hud.place") + " " + i18n.block_name(selected_lamp), 1, {236, 250, 240, 255});
+                const std::string brush_lbl = i18n.str("hud.brush") + " R" + std::to_string(brush_radius);
+                text_fit(renderer, 468, 490, 118, brush_lbl, 1, {176, 226, 198, 255});
+                for (int bi = 0; bi <= 5; ++bi) {
+                    const int bx = 592 + bi * 16;
+                    const bool lit = (bi <= brush_radius);
+                    rect(renderer, bx, 489, 13, 9, lit ? SDL_Color{88, 206, 148, 245} : SDL_Color{24, 44, 48, 225});
+                    rect_outline(renderer, bx, 489, 13, 9, lit ? SDL_Color{178, 250, 210, 245} : SDL_Color{58, 92, 92, 185});
+                }
+
+                // Translucent controls pill along bottom edge (readable even over bright snow!)
+                const int ctrl_w = std::clamp(measure_ui_text_width(i18n.str("hud.controls"), 1) + 28, 360, 920);
+                rect(renderer, (960 - ctrl_w) / 2, 520, ctrl_w, 16, {8, 18, 24, 185});
+                rect_outline(renderer, (960 - ctrl_w) / 2, 520, ctrl_w, 16, {54, 96, 90, 135});
+                text_centered(renderer, (960 - ctrl_w) / 2, ctrl_w, 525, i18n.str("hud.controls"), 1, {206, 236, 218, 240});
+            }
+        }
 
         if(!loading && !paused) {
             if(!social_messages.empty()) {
                 auto start=social_messages.size()>6?social_messages.size()-6:0;
-                rect(renderer,10,355,750,96,{8,19,24,190});
-                for(std::size_t i=start;i<social_messages.size();++i)text_fit(renderer,20,365+int(i-start)*14,730,social_messages[i].nickname+": "+social_messages[i].text,1,{230,245,232,255});
+                const int msg_rows = static_cast<int>(social_messages.size() - start);
+                const int box_h = 14 + msg_rows * 14;
+                ui_panel(renderer, 10, 424 - box_h, 430, box_h, {10, 22, 28, 198}, {7, 15, 20, 212}, {78, 152, 128, 105});
+                for(std::size_t i=start;i<social_messages.size();++i) {
+                    text_fit(renderer, 20, 424 - box_h + 7 + int(i-start)*14, 410,
+                             social_messages[i].nickname + ": " + social_messages[i].text, 1, {232, 246, 236, 255});
+                }
             }
-            if(!chat_notice.empty())text(renderer,18,474,chat_notice,1,{255,190,170,255});
-            if(chat_active) {rect(renderer,10,455,750,28,{8,19,24,235});text_fit(renderer,20,464,730,"> "+chat_input+"_",1,{235,245,237,255});}
+            if(!chat_notice.empty()) text_shadowed(renderer, 18, 446, chat_notice, 1, {255, 192, 168, 255});
+            if(chat_active) {
+                ui_button(renderer, 10, 430, 440, 28, "> " + chat_input + "_", 1, UiBtnStyle::input, false, true);
+            }
             if(show_players) {
-                rect(renderer,180,56,600,382,{8,19,24,235});text_fit(renderer,200,70,560,i18n.str("hud.players_header"),2,{160,235,194,255});
-                if(social_status!=1)text_fit(renderer,200,104,560,social_status==0?i18n.str("hud.no_player_list"):i18n.str("hud.connecting"),1,{255,190,170,255});
-                if(!social_notice.empty())text_fit(renderer,200,420,560,translate_status_label(i18n,social_notice),1,{255,190,170,255});
+                ui_panel(renderer, 180, 56, 600, 382, {14, 30, 38, 238}, {9, 19, 26, 246}, {108, 204, 166, 155});
+                text_fit(renderer, 202, 70, 556, i18n.str("hud.players_header") + " (" + std::to_string(social_players.size()) + ")", 2, {168, 242, 202, 255});
+                hgrad_rect(renderer, 200, 94, 560, 1, {118, 216, 174, 155}, {118, 216, 174, 20});
+                if(social_status!=1) text_fit(renderer, 202, 106, 556, social_status==0?i18n.str("hud.no_player_list"):i18n.str("hud.connecting"), 1, {255, 194, 172, 255});
+                if(!social_notice.empty()) text_fit(renderer, 202, 418, 556, translate_status_label(i18n,social_notice), 1, {255, 194, 172, 255});
                 for(std::size_t i=0;i<social_players.size() && i<32;++i) {
-                    const auto& p=social_players[i];int x=200+int(i/16)*285,y=104+int(i%16)*19;
-                    text_fit(renderer,x,y,275,p.nickname+(p.id==self_id?(" "+i18n.str("hud.you")):"")+"  "+(p.ping<0?"--":std::to_string(p.ping)+" MS"),1,{230,245,232,255});
+                    const auto& p=social_players[i];
+                    const int px=200+int(i/16)*284, py=104+int(i%16)*19;
+                    rect(renderer, px, py - 2, 274, 16, (p.id == self_id) ? SDL_Color{34, 72, 60, 185} : SDL_Color{18, 36, 42, 145});
+                    text_fit(renderer, px + 6, py + 2, 262,
+                             p.nickname + (p.id==self_id?(" "+i18n.str("hud.you")):"") + "   " + (p.ping<0?"--":std::to_string(p.ping)+" MS"),
+                             1, {232, 248, 236, 255});
                 }
             }
         }
@@ -1294,98 +1451,117 @@ int main(int argc, char** argv) {
             const std::string target_info=(selected.voxel && selected.voxel!=255)
                 ? (i18n.block_name(selected.voxel) + " (#" + std::to_string(unsigned(selected.voxel)) + ")")
                 : i18n.str("debug.none");
-            rect(renderer,8,45,540,274,{8,19,24,210});
-            text_fit(renderer,18,56,520,i18n.str("debug.header"),2,{160,235,194,255});
-            text(renderer,18,84,"FPS " + fmt(fps) + "  FRAME " + fmt(frame_ms) + " MS  SCENE " + fmt(render_ms) + " MS",1,{235,244,236,255});
-            text(renderer,18,102,"XYZ VOXELS " + fmt(player.feet.x) + " / " + fmt(player.feet.y) + " / " + fmt(player.feet.z),1,{235,244,236,255});
+            ui_panel(renderer, 8, 48, 544, 262, {10, 23, 30, 222}, {7, 16, 22, 232}, {92, 188, 152, 130});
+            text_fit(renderer, 18, 58, 520, i18n.str("debug.header"), 2, {164, 240, 198, 255});
+            text_shadowed(renderer, 18, 84, "FPS " + fmt(fps) + "  FRAME " + fmt(frame_ms) + " MS  SCENE " + fmt(render_ms) + " MS", 1, {236, 246, 238, 255});
+            text_shadowed(renderer, 18, 102, "XYZ VOXELS " + fmt(player.feet.x) + " / " + fmt(player.feet.y) + " / " + fmt(player.feet.z), 1, {236, 246, 238, 255});
             auto cp=address_of(pos).chunk;
-            text(renderer,18,120,"CHUNK " + std::to_string(cp.x) + " / " + std::to_string(cp.y) + " / " + std::to_string(cp.z),1,{235,244,236,255});
-            text(renderer,18,138,"DIST NATIVE " + std::to_string(native_dist) + " / TOTAL " + std::to_string(total_dist) + " / LOADED " + std::to_string(cache.size()),1,{235,244,236,255});
-            text(renderer,18,156,"PLAYERS " + std::to_string(others.size()+1) + (gl_scene ? "  WORKERS " + std::to_string(gl_scene->native_worker_threads()) + "+" + std::to_string(gl_scene->lod_worker_threads()) : ""),1,{235,244,236,255});
-            text(renderer,18,174,(gl_scene ? "OPENGL MESHES " + std::to_string(gl_scene->mesh_count()) + "  LOD " + std::to_string(gl_scene->lod_drawable_count()) + " (L" + std::to_string(gl_scene->active_lod_levels()) + ")" : "TEST FIXTURE") + "  SDL " + driver,1,{235,244,236,255});
+            text_shadowed(renderer, 18, 120, "CHUNK " + std::to_string(cp.x) + " / " + std::to_string(cp.y) + " / " + std::to_string(cp.z), 1, {236, 246, 238, 255});
+            text_shadowed(renderer, 18, 138, "DIST NATIVE " + std::to_string(native_dist) + " / TOTAL " + std::to_string(total_dist) + " / LOADED " + std::to_string(cache.size()), 1, {236, 246, 238, 255});
+            text_shadowed(renderer, 18, 156, "PLAYERS " + std::to_string(others.size()+1) + (gl_scene ? "  WORKERS " + std::to_string(gl_scene->native_worker_threads()) + "+" + std::to_string(gl_scene->lod_worker_threads()) : "") + "  ENTITIES " + std::to_string(visual_entities.size()), 1, {236, 246, 238, 255});
+            text_shadowed(renderer, 18, 174, (gl_scene ? "OPENGL MESHES " + std::to_string(gl_scene->mesh_count()) + "  LOD " + std::to_string(gl_scene->lod_drawable_count()) + " (L" + std::to_string(gl_scene->active_lod_levels()) + ")" : "TEST FIXTURE") + "  SDL " + driver, 1, {236, 246, 238, 255});
             const std::uint64_t dbg_seed = network.world_seed();
             const std::string srv_seed_line = (external ? ("SERVER " + host) : i18n.str("debug.server_local")) +
                 (dbg_seed != 0 ? ("  " + i18n.str("debug.seed") + " " + format_world_seed(dbg_seed)) : "");
-            text_fit(renderer,18,192,520,srv_seed_line,1,{235,244,236,255});
-            text_fit(renderer,18,210,520,gl_scene && gl_scene->budget_hit()?i18n.str("hud.mesh_limit"):"NETWORK " + localized_status,1,{235,244,236,255});
-            text(renderer,18,228,"REV CHECKS " + std::to_string(net_stats.revision_checks) + " / FULL " + std::to_string(net_stats.full_chunks) + " / SAME " + std::to_string(net_stats.unchanged_chunks),1,{235,244,236,255});
-            text_fit(renderer,18,246,520,i18n.str("debug.biome") + " " + i18n.biome_name(network.terrain_version(),pos,dbg_seed) + "  " + i18n.str("debug.time") + " " + time_of_day_label(day_phase),1,{235,244,236,255});
-            text_fit(renderer,18,264,520,i18n.str("debug.target") + " " + target_info,1,{195,235,210,255});
-            text_fit(renderer,18,282,520,i18n.str("debug.step_time"),1,{180,215,195,255});
+            text_fit(renderer, 18, 192, 520, srv_seed_line, 1, {236, 246, 238, 255});
+            text_fit(renderer, 18, 210, 520, gl_scene && gl_scene->budget_hit()?i18n.str("hud.mesh_limit"):"NETWORK " + localized_status, 1, {236, 246, 238, 255});
+            text_shadowed(renderer, 18, 228, "REV CHECKS " + std::to_string(net_stats.revision_checks) + " / FULL " + std::to_string(net_stats.full_chunks) + " / SAME " + std::to_string(net_stats.unchanged_chunks), 1, {236, 246, 238, 255});
+            text_fit(renderer, 18, 246, 520, i18n.str("debug.biome") + " " + i18n.biome_name(network.terrain_version(),pos,dbg_seed) + "  " + i18n.str("debug.time") + " " + time_of_day_label(day_phase), 1, {236, 246, 238, 255});
+            text_fit(renderer, 18, 264, 520, i18n.str("debug.target") + " " + target_info, 1, {195, 238, 212, 255});
+            text_fit(renderer, 18, 282, 520, i18n.str("debug.step_time"), 1, {178, 214, 196, 255});
         }
         if(loading) {
-            rect(renderer,0,0,960,540,{7,22,25,255});
-            text_centered(renderer,0,960,155,i18n.str("loading.title"),4,{160,235,194,255});
-            text_centered(renderer,0,960,235,i18n.str(have_spawn?"loading.nearby_chunks":"loading.connecting"),2,{225,240,226,255});
-            text_centered(renderer,0,960,280,i18n.str("loading.chunks") + " " + std::to_string(loading_count) + " / " + std::to_string(loading_total),2,{225,240,226,255});
-            rect(renderer,265,320,430,18,{40,68,61,255});
-            if(loading_total) rect(renderer,265,320,430*loading_count/loading_total,18,{93,166,127,255});
-            text_centered(renderer,0,960,365,i18n.str("loading.status") + " " + localized_status + " / " + i18n.str("loading.esc_cancel"),1,{180,205,190,255});
+            const double load_t = std::chrono::duration<double>(now - started).count();
+            draw_menu_backdrop(renderer, load_t);
+            ui_panel(renderer, 200, 146, 560, 248);
+            text_centered(renderer, 216, 528, 172, i18n.str("loading.title"), 4, {166, 244, 200, 255});
+            text_centered(renderer, 216, 528, 234, i18n.str(have_spawn ? "loading.nearby_chunks" : "loading.connecting"), 2, {226, 244, 232, 255});
+            text_centered(renderer, 216, 528, 272, i18n.str("loading.chunks") + " " + std::to_string(loading_count) + " / " + std::to_string(loading_total), 2, {194, 232, 210, 255});
+            rect(renderer, 263, 308, 434, 20, {10, 20, 25, 245});
+            rect_outline(renderer, 263, 308, 434, 20, {68, 118, 108, 215});
+            if(loading_total > 0 && loading_count > 0) {
+                const int bar_w = std::clamp(430 * loading_count / loading_total, 0, 430);
+                hgrad_rect(renderer, 265, 310, bar_w, 16, {64, 158, 116, 255}, {144, 242, 188, 255});
+            }
+            text_centered(renderer, 216, 528, 352, i18n.str("loading.status") + " " + localized_status + "  /  " + i18n.str("loading.esc_cancel"), 1, {174, 208, 192, 255});
         }
         if(paused && !loading) {
-            rect(renderer,0,0,960,540,{4,12,15,170});
+            vgrad_rect(renderer, 0, 0, 960, 540, {4, 10, 15, 178}, {6, 16, 20, 206});
             if(experimental) {
-                rect(renderer,225,85,510,440,{20,39,40,245});
-                text_fit(renderer,255,104,450,i18n.str("exp.title"),3,{210,238,255,255});
-                text_fit(renderer,255,146,450,i18n.str("exp.warning"),1,{255,205,165,255});
-                text_fit(renderer,255,166,450,i18n.str("exp.toggle_hint"),1,{180,205,190,255});
-                rect(renderer,255,195,450,40,settings.lod_distant_x2?SDL_Color{83,150,110,255}:SDL_Color{47,72,67,255});
-                text_fit(renderer,270,209,420,i18n.str(settings.lod_distant_x2?"exp.lod_x2_on":"exp.lod_x2_off"),2,{230,244,233,255});
-                text_fit(renderer,255,252,450,i18n.str("exp.desc1"),1,{190,220,200,255});
-                text_fit(renderer,255,270,450,i18n.str("exp.desc2"),1,{190,220,200,255});
-                text_fit(renderer,255,296,450,i18n.str("exp.effective_view") + " " + std::to_string(total_dist) + " " + i18n.str("settings.chunks") + " (" + std::to_string((total_dist*16+5)/10) + " M)",1,{160,235,194,255});
-                rect(renderer,255,455,450,40,{93,166,127,255});
-                text_centered(renderer,255,450,469,i18n.str("exp.back_graphics"),2,{12,35,25,255});
-                if(!graphics_message.empty()) text_fit(renderer,260,506,440,graphics_message,1,{255,190,170,255});
+                ui_panel(renderer, 225, 85, 510, 440, {18, 38, 48, 244}, {11, 23, 31, 250}, {112, 202, 248, 150});
+                text_fit(renderer, 255, 104, 450, i18n.str("exp.title"), 3, {214, 242, 255, 255});
+                text_fit(renderer, 255, 146, 450, i18n.str("exp.warning"), 1, {255, 208, 156, 255});
+                text_fit(renderer, 255, 166, 450, i18n.str("exp.toggle_hint"), 1, {182, 212, 198, 255});
+                ui_button(renderer, 255, 195, 450, 40, i18n.str(settings.lod_distant_x2 ? "exp.lod_x2_on" : "exp.lod_x2_off"),
+                          2, settings.lod_distant_x2 ? UiBtnStyle::primary : UiBtnStyle::secondary,
+                          pt_in_rect(ui_mx, ui_my, 255, 195, 450, 40), settings.lod_distant_x2);
+                text_fit(renderer, 255, 252, 450, i18n.str("exp.desc1"), 1, {192, 224, 206, 255});
+                text_fit(renderer, 255, 270, 450, i18n.str("exp.desc2"), 1, {192, 224, 206, 255});
+                text_fit(renderer, 255, 298, 450, i18n.str("exp.effective_view") + " " + std::to_string(total_dist) + " " + i18n.str("settings.chunks") + " (" + std::to_string((total_dist * 16 + 5) / 10) + " M)", 1, {164, 240, 198, 255});
+                ui_button(renderer, 255, 455, 450, 40, i18n.str("exp.back_graphics"), 2, UiBtnStyle::primary,
+                          pt_in_rect(ui_mx, ui_my, 255, 455, 450, 40));
+                if(!graphics_message.empty()) text_fit(renderer, 260, 506, 440, graphics_message, 1, {255, 190, 170, 255});
             } else if(graphics) {
-                rect(renderer,225,85,510,440,{20,39,40,245});
-                text_fit(renderer,255,104,220,i18n.str("settings.title"),3,{237,248,239,255});
-                rect(renderer,485,96,220,36,{66,92,108,255});
-                text_centered(renderer,485,220,107,i18n.str("settings.experimental_btn"),2,{210,238,255,255});
-                text_fit(renderer,260,150,445,i18n.str("settings.native_detail") + " " + std::to_string(native_dist) + " " + i18n.str("settings.chunks") + " (" + std::to_string((native_dist*16+5)/10) + " M)",1,{190,220,200,255});
-                rect(renderer,255,170,450,40,{47,72,67,255});
-                rect(renderer,300,188,380,5,{120,155,145,255});
+                ui_panel(renderer, 225, 85, 510, 440);
+                text_fit(renderer, 255, 102, 220, i18n.str("settings.title"), 3, {236, 248, 240, 255});
+                ui_button(renderer, 485, 96, 220, 36, i18n.str("settings.experimental_btn"), 2, UiBtnStyle::accent,
+                          pt_in_rect(ui_mx, ui_my, 485, 96, 220, 36));
+
+                text_fit(renderer, 260, 150, 445, i18n.str("settings.native_detail") + " " + std::to_string(native_dist) + " " + i18n.str("settings.chunks") + " (" + std::to_string((native_dist * 16 + 5) / 10) + " M)", 1, {192, 226, 206, 255});
                 auto slider_it=std::find(distance_steps.begin(),distance_steps.end(),settings.distance);
-                auto slider_index=slider_it==distance_steps.end()?0:std::distance(distance_steps.begin(),slider_it);
-                int knob=300+int(slider_index*380/(distance_steps.size()-1));
-                rect(renderer,knob-5,180,10,20,{155,232,184,255});
+                const std::size_t slider_index = slider_it==distance_steps.end() ? 0u : std::size_t(std::distance(distance_steps.begin(),slider_it));
+                ui_slider(renderer, 255, 170, 450, 40, 300, 380, slider_index, distance_steps.size(),
+                          pt_in_rect(ui_mx, ui_my, 255, 170, 450, 40), dragging_slider == 1);
 #ifdef VOXGIE_HEADLESS_TEST
-                rect(renderer,255,215,450,40,{47,72,67,255});
-                text_fit(renderer,270,229,420,i18n.str("settings.cpu_res") + " " + std::to_string(rw) + " X " + std::to_string(rh),2,{230,244,233,255});
+                ui_button(renderer, 255, 215, 450, 40, i18n.str("settings.cpu_res") + " " + std::to_string(rw) + " X " + std::to_string(rh),
+                          2, UiBtnStyle::secondary, pt_in_rect(ui_mx, ui_my, 255, 215, 450, 40));
 #endif
-                rect(renderer,255,260,450,40,{47,72,67,255});
-                text_fit(renderer,270,274,420,i18n.str(settings.fullscreen?"settings.fullscreen_on":"settings.fullscreen_off"),2,{230,244,233,255});
-                text_fit(renderer,260,316,445,i18n.str("settings.total_view") + " " + std::to_string(total_dist) + " " + i18n.str("settings.chunks") + " (" + std::to_string((total_dist*16+5)/10) + " M / " + i18n.str(total_dist>native_dist?(settings.lod_distant_x2?"settings.smooth_lod_x2":"settings.smooth_lod"):"settings.lod_off") + ")",1,{190,220,200,255});
-                rect(renderer,255,336,450,40,{47,72,67,255});
-                rect(renderer,300,354,380,5,{120,155,145,255});
+                ui_button(renderer, 255, 260, 450, 40, i18n.str(settings.fullscreen ? "settings.fullscreen_on" : "settings.fullscreen_off"),
+                          2, UiBtnStyle::secondary, pt_in_rect(ui_mx, ui_my, 255, 260, 450, 40), settings.fullscreen);
+
+                text_fit(renderer, 260, 316, 445, i18n.str("settings.total_view") + " " + std::to_string(total_dist) + " " + i18n.str("settings.chunks") + " (" + std::to_string((total_dist * 16 + 5) / 10) + " M / " + i18n.str(total_dist > native_dist ? (settings.lod_distant_x2 ? "settings.smooth_lod_x2" : "settings.smooth_lod") : "settings.lod_off") + ")", 1, {192, 226, 206, 255});
                 const int base_tot_dist=effective_total_distance(settings.distance,settings.total_distance,false);
                 auto tot_it=std::lower_bound(total_distance_steps.begin(),total_distance_steps.end(),base_tot_dist);
-                auto tot_index=tot_it==total_distance_steps.end()?std::ptrdiff_t(total_distance_steps.size()-1):std::distance(total_distance_steps.begin(),tot_it);
-                int tot_knob=300+int(tot_index*380/(total_distance_steps.size()-1));
-                rect(renderer,tot_knob-5,346,10,20,{155,232,184,255});
-                text_fit(renderer,260,384,445,i18n.str("settings.sliders_hint"),1,{180,195,185,255});
-                rect(renderer,255,405,450,40,{47,72,67,255});
-                text_fit(renderer,270,419,420,i18n.str(settings.vsync?"settings.vsync_on":"settings.vsync_off"),2,{230,244,233,255});
-                rect(renderer,255,455,450,40,{93,166,127,255});
-                text_centered(renderer,255,450,469,i18n.str("menu.back"),2,{12,35,25,255});
-                if(!graphics_message.empty()) text_fit(renderer,260,506,440,graphics_message,1,{255,190,170,255});
+                const std::size_t tot_index = tot_it==total_distance_steps.end() ? (total_distance_steps.size()-1) : std::size_t(std::distance(total_distance_steps.begin(),tot_it));
+                ui_slider(renderer, 255, 336, 450, 40, 300, 380, tot_index, total_distance_steps.size(),
+                          pt_in_rect(ui_mx, ui_my, 255, 336, 450, 40), dragging_slider == 2);
+
+                text_fit(renderer, 260, 384, 445, i18n.str("settings.sliders_hint"), 1, {172, 202, 188, 255});
+                ui_button(renderer, 255, 405, 450, 40, i18n.str(settings.vsync ? "settings.vsync_on" : "settings.vsync_off"),
+                          2, UiBtnStyle::secondary, pt_in_rect(ui_mx, ui_my, 255, 405, 450, 40), settings.vsync);
+                ui_button(renderer, 255, 455, 450, 40, i18n.str("menu.back"), 2, UiBtnStyle::primary,
+                          pt_in_rect(ui_mx, ui_my, 255, 455, 450, 40));
+                if(!graphics_message.empty()) text_fit(renderer, 260, 506, 440, graphics_message, 1, {255, 190, 170, 255});
             } else {
                 // Quick language cycle pill in top-right corner of Pause screen
-                rect(renderer,700,48,244,36,{44,78,92,240});
-                text_centered(renderer,700,244,59,i18n.str("menu.language")+": "+i18n.language_name(),1,{210,238,255,255});
+                ui_button(renderer, 700, 48, 244, 36, i18n.str("menu.language") + ": " + i18n.language_name(), 1,
+                          UiBtnStyle::accent, pt_in_rect(ui_mx, ui_my, 700, 48, 244, 36));
 
-                rect(renderer,310,125,340,390,{20,39,40,245});
-                text_centered(renderer,310,340,185,i18n.str("pause.title"),3,{237,248,239,255});
-                text_centered(renderer,310,340,228,i18n.str("pause.server_running"),1,{164,199,181,255});
-                rect(renderer,350,260,260,40,{93,166,127,255}); text_centered(renderer,350,260,273,i18n.str("pause.resume"),2,{12,35,25,255});
-                rect(renderer,350,316,260,40,{47,72,67,255}); text_centered(renderer,350,260,329,i18n.str("pause.graphics"),2,{230,244,233,255});
-                rect(renderer,350,372,260,40,{47,72,67,255}); text_centered(renderer,350,260,385,i18n.str("pause.quit"),2,{230,244,233,255});
+                ui_panel(renderer, 300, 120, 360, 396);
+                text_centered(renderer, 310, 340, 144, "VOXGIE", 2, {126, 214, 172, 225});
+                text_centered(renderer, 310, 340, 172, i18n.str("pause.title"), 3, {238, 250, 242, 255});
+                hgrad_rect(renderer, 330, 208, 150, 1, {96, 188, 148, 0}, {132, 228, 182, 145});
+                hgrad_rect(renderer, 480, 208, 150, 1, {132, 228, 182, 145}, {96, 188, 148, 0});
+                text_centered(renderer, 310, 340, 222, i18n.str("pause.server_running"), 1, {168, 208, 188, 255});
+
+                ui_button(renderer, 350, 260, 260, 40, i18n.str("pause.resume"), 2, UiBtnStyle::primary,
+                          pt_in_rect(ui_mx, ui_my, 350, 260, 260, 40));
+                ui_button(renderer, 350, 316, 260, 40, i18n.str("pause.graphics"), 2, UiBtnStyle::secondary,
+                          pt_in_rect(ui_mx, ui_my, 350, 316, 260, 40));
+                ui_button(renderer, 350, 372, 260, 40, i18n.str("pause.quit"), 2, UiBtnStyle::danger,
+                          pt_in_rect(ui_mx, ui_my, 350, 372, 260, 40));
                 if(!external) {
-                    rect(renderer,350,422,260,40,{47,72,67,255});
-                    text_centered(renderer,350,260,435,i18n.str(lan.status==1?"pause.close_lan":lan_confirm?"pause.confirm_lan":"pause.open_lan"),2,{230,244,233,255});
-                    text_centered(renderer,314,332,478,i18n.str(lan.status==-1?"pause.lan_busy":lan.status==1?"pause.lan_open_info":"pause.lan_warn"),1,{255,190,170,255});
+                    const UiBtnStyle lan_style = (lan.status == 1) ? UiBtnStyle::accent
+                                               : lan_confirm       ? UiBtnStyle::danger
+                                                                   : UiBtnStyle::secondary;
+                    ui_button(renderer, 350, 422, 260, 40,
+                              i18n.str(lan.status == 1 ? "pause.close_lan" : lan_confirm ? "pause.confirm_lan" : "pause.open_lan"),
+                              2, lan_style, pt_in_rect(ui_mx, ui_my, 350, 422, 260, 40), lan.status == 1);
+                    text_centered(renderer, 312, 336, 478,
+                                  i18n.str(lan.status == -1 ? "pause.lan_busy" : lan.status == 1 ? "pause.lan_open_info" : "pause.lan_warn"),
+                                  1, (lan.status == 1) ? SDL_Color{164, 232, 255, 255} : SDL_Color{255, 194, 170, 255});
                 } else {
-                    text_centered(renderer,314,332,478,i18n.str("pause.esc_hint"),1,{180,205,190,255});
+                    text_centered(renderer, 312, 336, 478, i18n.str("pause.esc_hint"), 1, {180, 212, 196, 255});
                 }
             }
         }

@@ -122,18 +122,14 @@ public:
         cv_done_.wait(lock, [&] { return remaining_ == 0; });
     }
 };
-// Simulation remains available to dedicated test binaries, never in the game or release server.
-#ifdef VOXGIE_TEST_PHYSICS
-constexpr bool physics_enabled=true;
-#else
-constexpr bool physics_enabled=false;
-#endif
 struct Client {
     Socket fd; std::string input, output; bool alive = true; bool read_closed = false;
     std::uint32_t remote_ip=0; // Network-order IPv4; used only for pre-authentication limits.
     // Bounded to one socket read; work is shared fairly between peers.
     std::string inbound;
-    std::uint64_t id=0; bool joined=false; double x=0,y=0,z=0; bool lan_peer=false; bool entity_mode=false; bool angular_mode=false; bool large_angular=false; std::string peer; std::string nickname; int ping=-1; std::chrono::steady_clock::time_point last_chat{};
+    std::uint64_t id=0; bool joined=false; double x=0,y=0,z=0;
+    double trail_x=0,trail_y=0,trail_z=0; bool trail_ready=false, right_foot=false;
+    bool lan_peer=false; bool entity_mode=false; bool angular_mode=false; bool large_angular=false; std::string peer; std::string nickname; int ping=-1; std::chrono::steady_clock::time_point last_chat{};
     std::unique_ptr<voxgie::SecureStream> tls;bool tls_ready=false,tls_check_pending=true;
     int tls_wait=voxgie::secure_want_read,tls_read_wait=voxgie::secure_want_read,tls_write_wait=voxgie::secure_want_write;
     // Heap allocation remains stable if the client vector moves during a pending TLS write.
@@ -142,7 +138,7 @@ struct Client {
     voxgie::RateBucket edit_budget{20,20},request_budget{512,256};
     bool pending_command=false,can_edit=true;std::string auth_identity;
 };
-std::string player_request(Client& client, const std::vector<Client>& clients, const std::string& line, std::uint64_t& next_id, const voxgie::World& world) {
+std::string player_request(Client& client, const std::vector<Client>& clients, const std::string& line, std::uint64_t& next_id, const voxgie::World& world, voxgie::Scene* scene=nullptr) {
     std::istringstream in(line); std::string cmd,extra; in >> cmd;
     if (cmd=="JOIN") {
         if (in >> extra) return "ERR arguments\n";
@@ -188,6 +184,22 @@ std::string player_request(Client& client, const std::vector<Client>& clients, c
     if (!client.joined) return "ERR join\n";
     if (x < -double(voxgie::coordinate_limit) || x >= double(voxgie::coordinate_limit) || z < -double(voxgie::coordinate_limit) || z >= double(voxgie::coordinate_limit) || y < -double(voxgie::vertical_coordinate_limit) || y >= double(voxgie::vertical_coordinate_limit)) return "ERR range\n";
     client.x=x; client.y=y; client.z=z;
+    if(scene && scene->physics_enabled() && client.can_edit) {
+        if(!client.trail_ready) {
+            client.trail_x=x; client.trail_y=y; client.trail_z=z; client.trail_ready=true;
+        } else {
+            const double dx=x-client.trail_x, dz=z-client.trail_z, dy=y-client.trail_y;
+            const double hdist=std::hypot(dx,dz);
+            if(hdist>=4.2) {
+                if(hdist<=28.0 && std::abs(dy)<=2.5) {
+                    scene->step_player_footprint(client.trail_x,client.trail_y,client.trail_z,x,y,z,client.right_foot);
+                }
+                client.trail_x=x; client.trail_y=y; client.trail_z=z;
+            } else if(std::abs(dy)>2.5) {
+                client.trail_x=x; client.trail_y=y; client.trail_z=z;
+            }
+        }
+    }
     std::string body; unsigned count=0;
     for (const auto& other:clients) if (other.joined && other.alive && !other.read_closed && other.id!=client.id) {
         ++count;
@@ -239,7 +251,7 @@ std::string entity_request(voxgie::Scene& scene,const std::string& line,bool ena
         std::ostringstream out;out<<std::setprecision(17)<<"OK "<<scene.bodies().size();
         for(const auto& b:scene.bodies()) {
             auto g=scene.entity_geometry(b.id);if(!g)return "ERR entity\n";
-            auto p=b.body.origin();out<<' '<<b.id<<' '<<g->revision<<' '<<p.x<<' '<<p.y<<' '<<p.z<<' '<<b.body.offset_y()<<' '<<(physics_enabled?b.body.velocity_y():0.0)<<' '<<g->cells.size();
+            auto p=b.body.origin();out<<' '<<b.id<<' '<<g->revision<<' '<<p.x<<' '<<p.y<<' '<<p.z<<' '<<b.body.offset_y()<<' '<<(scene.physics_enabled()?b.body.velocity_y():0.0)<<' '<<g->cells.size();
             if(angular) {
                 if(b.rotation) {auto r=b.rotation->pivot();out<<' '<<r.axis<<' '<<r.sign<<' '<<r.pivot.x<<' '<<r.pivot.y<<' '<<r.pivot.z<<' '<<b.rotation->angle();}
                 else out<<" -1 0 0 0 0 0";
@@ -280,7 +292,8 @@ double request_cost(const std::string& line) {
 constexpr std::size_t max_clients = 32, max_line = 256, max_output = 65536;
 }
 int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
-                       const std::function<bool()>& should_run, std::promise<ServerStart>* ready, LanControl* lan, std::shared_ptr<LocalTransport> local, bool enable_log, std::shared_ptr<SecureConfig> secure) {
+                       const std::function<bool()>& should_run, std::promise<ServerStart>* ready, LanControl* lan, std::shared_ptr<LocalTransport> local, bool enable_log, std::shared_ptr<SecureConfig> secure, bool enable_physics) {
+    const bool physics_enabled = enable_physics;
     voxgie::SessionLog log("server",enable_log);
     if(enable_log && !log.active()) std::cerr << "Warning: cannot open server session log" << std::endl;
     log.write("session_start",{{"role","server"},{"privacy","contains IPs and player activity"}});
@@ -337,7 +350,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
            (scene->has_rotation_over(4096) && !c.large_angular && c.input!="HELLO 11")) {
             c.read_closed=true;return std::string("ERR protocol\n");
         }
-        auto response=player_request(c, clients, c.input, next_id, world);
+        auto response=player_request(c, clients, c.input, next_id, world, scene.get());
         if(response.empty()) {
             std::istringstream hello(c.input);std::string cmd,version,extra;
             if((hello>>cmd>>version) && cmd=="HELLO" && (version=="9" || version=="10" || version=="11") && !(hello>>extra)) {
@@ -357,7 +370,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                     if(entities.starts_with("ERR "))response=entities;
                     else if(entities.empty() || entities.back()!='\n')response="ERR internal\n";
                     else {
-                        auto state=player_request(c,clients,"STATE"+rest,next_id,world);
+                        auto state=player_request(c,clients,"STATE"+rest,next_id,world,scene.get());
                         if(state.starts_with("ERR "))response=state;
                         else if(state.empty() || state.back()!='\n')response="ERR internal\n";
                         else {

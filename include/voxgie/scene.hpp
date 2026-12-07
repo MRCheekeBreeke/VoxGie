@@ -17,9 +17,11 @@ public:
     struct EntityGeometry {std::uint64_t revision=0;std::vector<BodyCell> cells;};
     const EntityGeometry* entity_geometry(std::uint64_t id) const;
     bool tick(double dt,const std::function<bool(Vec3)>& external_blocked,bool angular_enabled=false,std::size_t max_angular_voxels=VoxelBody::max_rotating_voxels);
+    bool step_player_footprint(double old_x,double old_y,double old_z,double new_x,double new_y,double new_z,bool& right_foot);
     bool checkpoint(std::string& error);
     bool has_rotation() const noexcept;
     bool has_rotation_over(std::size_t limit) const noexcept;
+    bool physics_enabled() const noexcept {return physics_enabled_;}
     bool has_bodies() const noexcept {return !bodies_.empty();}
     bool has_activity() const noexcept {return !bodies_.empty() || !world_.grains().empty() || !world_.waters().empty();}
     const std::vector<StoredBody>& bodies() const noexcept {return bodies_;}
@@ -32,6 +34,7 @@ private:
     std::unordered_map<std::uint64_t,std::uint64_t> next_topple_,next_load_check_;
     // Transient impacts wait their turn for the bounded structural solver.
     std::unordered_map<std::uint64_t,std::uint32_t> pending_impacts_;
+    std::unordered_map<std::uint64_t,std::uint64_t> impact_energy_spent_;
     std::uint64_t grain_tick_=0;
     std::uint64_t next_geometry_revision_=1;
     std::unordered_map<std::uint64_t,EntityGeometry> entity_geometry_;
