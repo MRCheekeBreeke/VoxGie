@@ -20,42 +20,31 @@ uniform vec3 biome_uv_transform;
 uniform vec3 eye_rel_origin;
 uniform mat3 view_to_world_rot;
 uniform mat4 sun_shadow_mvp;
-varying vec3 position;
-varying vec3 normal;
-varying vec3 world_normal;
+varying vec4 v_pos_mat;
+varying vec4 v_norm_dist;
+varying vec4 v_wnorm_amb;
+varying vec4 v_light_sun;
+varying vec4 v_wrel_seam;
 varying vec4 shadow_coord;
-varying float material;
-varying float distance_to_eye;
-varying float horiz_distance;
-varying float ambient;
-varying float seam_blend;
-varying vec3 block_light;
-varying float sunlight;
 varying vec2 biome_uv;
-varying vec3 world_rel_eye;
 void main() {
     vec4 local_position=vec4(gl_Vertex.xyz+chunk_offset,1.0);
     gl_Position=gl_ModelViewProjectionMatrix*local_position;
-    position=gl_Vertex.xyz+phase;
-    normal=gl_Normal;
-    ambient=gl_Color.r;
-    sunlight=gl_Color.g;
-    seam_blend=1.0-gl_Color.b;
+    vec3 q_normal=sign(gl_Normal)*step(vec3(0.5),abs(gl_Normal));
     float lg_q=floor((gl_MultiTexCoord0.x+0.25)*0.0625);
     float lr_q=gl_MultiTexCoord0.x-lg_q*16.0;
-    block_light=vec3(lr_q,lg_q,gl_MultiTexCoord0.y)*(1.0/15.0);
-    material=gl_Color.a*255.0;
+    vec3 block_light=vec3(lr_q,lg_q,gl_MultiTexCoord0.y)*(1.0/15.0);
     vec3 eye_pos=(gl_ModelViewMatrix*local_position).xyz;
     vec3 w_rel_eye=view_to_world_rot*eye_pos;
     vec3 w_pos_rel=eye_rel_origin+w_rel_eye;
-    vec3 w_norm=normalize(view_to_world_rot*(gl_NormalMatrix*gl_Normal));
-    world_normal=w_norm;
-    world_rel_eye=w_rel_eye;
+    vec3 w_norm=normalize(view_to_world_rot*(gl_NormalMatrix*q_normal));
+    v_pos_mat=vec4(gl_Vertex.xyz+phase,gl_Color.a*255.0);
+    v_norm_dist=vec4(q_normal,length(eye_pos));
+    v_wnorm_amb=vec4(w_norm,gl_Color.r);
+    v_light_sun=vec4(block_light,gl_Color.g);
+    v_wrel_seam=vec4(w_rel_eye,1.0-gl_Color.b);
     biome_uv=w_pos_rel.xz*biome_uv_transform.z+biome_uv_transform.xy;
     shadow_coord=sun_shadow_mvp*vec4(w_pos_rel+w_norm*0.24,1.0);
-    distance_to_eye=length(eye_pos);
-    float horiz_z=eye_pos.y*pitch_trig.x+eye_pos.z*pitch_trig.y;
-    horiz_distance=length(vec2(eye_pos.x,horiz_z));
 }
 )GLSL";
 static constexpr const char* gl_scene_frag=R"GLSL(
@@ -75,19 +64,13 @@ uniform vec3 sun_light_color;
 uniform float ambient_floor;
 uniform vec3 sun_world_dir;
 uniform float water_time;
-varying vec3 position;
-varying vec3 normal;
-varying vec3 world_normal;
+varying vec4 v_pos_mat;
+varying vec4 v_norm_dist;
+varying vec4 v_wnorm_amb;
+varying vec4 v_light_sun;
+varying vec4 v_wrel_seam;
 varying vec4 shadow_coord;
-varying float material;
-varying float distance_to_eye;
-varying float horiz_distance;
-varying float ambient;
-varying float seam_blend;
-varying vec3 block_light;
-varying float sunlight;
 varying vec2 biome_uv;
-varying vec3 world_rel_eye;
 vec3 sample_atlas_mip_scale(float u, float v, float layer, float scale) {
     float tile=64.0*scale;
     float tx=mod(floor(u*scale),tile);
@@ -136,12 +119,22 @@ float sample_sun_shadow(vec3 sc, float ndotl) {
     return mix(lit,1.0,border_fade);
 }
 void main() {
+    float distance_to_eye=v_norm_dist.w;
     if(unified_fog>0.5) {
         if(distance_to_eye>=max_distance*0.992) {
             gl_FragColor=vec4(sky_fog_color,1.0);
             return;
         }
     }
+    vec3 position=v_pos_mat.xyz;
+    float material=v_pos_mat.w;
+    vec3 normal=v_norm_dist.xyz;
+    vec3 world_normal=v_wnorm_amb.xyz;
+    float ambient=v_wnorm_amb.w;
+    vec3 block_light=v_light_sun.xyz;
+    float sunlight=v_light_sun.w;
+    vec3 world_rel_eye=v_wrel_seam.xyz;
+    float seam_blend=v_wrel_seam.w;
     int id=int(floor(material+0.5));
     float layer=(id>=1 && id<=37)?float(id-1):7.0;
     vec3 cell=floor(position-normal*0.001);

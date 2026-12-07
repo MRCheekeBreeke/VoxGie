@@ -1,4 +1,4 @@
-VoxGie 0.0.7a development build (prototype, Windows x64)
+VoxGie 0.0.7b development build (prototype, Windows x64)
 
 1. Extract the ENTIRE archive to a folder you can write to (not Program Files).
 2. Run PLAY.bat and choose Singleplayer, Servers, Settings, Language or Quit.

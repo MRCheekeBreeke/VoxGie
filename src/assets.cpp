@@ -448,7 +448,7 @@ std::filesystem::path AssetPaths::resolve_pack_dir(std::string_view pack_id) con
 
 std::vector<ResourcePackInfo> discover_resource_packs(const std::filesystem::path& resourcepacks_dir) {
     std::vector<ResourcePackInfo> packs;
-    packs.push_back({"", "BUILT-IN + ASSETS", "0.0.7a", "Default VoxGie assets", {}});
+    packs.push_back({"", "BUILT-IN + ASSETS", "0.0.7b", "Default VoxGie assets", {}});
     std::error_code ec;
     if (resourcepacks_dir.empty() || !std::filesystem::is_directory(resourcepacks_dir, ec)) return packs;
 

@@ -179,6 +179,8 @@ int main(int argc, char** argv) {
     if(session_log.active()) std::cerr<<"SESSION LOG "<<session_log.path()<<std::endl;
     session_log.write("session_start",{{"role","client"},{"privacy","contains IPs and player activity"}});
 
+    try {
+
 #ifndef VOXGIE_HEADLESS_TEST
     const bool first_run_no_settings = !std::filesystem::exists(settings_path);
 #endif
@@ -225,7 +227,7 @@ int main(int argc, char** argv) {
     session_log.write("hardware",{{"platform",SDL_GetPlatform()},{"cpu_cores",std::to_string(SDL_GetCPUCount())},{"system_ram_mb",std::to_string(SDL_GetSystemRAM())},{"cpu_cache_line",std::to_string(SDL_GetCPUCacheLineSize())}});
     if(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_TIMER)!=0) { session_log.write("error",{{"message","SDL init failed"},{"detail",SDL_GetError()}}); std::cerr<<"SDL: "<<SDL_GetError()<<'\n';return 1; }
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE,24);
-    SDL_Window* win=SDL_CreateWindow("VoxGie 0.0.7a - prototype",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,960,540,SDL_WINDOW_RESIZABLE);
+    SDL_Window* win=SDL_CreateWindow("VoxGie 0.0.7b - prototype",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,960,540,SDL_WINDOW_RESIZABLE);
     if(!win) { session_log.write("error",{{"message","window creation failed"},{"detail",SDL_GetError()}}); std::cerr<<"Window: "<<SDL_GetError()<<'\n';SDL_Quit();return 1; }
 
     int rw=settings.resolution, rh=rw*9/16;
@@ -260,6 +262,15 @@ int main(int argc, char** argv) {
             if(candidate->init()) {
                 candidate->configure_auto_vram_budgets(SDL_GetSystemRAM());
                 candidate->reload_material_pixels(material_atlas.packed_pixels().data());
+                session_log.write("gpu_init",{
+                    {"renderer",candidate->gpu_renderer()},
+                    {"version",candidate->gpu_version()},
+                    {"detected_vram_mb",std::to_string(candidate->detected_vram_mb())},
+                    {"native_budget_mb",std::to_string(candidate->budget_bytes()/(1024u*1024u))},
+                    {"lod_budget_mb",std::to_string(candidate->lod_budget_bytes()/(1024u*1024u))},
+                    {"native_workers",std::to_string(candidate->native_worker_threads())},
+                    {"lod_workers",std::to_string(candidate->lod_worker_threads())}
+                });
                 gl_scene=std::move(candidate);
             } else {
 #ifdef VOXGIE_HEADLESS_TEST
@@ -1100,7 +1111,17 @@ int main(int argc, char** argv) {
             }
             std::promise<ServerStart> ready; auto future=ready.get_future();
             const auto srv_wait_start = Clock::now();
-            local_server=std::thread([&] { run_server(0,world_path,[&]{return server_running.load();},&ready,&lan,local_transport,session_logging); });
+            local_server=std::thread([&] {
+                try {
+                    run_server(0,world_path,[&]{return server_running.load();},&ready,&lan,local_transport,session_logging);
+                } catch(const std::exception& e) {
+                    session_log.write("error",{{"source","local_server"},{"detail",e.what()}});
+                    try { ready.set_value({0, e.what()}); } catch(...) {}
+                } catch(...) {
+                    session_log.write("error",{{"source","local_server"},{"detail","unknown exception"}});
+                    try { ready.set_value({0, "unknown server exception"}); } catch(...) {}
+                }
+            });
             while(future.wait_for(std::chrono::milliseconds(16))!=std::future_status::ready) {
                 SDL_Event event;while(SDL_PollEvent(&event)) {
                     if(event.type==SDL_QUIT) {running=false;server_running=false;}
@@ -1759,7 +1780,7 @@ int main(int argc, char** argv) {
         const int native_dist=effective_distance(settings.distance);
         const int total_dist=effective_total_distance(settings);
         auto render_start=Clock::now();GLSceneTiming gl_timing{};
-        if(gl_scene) {
+        if(gl_scene && (!loading || have_spawn)) {
             int out_w=0,out_h=0;
             SDL_GetRendererOutputSize(renderer,&out_w,&out_h);
             if(out_w>0 && out_h>0 && std::int64_t(out_w)*540!=std::int64_t(out_h)*960) {
@@ -1768,7 +1789,7 @@ int main(int argc, char** argv) {
         } else {
             SDL_SetRenderDrawColor(renderer,0,0,0,255); SDL_RenderClear(renderer);
         }
-        if(gl_scene) {
+        if(gl_scene && (!loading || have_spawn)) {
             TerrainVersion lod_terrain_ver=TerrainVersion::biomes;
             std::uint64_t lod_world_seed=0;
             std::shared_ptr<const LodEditSnapshot> all_edits, lod_edits;
@@ -2058,7 +2079,7 @@ int main(int argc, char** argv) {
             const std::uint64_t dbg_seed = network.world_seed();
 
             // Left column
-            draw_dbg_left(0, "VOXGIE 0.0.7a (" + std::to_string(int(std::lround(fps))) + " FPS, " + fmt1(frame_ms) + " MS, SCENE " + fmt1(render_ms) + " MS)", {172, 244, 204, 255});
+            draw_dbg_left(0, "VOXGIE 0.0.7b (" + std::to_string(int(std::lround(fps))) + " FPS, " + fmt1(frame_ms) + " MS, SCENE " + fmt1(render_ms) + " MS)", {172, 244, 204, 255});
             draw_dbg_left(1, "C: " + std::to_string(gl_scene ? gl_scene->drawable_mesh_count() : cache.size()) + "/" + std::to_string(cache.size()) +
                              "  D: " + std::to_string(native_dist) + " (LOD " + std::to_string(total_dist) + ")  E: " + std::to_string(visual_entities.size()) +
                              "  P: " + std::to_string(others.size() + 1));
@@ -2322,4 +2343,13 @@ int main(int argc, char** argv) {
     gl_scene.reset(); SDL_DestroyTexture(tex);SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();
     session_log.write("client_stop",{{"result",std::to_string(result)}});
     return result;
+    } catch(const std::exception& e) {
+        session_log.write("fatal_exception",{{"detail",e.what()}});
+        std::cerr<<"Fatal exception: "<<e.what()<<'\n';
+        return 1;
+    } catch(...) {
+        session_log.write("fatal_exception",{{"detail","unknown exception"}});
+        std::cerr<<"Fatal exception: unknown\n";
+        return 1;
+    }
 }

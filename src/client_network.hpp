@@ -210,6 +210,17 @@ class Network {
         }
     }
     void run() {
+        try {
+            run_body();
+        } catch(const std::exception& e) {
+            if(log_) log_->write("error",{{"source","network_thread"},{"detail",e.what()}});
+            fail(std::string("NETWORK ERROR: ")+e.what());
+        } catch(...) {
+            if(log_) log_->write("error",{{"source","network_thread"},{"detail","unknown exception"}});
+            fail("NETWORK ERROR");
+        }
+    }
+    void run_body() {
         Socket fd=invalid_socket;
         if(!local_) {
             fd=socket(AF_INET,SOCK_STREAM,0);

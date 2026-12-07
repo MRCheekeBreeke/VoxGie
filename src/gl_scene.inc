@@ -68,7 +68,7 @@ class GLScene {
     X(glMatrixMode) X(glPushMatrix) X(glPopMatrix) X(glLoadIdentity) X(glLoadMatrixd) X(glTranslated) X(glRotated) X(glFrustum) X(glOrtho) X(glViewport) \
     X(glClear) X(glClearColor) X(glColorMask) X(glEnable) X(glDisable) X(glFrontFace) X(glCullFace) X(glDepthFunc) X(glDepthMask) X(glBlendFunc) \
     X(glFogf) X(glFogi) X(glFogfv) X(glPolygonOffset) X(glEnableClientState) X(glDisableClientState) X(glVertexPointer) X(glColorPointer) X(glNormalPointer) X(glTexCoordPointer) X(glDrawArrays) \
-    X(glGenTextures) X(glDeleteTextures) X(glBindTexture) X(glTexParameteri) X(glTexImage2D) X(glDrawBuffer) X(glReadBuffer)
+    X(glGenTextures) X(glDeleteTextures) X(glBindTexture) X(glTexParameteri) X(glTexImage2D) X(glPixelStorei) X(glDrawBuffer) X(glReadBuffer)
 #define DECLARE_GL(name) decltype(&::name) name##_ = nullptr;
     GL_BASE_LIST(DECLARE_GL)
 #undef DECLARE_GL
@@ -276,8 +276,42 @@ class GLScene {
         }
         active_texture_(GL_TEXTURE1);
         glBindTexture_(GL_TEXTURE_2D,biome_texture_);
-        glTexImage2D_(GL_TEXTURE_2D,0,GL_RGBA,biome_tex_size,biome_tex_size,0,GL_RGBA,GL_UNSIGNED_BYTE,biome_pixels_.data());
+        upload_rgba_tex2d(biome_tex_size,biome_tex_size,biome_pixels_.data());
         active_texture_(GL_TEXTURE0);
+    }
+    void clear_gl_errors() noexcept {
+        if(!glGetError_)return;
+        for(int i=0;i<32 && glGetError_()!=GL_NO_ERROR;++i) {}
+    }
+    void upload_rgba_tex2d(GLsizei w,GLsizei h,const void* pixels) {
+        GLint prev_row_len=0, prev_align=4;
+        if(glGetIntegerv_ && glPixelStorei_) {
+            glGetIntegerv_(GL_UNPACK_ROW_LENGTH,&prev_row_len);
+            glGetIntegerv_(GL_UNPACK_ALIGNMENT,&prev_align);
+            glPixelStorei_(GL_UNPACK_ROW_LENGTH,0);
+            glPixelStorei_(GL_UNPACK_ALIGNMENT,4);
+        }
+        glTexImage2D_(GL_TEXTURE_2D,0,GL_RGBA,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+        if(glPixelStorei_) {
+            glPixelStorei_(GL_UNPACK_ROW_LENGTH,prev_row_len);
+            glPixelStorei_(GL_UNPACK_ALIGNMENT,prev_align);
+        }
+    }
+    GLuint upload_static_vbo(std::size_t bytes,const void* src) noexcept {
+        if(bytes==0 || !src || !gen_ || !bind_ || !data_)return 0;
+        clear_gl_errors();
+        GLuint buffer=0;
+        gen_(1,&buffer);
+        if(!buffer)return 0;
+        bind_(GL_ARRAY_BUFFER,buffer);
+        data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(bytes),src,GL_STATIC_DRAW);
+        if(glGetError_ && glGetError_()==GL_OUT_OF_MEMORY) {
+            bind_(GL_ARRAY_BUFFER,0);
+            if(del_)del_(1,&buffer);
+            clear_gl_errors();
+            return 0;
+        }
+        return buffer;
     }
     std::array<std::uint64_t,36> signature(const Cache& cache,Vec3 c) {++signature_checks_;return cache.mesh_signature(c);}
     void flush_doomed_buffers() {
@@ -442,13 +476,12 @@ class GLScene {
             ++lod_rejected_count_;
             return;
         }
-        GLuint buffer=0; gen_(1,&buffer); bind_(GL_ARRAY_BUFFER,buffer);
+        GLuint buffer=upload_static_vbo(bytes,vertices.data());
         if(!buffer) {
             lod_meshes_.emplace(cell,LodMesh{0,0,sig,false,true,lod_memory_generation_,bytes,no_drawable_mesh});
             ++lod_rejected_count_;
             return;
         }
-        data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(bytes),vertices.data(),GL_STATIC_DRAW);
         const int count=static_cast<int>(vertices.size());
         const int wcount=count_trailing_water_vertices(vertices);
         const std::size_t draw_idx=lod_draw_meshes_.size();
@@ -567,9 +600,8 @@ class GLScene {
         const auto bytes=vertices.size()*sizeof(Vertex);EntityGpu gpu{revision,anchor,0,0};
         if(bytes<=budget_-gpu_bytes_) {
             if(bytes) {
-                gen_(1,&gpu.buffer);bind_(GL_ARRAY_BUFFER,gpu.buffer);
+                gpu.buffer=upload_static_vbo(bytes,vertices.data());
                 if(gpu.buffer) {
-                    data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(bytes),vertices.data(),GL_STATIC_DRAW);
                     gpu.count=static_cast<int>(vertices.size());gpu_bytes_+=bytes;
                 } else {gpu.rejected=true;}
             }
@@ -583,9 +615,8 @@ class GLScene {
         std::size_t bytes=vertices.size()*sizeof(Vertex);
         evict_farther(c,bytes);
         if(bytes>budget_-gpu_bytes_) {meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_,true,memory_generation_,priority_generation_,bytes});++rejected_meshes_;return;}
-        GLuint buffer=0; gen_(1,&buffer); bind_(GL_ARRAY_BUFFER,buffer);
+        GLuint buffer=upload_static_vbo(bytes,vertices.data());
         if(!buffer) {meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_,true,memory_generation_,priority_generation_,bytes});++rejected_meshes_;return;}
-        data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(bytes),vertices.data(),GL_STATIC_DRAW);
         const int count=static_cast<int>(vertices.size());
         const int count_w=count_trailing_water_vertices(vertices);
         const auto draw_index=draw_meshes_.insert(c,buffer,count);
@@ -602,7 +633,7 @@ class GLScene {
         ++mesh_builds_;auto faces=build_terrain_mesh(cache,c);install_mesh(c,sig,encode_mesh(faces));return true;
     }
     void draw_vertices_range(GLuint buffer,int first,int count) {
-        if(count<=0)return;
+        if(!buffer || count<=0)return;
         bind_(GL_ARRAY_BUFFER,buffer);
         glVertexPointer_(3,GL_FLOAT,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,x)));
         glColorPointer_(4,GL_UNSIGNED_BYTE,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,r)));
@@ -656,26 +687,26 @@ public:
             if(const auto* v=glGetString_(GL_VERSION))  gpu_version_str_=reinterpret_cast<const char*>(v);
         }
         if(glGetIntegerv_ && glGetError_) {
-            while(glGetError_()!=GL_NO_ERROR) {}
+            clear_gl_errors();
             GLint nv_total_kb=0;
             glGetIntegerv_(0x9048,&nv_total_kb); // GL_GPU_MEMORY_INFO_TOTAL_AVAILABLE_MEMORY_NVX
             if(glGetError_()==GL_NO_ERROR && nv_total_kb>=131072) {
                 detected_vram_mb_=static_cast<std::size_t>(nv_total_kb)/1024u;
             } else {
-                while(glGetError_()!=GL_NO_ERROR) {}
+                clear_gl_errors();
                 GLint ati_mem[4]={0,0,0,0};
                 glGetIntegerv_(0x87FB,ati_mem); // GL_VBO_FREE_MEMORY_ATI (AMD Radeon / RX series)
                 if(glGetError_()==GL_NO_ERROR && ati_mem[0]>=131072) {
                     detected_vram_mb_=static_cast<std::size_t>(ati_mem[0])/1024u;
                 } else {
-                    while(glGetError_()!=GL_NO_ERROR) {}
+                    clear_gl_errors();
                     glGetIntegerv_(0x87FC,ati_mem); // GL_TEXTURE_FREE_MEMORY_ATI
                     if(glGetError_()==GL_NO_ERROR && ati_mem[0]>=131072) {
                         detected_vram_mb_=static_cast<std::size_t>(ati_mem[0])/1024u;
                     }
                 }
             }
-            while(glGetError_()!=GL_NO_ERROR) {}
+            clear_gl_errors();
         }
         auto load_fbo_proc=[](const char* core_name,const char* ext_name)->void* {
             void* p=SDL_GL_GetProcAddress(core_name);
@@ -738,19 +769,23 @@ public:
         cloud_fog_color_=uniform_location_(cloud_program_,"cloud_fog_color");
         cloud_noise_tex_loc_=uniform_location_(cloud_program_,"cloud_noise_tex");
 
+        gen_(1,&stream_buffer_);
+        if(!stream_buffer_) return false;
+        bind_(GL_ARRAY_BUFFER,0);
+
         glGenTextures_(1,&material_texture_);if(!material_texture_) return false;
         active_texture_(GL_TEXTURE0);glBindTexture_(GL_TEXTURE_2D,material_texture_);
         glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
         glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
         const auto mip_atlas=build_mip_atlas();
-        glTexImage2D_(GL_TEXTURE_2D,0,GL_RGBA,128,texture_size*texture_layers,0,GL_RGBA,GL_UNSIGNED_BYTE,mip_atlas.data());
+        upload_rgba_tex2d(128,texture_size*texture_layers,mip_atlas.data());
 
         glGenTextures_(1,&biome_texture_);if(!biome_texture_) return false;
         glBindTexture_(GL_TEXTURE_2D,biome_texture_);
         glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
         glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
         const std::uint32_t neutral_biome=0x808080ffu;
-        glTexImage2D_(GL_TEXTURE_2D,0,GL_RGBA,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,&neutral_biome);
+        upload_rgba_tex2d(1,1,&neutral_biome);
 
         glGenTextures_(1,&cloud_noise_texture_);if(!cloud_noise_texture_) return false;
         glBindTexture_(GL_TEXTURE_2D,cloud_noise_texture_);
@@ -778,7 +813,7 @@ public:
                     noise_rgba[std::size_t(y*256+x)]=r|(g<<8)|(b<<16)|0xFF000000u;
                 }
             }
-            glTexImage2D_(GL_TEXTURE_2D,0,GL_RGBA,256,256,0,GL_RGBA,GL_UNSIGNED_BYTE,noise_rgba.data());
+            upload_rgba_tex2d(256,256,noise_rgba.data());
         }
 
         // Optional real-time directional solar shadow map FBO (2048x2048 depth texture)
@@ -796,25 +831,33 @@ public:
                 shadow_chunk_offset_=uniform_location_(shadow_program_,"shadow_chunk_offset");
                 GLint prev_fbo=0;
                 glGetIntegerv_(0x8CA6,&prev_fbo); // GL_FRAMEBUFFER_BINDING
-                while(glGetError_()!=GL_NO_ERROR) {}
+                clear_gl_errors();
                 glGenTextures_(1,&shadow_texture_);
-                glBindTexture_(GL_TEXTURE_2D,shadow_texture_);
-                glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
-                glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
-                glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
-                glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
-                glTexImage2D_(GL_TEXTURE_2D,0,GL_DEPTH_COMPONENT24,shadow_map_size,shadow_map_size,0,GL_DEPTH_COMPONENT,GL_UNSIGNED_INT,nullptr);
-                if(glGetError_()!=GL_NO_ERROR) {
-                    glTexImage2D_(GL_TEXTURE_2D,0,GL_DEPTH_COMPONENT,shadow_map_size,shadow_map_size,0,GL_DEPTH_COMPONENT,GL_UNSIGNED_SHORT,nullptr);
+                if(shadow_texture_) {
+                    glBindTexture_(GL_TEXTURE_2D,shadow_texture_);
+                    glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+                    glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+                    glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+                    glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+                    glTexImage2D_(GL_TEXTURE_2D,0,GL_DEPTH_COMPONENT24,shadow_map_size,shadow_map_size,0,GL_DEPTH_COMPONENT,GL_UNSIGNED_INT,nullptr);
+                    if(glGetError_()!=GL_NO_ERROR) {
+                        clear_gl_errors();
+                        glTexImage2D_(GL_TEXTURE_2D,0,GL_DEPTH_COMPONENT,shadow_map_size,shadow_map_size,0,GL_DEPTH_COMPONENT,GL_UNSIGNED_SHORT,nullptr);
+                    }
+                    if(glGetError_()==GL_NO_ERROR) {
+                        gen_fbo_(1,&shadow_fbo_);
+                    }
                 }
-                gen_fbo_(1,&shadow_fbo_);
-                bind_fbo_(0x8D40,shadow_fbo_); // GL_FRAMEBUFFER
-                glDrawBuffer_(GL_NONE);
-                glReadBuffer_(GL_NONE);
-                fbo_tex2d_(0x8D40,0x8D00,GL_TEXTURE_2D,shadow_texture_,0); // GL_DEPTH_ATTACHMENT
-                const GLenum st=check_fbo_(0x8D40);
-                bind_fbo_(0x8D40,static_cast<GLuint>(prev_fbo));
-                while(glGetError_()!=GL_NO_ERROR) {}
+                GLenum st=0;
+                if(shadow_fbo_ && shadow_texture_) {
+                    bind_fbo_(0x8D40,shadow_fbo_); // GL_FRAMEBUFFER
+                    fbo_tex2d_(0x8D40,0x8D00,GL_TEXTURE_2D,shadow_texture_,0); // GL_DEPTH_ATTACHMENT
+                    glDrawBuffer_(GL_NONE);
+                    glReadBuffer_(GL_NONE);
+                    st=check_fbo_(0x8D40);
+                    bind_fbo_(0x8D40,static_cast<GLuint>(prev_fbo));
+                }
+                clear_gl_errors();
                 if(st==0x8CD5) { // GL_FRAMEBUFFER_COMPLETE
                     shadow_enabled_=true;
                 } else {
@@ -849,10 +892,14 @@ public:
     void reload_material_pixels(const std::uint32_t* src_pixels) {
         if(!material_texture_ || !glBindTexture_ || !glTexImage2D_ || !active_texture_) return;
         const auto mip_atlas = build_mip_atlas(src_pixels);
+        GLint prev_active = GL_TEXTURE0, prev_tex0 = 0;
+        if(glGetIntegerv_) glGetIntegerv_(GL_ACTIVE_TEXTURE, &prev_active);
         active_texture_(GL_TEXTURE0);
+        if(glGetIntegerv_) glGetIntegerv_(GL_TEXTURE_BINDING_2D, &prev_tex0);
         glBindTexture_(GL_TEXTURE_2D, material_texture_);
-        glTexImage2D_(GL_TEXTURE_2D, 0, GL_RGBA, 128, texture_size * texture_layers, 0, GL_RGBA, GL_UNSIGNED_BYTE, mip_atlas.data());
-        glBindTexture_(GL_TEXTURE_2D, 0);
+        upload_rgba_tex2d(128, texture_size * texture_layers, mip_atlas.data());
+        glBindTexture_(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex0));
+        active_texture_(static_cast<GLenum>(prev_active));
     }
     std::size_t native_worker_threads() const noexcept { return worker_ ? worker_->worker_count() : 0; }
     std::size_t lod_worker_threads() const noexcept { return lod_worker_ ? lod_worker_->worker_count() : 0; }
@@ -882,7 +929,7 @@ public:
         } else if (detected_vram_mb_ >= 3400 || (detected_vram_mb_ == 0 && system_ram_mb >= 14000)) {
             native_mb = 1536;
             lod_mb = 1536;
-        } else if (detected_vram_mb_ >= 1700 || (detected_vram_mb_ == 0 && system_ram_mb >= 7500)) {
+        } else if (detected_vram_mb_ >= 1700 || (detected_vram_mb_ == 0 && system_ram_mb >= 11000)) {
             native_mb = 1024;
             lod_mb = 1024;
         }
@@ -1085,7 +1132,15 @@ public:
         if(worker_) {
             TerrainMeshWorker<Vertex>::Result result;
             while(installed<160 && Clock::now()-start<std::chrono::milliseconds(4) && worker_->pop(result)) {
-                if(result.error)std::rethrow_exception(result.error);
+                if(result.error) {
+                    try { std::rethrow_exception(result.error); }
+                    catch(const std::bad_alloc&) {
+                        auto it=meshes_.find(result.coord);if(it!=meshes_.end())erase(it);
+                        meshes_.emplace(result.coord,Mesh{0,0,result.signature,cache_epoch_,true,memory_generation_,priority_generation_,64u*1024u});
+                        ++rejected_meshes_;
+                        continue;
+                    }
+                }
                 auto chunk=cache.get(result.coord);
                 if(!chunk || chunk->empty) continue;
                 const auto cur_sig=signature(cache,result.coord);
@@ -1299,7 +1354,18 @@ public:
             if(lod_worker_ && (!lod_scan_complete_ || !lod_worker_->idle())) {
                 typename LodMeshWorker<Vertex>::Result result;
                 while(lod_installed<512 && Clock::now()-lod_start<std::chrono::milliseconds(4) && lod_worker_->pop(result)) {
-                    if(result.error)std::rethrow_exception(result.error);
+                    if(result.error) {
+                        try { std::rethrow_exception(result.error); }
+                        catch(const std::bad_alloc&) {
+                            if(lod_layout_.contains_lod_cell(result.cell)) {
+                                auto it=lod_meshes_.find(result.cell);
+                                if(it!=lod_meshes_.end()) { erase_lod_defer_delete(it); flush_doomed_buffers(); }
+                                lod_meshes_.emplace(result.cell,LodMesh{0,0,result.signature,false,true,lod_memory_generation_,64u*1024u,no_drawable_mesh});
+                                ++lod_rejected_count_;
+                            }
+                            continue;
+                        }
+                    }
                     if(!lod_layout_.contains_lod_cell(result.cell))continue;
                     const std::uint16_t bmask=lod_layout_.border_mask(result.cell.level,result.cell.coord);
                     const std::uint64_t esig=lod_edits?lod_edits->region_signature(result.cell):0;
@@ -1597,7 +1663,19 @@ public:
             entity_worker_->discard_stale(entity_revisions);
             auto entity_start=Clock::now();EntityMeshWorker<Vertex>::Result result;
             while(Clock::now()-entity_start<std::chrono::milliseconds(4) && entity_worker_->pop(result)) {
-                if(result.error)std::rethrow_exception(result.error);
+                if(result.error) {
+                    try { std::rethrow_exception(result.error); }
+                    catch(const std::bad_alloc&) {
+                        auto found=entity_revisions.find(result.id);
+                        if(found!=entity_revisions.end()) {
+                            auto it=entity_meshes_.find(result.id);if(it!=entity_meshes_.end())erase_entity(it);
+                            EntityGpu gpu{result.revision,result.anchor,0,0,true,memory_generation_};
+                            ++rejected_entities_;
+                            entity_meshes_.emplace(result.id,gpu);
+                        }
+                        continue;
+                    }
+                }
                 auto found=entity_revisions.find(result.id);
                 if(found!=entity_revisions.end() && found->second==result.revision)install_entity(result.id,result.revision,result.anchor,result.vertices);
             }
@@ -1700,6 +1778,7 @@ public:
             const double cull_z =shadow_half_z +16.0;
             for(std::size_t di=0;di<sh_items.size();++di) {
                 const auto& m=sh_items[di];
+                if(!m.buffer) continue;
                 const int wcount=(di<native_water_counts_.size())?native_water_counts_[di]:0;
                 const int ocount=m.count-wcount;
                 if(ocount<=0) continue;
@@ -1767,14 +1846,18 @@ public:
                 for(const auto& pl:players) append_shadow_avatar(pl);
                 if(shadow_self) append_shadow_avatar(*shadow_self);
                 if(!extra.empty()) {
-                    bind_(GL_ARRAY_BUFFER,stream_buffer_);
-                    data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(extra.size()*sizeof(Vertex)),extra.data(),GL_STREAM_DRAW);
-                    glVertexPointer_(3,GL_FLOAT,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,x)));
-                    glDrawArrays_(GL_TRIANGLES,0,static_cast<GLsizei>(extra.size()));
+                    if(!stream_buffer_) gen_(1,&stream_buffer_);
+                    if(stream_buffer_) {
+                        bind_(GL_ARRAY_BUFFER,stream_buffer_);
+                        data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(extra.size()*sizeof(Vertex)),extra.data(),GL_STREAM_DRAW);
+                        glVertexPointer_(3,GL_FLOAT,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,x)));
+                        glDrawArrays_(GL_TRIANGLES,0,static_cast<GLsizei>(extra.size()));
+                    }
                     extra.clear();
                 }
             }
 
+            bind_(GL_ARRAY_BUFFER,0);
             use_(0);
             glDisable_(GL_POLYGON_OFFSET_FILL);
             glColorMask_(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
@@ -1804,12 +1887,8 @@ public:
         glEnable_(GL_CULL_FACE);glCullFace_(GL_BACK);glFrontFace_(GL_CW);
         client_active_texture_(GL_TEXTURE0);
         glEnableClientState_(GL_VERTEX_ARRAY); glEnableClientState_(GL_COLOR_ARRAY);glEnableClientState_(GL_NORMAL_ARRAY);glEnableClientState_(GL_TEXTURE_COORD_ARRAY);
-        if(cast_sun_shadows) {
-            active_texture_(GL_TEXTURE2);glBindTexture_(GL_TEXTURE_2D,shadow_texture_);
-        }
-        if(enable_biome_tint) {
-            active_texture_(GL_TEXTURE1);glBindTexture_(GL_TEXTURE_2D,biome_texture_);
-        }
+        active_texture_(GL_TEXTURE2);glBindTexture_(GL_TEXTURE_2D,cast_sun_shadows?shadow_texture_:biome_texture_);
+        active_texture_(GL_TEXTURE1);glBindTexture_(GL_TEXTURE_2D,biome_texture_);
         active_texture_(GL_TEXTURE0);glBindTexture_(GL_TEXTURE_2D,material_texture_);use_(program_);
         uniform1i_(atlas_location_,0);uniform1f_(max_distance_,float(fog_maxdist));
         if(biome_map_loc_>=0)uniform1i_(biome_map_loc_,1);
@@ -1975,9 +2054,6 @@ public:
             } else glTranslated_(double(x)-x_origin,double(y)-y_origin+e->offset_y(),double(z)-z_origin);
             draw_vertices(m.buffer,m.count);glPopMatrix_();
         }
-        if(enable_biome_tint) {
-            active_texture_(GL_TEXTURE1);glBindTexture_(GL_TEXTURE_2D,0);active_texture_(GL_TEXTURE0);
-        }
         // Celestial bodies, volumetric 3D clouds, translucent water pass, player boxes and brush overlay.
         glDisable_(GL_CULL_FACE);use_(0);glDisableClientState_(GL_NORMAL_ARRAY);glDisableClientState_(GL_TEXTURE_COORD_ARRAY);
         extra.clear();
@@ -2140,6 +2216,8 @@ public:
         if(!frame_water_draws_.empty()) {
             glEnableClientState_(GL_NORMAL_ARRAY);
             glEnableClientState_(GL_TEXTURE_COORD_ARRAY);
+            active_texture_(GL_TEXTURE2);glBindTexture_(GL_TEXTURE_2D,cast_sun_shadows?shadow_texture_:biome_texture_);
+            active_texture_(GL_TEXTURE1);glBindTexture_(GL_TEXTURE_2D,biome_texture_);
             active_texture_(GL_TEXTURE0);
             glBindTexture_(GL_TEXTURE_2D,material_texture_);
             use_(program_);
@@ -2163,15 +2241,12 @@ public:
             uniform3f_(chunk_offset_,0,0,0);
             glDisable_(GL_BLEND);
             use_(0);
-            if(cast_sun_shadows) {
-                active_texture_(GL_TEXTURE2);glBindTexture_(GL_TEXTURE_2D,0);active_texture_(GL_TEXTURE0);
-            }
-            glBindTexture_(GL_TEXTURE_2D,0);
             glDisableClientState_(GL_NORMAL_ARRAY);
             glDisableClientState_(GL_TEXTURE_COORD_ARRAY);
-        } else if(cast_sun_shadows) {
-            active_texture_(GL_TEXTURE2);glBindTexture_(GL_TEXTURE_2D,0);active_texture_(GL_TEXTURE0);
         }
+        active_texture_(GL_TEXTURE2);glBindTexture_(GL_TEXTURE_2D,0);
+        active_texture_(GL_TEXTURE1);glBindTexture_(GL_TEXTURE_2D,0);
+        active_texture_(GL_TEXTURE0);glBindTexture_(GL_TEXTURE_2D,0);
 
         glDepthMask_(GL_TRUE);
         glEnable_(GL_FOG);

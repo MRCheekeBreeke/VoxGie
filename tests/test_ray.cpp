@@ -2077,6 +2077,43 @@ int main(int argc, char** argv) {
                     std::cerr<<"Auto VRAM budget did not scale up for 16 GB system\n";
                     return 1;
                 }
+                underground.configure_auto_vram_budgets(8174);
+                if(underground.detected_vram_mb() == 0 &&
+                   (underground.budget_bytes() != 512ULL * 1024ULL * 1024ULL ||
+                    underground.lod_budget_bytes() != 512ULL * 1024ULL * 1024ULL)) {
+                    std::cerr<<"Auto VRAM budget over-allocated on 8 GB integrated GPU system\n";
+                    return 1;
+                }
+                // Regression test: very first frame of a brand-new GLScene with Pass 0 solar shadows,
+                // first-person avatar shadow, Pass 2 water, and dirty SDL GL_UNPACK_ROW_LENGTH must
+                // never bind VBO 0, overread biome/atlas pixels, or emit any OpenGL error.
+                GLScene fresh_shadow(win);
+                if(!fresh_shadow.init()) return 1;
+                auto gl_err_fn = reinterpret_cast<decltype(&glGetError)>(SDL_GL_GetProcAddress("glGetError"));
+                auto gl_pix_fn = reinterpret_cast<decltype(&glPixelStorei)>(SDL_GL_GetProcAddress("glPixelStorei"));
+                if(gl_err_fn) { for(int i=0;i<16 && gl_err_fn()!=GL_NO_ERROR;++i) {} }
+                if(gl_pix_fn) gl_pix_fn(GL_UNPACK_ROW_LENGTH, 960);
+                fresh_shadow.reload_material_pixels(nullptr);
+                auto water_and_stone=std::make_shared<CachedChunk>();
+                water_and_stone->empty=false;
+                water_and_stone->blocks[index(8,6,12)]=stone;
+                water_and_stone->blocks[index(8,7,12)]=water;
+                auto sh_world=std::make_shared<Cache>();
+                sh_world->set({0,0,0},water_and_stone);
+                AvatarPose self_pose=AvatarPose::from_point(Point{8.0,8.0,2.0});
+                std::vector<AvatarPose> rem_poses{AvatarPose::from_point(Point{10.0,8.0,14.0})};
+                SDL_RenderFlush(renderer);
+                fresh_shadow.render(sh_world,{},rem_poses,Vector{8,24.2,2},0,0,256.0,Hit{},0,center_only,nullptr,8,16,TerrainVersion::realistic,nullptr,Vec3{0,1,0},0.25,1.0,12345ULL,std::nullopt,&self_pose);
+                if(gl_err_fn && gl_err_fn()!=GL_NO_ERROR) {
+                    std::cerr<<"OpenGL error on first frame with solar shadows + biome map\n";
+                    return 1;
+                }
+                fresh_shadow.render(sh_world,{},rem_poses,Vector{8,24.2,2},0,0,256.0,Hit{},0,center_only,nullptr,8,16,TerrainVersion::flat,nullptr,Vec3{0,1,0},0.25,1.5,0ULL,std::nullopt,&self_pose);
+                if(gl_err_fn && gl_err_fn()!=GL_NO_ERROR) {
+                    std::cerr<<"OpenGL error on flat world shadow + water pass\n";
+                    return 1;
+                }
+                if(gl_pix_fn) gl_pix_fn(GL_UNPACK_ROW_LENGTH, 0);
             }
             // Rejected entity geometry recovers once another mesh releases the budget.
             {
