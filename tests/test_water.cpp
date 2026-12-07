@@ -50,5 +50,26 @@ int main() {
             for(auto [p,v]:left.cells())CHECK(v>0 && v<=8 && !solid(p));
         }
     }
+    // Falling water column in mid-air does not spread horizontally until supported,
+    // and even a 1/8 puddle on a ledge drains completely over a drop-off!
+    {
+        WaterField wf;
+        CHECK(wf.set({0, 10, 0}, 8));
+        auto floor_only = [](Vec3 p) { return p.y <= 0; };
+        wf.tick(floor_only);
+        // After 1 tick in mid-air, water moved straight down to (0,9,0) with zero side spray!
+        CHECK(wf.units() == 8 && wf.get({0, 9, 0}) == 8 && wf.cells().size() == 1);
+
+        WaterField ledge;
+        CHECK(ledge.set({0, 5, 0}, 1)); // single 1/8 unit sitting on ledge x<=0, y=4; x=1 is open drop-off!
+        auto ledge_solid = [](Vec3 p) {
+            if (p.y <= 0) return true;
+            if (p.y == 4 && p.x <= 0 && std::abs(p.z) <= 2) return true;
+            if (p.y == 5 && (p.x < 0 || std::abs(p.z) >= 1)) return true; // channel open only toward +X drop-off
+            return false;
+        };
+        for (int i = 0; i < 16; ++i) ledge.tick(ledge_solid);
+        CHECK(ledge.units() == 1 && ledge.get({0, 5, 0}) == 0);
+    }
     std::cout<<"Finite water volume, blocked boundaries and determinism verified\n";
 }

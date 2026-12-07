@@ -78,6 +78,7 @@ class VulkanScene {
     std::uint64_t geometry_uploads_=0, geometry_upload_bytes_=0, upload_bytes_=0;
     Vec3 cached_origin_{std::numeric_limits<std::int64_t>::min(),0,0};
     std::vector<Point> cached_players_;
+    std::uint64_t cached_skin_revision_=0;
     std::vector<Vertex> avatar_cache_;
     std::size_t rejected_entities_=0;
     static constexpr std::array<Vec3,6> neighbors={Vec3{-1,0,0},Vec3{1,0,0},Vec3{0,-1,0},Vec3{0,1,0},Vec3{0,0,-1},Vec3{0,0,1}};
@@ -464,17 +465,24 @@ public:
                 }
                 cached_entity_poses_=std::move(poses);entity_frame_valid_=true;
             }
-            bool players_changed=origin_changed || players.size()!=cached_players_.size();
+            const auto avatar_model=active_player_voxel_model();
+            bool players_changed=origin_changed || players.size()!=cached_players_.size() ||
+                                 avatar_model->skin_revision!=cached_skin_revision_;
             if(!players_changed) for(std::size_t i=0;i<players.size();++i)
                 if(players[i].x!=cached_players_[i].x || players[i].y!=cached_players_[i].y || players[i].z!=cached_players_[i].z) {players_changed=true;break;}
             if(players_changed) {
                 avatar_cache_.clear();
+                avatar_cache_.reserve(players.size()*avatar_model->quads.size()*6u);
                 for(auto p:players) {
-                    float x0=float(p.x-x_origin-3),x1=float(p.x-x_origin+3),y0=float(p.y-y_origin),y1=float(p.y-y_origin+18),z0=float(p.z-z_origin-3),z1=float(p.z-z_origin+3);
-                    const float points[8][3]={{x0,y0,z0},{x1,y0,z0},{x1,y1,z0},{x0,y1,z0},{x0,y0,z1},{x1,y0,z1},{x1,y1,z1},{x0,y1,z1}};
-                    for(int i : {0,1,2,0,2,3,4,6,5,4,7,6,0,4,5,0,5,1,3,2,6,3,6,7,0,3,7,0,7,4,1,5,6,1,6,2}) avatar_cache_.push_back({points[i][0],points[i][1],points[i][2],.88f,.47f,.33f,0,0,0});
+                    const float bx=float(p.x-x_origin), by=float(p.y-y_origin), bz=float(p.z-z_origin);
+                    for(const auto& q:avatar_model->quads) {
+                        for(int vi:{0,1,2,0,2,3}) {
+                            avatar_cache_.push_back({bx+q.p[vi][0],by+q.p[vi][1],bz+q.p[vi][2],q.r,q.g,q.b,0,0,0});
+                        }
+                    }
                 }
                 cached_players_=players;
+                cached_skin_revision_=avatar_model->skin_revision;
             }
             // The sun is a distant, depth-tested billboard, behind the world.
             sun_frame_.clear();

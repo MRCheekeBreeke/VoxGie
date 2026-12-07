@@ -1285,9 +1285,9 @@ int main(int argc, char** argv) {
             if(i%4==0)live.set_sky(p,skies[rng()%skies.size()]);
         }
         // Include both sides of each numerical world boundary and page edges.
-        for(auto x:{-world_chunks/2,-world_chunks/2+1,-9,-8,-1,0,7,8,world_chunks/2-2,world_chunks/2-1})
+        for(auto x:{-world_chunks/2,-world_chunks/2+1,std::int64_t(-9),std::int64_t(-8),std::int64_t(-1),std::int64_t(0),std::int64_t(7),std::int64_t(8),world_chunks/2-2,world_chunks/2-1})
             for(auto y:{-vertical_chunk_limit,-vertical_chunk_limit+1,std::int64_t(0),vertical_chunk_limit-2,vertical_chunk_limit-1})
-                for(auto z:{-world_chunks/2,-8,-1,0,7,8,world_chunks/2-1}) {
+                for(auto z:{-world_chunks/2,std::int64_t(-8),std::int64_t(-1),std::int64_t(0),std::int64_t(7),std::int64_t(8),world_chunks/2-1}) {
                     Vec3 p{x,y,z};points.push_back(p);live.set(p,chunks[rng()%chunks.size()]);live.set_sky(p,skies[rng()%skies.size()]);
                 }
         if(!bench) {

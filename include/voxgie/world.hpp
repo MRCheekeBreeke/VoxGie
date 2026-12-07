@@ -13,13 +13,18 @@ namespace voxgie {
 // Positions are measured in voxels; conversions use mathematical floor, including negatives.
 inline constexpr int chunk_edge = 16;
 inline constexpr double voxel_meters = 0.10;
-// Horizontal world: 2^20 chunks per axis. Y has no gameplay ceiling;
-// the distant numerical guard keeps arithmetic and double precision safe.
-inline constexpr int world_chunks = 1 << 20;
+// Horizontal & vertical 64-bit world domain: 2^39 chunks per axis (±2^42 voxels = ±439,804.65 km),
+// keeping 64-bit integer arithmetic and IEEE-754 53-bit double sub-voxel physics 100% exact.
+inline constexpr std::int64_t world_chunks = std::int64_t{1} << 39;
 inline constexpr std::size_t change_history_limit = 1024;
 inline constexpr std::int64_t coordinate_limit = world_chunks * chunk_edge / 2;
 inline constexpr std::int64_t vertical_coordinate_limit = std::int64_t{1} << 42;
 inline constexpr std::int64_t vertical_chunk_limit = vertical_coordinate_limit / chunk_edge;
+// Invisible safety barrier 1024 voxels (64 chunks = 102.4 m) inside numerical coordinate limits
+// so players, raycasts, brushes, and LOD skirts can never reach or overflow coordinate_limit.
+inline constexpr std::int64_t player_barrier_margin = 1024;
+inline constexpr std::int64_t player_coordinate_barrier = coordinate_limit - player_barrier_margin;
+inline constexpr std::int64_t player_vertical_barrier = vertical_coordinate_limit - player_barrier_margin;
 inline constexpr std::size_t chunk_volume = chunk_edge * chunk_edge * chunk_edge;
 using Voxel = std::uint8_t;
 enum : Voxel { air = 0, grass = 1, dirt = 2, stone = 3, sand = 4, gravel = 5, oak_bark = 6, oak_wood = 7, oak_leaves = 8,

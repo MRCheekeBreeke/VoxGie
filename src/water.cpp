@@ -36,14 +36,26 @@ bool WaterField::tick(const Blocked& blocked) {
     constexpr std::array<Vec3,4> directions={Vec3{1,0,0},Vec3{0,0,1},Vec3{-1,0,0},Vec3{0,0,-1}};
     for(std::size_t i=0;i<positions.size();++i) {
         auto p=positions[i];unsigned available=remaining[i];
+        if(!available)continue;
+        // Do not spread horizontally in mid-air while the cell directly below is open and unsaturated.
+        const Vec3 below{p.x,p.y-1,p.z};
+        if(valid_voxel_position(below) && !blocked(below) && read(below)<8u)continue;
         // Rotate the order over time and space to avoid one fixed preferred direction.
         unsigned start=static_cast<unsigned>((Vec3Hash{}(p)+tick_)&3u);
         for(unsigned j=0;j<4 && available;++j) {
             auto d=directions[(start+j)&3u];Vec3 q{p.x+d.x,p.y,p.z+d.z};
             if(!valid_voxel_position(q) || blocked(q))continue;
             unsigned from=read(p),to=read(q);
-            if(from<=to+1)continue;
-            unsigned amount=std::min(available,(from-to)/2);
+            const Vec3 q_below{q.x,q.y-1,q.z};
+            const bool drop_off=valid_voxel_position(q_below) && !blocked(q_below) && read(q_below)<8u;
+            unsigned amount=0;
+            if(drop_off) {
+                if(from<=to)continue;
+                amount=std::min(available,std::max(1u,(from-to+1u)/2u));
+            } else {
+                if(from<=to+1)continue;
+                amount=std::min(available,(from-to)/2u);
+            }
             if(amount) {write(p,from-amount);write(q,to+amount);available-=amount;moved=true;}
         }
     }

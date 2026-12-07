@@ -45,9 +45,9 @@ with tempfile.TemporaryDirectory() as directory:
             a.sendall(b'SET -17 100 32 0\n'); assert af.readline()==b'OK\n'
             b.sendall(b'CHUNK_IF -2 6 2 1\nCHANGES 1\n'); assert bf.readline().startswith(b'OK 2 '); assert bf.readline()==b'OK 2 1 -2 6 2\n'
             a.sendall(b'SET -17 100 32 3\n'); assert af.readline()==b'OK\n'
-            a.sendall(b'SET 8388592 100 -8388608 3\n'); assert af.readline()==b'OK\n'
-            b.sendall(b'GET 8388592 100 -8388608\n'); assert bf.readline()==b'OK 3\n'
-            b.sendall(b'GET 8388608 0 0\nGET -8388609 0 0\nCHUNK 524288 0 0\nSET 0 0 0 300\n')
+            a.sendall(b'SET 4398046511088 100 -4398046511104 3\n'); assert af.readline()==b'OK\n'
+            b.sendall(b'GET 4398046511088 100 -4398046511104\n'); assert bf.readline()==b'OK 3\n'
+            b.sendall(b'GET 4398046511104 0 0\nGET -4398046511105 0 0\nCHUNK 549755813888 0 0\nSET 0 0 0 300\n')
             assert bf.readline() == b'ERR range\n'
             assert bf.readline() == b'ERR range\n'
             assert bf.readline() == b'ERR range\n'
@@ -62,7 +62,7 @@ with tempfile.TemporaryDirectory() as directory:
             assert request('CHUNK_SKY_ENTITY 0 6 0')=='ERR arguments'
             assert request('CHUNK_SKY_ENTITY 0 6 0 -1 extra')=='ERR arguments'
             assert request('CHUNK_SKY_ENTITY bad 6 0 -1')=='ERR arguments'
-            assert request('CHUNK_SKY_ENTITY 524288 6 0 -1')=='ERR range'
+            assert request('CHUNK_SKY_ENTITY 549755813888 6 0 -1')=='ERR range'
             packed=request('CHUNK_PACK 0 6 0 -1'); sky=request('SKY2 0 0'); entities=request('ENTITY_LIST')
             result=request('CHUNK_SKY_ENTITY 0 6 0 -1')
             assert result=='B '+packed+' | '+sky+' | '+entities
@@ -90,8 +90,8 @@ with tempfile.TemporaryDirectory() as directory:
             one.settimeout(3); two.settimeout(3); first=one.makefile('rb'); second=two.makefile('rb')
             one.sendall(b'STATE 0 40 0\nJOIN\n'); assert first.readline()==b'ERR join\n'; assert first.readline().startswith(b'OK 0 ')
             two.sendall(b'JOIN\nSTATE 18 40 20\n'); assert second.readline().startswith(b'OK 1 '); assert second.readline().startswith(b'OK 1 0 ')
-            one.sendall(b'STATE 8 40 8\nSTATE nan 0 0\nSTATE 8388608 0 0\n'); assert first.readline().startswith(b'OK 1 1 18.'); assert first.readline()==b'ERR arguments\n'; assert first.readline()==b'ERR range\n'
-            one.sendall(b'STATE_ENTITY 1 100 3\nHELLO 11\nSTATE_ENTITY nan 2 3\nSTATE_ENTITY 8388608 2 3\nSTATE_ENTITY 1 2 3 extra\nSTATE_ENTITY 1 100 3\n')
+            one.sendall(b'STATE 8 40 8\nSTATE nan 0 0\nSTATE 4398046511104 0 0\n'); assert first.readline().startswith(b'OK 1 1 18.'); assert first.readline()==b'ERR arguments\n'; assert first.readline()==b'ERR range\n'
+            one.sendall(b'STATE_ENTITY 1 100 3\nHELLO 11\nSTATE_ENTITY nan 2 3\nSTATE_ENTITY 4398046511104 2 3\nSTATE_ENTITY 1 2 3 extra\nSTATE_ENTITY 1 100 3\n')
             assert first.readline()==b'ERR protocol\n'; assert first.readline()==b'OK VOXGIE 11\n'
             assert first.readline()==b'ERR arguments\n'; assert first.readline()==b'ERR range\n'; assert first.readline()==b'ERR arguments\n'
             result=first.readline(); assert result.startswith(b'P OK 1 1 18.'); assert result.endswith(b' | OK 0\n'); assert len(result)<=65536
@@ -115,7 +115,7 @@ with tempfile.TemporaryDirectory() as directory:
         with c:
             c.sendall(b'GET -17 100 32\nGET 17 -100 15\nGET 15 1000000 16\nGET 16 1000000 16\n'); f=c.makefile('rb')
             assert f.readline() == b'OK 3\n'; assert f.readline()==b'OK 0\n'; assert f.readline()==b'OK 22\n'; assert f.readline()==b'OK 24\n'
-            c.sendall(b'GET 8388592 100 -8388608\n'); assert f.readline()==b'OK 3\n'
+            c.sendall(b'GET 4398046511088 100 -4398046511104\n'); assert f.readline()==b'OK 3\n'
             for material in range(4,25):
                 c.sendall(f'GET {material} 1000000 0\n'.encode()); assert f.readline()==f'OK {material}\n'.encode()
             c.sendall(b'GET 0 -1000000 0\n'); assert f.readline()==b'OK 0\n'

@@ -158,50 +158,30 @@ uniform float cloud_opacity;
 uniform vec3 cloud_lit_color;
 uniform vec3 cloud_shade_color;
 uniform vec3 cloud_fog_color;
+uniform sampler2D cloud_noise_tex;
 varying vec3 cloud_ray;
 
-// Seamless period-289 32-bit FMA polynomial value noise (zero transcendental sin() SFU stalls,
-// zero 8-bit quantization, zero UV seams):
-float hash12(vec2 p) {
-    vec3 p3=fract(vec3(mod(p,289.0).xyx)*vec3(0.1031,0.1030,0.0973));
-    p3+=dot(p3,p3.yzx+33.33);
-    return fract((p3.x+p3.y)*p3.z);
+// Screen-space Bayer/IGN jitter (used only once per pixel):
+float ign_jitter(vec2 pix) {
+    return fract(52.9829189*fract(dot(pix,vec2(0.06711056,0.00583715))));
 }
 
-float hash13(vec3 p) {
-    vec3 p3=fract(mod(p,289.0)*0.1031);
-    p3+=dot(p3,p3.zyx+31.32);
-    return fract((p3.x+p3.y)*p3.z);
-}
-
+// Single-tap hardware bilinear 2D & 3D Hermite value noise from pre-baked 256x256 RGBA8 LUT:
+//   .r = R(x, y), .g = R(x + 37, y + 17) so slice z and z+1 are fetched in ONE texture2D call!
 float vnoise2(vec2 p) {
     vec2 i=floor(p);
     vec2 f=p-i;
-    vec2 u=f*f*(3.0-2.0*f);
-    float a=hash12(i);
-    float b=hash12(i+vec2(1.0,0.0));
-    float c=hash12(i+vec2(0.0,1.0));
-    float d=hash12(i+vec2(1.0,1.0));
-    return mix(mix(a,b,u.x),mix(c,d,u.x),u.y);
+    f=f*f*(3.0-2.0*f);
+    return texture2D(cloud_noise_tex,(i+f+0.5)*(1.0/256.0)).r;
 }
 
 float vnoise3(vec3 p) {
     vec3 i=floor(p);
     vec3 f=p-i;
-    vec3 u=f*f*(3.0-2.0*f);
-    float n000=hash13(i);
-    float n100=hash13(i+vec3(1.0,0.0,0.0));
-    float n010=hash13(i+vec3(0.0,1.0,0.0));
-    float n110=hash13(i+vec3(1.0,1.0,0.0));
-    float n001=hash13(i+vec3(0.0,0.0,1.0));
-    float n101=hash13(i+vec3(1.0,0.0,1.0));
-    float n011=hash13(i+vec3(0.0,1.0,1.0));
-    float n111=hash13(i+vec3(1.0,1.0,1.0));
-    float nx00=mix(n000,n100,u.x);
-    float nx10=mix(n010,n110,u.x);
-    float nx01=mix(n001,n101,u.x);
-    float nx11=mix(n011,n111,u.x);
-    return mix(mix(nx00,nx10,u.y),mix(nx01,nx11,u.y),u.z);
+    f=f*f*(3.0-2.0*f);
+    vec2 uv=(i.xy+vec2(37.0,17.0)*i.z)+f.xy;
+    vec2 rg=texture2D(cloud_noise_tex,(uv+0.5)*(1.0/256.0)).rg;
+    return mix(rg.x,rg.y,f.z);
 }
 
 float eval_cumulus_cov_raw(vec2 qxz) {
@@ -301,10 +281,23 @@ void main() {
     float span=t1-t0;
     if(span<=1.0) discard;
 
-    // Isotropic 2D hash jitter scaled to half-step prevents both banding and directional dither lines:
-    float jitter=0.25+0.50*hash12(floor(gl_FragCoord.xy));
+    const float inv_scale=1.0/4800.0;
+    float total_qxz=length(rd.xz)*(span*inv_scale);
+    // Midpoint Lipschitz cull: when looking up into clear blue sky, 1 midpoint sample
+    // proves the entire [t0, t1] segment is cloud-free and discards in O(1) before marching!
+    vec2 q_mid=cloud_anchor.xz+rd.xz*(0.5*(t0+t1)*inv_scale);
+    if(cloud_layer==0) {
+        if(eval_cumulus_cov_raw(q_mid)<0.42-0.75*total_qxz) discard;
+    } else {
+        if(vnoise2(q_mid*0.25+vec2(149.0,97.0))<0.54-0.25*total_qxz) discard;
+    }
 
-    int steps=(cloud_layer==0)?20:6;
+    float jitter=0.25+0.50*ign_jitter(floor(gl_FragCoord.xy));
+
+    // Adaptive step count: looking upward crosses a short vertical slab (span ~ slab_h),
+    // so 10 steps achieve even finer world-space spacing than 16 steps near the horizon!
+    float elev=smoothstep(0.16,0.82,abs(rd.y));
+    int steps=(cloud_layer==0)?int(mix(16.0,10.0,elev)+0.5):int(mix(6.0,4.0,elev)+0.5);
     float dt=span/float(steps);
     float cos_sun=dot(rd,cloud_sun_dir);
     // Dual-lobe Henyey-Greenstein forward silver-lining + soft back-scatter:
@@ -317,20 +310,15 @@ void main() {
     float weight_sum=0.0;
 
     float sigma_k=(cloud_layer==0)?0.00110:0.00075;
-    const float inv_scale=1.0/4800.0;
-    float step_qxz_len=length(rd.xz)*(dt*inv_scale);
-    // Strict mathematical Lipschitz bound of raw_cov (<= 1.28/|dqxz|) & high_syn (<= 0.38/|dqxz|)
-    // skips guaranteed-zero empty sky steps with 0.0000 pixel difference!
+    float step_qxz_len=total_qxz/float(steps);
     float skip1_cov=0.43-1.36*step_qxz_len;
     float skip2_cov=0.43-2.72*step_qxz_len;
     float skip1_hi=0.55-0.44*step_qxz_len;
-    vec3 sun_step1=cloud_sun_dir*(slab_h*0.22);
-    vec3 sun_step2=cloud_sun_dir*(slab_h*0.65);
+    vec3 sun_step1=cloud_sun_dir*(slab_h*0.38);
     vec3 sun_q1=sun_step1*inv_scale;
-    vec3 sun_q2=sun_step2*inv_scale;
 
     int skip_steps=0;
-    for(int i=0;i<20;++i) {
+    for(int i=0;i<16;++i) {
         if(i>=steps || trans<0.018) break;
         if(skip_steps>0) {
             --skip_steps;
@@ -365,12 +353,9 @@ void main() {
         if(dens>0.003) {
             vec3 c_step;
             if(cloud_layer==0) {
-                // Two-step 3D solar shadow ray for crisp volumetric depth & sunlit tops vs blue-slate undersides:
                 float h_s1=(rel.y+sun_step1.y-dy_bot)/slab_h;
                 float d_s1=(h_s1>0.0 && h_s1<1.0)?eval_cumulus_3d(p3+sun_q1,h_s1,false):0.0;
-                float h_s2=(rel.y+sun_step2.y-dy_bot)/slab_h;
-                float d_s2=(h_s2>0.0 && h_s2<1.0)?eval_cumulus_3d(p3+sun_q2,h_s2,false):0.0;
-                float tau_sun=d_s1*1.45+d_s2*2.15;
+                float tau_sun=d_s1*3.35;
 
                 // Dual-scattering Beer-Lambert + Beer-Powder self-shadowing:
                 float sun_trans=0.74*exp(-tau_sun*1.90)+0.26*exp(-tau_sun*0.45);

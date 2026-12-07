@@ -72,14 +72,14 @@ class GLScene {
     PFNGLUNIFORM3FPROC uniform3f_=nullptr;
     PFNGLACTIVETEXTUREPROC active_texture_=nullptr;
     PFNGLCLIENTACTIVETEXTUREARBPROC client_active_texture_=nullptr;
-    GLuint program_=0, cloud_program_=0, material_texture_=0, biome_texture_=0, stream_buffer_=0;
+    GLuint program_=0, cloud_program_=0, material_texture_=0, biome_texture_=0, cloud_noise_texture_=0, stream_buffer_=0;
     GLint phase_=-1, max_distance_=-1, atlas_location_=-1, chunk_offset_=-1, pitch_trig_=-1;
     GLint pixel_world_scale_=-1, unified_fog_=-1, lod_scale_=-1;
     GLint biome_map_loc_=-1, biome_tint_strength_=-1, biome_uv_transform_=-1;
     GLint sky_fog_color_=-1, sun_light_color_=-1, ambient_floor_=-1;
     GLint eye_rel_origin_=-1, sun_world_dir_=-1, water_time_=-1;
     GLint cloud_layer_loc_=-1, cloud_eye_rel_=-1, cloud_anchor_loc_=-1, cloud_morph_loc_=-1;
-    GLint cloud_slab_=-1, cloud_opacity_=-1, cloud_sun_dir_=-1;
+    GLint cloud_slab_=-1, cloud_opacity_=-1, cloud_sun_dir_=-1, cloud_noise_tex_loc_=-1;
     GLint cloud_lit_color_=-1, cloud_shade_color_=-1, cloud_fog_color_=-1;
     static constexpr int biome_tex_size=256;
     static constexpr std::int64_t biome_tex_step=512;
@@ -99,13 +99,15 @@ class GLScene {
     std::unordered_map<LodCell,LodMesh,LodCellHash> lod_meshes_;
     std::vector<LodDrawable> lod_draw_meshes_;
     LodLayout lod_layout_{};
-    Vec3 lod_anchor_{1000000,1000000,1000000};
+    Vec3 lod_anchor_{};
     int lod_prev_native_=-1, lod_prev_total_=-1;
-    Vec3 order_centre_{1000000,1000000,1000000};
+    Vec3 order_centre_{};
+    bool order_centre_valid_=false;
     TerrainVersion lod_version_=TerrainVersion::biomes;
     std::uint64_t lod_seed_=0;
     std::shared_ptr<const LodEditSnapshot> lod_edits_prev_;
     std::array<std::vector<LodTarget>,max_lod_level+1> lod_level_targets_{};
+    std::array<std::size_t,max_lod_level+1> lod_ring_cursors_{};
     std::size_t lod_total_targets_=0;
     std::vector<LodCell> retiring_lod_cells_;
     std::size_t lod_cursor_=0, lod_frontier_idx_=0, lod_gpu_bytes_=0, lod_rejected_count_=0;
@@ -125,7 +127,7 @@ class GLScene {
     std::vector<Vec3> changed_sky_;
     std::deque<Vec3> dirty_native_queue_;
     std::unordered_set<Vec3,Vec3Hash> dirty_native_set_;
-    std::int64_t prev_clipmap_y_=1000000;
+    std::int64_t prev_clipmap_y_=std::numeric_limits<std::int64_t>::max();
     std::uint64_t prev_optimistic_edit_epoch_=0;
     struct EntityGpu {std::uint64_t revision=0;Vec3 anchor{};GLuint buffer=0;int count=0;bool rejected=false;std::uint64_t memory_generation=0;};
     std::unordered_map<std::uint64_t,EntityGpu> entity_meshes_;
@@ -289,13 +291,14 @@ class GLScene {
             ++lod_memory_generation_;
         }
         for(auto& lt:lod_level_targets_)lt.clear();
+        lod_ring_cursors_.fill(0);
         lod_total_targets_=0;
         retiring_lod_cells_.clear();
         lod_cursor_=0;
         lod_frontier_idx_=0;
         lod_scan_complete_=false;
         lod_layout_={};
-        lod_anchor_={1000000,1000000,1000000};
+        lod_anchor_={};
         lod_prev_native_=-1;
         lod_prev_total_=-1;
         lod_edits_prev_.reset();
@@ -639,6 +642,7 @@ public:
         cloud_lit_color_=uniform_location_(cloud_program_,"cloud_lit_color");
         cloud_shade_color_=uniform_location_(cloud_program_,"cloud_shade_color");
         cloud_fog_color_=uniform_location_(cloud_program_,"cloud_fog_color");
+        cloud_noise_tex_loc_=uniform_location_(cloud_program_,"cloud_noise_tex");
 
         glGenTextures_(1,&material_texture_);if(!material_texture_) return false;
         active_texture_(GL_TEXTURE0);glBindTexture_(GL_TEXTURE_2D,material_texture_);
@@ -653,6 +657,35 @@ public:
         glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
         const std::uint32_t neutral_biome=0x808080ffu;
         glTexImage2D_(GL_TEXTURE_2D,0,GL_RGBA,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,&neutral_biome);
+
+        glGenTextures_(1,&cloud_noise_texture_);if(!cloud_noise_texture_) return false;
+        glBindTexture_(GL_TEXTURE_2D,cloud_noise_texture_);
+        glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+        glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_REPEAT);glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_REPEAT);
+        {
+            std::vector<std::uint8_t> r_base(256*256);
+            for(int y=0;y<256;++y) {
+                for(int x=0;x<256;++x) {
+                    std::uint64_t h=static_cast<std::uint64_t>(x)*0x9e3779b97f4a7c15ULL
+                                   ^static_cast<std::uint64_t>(y)*0xbf58476d1ce4e5b9ULL
+                                   ^0x243f6a8885a308d3ULL;
+                    h=(h^(h>>30))*0xbf58476d1ce4e5b9ULL;
+                    h=(h^(h>>27))*0x94d049bb133111ebULL;
+                    h^=(h>>31);
+                    r_base[std::size_t(y*256+x)]=static_cast<std::uint8_t>(h&0xFFu);
+                }
+            }
+            std::vector<std::uint32_t> noise_rgba(256*256);
+            for(int y=0;y<256;++y) {
+                for(int x=0;x<256;++x) {
+                    const std::uint32_t r=r_base[std::size_t(y*256+x)];
+                    const std::uint32_t g=r_base[std::size_t(((y+17)&255)*256+((x+37)&255))];
+                    const std::uint32_t b=r_base[std::size_t(((y+73)&255)*256+((x+113)&255))];
+                    noise_rgba[std::size_t(y*256+x)]=r|(g<<8)|(b<<16)|0xFF000000u;
+                }
+            }
+            glTexImage2D_(GL_TEXTURE_2D,0,GL_RGBA,256,256,0,GL_RGBA,GL_UNSIGNED_BYTE,noise_rgba.data());
+        }
 
         glBindTexture_(GL_TEXTURE_2D,0);
         return glGetError_()==GL_NO_ERROR;
@@ -669,6 +702,7 @@ public:
         }
         if(material_texture_ && glDeleteTextures_) glDeleteTextures_(1,&material_texture_);
         if(biome_texture_ && glDeleteTextures_) glDeleteTextures_(1,&biome_texture_);
+        if(cloud_noise_texture_ && glDeleteTextures_) glDeleteTextures_(1,&cloud_noise_texture_);
         if(program_ && delete_program_) delete_program_(program_);
         if(cloud_program_ && delete_program_) delete_program_(cloud_program_);
     }
@@ -753,7 +787,8 @@ public:
                 }
             }
 
-            const bool y_jump=(prev_clipmap_y_==1000000 || std::abs(clipmap_centre.y-prev_clipmap_y_)>2);
+            const bool y_jump=(prev_clipmap_y_==std::numeric_limits<std::int64_t>::max() ||
+                               std::fabs(double(clipmap_centre.y)-double(prev_clipmap_y_))>2.0);
             prev_clipmap_y_=clipmap_centre.y;
             if(native_chunks>0 && previous_cache_ && !y_jump &&
                cache.changes_since(*previous_cache_,changed_chunks_,changed_sky_,1024,192)) {
@@ -825,12 +860,15 @@ public:
         if(timing) {auto now=Clock::now();timing->prune_ms=std::chrono::duration<double,std::milli>(now-phase_start).count();phase_start=now;}
         if(order_!=order) {
             const Vec3 new_c = (order && !order->empty()) ? (*order)[0] : Vec3{};
-            const auto step_m = std::abs(new_c.x-order_centre_.x) +
-                                std::abs(new_c.y-order_centre_.y) +
-                                std::abs(new_c.z-order_centre_.z);
+            const double step_m = order_centre_valid_
+                ? (std::fabs(double(new_c.x)-double(order_centre_.x)) +
+                   std::fabs(double(new_c.y)-double(order_centre_.y)) +
+                   std::fabs(double(new_c.z)-double(order_centre_.z)))
+                : 100.0;
             order_=order;
             order_centre_=new_c;
-            if(!order_ || step_m>6 || cursor_>=order_->size()) cursor_=0;
+            order_centre_valid_=(order && !order->empty());
+            if(!order_ || step_m>6.0 || cursor_>=order_->size()) cursor_=0;
         }
         static const ChunkOrderView empty_order;
         const auto& ordered=order_ ? *order_ : empty_order;
@@ -899,13 +937,13 @@ public:
         TerrainScanCapacity capacity(worker_.get());
         ScanClockBudget scan_budget;
         auto is_enclosed_opaque_uniform=[&](Vec3 c,const CachedChunk* cur) noexcept {
-            if(native_chunks<=0 || !cur || cur->uniform<=0 || cur->uniform==int(water))return false;
+            if(native_chunks<=0 || !cur || !cur->is_fully_opaque_solid())return false;
             static constexpr std::array<Vec3,6> dirs={
                 Vec3{-1,0,0},Vec3{1,0,0},Vec3{0,-1,0},Vec3{0,1,0},Vec3{0,0,-1},Vec3{0,0,1}
             };
             for(const auto& d:dirs) {
                 auto n=cache.get({c.x+d.x,c.y+d.y,c.z+d.z});
-                if(!n || n->uniform<=0 || n->uniform==int(water))return false;
+                if(!n || !n->is_fully_opaque_solid())return false;
             }
             return true;
         };
@@ -997,9 +1035,9 @@ public:
                 !lod_layout_.enabled ||
                 lod_prev_native_!=native_chunks ||
                 lod_prev_total_!=total_chunks ||
-                std::abs(clipmap_centre.x-lod_anchor_.x)>=2 ||
-                std::abs(clipmap_centre.y-lod_anchor_.y)>=2 ||
-                std::abs(clipmap_centre.z-lod_anchor_.z)>=2;
+                std::fabs(double(clipmap_centre.x)-double(lod_anchor_.x))>=2.0 ||
+                std::fabs(double(clipmap_centre.y)-double(lod_anchor_.y))>=2.0 ||
+                std::fabs(double(clipmap_centre.z)-double(lod_anchor_.z))>=2.0;
             if(anchor_shifted) {
                 lod_anchor_=clipmap_centre;
                 lod_prev_native_=native_chunks;
@@ -1055,10 +1093,11 @@ public:
                         lod_level_targets_[lvl].empty();
                     if(ring_changed) {
                         lod_level_targets_[lvl]=build_lod_level_targets(lod_layout_,lvl,terrain_version,lod_edits.get(),world_seed);
+                        lod_ring_cursors_[lvl]=0;
                     }
                     total_targets+=lod_level_targets_[lvl].size();
                 }
-                for(int lvl=lod_layout_.max_level+1;lvl<=max_lod_level;++lvl)lod_level_targets_[lvl].clear();
+                for(int lvl=lod_layout_.max_level+1;lvl<=max_lod_level;++lvl){lod_level_targets_[lvl].clear();lod_ring_cursors_[lvl]=0;}
                 lod_total_targets_=total_targets;
                 lod_cursor_=0;
                 lod_frontier_idx_=0;
@@ -1182,9 +1221,22 @@ public:
                     }
                 };
                 const int max_lod_builds=lod_worker_?256:32;
-                for(std::size_t i=0;i<std::min<std::size_t>(256,lod_total_targets_) && lod_built<max_lod_builds && !lod_capacity.full();++i) {
+                // Interleave across all clipmap LOD rings so distant mountain silhouettes (levels 3..max)
+                // stream in parallel instead of waiting behind thousands of near-ring LOD1 cells!
+                for(int pass=0;pass<64 && lod_built<max_lod_builds && !lod_capacity.full();++pass) {
                     if(!lod_worker_ && lod_built && Clock::now()-lod_start>=std::chrono::milliseconds(8))break;
-                    consider_lod(lod_target_at(i));
+                    if(lod_worker_ && (pass&7)==0 && Clock::now()-lod_start>=std::chrono::milliseconds(2))break;
+                    bool any_ring=false;
+                    for(int lvl=1;lvl<=lod_layout_.max_level && lod_built<max_lod_builds && !lod_capacity.full();++lvl) {
+                        const auto& ring=lod_level_targets_[lvl];
+                        if(ring.empty())continue;
+                        const int quota=(lvl==1)?3:((lvl==2)?2:1);
+                        for(int q=0;q<quota && lod_ring_cursors_[lvl]<ring.size() && lod_built<max_lod_builds && !lod_capacity.full();++q) {
+                            consider_lod(ring[lod_ring_cursors_[lvl]++]);
+                            any_ring=true;
+                        }
+                    }
+                    if(!any_ring)break;
                 }
                 std::size_t lod_scanned=0;
                 const std::size_t start_cursor=lod_cursor_;
@@ -1572,24 +1624,27 @@ public:
                 order_idx={0,1};
             }
 
-            // Pre-divide by 4800.0 in 64-bit double & wrap modulo 1156.0 (= 4 * 289.0) so float32 shader coords
-            // stay inside [0, 1156] with sub-centimeter precision everywhere while mod(i, 289.0) wraps seamlessly!
+            // Pre-divide by 4800.0 in 64-bit double & wrap modulo 1024.0 (= 4 * 256.0) so float32 shader coords
+            // stay inside [0, 1024] with sub-centimeter precision everywhere while GL_REPEAT 256x256 wraps seamlessly!
             constexpr double inv_cloud_scale=1.0/4800.0;
-            constexpr double q_period=1156.0;
+            constexpr double q_period=1024.0;
             auto wrap_q=[&](double v) noexcept {
                 double m=std::fmod(v,q_period);
                 return m<0.0?m+q_period:m;
             };
-            auto wrap289=[](double v) noexcept {
-                double m=std::fmod(v,289.0);
-                return m<0.0?m+289.0:m;
+            auto wrap256=[](double v) noexcept {
+                double m=std::fmod(v,256.0);
+                return m<0.0?m+256.0:m;
             };
             const double seed_qx=double(world_seed&0xFFFFu)*0.0137;
             const double seed_qz=double((world_seed>>16)&0xFFFFu)*0.0193;
 
             const float ex=float(rebased_eye.x), ey=float(rebased_eye.y), ez=float(rebased_eye.z);
 
+            active_texture_(GL_TEXTURE0);
+            glBindTexture_(GL_TEXTURE_2D,cloud_noise_texture_);
             use_(cloud_program_);
+            if(cloud_noise_tex_loc_>=0)uniform1i_(cloud_noise_tex_loc_,0);
             if(cloud_eye_rel_>=0)uniform3f_(cloud_eye_rel_,ex,ey,ez);
             if(cloud_sun_dir_>=0)uniform3f_(cloud_sun_dir_,float(sun_dir.x),float(sun_dir.y),float(sun_dir.z));
             if(cloud_fog_color_>=0)uniform3f_(cloud_fog_color_,sky_r,sky_g,sky_b);
@@ -1603,9 +1658,9 @@ public:
                 const double ax=wrap_q((eye.x+cloud_time*d.wx)*inv_cloud_scale+seed_qx);
                 const double ay=wrap_q(eye.y*inv_cloud_scale);
                 const double az=wrap_q((eye.z+cloud_time*d.wz)*inv_cloud_scale+seed_qz);
-                const float mx=float(wrap289(cloud_time*d.morph_sx+double((world_seed>>32)&0xFFu)));
-                const float my=float(wrap289(cloud_time*d.morph_sy+19.0));
-                const float mz=float(wrap289(cloud_time*d.morph_sz+double((world_seed>>40)&0xFFu)));
+                const float mx=float(wrap256(cloud_time*d.morph_sx+double((world_seed>>32)&0xFFu)));
+                const float my=float(wrap256(cloud_time*d.morph_sy+19.0));
+                const float mz=float(wrap256(cloud_time*d.morph_sz+double((world_seed>>40)&0xFFu)));
 
                 // Sunlit snow-white tops vs cool atmospheric blue-slate shadowed cloud bases (strong 3D contrast!):
                 const double high_tw=(d.layer_id==1)?std::min(1.0,twilight_f*1.18):twilight_f;
@@ -1647,6 +1702,7 @@ public:
             extra.clear();
             glDisable_(GL_BLEND);
             use_(0);
+            glBindTexture_(GL_TEXTURE_2D,0);
         }
 
         // Pass 2: Translucent shimmering rivers, lakes, and alpine tarns (visible from above & underwater!).
@@ -1687,8 +1743,19 @@ public:
             const float p[8][3]={{float(x0),float(y0),float(z0)},{float(x1),float(y0),float(z0)},{float(x1),float(y1),float(z0)},{float(x0),float(y1),float(z0)},{float(x0),float(y0),float(z1)},{float(x1),float(y0),float(z1)},{float(x1),float(y1),float(z1)},{float(x0),float(y1),float(z1)}};
             for(int i : {0,1,2,0,2,3,4,6,5,4,7,6,0,4,5,0,5,1,3,2,6,3,6,7,0,3,7,0,7,4,1,5,6,1,6,2}) extra.push_back({p[i][0],p[i][1],p[i][2],r,g,b,a,0,0,0});
         };
-        for(auto p:players) box(p.x-x_origin-3,p.y-y_origin,p.z-z_origin-3,p.x-x_origin+3,p.y-y_origin+18,p.z-z_origin+3,.88f,.47f,.33f,1);
-        temp_draw(extra); extra.clear();
+        if(!players.empty()) {
+            const auto avatar_model=active_player_voxel_model();
+            extra.reserve(extra.size()+players.size()*avatar_model->quads.size()*6u);
+            for(const auto& pl:players) {
+                const float bx=float(pl.x-x_origin), by=float(pl.y-y_origin), bz=float(pl.z-z_origin);
+                for(const auto& q:avatar_model->quads) {
+                    for(int vi:{0,1,2,0,2,3}) {
+                        extra.push_back({bx+q.p[vi][0],by+q.p[vi][1],bz+q.p[vi][2],q.r,q.g,q.b,1.0f,0,0,0});
+                    }
+                }
+            }
+            temp_draw(extra); extra.clear();
+        }
         if(selected.voxel) {
             for(int y=-brush;y<=brush;++y) for(int z=-brush;z<=brush;++z) for(int x=-brush;x<=brush;++x) {
                 if(x*x+y*y+z*z>brush*brush) continue;

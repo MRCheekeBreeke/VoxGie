@@ -3,6 +3,7 @@
 #include "voxgie/fragments.hpp"
 #include <functional>
 #include <string>
+#include <unordered_set>
 namespace voxgie {
 // Server-authoritative provisional scene. Bodies have their own saved geometry
 // and motion. The chunk overlay exists only for legacy v8 clients; v9 exposes
@@ -23,7 +24,7 @@ public:
     bool has_rotation_over(std::size_t limit) const noexcept;
     bool physics_enabled() const noexcept {return physics_enabled_;}
     bool has_bodies() const noexcept {return !bodies_.empty();}
-    bool has_activity() const noexcept {return !bodies_.empty() || !world_.grains().empty() || !world_.waters().empty();}
+    bool has_activity() const noexcept {return !bodies_.empty() || !world_.grains().empty() || !world_.waters().empty() || !static_water_frontier_.empty();}
     const std::vector<StoredBody>& bodies() const noexcept {return bodies_;}
 private:
     World& world_;Storage& storage_;bool physics_enabled_;
@@ -35,6 +36,9 @@ private:
     // Transient impacts wait their turn for the bounded structural solver.
     std::unordered_map<std::uint64_t,std::uint32_t> pending_impacts_;
     std::unordered_map<std::uint64_t,std::uint64_t> impact_energy_spent_;
+    struct BodyDynamics {double omega=0.0;double tilted_vy=0.0;double tilted_fall_accum=0.0;};
+    std::unordered_map<std::uint64_t,BodyDynamics> body_dynamics_;
+    std::unordered_set<Vec3,Vec3Hash> static_water_frontier_;
     std::uint64_t grain_tick_=0;
     std::uint64_t next_geometry_revision_=1;
     std::unordered_map<std::uint64_t,EntityGeometry> entity_geometry_;

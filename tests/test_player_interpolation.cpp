@@ -10,11 +10,11 @@ int main(){
     using namespace voxgie;
     std::uint64_t id=44;Point spawn{1,2,3};
     require(parse_player_join("OK 7 8 40 8",id,spawn) && id==7 && spawn.y==40,"valid join");
-    for(auto bad:{"OK -1 0 0 0","OK 1 inf 0 0","OK 1 0 0 8388608","OK 1 0 0 0 extra","OK 1 0 0"})
+    for(auto bad:{"OK -1 0 0 0","OK 1 inf 0 0","OK 1 0 0 4398046511104","OK 1 0 0 0 extra","OK 1 0 0"})
         require(!parse_player_join(bad,id,spawn) && id==7 && spawn.y==40,"bad join rejected atomically");
     std::vector<RemotePlayer> p{{42,{5,6,7}}};
     require(parse_player_state("OK 2 1 0 40 3 2 -1 41 -5",99,p) && p.size()==2 && p[1].position.z==-5,"valid state");
-    for(auto bad:{"OK 1 99 0 0 0","OK 2 1 0 0 0 1 1 0 0","OK 1 -1 0 0 0","OK 1 3 nan 0 0","OK 1 3 8388608 0 0","OK 1 3 0 4398046511104 0","OK 1 3 0 0 0 trailing","OK 33","OK 1 3 1 2"}) {
+    for(auto bad:{"OK 1 99 0 0 0","OK 2 1 0 0 0 1 1 0 0","OK 1 -1 0 0 0","OK 1 3 nan 0 0","OK 1 3 4398046511104 0 0","OK 1 3 0 4398046511104 0","OK 1 3 0 0 0 trailing","OK 33","OK 1 3 1 2"}) {
         auto before=p;require(!parse_player_state(bad,99,p) && p.size()==before.size() && p[0].id==before[0].id,"bad state rejected atomically");
     }
     PlayerInterpolation interp;

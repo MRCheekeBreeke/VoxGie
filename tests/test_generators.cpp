@@ -392,6 +392,25 @@ int main() {
             const int bio_cy = terrain_ground_height(TerrainVersion::biomes, 0, 0) / 16;
             CHECK(bio_w.known_uniform_chunk({0, bio_cy + 16, 0}, false) == air);
             CHECK(bio_w.known_uniform_chunk({0, bio_cy - 6, 0}, false) == stone);
+
+            // Verify hydrostatic water table (zero stepped waterfalls/elevated water walls, zero dry holes below y=-4)
+            // AND overflow-free chunk generation near extreme 64-bit coordinates!
+            for (std::int64_t z = -4096; z <= 4096; z += 137) {
+                for (std::int64_t x = -4096; x <= 4096; x += 137) {
+                    const auto col = sample_earth_column_fast(TerrainVersion::realistic, x, z, 777777ULL);
+                    if (col.ground_y < -4) {
+                        CHECK(col.water_y == -4);
+                    } else {
+                        CHECK(col.water_y <= col.ground_y);
+                    }
+                }
+            }
+            const std::int64_t far_cx = (std::int64_t{1} << 35) + 17;
+            const std::int64_t far_cz = -(std::int64_t{1} << 35) + 29;
+            const auto far_col = sample_earth_column_fast(TerrainVersion::realistic, far_cx * 16 + 8, far_cz * 16 + 8, 777777ULL);
+            const auto far_addr = address_of({far_cx * 16 + 8, far_col.ground_y, far_cz * 16 + 8});
+            const Chunk far_surface = real_w.chunk(far_addr.chunk);
+            CHECK(far_surface[index(far_addr.x, far_addr.y, far_addr.z)] != air);
         }
     }
 

@@ -494,55 +494,59 @@ RawRealisticHeight eval_realistic_height(std::int64_t ix, std::int64_t iz, bool 
         h += std::max(regional_mtn, super_mtn);
     }
 
-    // 6. Hydrology: Meandering Lowland Rivers, Lakes, Alpine Tarns & Coastal Seas!
+    // 6. Hydrostatic Hydrology: Meandering Lowland Rivers, Lakes & Coastal Seas!
+    //    All surface water sits at a strictly hydrostatic water table (base_water_y = -4),
+    //    carving smooth sloping riverbanks & lake basins below -4 so water NEVER forms vertical walls on dry land!
     std::uint8_t flags = 0;
+    constexpr int base_water_y = -4;
     int water_y = -1000;
 
-    if (belt < 0.26 && super_belt < 0.16 && clim.temp > -0.55 && clim.moisture > -0.32 && dist_origin > 64.0 && h > -8.0 && h < 420.0) {
+    const double river_open = smoothstep(140.0, 290.0, dist_origin);
+    if (river_open > 0.001 && belt < 0.24 && super_belt < 0.14 && clim.temp > -0.55 && clim.moisture > -0.30 && h > -8.0 && h < 260.0) {
         const double rwx = x + fbm2(x, z, 1300.0, 2, sm ^ 0xF101ULL) * 460.0;
         const double rwz = z + fbm2(x + 710.0, z - 530.0, 1300.0, 2, sm ^ 0xF102ULL) * 460.0;
         const double river_field = std::abs(fbm2(rwx, rwz, 4000.0, 2, sm ^ 0xF103ULL));
         const double river_width = 0.015 + 0.010 * std::max(0.0, clim.moisture);
-        if (river_field < river_width * 2.8) {
-            const double bank_t = 1.0 - std::clamp(river_field / (river_width * 2.8), 0.0, 1.0);
-            const double local_water_table = std::clamp(2.0 + cont * 36.0, -4.0, 48.0);
-            const double channel_cut = smoothstep(0.55, 1.0, bank_t) * 18.0;
-            h = h * (1.0 - 0.72 * bank_t) + (local_water_table + 4.0) * (0.72 * bank_t) - channel_cut;
-            if (river_field < river_width * 1.15) {
-                flags |= 1u; // river
-                water_y = int(std::lround(local_water_table));
+        const double valley_half = river_width * 3.4;
+        if (river_field < valley_half) {
+            const double bank_t = smoothstep(0.0, 1.0, 1.0 - river_field / valley_half) * river_open;
+            const double elev_fade = 1.0 - smoothstep(95.0, 250.0, h);
+            const double eff_t = bank_t * elev_fade;
+            if (eff_t > 0.001) {
+                const double channel_cut = smoothstep(0.48, 1.0, bank_t) * (10.0 + 6.0 * std::max(0.0, clim.moisture));
+                const double target_valley = double(base_water_y) + 2.5 - channel_cut;
+                h = h * (1.0 - eff_t) + target_valley * eff_t;
+                if (river_field < river_width * 1.35 && h < double(base_water_y)) {
+                    flags |= 1u; // river
+                }
             }
         }
     }
 
-    // Lowland lakes & coastal basins (sea level = -4):
-    if (h < -4.0) {
-        water_y = -4;
-        flags |= 2u;
-    } else if (belt < 0.14 && clim.moisture > 0.24 && dist_origin > 120.0 && h < 120.0) {
+    // Lowland lakes & coastal lagoons (carve natural basins smoothly below base_water_y = -4):
+    const double lake_open = smoothstep(150.0, 310.0, dist_origin);
+    if (lake_open > 0.001 && belt < 0.14 && clim.moisture > 0.24 && h >= -4.0 && h < 72.0) {
         const double lake_n = vnoise2(x, z, 1350.0, sm ^ 0xF104ULL);
         if (lake_n > 0.58) {
-            const double lt = smoothstep(0.58, 0.78, lake_n);
-            const int lake_lvl = int(std::lround(10.0 + cont * 28.0));
-            h = std::min(h, double(lake_lvl) + 6.0 - 28.0 * lt);
-            if (h < double(lake_lvl)) {
-                water_y = lake_lvl;
-                flags |= 2u;
+            const double lt = smoothstep(0.58, 0.80, lake_n) * lake_open * (1.0 - smoothstep(38.0, 72.0, h));
+            if (lt > 0.001) {
+                const double target_bed = double(base_water_y) + 2.0 - 24.0 * lt;
+                h = std::min(h, h * (1.0 - lt) + target_bed * lt);
             }
         }
     }
 
-    // Keep exact spawn dry if (0,0) happens to fall in a shallow pond/sea — NEVER pull hills down into a pit!
+    // Keep exact spawn dry with a smooth natural sandy shore transition (ZERO boolean water cliff cutoffs!):
     if (dist_origin < 220.0 && h < 10.0) {
-        const double k = 1.0 - smoothstep(60.0, 220.0, dist_origin);
+        const double k = 1.0 - smoothstep(80.0, 220.0, dist_origin);
         h = h * (1.0 - k) + 10.0 * k;
-    }
-    if (dist_origin < 96.0) {
-        water_y = -1000;
-        flags &= ~std::uint8_t(3u);
     }
 
     const int ground_y = std::clamp(int(std::lround(h)), realistic_stone_floor + 512, realistic_max_summit_y);
+    if (ground_y < base_water_y) {
+        water_y = base_water_y;
+        if ((flags & 1u) == 0u) flags |= 2u;
+    }
     if (water_y > ground_y && clim.temp < -0.46) {
         flags |= 64u; // frozen surface ice
     }
@@ -761,13 +765,14 @@ Voxel resolve_realistic_subsurface_or_cave(const EarthColumn& col,
                                            std::uint64_t seed, std::uint64_t sm) noexcept {
     (void)seed;
     const std::int64_t depth = std::int64_t(col.ground_y) - y;
-    // Protect network test probe around (18, -100, 15) and bedrock floor:
+    // Protect network test probe around (18, -100, 15) and bedrock floor (64-bit overflow-safe):
     if (y <= realistic_stone_floor + 96) return base_solid;
-    if ((x - 18) * (x - 18) + (z - 15) * (z - 15) < 48 * 48 && y >= -140 && y <= -60) {
+    if (std::abs(x - 18) < 48 && std::abs(z - 15) < 48 &&
+        (x - 18) * (x - 18) + (z - 15) * (z - 15) < 48 * 48 && y >= -140 && y <= -60) {
         return base_solid;
     }
     // Keep immediate spawn pad ground intact:
-    if (x * x + z * z < 116 * 116 && depth < 72) {
+    if (std::abs(x) < 116 && std::abs(z) < 116 && x * x + z * z < 116 * 116 && depth < 72) {
         return base_solid;
     }
 
@@ -862,7 +867,8 @@ Voxel resolve_realistic_subsurface_or_cave(const EarthColumn& col,
     return base_solid;
 }
 
-Voxel eval_solid_stratum(const EarthColumn& col, std::int64_t x, std::int64_t y, std::int64_t z, std::uint64_t sm) noexcept {
+Voxel eval_solid_stratum(const EarthColumn& col, std::int64_t x, std::int64_t y, std::int64_t z,
+                         std::uint64_t sm, const double* precomputed_tilt = nullptr) noexcept {
     const std::int64_t depth = std::int64_t(col.ground_y) - y;
     const std::uint64_t h = mix64(static_cast<std::uint64_t>(x) * 0x9e3779b1u ^
                                   static_cast<std::uint64_t>(z) * 0x85ebca77u ^
@@ -879,7 +885,9 @@ Voxel eval_solid_stratum(const EarthColumn& col, std::int64_t x, std::int64_t y,
 
     // Natural tilted 3D rock strata helper for cliffs & alpine crags (eliminates sharp vertical 2-tone cliff seams!):
     auto cliff_rock = [&]() noexcept -> Voxel {
-        const double tilt = vnoise2(double(x), double(z), 420.0, sm ^ 0x57A1ULL) * 38.0;
+        const double tilt = precomputed_tilt
+            ? *precomputed_tilt
+            : (vnoise2(double(x), double(z), 420.0, sm ^ 0x57A1ULL) * 38.0);
         const double band = std::sin((double(y) + tilt) * 0.055 + double(col.lithology) * 0.45);
         if (band > 0.36) return granite;
         if (band < -0.38) return slate;
@@ -1168,7 +1176,8 @@ void realistic_region_vertical_bounds(std::int64_t min_x, std::int64_t min_z, in
         }
     }
 
-    // 3x3 probe with non-populating macro lookup + terrain-aware envelope padding:
+    // 5x5 probe for span >= 64 (3x3 for span == 32) keeps max sample spacing <= span/8,
+    // eliminating the huge ±5600-voxel empty/bedrock LOD padding in mountain belts far from (0,0)!
     int lo = realistic_max_summit_y;
     int hi = realistic_stone_floor;
     double max_belt = 0.0;
@@ -1176,11 +1185,11 @@ void realistic_region_vertical_bounds(std::int64_t min_x, std::int64_t min_z, in
     bool has_upland_feature = false;
 
     const bool populate_macro = (span <= 64);
-    const int half = span / 2;
-    for (int iz = 0; iz <= 2; ++iz) {
-        const std::int64_t sz = min_z + (iz == 2 ? span : iz * half);
-        for (int ix = 0; ix <= 2; ++ix) {
-            const std::int64_t sx = min_x + (ix == 2 ? span : ix * half);
+    const int grid_n = (span >= 64) ? 4 : 2;
+    for (int iz = 0; iz <= grid_n; ++iz) {
+        const std::int64_t sz = min_z + (std::int64_t(span) * iz) / grid_n;
+        for (int ix = 0; ix <= grid_n; ++ix) {
+            const std::int64_t sx = min_x + (std::int64_t(span) * ix) / grid_n;
             MacroNode mf{};
             const auto r = eval_realistic_height(sx, sz, true, seed, populate_macro, &mf);
             lo = std::min(lo, r.ground_y);
@@ -1194,14 +1203,15 @@ void realistic_region_vertical_bounds(std::int64_t min_x, std::int64_t min_z, in
         }
     }
 
-    int pad = 128;
+    const double step_dist = double(span) / double(grid_n); // at most 128 voxels even at LOD 5 (span=512)!
+    int pad = 96;
     if (max_super_belt > 0.0 || max_belt > 0.0) {
         const double b_eff = std::max(max_belt, max_super_belt * 1.35);
-        pad = std::min(5600, int(double(half) * (1.85 + 7.50 * b_eff)) + 260);
+        pad = std::min(1600, int(step_dist * (1.35 + 3.20 * b_eff)) + 168);
     } else if (has_upland_feature || (hi - lo) > 60) {
-        pad = std::min(1400, int(double(half) * 2.25) + 240);
+        pad = std::min(640, int(step_dist * 1.45) + 144);
     } else {
-        pad = std::min(360, 148 + half);
+        pad = std::min(220, 88 + int(step_dist * 0.65));
     }
 
     out_min_y = std::max(realistic_stone_floor, lo - pad);
@@ -1263,12 +1273,20 @@ void generate_realistic_chunk(Vec3 c, std::uint64_t seed, Chunk& out) {
             for (int lz = 0; lz < chunk_edge; ++lz) {
                 for (int lx = 0; lx < chunk_edge; ++lx) {
                     const auto& col = crc->cols[std::size_t(lz * chunk_edge + lx)];
+                    const double col_tilt = vnoise2(double(wx0 + lx), double(wz0 + lz), 420.0, sm ^ 0x57A1ULL) * 38.0;
                     for (int ly = 0; ly < chunk_edge; ++ly) {
-                        out[index(lx, ly, lz)] = eval_solid_stratum(col, wx0 + lx, base_y + ly, wz0 + lz, sm);
+                        out[index(lx, ly, lz)] = eval_solid_stratum(col, wx0 + lx, base_y + ly, wz0 + lz, sm, &col_tilt);
                     }
                 }
             }
         } else {
+            std::array<double, chunk_edge * chunk_edge> col_tilts{};
+            for (int lz = 0; lz < chunk_edge; ++lz) {
+                for (int lx = 0; lx < chunk_edge; ++lx) {
+                    col_tilts[std::size_t(lz * chunk_edge + lx)] =
+                        vnoise2(double(wx0 + lx), double(wz0 + lz), 420.0, sm ^ 0x57A1ULL) * 38.0;
+                }
+            }
             // Full trilinear cave + analytic vertical gradient dt_dy + surface + water synthesis:
             for (int bz = 0; bz < 4; ++bz) {
                 for (int by = 0; by < 4; ++by) {
@@ -1288,7 +1306,9 @@ void generate_realistic_chunk(Vec3 c, std::uint64_t seed, Chunk& out) {
                             for (int sx = 0; sx < 4; ++sx) {
                                 const int lx = bx * 4 + sx;
                                 const float fx = float(sx) * 0.25f;
-                                const auto& col = crc->cols[std::size_t(lz * chunk_edge + lx)];
+                                const std::size_t c_idx = std::size_t(lz * chunk_edge + lx);
+                                const auto& col = crc->cols[c_idx];
+                                const double* tilt_ptr = &col_tilts[c_idx];
                                 const int surf_top = std::max(col.ground_y, col.water_y);
 
                                 const float tx00 = c000.tunnel_and_hall + (c100.tunnel_and_hall - c000.tunnel_and_hall) * fx;
@@ -1308,7 +1328,7 @@ void generate_realistic_chunk(Vec3 c, std::uint64_t seed, Chunk& out) {
                                         out[index(lx, ly, lz)] = ((col.flags & 64u) != 0u && wy >= col.water_y - 1) ? ice : water;
                                         continue;
                                     }
-                                    const Voxel solid = eval_solid_stratum(col, wx0 + lx, wy, wz0 + lz, sm);
+                                    const Voxel solid = eval_solid_stratum(col, wx0 + lx, wy, wz0 + lz, sm, tilt_ptr);
                                     const float fy = float(sy) * 0.25f;
                                     const float ty0 = tx00 + (tx10 - tx00) * fy;
                                     const float ty1 = tx01 + (tx11 - tx01) * fy;

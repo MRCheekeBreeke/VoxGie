@@ -81,10 +81,10 @@ Voxel sample(const Cache& cache, Vec3 p, bool unknown_solid) {
 std::vector<MeshQuad> build_terrain_mesh(const Cache& cache,Vec3 c) {
     auto current=cache.get(c);if(!current || current->empty)return {};
     auto neighborhood=cache.neighborhood(c);
-    if(current->uniform>0 && current->uniform!=int(water)) {
+    if(current->is_fully_opaque_solid()) {
         bool enclosed=true;
         for(std::size_t idx:std::array<std::size_t,6>{12,14,4,22,10,16}) {
-            auto n=neighborhood.chunks[idx];if(!n || n->uniform<=0 || n->uniform==int(water)) {enclosed=false;break;}
+            auto n=neighborhood.chunks[idx];if(!n || !n->is_fully_opaque_solid()) {enclosed=false;break;}
         }
         if(enclosed)return {};
     }

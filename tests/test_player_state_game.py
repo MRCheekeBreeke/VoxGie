@@ -15,7 +15,7 @@ with tempfile.TemporaryDirectory() as d:
                             replies={b'HELLO':b'OK VOXGIE 8\n',b'WORLD_INFO':b'OK 7\n',
                                      b'JOIN':b'OK -1 0 40 0\n' if scenario=='bad_join' else b'OK 0 0 40 0\n',
                                      b'REVISION':b'OK 0\n',b'CHANGES':b'OK 0 0\n',
-                                     b'STATE':b'OK 1 2 8388608 0 0\n',b'CHUNK_PACK':b'OK 0 U 0\n'}
+                                     b'STATE':b'OK 1 2 4398046511104 0 0\n',b'CHUNK_PACK':b'OK 0 U 0\n'}
                             stream.write(replies.get(cmd,b'ERR command\n'))
                 except (OSError,ConnectionError):pass
             t=threading.Thread(target=serve,daemon=True);t.start()

@@ -473,7 +473,8 @@ class Network {
             entities_=std::move(objects);
         };
         std::uint64_t world_revision=0; bool revision_seen=false;
-        Vec3 scan_centre{10000,10000,10000}; int scan_radius=-1; std::shared_ptr<const ChunkOrderView> order;
+        constexpr std::int64_t kUnsetCoord=std::numeric_limits<std::int64_t>::max();
+        Vec3 scan_centre{kUnsetCoord,kUnsetCoord,kUnsetCoord}; int scan_radius=-1; std::shared_ptr<const ChunkOrderView> order;
         std::size_t cursor=0, near_cursor=0, frontier_cursor=0;
         std::deque<Vec3> refresh;
         std::vector<Vec3> frontier;
@@ -844,10 +845,10 @@ class Network {
                         }
                         if(edited_chunks.size()>4096) {
                             auto farthest=edited_chunks.begin();
-                            std::int64_t best_d2=-1;
+                            double best_d2=-1.0;
                             for(auto it=edited_chunks.begin();it!=edited_chunks.end();++it) {
-                                const auto dx=it->first.x-scan_centre.x,dy=it->first.y-scan_centre.y,dz=it->first.z-scan_centre.z;
-                                const auto d2=dx*dx+dy*dy+dz*dz;
+                                const double dx=double(it->first.x-scan_centre.x),dy=double(it->first.y-scan_centre.y),dz=double(it->first.z-scan_centre.z);
+                                const double d2=dx*dx+dy*dy+dz*dz;
                                 if(d2>best_d2) {best_d2=d2;farthest=it;}
                             }
                             edited_chunks.erase(farthest);
@@ -1067,10 +1068,10 @@ class Network {
                 }
                 if(edited_chunks.size()>4096) {
                     auto farthest=edited_chunks.begin();
-                    std::int64_t best_d2=-1;
+                    double best_d2=-1.0;
                     for(auto it=edited_chunks.begin();it!=edited_chunks.end();++it) {
-                        const auto dx=it->first.x-scan_centre.x,dy=it->first.y-scan_centre.y,dz=it->first.z-scan_centre.z;
-                        const auto d2=dx*dx+dy*dy+dz*dz;
+                        const double dx=double(it->first.x-scan_centre.x),dy=double(it->first.y-scan_centre.y),dz=double(it->first.z-scan_centre.z);
+                        const double d2=dx*dx+dy*dy+dz*dz;
                         if(d2>best_d2) {best_d2=d2;farthest=it;}
                     }
                     edited_chunks.erase(farthest);

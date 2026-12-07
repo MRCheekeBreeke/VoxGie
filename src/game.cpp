@@ -6,6 +6,7 @@
 #include "voxgie/splashes.hpp"
 #include "voxgie/ui_glyphs.hpp"
 #include "voxgie/player.hpp"
+#include "voxgie/player_model.hpp"
 #include "voxgie/player_interpolation.hpp"
 #include "voxgie/server.hpp"
 #include "voxgie/local_transport.hpp"
@@ -141,7 +142,12 @@ int main(int argc, char** argv) {
         else if(arg=="--social-smoke") social_smoke=true;
         else if(arg=="--social-menu-smoke") {social_menu_smoke=true;social_smoke=true;}
         else if(arg=="--worlds-smoke") worlds_smoke=true;
-        else { std::cerr<<"Usage: voxgie_game [--port PORT] [--smoke screenshot.ppm]\n";return 1; }
+        else if(arg=="--skin" && i+1<argc) {
+            PlayerSkin custom_skin=PlayerSkin::default_human();
+            if(!custom_skin.load_png(argv[++i])) { std::cerr<<"Invalid player skin PNG\n"; return 1; }
+            set_active_player_skin(custom_skin);
+        }
+        else { std::cerr<<"Usage: voxgie_game [--port PORT] [--smoke screenshot.ppm] [--skin skin.png]\n";return 1; }
     }
     if ((exercise || fly_smoke || graphics_smoke || debug_smoke || brush_smoke || jump_smoke || gl_smoke || menu_smoke || experimental_smoke || loading_smoke || lan_smoke || discover_smoke || social_smoke || worlds_smoke || !early_screenshot.empty()) && screenshot.empty()) { std::cerr << "--exercise requires --smoke\n"; return 1; }
     if(host!="127.0.0.1" && !external) { std::cerr<<"--host requires --port\n";return 1; }
@@ -186,6 +192,10 @@ int main(int argc, char** argv) {
     const AssetPaths asset_paths = AssetPaths::discover(argv[0]);
     MaterialAtlas material_atlas;
     Localization i18n;
+    const bool has_cli_skin = [&]() {
+        for(int i=1;i<argc;++i) if(std::string_view(argv[i])=="--skin") return true;
+        return false;
+    }();
     auto reload_assets_and_lang = [&](GLScene* active_gl) {
         const auto pack_dir = asset_paths.resolve_pack_dir(settings.resource_pack);
         if (!pack_dir.empty() && std::filesystem::exists(pack_dir / "fonts" / "cjk_12px.vfont")) {
@@ -195,6 +205,15 @@ int main(int argc, char** argv) {
         }
         i18n.load(settings.language, asset_paths.assets_dir, pack_dir);
         material_atlas.load(asset_paths.assets_dir, pack_dir);
+        if (!has_cli_skin) {
+            PlayerSkin skin = PlayerSkin::default_human();
+            if (!pack_dir.empty() && std::filesystem::exists(pack_dir / "player_skin.png")) {
+                (void)skin.load_png(pack_dir / "player_skin.png");
+            } else if (!asset_paths.assets_dir.empty() && std::filesystem::exists(asset_paths.assets_dir / "player_skin.png")) {
+                (void)skin.load_png(asset_paths.assets_dir / "player_skin.png");
+            }
+            set_active_player_skin(skin);
+        }
         if (active_gl) active_gl->reload_material_pixels(material_atlas.packed_pixels().data());
     };
     reload_assets_and_lang(nullptr);
@@ -985,7 +1004,11 @@ int main(int argc, char** argv) {
     double prev_fog_dist=0.0; int prev_fog_total_dist=0; bool fog_regressed=false;
     double jump_start=0, jump_peak=-10000;
     bool early_saved=false, lan_confirm=false, chat_active=false, show_players=false;
-    std::string chat_input, chat_notice;
+    std::string chat_input, chat_notice, prev_chat_notice;
+    Clock::time_point chat_last_activity{};
+    bool chat_ever_active=false;
+    std::size_t prev_social_msg_count=0;
+    std::string prev_last_social_msg;
     bool loading=screenshot.empty() || loading_smoke;
     bool have_spawn=false; int loading_count=0,loading_total=0;
     double day_phase=0.23, cloud_time=0.0;
@@ -1413,17 +1436,50 @@ int main(int argc, char** argv) {
         }
 
         if(!loading && !paused) {
-            if(!social_messages.empty()) {
+            const std::string cur_last_msg = social_messages.empty()
+                ? std::string{}
+                : (social_messages.back().nickname + "\n" + social_messages.back().text);
+            if(chat_active ||
+               social_messages.size() != prev_social_msg_count ||
+               cur_last_msg != prev_last_social_msg ||
+               (!chat_notice.empty() && chat_notice != prev_chat_notice)) {
+                chat_last_activity = now;
+                chat_ever_active = true;
+            }
+            prev_social_msg_count = social_messages.size();
+            prev_last_social_msg = cur_last_msg;
+            prev_chat_notice = chat_notice;
+
+            double chat_alpha = 0.0;
+            if(chat_active) {
+                chat_alpha = 1.0;
+            } else if(chat_ever_active) {
+                const double idle_s = std::chrono::duration<double>(now - chat_last_activity).count();
+                if(idle_s <= 6.0) chat_alpha = 1.0;
+                else if(idle_s < 7.5) chat_alpha = (7.5 - idle_s) / 1.5;
+                else { chat_alpha = 0.0; chat_notice.clear(); prev_chat_notice.clear(); }
+            }
+            auto scale_chat_a = [&](Uint8 a) noexcept -> Uint8 {
+                return static_cast<Uint8>(std::clamp(std::lround(double(a) * chat_alpha), 0L, 255L));
+            };
+
+            if(chat_alpha > 0.01 && !social_messages.empty()) {
                 auto start=social_messages.size()>6?social_messages.size()-6:0;
                 const int msg_rows = static_cast<int>(social_messages.size() - start);
                 const int box_h = 14 + msg_rows * 14;
-                ui_panel(renderer, 10, 424 - box_h, 430, box_h, {10, 22, 28, 198}, {7, 15, 20, 212}, {78, 152, 128, 105});
+                ui_panel(renderer, 10, 424 - box_h, 430, box_h,
+                         {10, 22, 28, scale_chat_a(198)},
+                         {7, 15, 20, scale_chat_a(212)},
+                         {78, 152, 128, scale_chat_a(105)});
                 for(std::size_t i=start;i<social_messages.size();++i) {
                     text_fit(renderer, 20, 424 - box_h + 7 + int(i-start)*14, 410,
-                             social_messages[i].nickname + ": " + social_messages[i].text, 1, {232, 246, 236, 255});
+                             social_messages[i].nickname + ": " + social_messages[i].text, 1,
+                             {232, 246, 236, scale_chat_a(255)});
                 }
             }
-            if(!chat_notice.empty()) text_shadowed(renderer, 18, 446, chat_notice, 1, {255, 192, 168, 255});
+            if(chat_alpha > 0.01 && !chat_notice.empty()) {
+                text_shadowed(renderer, 18, 446, chat_notice, 1, {255, 192, 168, scale_chat_a(255)});
+            }
             if(chat_active) {
                 ui_button(renderer, 10, 430, 440, 28, "> " + chat_input + "_", 1, UiBtnStyle::input, false, true);
             }

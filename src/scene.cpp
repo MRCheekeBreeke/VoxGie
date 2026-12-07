@@ -64,6 +64,66 @@ std::uint64_t voxel_impact_fracture_cost(const World& world,Vec3 q,Voxel raw_v,R
     }
     return 0; // solid rock/soil ground resists impact crush
 }
+
+std::uint64_t body_voxel_self_fracture_cost(const VoxelBody& body,Vec3 lp,Voxel lv,bool severe_vertical_impact) {
+    if(is_foliage(lv) || lv==snow || lv==moss)return 120;
+    if(lv==red_lamp || lv==green_lamp || lv==blue_lamp)return 450;
+    if(lv==ice || lv==peat)return 1400;
+    if(is_wood_or_bark(lv)) {
+        unsigned wood_adj=0;
+        for(auto d:dirs) {
+            auto it=body.cells().find({lp.x+d.x,lp.y+d.y,lp.z+d.z});
+            if(it!=body.cells().end() && is_wood_or_bark(it->second))++wood_adj;
+        }
+        if(wood_adj<=2)return 1600;
+        if(severe_vertical_impact && wood_adj<=4)return 5200;
+    } else if(severe_vertical_impact) {
+        unsigned solid_adj=0;
+        for(auto d:dirs) {
+            if(body.cells().contains({lp.x+d.x,lp.y+d.y,lp.z+d.z}))++solid_adj;
+        }
+        if(solid_adj<=2)return 4800;
+    }
+    return 0;
+}
+
+double compute_angular_acceleration(const VoxelBody& body,const RotationPivot& piv,double angle) {
+    const double edge=static_cast<double>(piv.axis==0?piv.pivot.x:piv.pivot.z);
+    const double py=static_cast<double>(piv.pivot.y);
+    const double c=std::cos(angle), s=std::sin(angle);
+    double tau=0.0, inertia=0.0;
+    for(const auto& [lp,lv]:body.cells()) {
+        const double m=static_cast<double>(default_voxel_mass_grams(lv));
+        const double u0=(static_cast<double>(piv.axis==0?lp.x:lp.z)+0.5)-edge;
+        const double v0=(static_cast<double>(lp.y)+0.5)-py;
+        const double u_rot=u0*c-v0*s;
+        tau+=m*static_cast<double>(piv.sign)*u_rot;
+        inertia+=m*(u0*u0+v0*v0+(1.0/6.0));
+    }
+    if(inertia<=1e-6)return 2.5;
+    // Physical rigid-body angular acceleration alpha = (M g x_cm_rot) / I_pivot
+    const double raw=(tau*VoxelBody::fall_gravity)/inertia;
+    return std::clamp(raw,0.55,42.0);
+}
+
+std::optional<VoxelBody> try_commit_quarter_turn(const VoxelBody& body,const RotationPivot& piv,const VoxelBody::Blocked& blocked) {
+    const auto axis=piv.axis, sign=piv.sign;
+    const auto edge=(axis==0)?piv.pivot.x:piv.pivot.z;
+    const auto pivot_y=piv.pivot.y;
+    const Vec3 orig=body.origin();
+    std::vector<BodyCell> rotated;
+    rotated.reserve(body.cells().size());
+    for(const auto& [p,v]:body.cells()) {
+        const auto h=(axis==0)?p.x:p.z;
+        const auto next_h=(sign>0)?(edge+(p.y-pivot_y)):(edge-(p.y-pivot_y+1));
+        const auto next_y=(sign>0)?(pivot_y-(h-edge+1)):(pivot_y+(h-edge));
+        const Vec3 q=(axis==0)?Vec3{next_h,next_y,p.z}:Vec3{p.x,next_y,next_h};
+        const Vec3 w{orig.x+q.x,orig.y+q.y,orig.z+q.z};
+        if(!valid_voxel_position(w) || blocked(w))return std::nullopt;
+        rotated.push_back({q,v});
+    }
+    return VoxelBody::create(orig,rotated);
+}
 Vec3 world_pos(const VoxelBody& b,Vec3 p,bool display) {
     auto o=b.origin();return {o.x+p.x,o.y+p.y+(display && b.offset_y()>=0.5?1:0),o.z+p.z};
 }
@@ -295,22 +355,26 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
         next.push_back({next_id++,std::move(*body)});changed_bodies=true;
     }
     // Disturbed loose granular blocks become active chunk grains, and breached
-    // static water banks wake into finite volume-conserving water cells.
+    // static lake/river water banks wake into the hydrostatic slumping frontier.
+    std::vector<Vec3> wake_static_water;
     if(physics_enabled_) {
-        std::uint64_t added_water_units=0;
-        const std::uint64_t cur_water=world_.water_units();
-        std::size_t woken_water=0;
-        for(auto hole:removed_positions)for(auto d:dirs) {
-            Vec3 p{hole.x+d.x,hole.y+d.y,hole.z+d.z};
-            if(!valid_voxel_position(p) || body_cells.contains(p))continue;
-            auto v=read(p);
-            if(v==sand || v==gravel || (d.y>0 && (v==snow || v==silt))) {
-                write(p,make_grain(v));
-            } else if(v==water && woken_water<32 && cur_water+added_water_units+8<=max_water_units) {
-                write(p,make_water(8));
-                added_water_units+=8;
-                ++woken_water;
+        for(auto hole:removed_positions) {
+            for(auto d:dirs) {
+                Vec3 p{hole.x+d.x,hole.y+d.y,hole.z+d.z};
+                if(!valid_voxel_position(p) || body_cells.contains(p))continue;
+                auto v=read(p);
+                if(v==sand || v==gravel || (d.y>0 && (v==snow || v==silt))) {
+                    write(p,make_grain(v));
+                } else if(v==water) {
+                    wake_static_water.push_back(p);
+                }
             }
+            for(int dz=-1;dz<=1;++dz)for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx) {
+                if(dx==0 && dy==0 && dz==0)continue;
+                Vec3 q{hole.x+dx,hole.y+dy,hole.z+dz};
+                if(valid_voxel_position(q) && read(q)==water)wake_static_water.push_back(q);
+            }
+            wake_static_water.push_back(hole);
         }
     }
     std::vector<std::pair<Vec3,Chunk>> updates;updates.reserve(changed.size());for(auto& entry:changed)updates.push_back(entry);
@@ -318,6 +382,7 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
     const bool snapshot=changed_bodies || (!bodies_.empty() && !updates.empty());
     if(snapshot ? !storage_.set_scene(world_,updates,next,error) : !storage_.set_chunks(world_,updates,error))return "ERR "+(error.empty()?std::string("storage"):error)+"\n";
     if(snapshot)dirty_=false;
+    for(auto wp:wake_static_water)static_water_frontier_.insert(wp);
     if(changed_bodies){bodies_=std::move(next);next_id_=next_id;refresh_entities();refresh_view();}
     if(!updates.empty() || changed_bodies)next_topple_.clear();
     return "OK "+std::to_string(removed)+"\n";
@@ -382,7 +447,14 @@ std::string Scene::break_entity(std::uint64_t id,std::uint64_t revision,Vec3 loc
 }
 bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,bool angular_enabled,std::size_t max_angular_voxels) {
     if(!physics_enabled_)return false;
-    if(bodies_.empty() && world_.grains().empty() && world_.waters().empty())return false;
+    if(bodies_.empty() && world_.grains().empty() && world_.waters().empty() && static_water_frontier_.empty())return false;
+    if(!body_dynamics_.empty()) {
+        for(auto it=body_dynamics_.begin();it!=body_dynamics_.end();) {
+            const auto id=it->first;
+            if(std::none_of(bodies_.begin(),bodies_.end(),[id](const StoredBody& sb){return sb.id==id;}))it=body_dynamics_.erase(it);
+            else ++it;
+        }
+    }
     std::unordered_map<Vec3,std::vector<std::uint64_t>,Vec3Hash> occupied;
     auto record=[&](Vec3 q,std::uint64_t id) {auto& ids=occupied[q];if(std::find(ids.begin(),ids.end(),id)==ids.end())ids.push_back(id);};
     auto add_body=[&](const StoredBody& b) {for(auto q:body_occupancy(b))record(q,b.id);};
@@ -502,6 +574,11 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                 const Voxel av=read_imp(above);
                 if(is_soft_loose(av))write_imp(above,make_grain(av));
             }
+            for(auto d:dirs) {
+                const Vec3 nb{hole.x+d.x,hole.y+d.y,hole.z+d.z};
+                if(valid_voxel_position(nb) && read_imp(nb)==water)static_water_frontier_.insert(nb);
+            }
+            static_water_frontier_.insert(hole);
         }
         std::size_t new_chunks=0;
         for(const auto& [ck,_]:imp_changed)if(!world_.has_chunk(ck))++new_chunks;
@@ -525,14 +602,215 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
         return true;
     };
 
+    auto rotated_cell_world=[](Vec3 origin,const RotationPivot& piv,double angle,Vec3 lp)->Vec3 {
+        const double edge=static_cast<double>(piv.axis==0?piv.pivot.x:piv.pivot.z);
+        const double py=static_cast<double>(piv.pivot.y);
+        const double c=std::cos(angle), s=std::sin(angle);
+        const double u0=(static_cast<double>(piv.axis==0?lp.x:lp.z)+0.5)-edge;
+        const double v0=(static_cast<double>(lp.y)+0.5)-py;
+        const double ur=edge+(u0*c-v0*s);
+        const double vr=py+(u0*s+v0*c);
+        const auto uh=static_cast<std::int64_t>(std::floor(ur));
+        const auto vy=static_cast<std::int64_t>(std::floor(vr));
+        return (piv.axis==0)
+            ? Vec3{origin.x+uh,origin.y+vy,origin.z+lp.z}
+            : Vec3{origin.x+lp.x,origin.y+vy,origin.z+uh};
+    };
+
+    auto shatter_impacting_body=[&](std::uint64_t body_id,std::uint64_t energy_budget,bool severe_vertical,const std::function<bool(Vec3)>& contact_local)->bool {
+        if(energy_budget<120)return false;
+        auto it=std::find_if(bodies_.begin(),bodies_.end(),[&](const StoredBody& sb){return sb.id==body_id;});
+        if(it==bodies_.end() || it->body.cells().size()<4)return false;
+        struct SelfCand { Vec3 lp; Voxel lv; std::uint64_t cost; };
+        std::vector<SelfCand> cands;
+        for(const auto& [lp,lv]:it->body.cells()) {
+            if(!contact_local(lp))continue;
+            const auto cost=body_voxel_self_fracture_cost(it->body,lp,lv,severe_vertical);
+            if(cost>0)cands.push_back({lp,lv,cost});
+        }
+        if(cands.empty())return false;
+        std::sort(cands.begin(),cands.end(),[](const SelfCand& a,const SelfCand& b){
+            if(a.cost!=b.cost)return a.cost<b.cost;
+            if(a.lp.y!=b.lp.y)return a.lp.y<b.lp.y;
+            if(a.lp.z!=b.lp.z)return a.lp.z<b.lp.z;
+            return a.lp.x<b.lp.x;
+        });
+        std::vector<BodyCell> edits;
+        std::vector<std::pair<Vec3,Voxel>> debris;
+        std::uint64_t used=0;
+        const std::size_t max_break=std::min<std::size_t>(64,it->body.cells().size()-1);
+        for(const auto& sc:cands) {
+            if(edits.size()>=max_break || used+sc.cost>energy_budget)continue;
+            edits.push_back({sc.lp,air});
+            used+=sc.cost;
+            if(debris.size()<32) {
+                const Vec3 wp=it->rotation
+                    ? rotated_cell_world(it->body.origin(),it->rotation->pivot(),it->rotation->angle(),sc.lp)
+                    : Vec3{it->body.origin().x+sc.lp.x,it->body.origin().y+sc.lp.y,it->body.origin().z+sc.lp.z};
+                debris.emplace_back(wp,make_grain(sc.lv));
+            }
+        }
+        if(edits.empty())return false;
+        auto parts=it->body.edited(edits);
+        if(!parts)return false;
+        std::vector<StoredBody> next_bodies;
+        next_bodies.reserve(bodies_.size()+parts->size());
+        for(const auto& ob:bodies_)if(ob.id!=body_id)next_bodies.push_back(ob);
+        auto next_id=next_id_;
+        bool kept_parent=false;
+        const bool had_rot=it->rotation.has_value();
+        const RotationPivot saved_piv=had_rot?it->rotation->pivot():RotationPivot{};
+        const double saved_ang=had_rot?it->rotation->angle():0.0;
+        const Vec3 parent_orig=it->body.origin();
+        for(auto& part:*parts) {
+            bool as_grains=false;
+            if(had_rot) {
+                bool only_foliage=true;
+                for(const auto& [pp,pv]:part.cells()){(void)pp;if(!is_foliage(pv)){only_foliage=false;break;}}
+                if(part.cells().size()<=4 || (only_foliage && part.cells().size()<=24))as_grains=true;
+            } else {
+                as_grains=(classify_fragment(part,FragmentPolicy{},default_voxel_mass_grams)==FragmentDisposition::granular);
+            }
+            if(as_grains) {
+                const Vec3 p_orig=part.origin();
+                for(const auto& [pp,pv]:part.cells()) {
+                    if(debris.size()>=96)break;
+                    const Vec3 rel_parent{p_orig.x-parent_orig.x+pp.x,p_orig.y-parent_orig.y+pp.y,p_orig.z-parent_orig.z+pp.z};
+                    const Vec3 wp=had_rot
+                        ? rotated_cell_world(parent_orig,saved_piv,saved_ang,rel_parent)
+                        : Vec3{p_orig.x+pp.x,p_orig.y+pp.y,p_orig.z+pp.z};
+                    debris.emplace_back(wp,make_grain(pv));
+                }
+                continue;
+            }
+            if(next_bodies.size()>=body_limit || (kept_parent && next_id==std::numeric_limits<std::uint64_t>::max()))return false;
+            const std::uint64_t nid=kept_parent?next_id++:body_id;
+            kept_parent=true;
+            if(had_rot) {
+                // Recompute pivot relative to rebased fragment origin so rotation geometry stays continuous!
+                RotationPivot part_piv=saved_piv;
+                part_piv.pivot.x+=parent_orig.x-part.origin().x;
+                part_piv.pivot.y+=parent_orig.y-part.origin().y;
+                part_piv.pivot.z+=parent_orig.z-part.origin().z;
+                auto mot=RotationMotion::restore(part,part_piv,saved_ang,true,[](Vec3){return false;},250000);
+                if(!mot)return false;
+                next_bodies.push_back({nid,std::move(part),std::move(mot)});
+            } else {
+                next_bodies.push_back({nid,std::move(part)});
+            }
+        }
+        std::unordered_set<Vec3,Vec3Hash> new_occ;
+        for(const auto& nb:next_bodies) {
+            if(nb.rotation) {
+                std::vector<Vec3> rocc;
+                if(nb.body.sweep_rotation(nb.rotation->pivot(),nb.rotation->angle(),nb.rotation->angle(),[](Vec3){return false;},250000,&rocc)==RotationCheck::clear)
+                    for(auto q:rocc)new_occ.insert(q);
+            } else {
+                for(const auto& [pp,_]:nb.body.cells())new_occ.insert({nb.body.origin().x+pp.x,nb.body.origin().y+pp.y,nb.body.origin().z+pp.z});
+            }
+        }
+        std::unordered_map<Vec3,Chunk,Vec3Hash> d_changed;
+        for(const auto& [wp,gv]:debris) {
+            if(!valid_voxel_position(wp) || new_occ.contains(wp) || external_blocked(wp))continue;
+            auto a=address_of(wp);
+            auto cit=d_changed.find(a.chunk);
+            if(cit==d_changed.end())cit=d_changed.emplace(a.chunk,world_.chunk(a.chunk)).first;
+            auto& dst=cit->second[index(a.x,a.y,a.z)];
+            if(dst==air)dst=gv;
+        }
+        std::size_t new_cks=0;
+        for(const auto& [ck,_]:d_changed)if(!world_.has_chunk(ck))++new_cks;
+        if(new_cks>world_.remaining_chunks())return false;
+        std::vector<std::pair<Vec3,Chunk>> updates;
+        updates.reserve(d_changed.size());
+        for(auto& e:d_changed)updates.push_back(e);
+        std::string error;
+        if(!storage_.set_scene(world_,updates,next_bodies,error)) {
+            if(storage_.poisoned())throw std::runtime_error("Self fracture transaction failed: "+error);
+            return false;
+        }
+        bodies_=std::move(next_bodies);
+        next_id_=next_id;
+        collision_chunks.clear();
+        occupied.clear();
+        occupancy_cache_.clear();
+        refresh_entities();
+        for(const auto& sb:bodies_)add_body(sb);
+        dirty_=false;
+        refresh_view();
+        next_topple_.clear();
+        return true;
+    };
+
+    const double step_dt=std::clamp(std::isfinite(dt)?dt:0.0,0.0,0.05);
     std::vector<bool> supported;supported.reserve(bodies_.size());
     std::vector<double> landing_speeds(bodies_.size(),0.0);
     for(std::size_t bi=0;bi<bodies_.size();++bi) {
         auto& b=bodies_[bi];
+        auto blocked=[&](Vec3 p){auto it=occupied.find(p);return terrain(p) || external_blocked(p) || (it!=occupied.end() && std::any_of(it->second.begin(),it->second.end(),[&](auto id){return id!=b.id;}));};
+        if(b.rotation) {
+            // Check whether ANY occupied voxel of the tilted body has vertical support below it.
+            // If completely unsupported in mid-air (e.g. chopped upper half of a leaning trunk),
+            // accelerate downward in integer origin.y steps (keeping offset_y == 0 for v10/v11 replicas!).
+            const auto& cur_occ=body_occupancy(b);
+            bool has_vertical_support=false;
+            for(Vec3 q:cur_occ) {
+                const Vec3 below{q.x,q.y-1,q.z};
+                if(!valid_voxel_position(below) || blocked(below)) {has_vertical_support=true;break;}
+            }
+            auto& dyn=body_dynamics_[b.id];
+            if(!has_vertical_support && step_dt>0.0) {
+                const double v0=dyn.tilted_vy;
+                dyn.tilted_vy=std::max(-VoxelBody::fall_terminal_speed,v0-VoxelBody::fall_gravity*step_dt);
+                dyn.tilted_fall_accum+=-(v0+dyn.tilted_vy)*0.5*step_dt;
+                int dropped_steps=0;
+                bool hit_ground=false;
+                while(dyn.tilted_fall_accum>=1.0 && dropped_steps<8) {
+                    const auto& occ_now=body_occupancy(b);
+                    bool can_drop=true;
+                    for(Vec3 q:occ_now) {
+                        const Vec3 below{q.x,q.y-1,q.z};
+                        if(!valid_voxel_position(below) || blocked(below)) {can_drop=false;break;}
+                    }
+                    if(!can_drop) {hit_ground=true;break;}
+                    std::vector<BodyCell> shifted;shifted.reserve(b.body.cells().size());
+                    for(const auto& [lp,lv]:b.body.cells())shifted.push_back({lp,lv});
+                    const Vec3 new_orig{b.body.origin().x,b.body.origin().y-1,b.body.origin().z};
+                    auto moved_body=VoxelBody::create(new_orig,shifted);
+                    if(!moved_body) {hit_ground=true;break;}
+                    auto moved_rot=RotationMotion::restore(*moved_body,b.rotation->pivot(),b.rotation->angle(),false,[](Vec3){return false;},250000);
+                    if(!moved_rot) {hit_ground=true;break;}
+                    b.body=std::move(*moved_body);
+                    b.rotation=std::move(*moved_rot);
+                    occupancy_cache_.erase(b.id);
+                    add_body(b);
+                    dyn.tilted_fall_accum-=1.0;
+                    ++dropped_steps;
+                    moved=true;
+                }
+                if(hit_ground) {
+                    landing_speeds[bi]=std::abs(dyn.tilted_vy);
+                    dyn.tilted_vy=0.0;
+                    dyn.tilted_fall_accum=0.0;
+                    has_vertical_support=true;
+                    if(b.rotation->stopped()) {
+                        if(auto unstopped=RotationMotion::restore(b.body,b.rotation->pivot(),b.rotation->angle(),false,[](Vec3){return false;},250000)) {
+                            b.rotation=std::move(unstopped);
+                            moved=true;
+                        }
+                    }
+                }
+            } else if(has_vertical_support) {
+                if(dyn.tilted_vy<-1e-6)landing_speeds[bi]=std::abs(dyn.tilted_vy);
+                dyn.tilted_vy=0.0;
+                dyn.tilted_fall_accum=0.0;
+            }
+            supported.push_back(false);
+            continue;
+        }
         auto old_origin=b.body.origin();auto old_offset=b.body.offset_y(),old_speed=b.body.velocity_y();
-        auto blocked=[&](Vec3 p){auto it=occupied.find(p);return terrain(p) || external_blocked(p) || (it!=occupied.end() && std::any_of(it->second.end()-it->second.size(),it->second.end(),[&](auto id){return id!=b.id;}));};
         double impact_speed=0;
-        supported.push_back(b.rotation?false:b.body.fall(dt,blocked,&impact_speed));
+        supported.push_back(b.body.fall(dt,blocked,&impact_speed));
         landing_speeds[bi]=impact_speed;
         if(!supported.back() || !(old_origin==b.body.origin()) || old_offset!=b.body.offset_y())pending_impacts_.erase(b.id);
         if(supported.back() && b.body.cells().size()>1 && impact_speed>0) {
@@ -545,50 +823,69 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
             add_body(b);
         }
     }
-    // Vertical crush of fragile world voxels (leaves, snow, ice, thin branches) when a heavy body slams down at speed.
+    // Vertical crush of fragile world voxels (leaves, snow, ice, thin branches) OR self-shatter
+    // of the falling body itself when it slams onto solid ground from substantial height!
     for(std::size_t bi=0;bi<bodies_.size();++bi) {
-        if(!supported[bi] || bodies_[bi].rotation || landing_speeds[bi]<32.0 || bodies_[bi].body.cells().size()<8)continue;
+        if(landing_speeds[bi]<32.0 || bodies_[bi].body.cells().size()<8)continue;
+        if(!bodies_[bi].rotation && !supported[bi])continue;
         const std::uint64_t active_id=bodies_[bi].id;
         const double imp_v=landing_speeds[bi];
         std::uint64_t body_mass=0;
         for(const auto& [lp,lv]:bodies_[bi].body.cells())body_mass+=default_voxel_mass_grams(lv);
         if(body_mass<6000)continue;
         const std::uint64_t avail_e=static_cast<std::uint64_t>(double(body_mass)*(imp_v/32.0)*(imp_v/32.0)*0.40);
-        const Vec3 orig=bodies_[bi].body.origin();
-        std::unordered_set<Vec3,Vec3Hash> under_seen;
-        std::vector<Vec3> crush_targets;
-        std::uint64_t sum_cost=0;
-        bool blocked_by_solid=false;
-        for(const auto& [lp,_]:bodies_[bi].body.cells()) {
-            if(bodies_[bi].body.cells().contains({lp.x,lp.y-1,lp.z}))continue;
-            const Vec3 below{orig.x+lp.x,orig.y+lp.y-1,orig.z+lp.z};
-            if(!under_seen.insert(below).second)continue;
-            auto oit=occupied.find(below);
-            if(!valid_voxel_position(below) || external_blocked(below) ||
-               (oit!=occupied.end() && std::any_of(oit->second.begin(),oit->second.end(),[&](auto id){return id!=active_id;}))) {
-                blocked_by_solid=true;break;
-            }
-            if(!terrain(below))continue;
-            const auto cost=voxel_impact_fracture_cost(world_,below,read_raw_terrain(below),read_raw_terrain);
-            if(cost==0) {blocked_by_solid=true;break;}
-            sum_cost+=cost;
-            crush_targets.push_back(below);
-        }
-        if(!blocked_by_solid && !crush_targets.empty() && sum_cost<=avail_e) {
-            std::unordered_set<Vec3,Vec3Hash> body_occ_only,grain_forbid;
-            for(const auto& [q,_]:occupied){body_occ_only.insert(q);grain_forbid.insert(q);}
-            for(Vec3 q:crush_targets)grain_forbid.insert(q);
-            if(apply_impact_fracture(crush_targets,grain_forbid,body_occ_only,-1,0)) {
-                auto bit=std::find_if(bodies_.begin(),bodies_.end(),[&](const StoredBody& sb){return sb.id==active_id;});
-                if(bit!=bodies_.end()) {
-                    std::vector<BodyCell> keep_cells;keep_cells.reserve(bit->body.cells().size());
-                    for(auto [lp,lv]:bit->body.cells())keep_cells.push_back({lp,lv});
-                    if(auto cont=VoxelBody::restore(bit->body.origin(),keep_cells,bit->body.offset_y(),-imp_v*0.55)) {
-                        bit->body=std::move(*cont);
-                    }
-                    pending_impacts_.erase(active_id);
+        if(!bodies_[bi].rotation) {
+            const Vec3 orig=bodies_[bi].body.origin();
+            std::unordered_set<Vec3,Vec3Hash> under_seen;
+            std::vector<Vec3> crush_targets;
+            std::uint64_t sum_cost=0;
+            bool blocked_by_solid=false;
+            for(const auto& [lp,_]:bodies_[bi].body.cells()) {
+                if(bodies_[bi].body.cells().contains({lp.x,lp.y-1,lp.z}))continue;
+                const Vec3 below{orig.x+lp.x,orig.y+lp.y-1,orig.z+lp.z};
+                if(!under_seen.insert(below).second)continue;
+                auto oit=occupied.find(below);
+                if(!valid_voxel_position(below) || external_blocked(below) ||
+                   (oit!=occupied.end() && std::any_of(oit->second.begin(),oit->second.end(),[&](auto id){return id!=active_id;}))) {
+                    blocked_by_solid=true;break;
                 }
-                dirty_=true;
+                if(!terrain(below))continue;
+                const auto cost=voxel_impact_fracture_cost(world_,below,read_raw_terrain(below),read_raw_terrain);
+                if(cost==0) {blocked_by_solid=true;break;}
+                sum_cost+=cost;
+                crush_targets.push_back(below);
+            }
+            if(!blocked_by_solid && !crush_targets.empty() && sum_cost<=avail_e) {
+                std::unordered_set<Vec3,Vec3Hash> body_occ_only,grain_forbid;
+                for(const auto& [q,_]:occupied){body_occ_only.insert(q);grain_forbid.insert(q);}
+                for(Vec3 q:crush_targets)grain_forbid.insert(q);
+                if(apply_impact_fracture(crush_targets,grain_forbid,body_occ_only,-1,0)) {
+                    auto bit=std::find_if(bodies_.begin(),bodies_.end(),[&](const StoredBody& sb){return sb.id==active_id;});
+                    if(bit!=bodies_.end()) {
+                        std::vector<BodyCell> keep_cells;keep_cells.reserve(bit->body.cells().size());
+                        for(auto [lp,lv]:bit->body.cells())keep_cells.push_back({lp,lv});
+                        if(auto cont=VoxelBody::restore(bit->body.origin(),keep_cells,bit->body.offset_y(),-imp_v*0.55)) {
+                            bit->body=std::move(*cont);
+                        }
+                        pending_impacts_.erase(active_id);
+                    }
+                    dirty_=true;
+                    return true;
+                }
+            }
+        }
+        // High-speed hard ground slam (>= 55 voxels/s, ~15.5m free fall): shatter outer contact voxels of large structures/trees!
+        if(angular_enabled && imp_v>=55.0 && bodies_[bi].body.cells().size()>=48) {
+            std::int64_t min_ly=std::numeric_limits<std::int64_t>::max();
+            for(const auto& [lp,_]:bodies_[bi].body.cells())min_ly=std::min(min_ly,lp.y);
+            const auto& b_ref=bodies_[bi];
+            if(shatter_impacting_body(active_id,avail_e/2,true,[&](Vec3 lp){
+                if(b_ref.rotation) {
+                    const Vec3 wp=rotated_cell_world(b_ref.body.origin(),b_ref.rotation->pivot(),b_ref.rotation->angle(),lp);
+                    return terrain({wp.x,wp.y-1,wp.z}) || terrain(wp);
+                }
+                return lp.y<=min_ly+2 || !b_ref.body.cells().contains({lp.x,lp.y-1,lp.z});
+            })) {
                 return true;
             }
         }
@@ -627,29 +924,89 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
         if(plan.status!=LoadStatus::split)pending_impacts_.erase(b.id);
         break;
     }
-    // One bounded rotation step per tick, round-robin with backoff.
+    // Advance active rotations with CoM torque-driven angular acceleration, automatically unstop
+    // tilted bodies whose obstacle disappeared, commit completed 90-deg turns, and start up to 1 new tip.
+    bool started_new_tip=false;
+    std::size_t active_rot_steps=0;
     for(std::size_t i=0;i<bodies_.size();++i) {
         const auto n=(rotation_cursor_+i)%bodies_.size();auto& b=bodies_[n];
         if(pending_impacts_.contains(b.id))continue;
         if(angular_enabled && b.body.cells().size()>max_angular_voxels)continue;
-        if(b.rotation && (!angular_enabled || b.rotation->stopped() || std::abs(b.rotation->angle())>=1.57079632679489661923))continue;
-        if(!b.rotation && (!supported[n] || (next_topple_.contains(b.id) && grain_tick_<next_topple_[b.id])))continue;
-        rotation_cursor_=(n+1)%bodies_.size();next_topple_[b.id]=grain_tick_+20;
         auto blocked=[&](Vec3 p){auto it=occupied.find(p);return terrain(p) || external_blocked(p) || (it!=occupied.end() && std::any_of(it->second.begin(),it->second.end(),[&](auto id){return id!=b.id;}));};
+        if(b.rotation) {
+            if(!angular_enabled)continue;
+            constexpr double half_pi=1.57079632679489661923;
+            if(std::abs(b.rotation->angle())>=half_pi-1e-7) {
+                if(auto baked=try_commit_quarter_turn(b.body,b.rotation->pivot(),blocked)) {
+                    b.body=std::move(*baked);
+                    b.rotation.reset();
+                    body_dynamics_[b.id].omega=0.0;
+                    occupancy_cache_.erase(b.id);
+                    add_body(b);
+                    moved=true;
+                    geometry_changed=true;
+                }
+                continue;
+            }
+            if(b.rotation->stopped()) {
+                // Probe slightly further along the rotation arc; if the blocking voxel was broken/cleared,
+                // automatically unstop and resume falling!
+                const auto piv=b.rotation->pivot();
+                const double cur_a=b.rotation->angle();
+                const double dir_sign=(piv.sign>0)?-1.0:1.0;
+                const double probe_a=std::clamp(cur_a+dir_sign*0.008,-half_pi,half_pi);
+                if(probe_a!=cur_a && b.body.sweep_rotation(piv,cur_a,probe_a,blocked,64000)==RotationCheck::clear) {
+                    if(auto resumed=RotationMotion::restore(b.body,piv,cur_a,false,blocked,250000)) {
+                        b.rotation=std::move(resumed);
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
+            if(active_rot_steps>=8)continue;
+            ++active_rot_steps;
+        } else {
+            if(started_new_tip)continue;
+            if(!supported[n] || (next_topple_.contains(b.id) && grain_tick_<next_topple_[b.id]))continue;
+            rotation_cursor_=(n+1)%bodies_.size();next_topple_[b.id]=grain_tick_+20;
+            started_new_tip=true;
+        }
         if(angular_enabled) {
             if(!b.rotation) {
                 auto pivot=b.body.tipping_pivot(blocked,default_voxel_mass_grams);
-                if(pivot)b.rotation=RotationMotion::begin(b.body,*pivot,blocked,250000);
+                if(pivot) {
+                    b.rotation=RotationMotion::begin(b.body,*pivot,blocked,250000);
+                    if(b.rotation)body_dynamics_[b.id].omega=0.28;
+                }
             }
             if(b.rotation) {
+                auto& dyn=body_dynamics_[b.id];
+                const double alpha=compute_angular_acceleration(b.body,b.rotation->pivot(),b.rotation->angle());
+                if(dyn.omega<=0.0)dyn.omega=0.35;
+                dyn.omega=std::clamp(dyn.omega+alpha*step_dt,0.28,11.5);
                 auto old=b.rotation->angle();auto old_stopped=b.rotation->stopped();
-                auto result=b.rotation->advance(std::min(dt,.05),1.0,blocked,250000);
+                auto result=b.rotation->advance(std::min(dt,.05),dyn.omega,blocked,250000);
                 if(result==RotationMotion::Step::invalid)throw std::runtime_error("Invalid rotation step");
                 if(b.rotation && (old!=b.rotation->angle() || old_stopped!=b.rotation->stopped())){moved=true;add_body(b);}
-                if(result==RotationMotion::Step::limit && b.rotation->angle()==0) {
+                if(result==RotationMotion::Step::complete) {
+                    if(auto baked=try_commit_quarter_turn(b.body,b.rotation->pivot(),blocked)) {
+                        b.body=std::move(*baked);
+                        b.rotation.reset();
+                        dyn.omega=0.0;
+                        occupancy_cache_.erase(b.id);
+                        add_body(b);
+                        moved=true;
+                        geometry_changed=true;
+                    }
+                } else if(result==RotationMotion::Step::limit && b.rotation->angle()==0) {
                     b.rotation.reset();
+                    dyn.omega=0.0;
                 } else if(b.rotation && result==RotationMotion::Step::stopped &&
                           std::abs(b.rotation->angle())<1.52 && b.body.cells().size()>=14) {
+                    const double impact_omega=dyn.omega;
+                    dyn.omega=0.0;
                     // Check whether the swinging body hit destructible world voxels (foliage, branches,
                     // snow, ice, or another tree's trunk) vs getting wedged in a stronger obstacle.
                     const std::uint64_t active_id=b.id;
@@ -707,8 +1064,9 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                                     };
                                     if(auto resumed=RotationMotion::restore(bit->body,piv,cur_a,false,blk_after,250000)) {
                                         bit->rotation=std::move(resumed);
+                                        body_dynamics_[active_id].omega=std::max(0.35,impact_omega*0.65);
                                         if(bit->rotation->angle()==0) {
-                                            auto step2=bit->rotation->advance(std::min(dt,.05),1.0,blk_after,250000);
+                                            auto step2=bit->rotation->advance(std::min(dt,.05),body_dynamics_[active_id].omega,blk_after,250000);
                                             if(step2==RotationMotion::Step::invalid)throw std::runtime_error("Invalid rotation step");
                                             if(bit->rotation->angle()==0)bit->rotation.reset();
                                         }
@@ -737,15 +1095,29 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                                 dirty_=true;
                                 return true;
                             }
+                        } else if(hit_indestructible && b.body.cells().size()>=48 && impact_omega>=1.1 && avail>=240) {
+                            // Large tree/structure slamming into solid ground or rock: fracture its own outer
+                            // ground-striking leaves and cantilevered branches into debris and separate limbs!
+                            impact_energy_spent_[active_id]=max_budget;
+                            const Vec3 b_orig=b.body.origin();
+                            if(shatter_impacting_body(active_id,avail/2,false,[&](Vec3 lp){
+                                const Vec3 wp=rotated_cell_world(b_orig,piv,next_a,lp);
+                                return !valid_voxel_position(wp) || terrain(wp) || terrain({wp.x,wp.y-1,wp.z});
+                            })) {
+                                return true;
+                            }
                         }
                     }
                     if(b.rotation && b.rotation->stopped() && b.rotation->angle()==0)b.rotation.reset();
-                } else if(b.rotation && result==RotationMotion::Step::stopped && b.rotation->angle()==0) {
-                    b.rotation.reset();
+                } else if(b.rotation && result==RotationMotion::Step::stopped) {
+                    dyn.omega=0.0;
+                    if(b.rotation->angle()==0)b.rotation.reset();
                 }
             }
-        } else if(!b.rotation && b.body.topple(blocked,default_voxel_mass_grams,250000)) {moved=true;geometry_changed=true;occupancy_cache_.erase(b.id);add_body(b);}
-        break;
+        } else if(!b.rotation && b.body.topple(blocked,default_voxel_mass_grams,250000)) {
+            moved=true;geometry_changed=true;occupancy_cache_.erase(b.id);add_body(b);
+            break;
+        }
     }
     if(geometry_changed)refresh_entities();
     if(moved){dirty_=true;refresh_view();}
@@ -792,6 +1164,11 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
             if(!found)continue;
         }
         write(p,air);write(dest,value);
+        for(auto d:dirs) {
+            const Vec3 nb{p.x+d.x,p.y+d.y,p.z+d.z};
+            if(valid_voxel_position(nb) && read(nb)==water)static_water_frontier_.insert(nb);
+        }
+        static_water_frontier_.insert(p);
         Vec3 above{p.x,p.y+1,p.z};
         if(valid_voxel_position(above)) {auto v=read(above);if(is_soft_loose(v))write(above,make_grain(v));}
     }
@@ -803,6 +1180,119 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
         // The full body snapshot and granular moves share the durable journal.
         if(!storage_.set_scene(world_,updates,bodies_,error))throw std::runtime_error("Granular transaction failed: "+error);
         dirty_=false;moved=true;
+    }
+    // Hydrostatic slumping & surface healing of static natural water (`water` == 25)
+    // so digging in lakes/rivers/seas never leaves vertical water walls, dry trenches, or 1/8 puddle blocks.
+    if(!static_water_frontier_.empty() && grain_tick_%2==0) {
+        std::vector<Vec3> wfront(static_water_frontier_.begin(),static_water_frontier_.end());
+        std::sort(wfront.begin(),wfront.end(),[](Vec3 a,Vec3 b){
+            if(a.y!=b.y)return a.y<b.y;
+            if(a.z!=b.z)return a.z<b.z;
+            return a.x<b.x;
+        });
+        std::unordered_set<Vec3,Vec3Hash> next_frontier;
+        std::unordered_map<Vec3,Chunk,Vec3Hash> sw_changed,sw_cache;
+        auto sw_read=[&](Vec3 p)->Voxel {
+            auto a=address_of(p);
+            auto it=sw_changed.find(a.chunk);if(it!=sw_changed.end())return it->second[index(a.x,a.y,a.z)];
+            auto old=sw_cache.find(a.chunk);if(old==sw_cache.end())old=sw_cache.emplace(a.chunk,world_.chunk(a.chunk)).first;
+            return old->second[index(a.x,a.y,a.z)];
+        };
+        auto sw_write=[&](Vec3 p,Voxel v) {
+            auto a=address_of(p);
+            auto it=sw_changed.find(a.chunk);if(it==sw_changed.end())it=sw_changed.emplace(a.chunk,world_.chunk(a.chunk)).first;
+            it->second[index(a.x,a.y,a.z)]=v;
+        };
+        auto sw_free_air=[&](Vec3 p)->bool {
+            return valid_voxel_position(p) && sw_read(p)==air && !world_.has_body_voxel(p) && !external_blocked(p);
+        };
+        auto wake_around=[&](Vec3 c) {
+            next_frontier.insert(c);
+            for(int dz=-1;dz<=1;++dz)for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx) {
+                if(dx==0 && dy==0 && dz==0)continue;
+                const Vec3 q{c.x+dx,c.y+dy,c.z+dz};
+                if(!valid_voxel_position(q))continue;
+                const Voxel qv=sw_read(q);
+                if(qv==water || qv==air)next_frontier.insert(q);
+            }
+        };
+        std::size_t sw_moves=0;
+        for(std::size_t idx=0;idx<wfront.size();++idx) {
+            const Vec3 p=wfront[idx];
+            if(sw_moves>=384) {
+                next_frontier.insert(p);
+                continue;
+            }
+            if(!valid_voxel_position(p))continue;
+            const Voxel pv=sw_read(p);
+            if(pv==air && !world_.has_body_voxel(p) && !external_blocked(p)) {
+                // Heal 1-voxel surface scars resting directly atop deep lake water (`below == water`)
+                // when surrounded on >=2 horizontal sides by `water` at the same level!
+                const Vec3 below{p.x,p.y-1,p.z};
+                const Vec3 above{p.x,p.y+1,p.z};
+                if(valid_voxel_position(below) && sw_read(below)==water &&
+                   (!valid_voxel_position(above) || sw_read(above)==air)) {
+                    unsigned adj_w=0;
+                    for(auto d:lateral) {
+                        const Vec3 nb{p.x+d.x,p.y,p.z+d.z};
+                        if(valid_voxel_position(nb) && sw_read(nb)==water)++adj_w;
+                    }
+                    if(adj_w>=2) {
+                        sw_write(p,water);
+                        wake_around(p);
+                        ++sw_moves;
+                    }
+                }
+                continue;
+            }
+            if(pv!=water)continue;
+            const Vec3 below{p.x,p.y-1,p.z};
+            if(sw_free_air(below)) {
+                sw_write(p,air);sw_write(below,water);
+                wake_around(p);wake_around(below);
+                ++sw_moves;continue;
+            }
+            const unsigned start=static_cast<unsigned>((Vec3Hash{}(p)+grain_tick_)&3u);
+            bool moved_cell=false;
+            for(unsigned j=0;j<4;++j) {
+                const auto d=lateral[(start+j)&3u];
+                const Vec3 side{p.x+d.x,p.y,p.z+d.z};
+                const Vec3 diag{side.x,side.y-1,side.z};
+                if(sw_free_air(side) && sw_free_air(diag)) {
+                    sw_write(p,air);sw_write(diag,water);
+                    wake_around(p);wake_around(diag);
+                    ++sw_moves;moved_cell=true;break;
+                }
+            }
+            if(moved_cell)continue;
+            const Vec3 above{p.x,p.y+1,p.z};
+            const bool has_head=valid_voxel_position(above) && sw_read(above)==water;
+            if(has_head) {
+                for(unsigned j=0;j<4;++j) {
+                    const auto d=lateral[(start+j)&3u];
+                    const Vec3 side{p.x+d.x,p.y,p.z+d.z};
+                    if(sw_free_air(side)) {
+                        sw_write(p,air);sw_write(side,water);
+                        wake_around(p);wake_around(side);
+                        ++sw_moves;break;
+                    }
+                }
+            }
+        }
+        if(!sw_changed.empty()) {
+            std::size_t new_chunks=0;
+            for(const auto& [c,_]:sw_changed)if(!world_.has_chunk(c))++new_chunks;
+            if(new_chunks<=world_.remaining_chunks()) {
+                std::vector<std::pair<Vec3,Chunk>> updates;updates.reserve(sw_changed.size());
+                for(auto& e:sw_changed)updates.push_back(e);
+                std::string error;
+                if(!storage_.set_scene(world_,updates,bodies_,error))throw std::runtime_error("Static water transaction failed: "+error);
+                dirty_=false;moved=true;
+            }
+            static_water_frontier_=std::move(next_frontier);
+        } else {
+            static_water_frontier_.clear();
+        }
     }
     // Finite-volume water. Every eighth is represented in chunk data; no infinite source blocks exist.
     if(!world_.waters().empty() && grain_tick_%2==0) {

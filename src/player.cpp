@@ -4,14 +4,38 @@
 namespace voxgie {
 namespace {
 constexpr double radius = 3.0, height = 18.0, epsilon = 0.0001;
+constexpr double max_horiz_feet = double(player_coordinate_barrier) - radius - 0.01;
+constexpr double min_horiz_feet = -double(player_coordinate_barrier) + radius + 0.01;
+constexpr double max_vert_feet  = double(player_vertical_barrier) - height - 0.01;
+constexpr double min_vert_feet  = -double(player_vertical_barrier) + 0.01;
+
+void clamp_feet_to_barrier(Point& feet, double* vy = nullptr) noexcept {
+    if (!std::isfinite(feet.x)) feet.x = 0.0;
+    if (!std::isfinite(feet.y)) { feet.y = 0.0; if (vy) *vy = 0.0; }
+    if (!std::isfinite(feet.z)) feet.z = 0.0;
+    feet.x = std::clamp(feet.x, min_horiz_feet, max_horiz_feet);
+    feet.z = std::clamp(feet.z, min_horiz_feet, max_horiz_feet);
+    if (feet.y > max_vert_feet) { feet.y = max_vert_feet; if (vy && *vy > 0.0) *vy = 0.0; }
+    if (feet.y < min_vert_feet) { feet.y = min_vert_feet; if (vy && *vy < 0.0) *vy = 0.0; }
+}
 }
 bool player_collides(Point p, const SolidQuery& solid) {
-    auto minx = static_cast<std::int64_t>(std::floor(p.x - radius + epsilon));
-    auto maxx = static_cast<std::int64_t>(std::floor(p.x + radius - epsilon));
-    auto miny = static_cast<std::int64_t>(std::floor(p.y + epsilon));
-    auto maxy = static_cast<std::int64_t>(std::floor(p.y + height - epsilon));
-    auto minz = static_cast<std::int64_t>(std::floor(p.z - radius + epsilon));
-    auto maxz = static_cast<std::int64_t>(std::floor(p.z + radius - epsilon));
+    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return true;
+    const double eps = std::max(epsilon, std::max({std::abs(p.x), std::abs(p.y), std::abs(p.z)}) * 1e-15);
+    if (p.x - radius + eps < -double(player_coordinate_barrier) ||
+        p.x + radius - eps >= double(player_coordinate_barrier) ||
+        p.z - radius + eps < -double(player_coordinate_barrier) ||
+        p.z + radius - eps >= double(player_coordinate_barrier) ||
+        p.y + eps < -double(player_vertical_barrier) ||
+        p.y + height - eps >= double(player_vertical_barrier)) {
+        return true;
+    }
+    auto minx = static_cast<std::int64_t>(std::floor(p.x - radius + eps));
+    auto maxx = static_cast<std::int64_t>(std::floor(p.x + radius - eps));
+    auto miny = static_cast<std::int64_t>(std::floor(p.y + eps));
+    auto maxy = static_cast<std::int64_t>(std::floor(p.y + height - eps));
+    auto minz = static_cast<std::int64_t>(std::floor(p.z - radius + eps));
+    auto maxz = static_cast<std::int64_t>(std::floor(p.z + radius - eps));
     for (auto y=miny; y<=maxy; ++y) for (auto z=minz; z<=maxz; ++z) for (auto x=minx; x<=maxx; ++x)
         if (solid({x,y,z})) return true;
     return false;
@@ -24,6 +48,11 @@ bool player_jump(Player& p, const SolidQuery& solid) {
     return true;
 }
 void move_player(Player& p, double dx, double dz, double vertical, double dt, const SolidQuery& solid) {
+    if (!std::isfinite(dx)) dx = 0.0;
+    if (!std::isfinite(dz)) dz = 0.0;
+    if (!std::isfinite(vertical)) vertical = 0.0;
+    if (!std::isfinite(dt)) dt = 0.0;
+    clamp_feet_to_barrier(p.feet, &p.velocity_y);
     dt = std::clamp(dt, 0.0, 0.05);
     auto horizontal = [&](double x, double z) {
         // Small steps prevent tunnelling and permit walking up one 10 cm voxel.
@@ -59,5 +88,6 @@ void move_player(Player& p, double dx, double dz, double vertical, double dt, co
         }
         p.feet=next;
     }
+    clamp_feet_to_barrier(p.feet, &p.velocity_y);
 }
 }

@@ -540,8 +540,8 @@ std::vector<LodTarget> build_lod_level_targets(const LodLayout& layout, int leve
     struct ColEntry {
         double horiz_d2;
         float approx_r;
-        std::int32_t lx, lz;
-        std::int32_t band_ly0, band_ly1;
+        std::int64_t lx, lz;
+        std::int64_t band_ly0, band_ly1;
     };
     std::vector<ColEntry> cols;
     cols.reserve(std::size_t(std::max<std::int64_t>(0, lx1 - lx0) * std::max<std::int64_t>(0, lz1 - lz0)));
@@ -567,10 +567,10 @@ std::vector<LodTarget> build_lod_level_targets(const LodLayout& layout, int leve
             cols.push_back({
                 horiz_d2,
                 static_cast<float>(std::sqrt(horiz_d2)),
-                static_cast<std::int32_t>(lx),
-                static_cast<std::int32_t>(lz),
-                static_cast<std::int32_t>(band_ly0),
-                static_cast<std::int32_t>(band_ly1)
+                lx,
+                lz,
+                band_ly0,
+                band_ly1
             });
             est_cells += std::size_t(band_ly1 - band_ly0 + 1);
         }

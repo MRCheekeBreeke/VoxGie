@@ -13,11 +13,21 @@ struct CachedChunk {
     const std::uint64_t identity=++serial;
     Chunk blocks{};
     bool empty=true;
+    bool all_opaque_solid=false;
     int uniform=-1;
     std::vector<std::pair<std::size_t,Voxel>> lamps;
     void index_lamps() {
         lamps.clear();
-        for(std::size_t i=0;i<blocks.size();++i) if(blocks[i]>=red_lamp && blocks[i]<=blue_lamp) lamps.push_back({i,blocks[i]});
+        bool solid_ok=true;
+        for(std::size_t i=0;i<blocks.size();++i) {
+            const Voxel v=blocks[i];
+            if(v==air || v==water) solid_ok=false;
+            if(v>=red_lamp && v<=blue_lamp) lamps.push_back({i,v});
+        }
+        all_opaque_solid=solid_ok;
+    }
+    bool is_fully_opaque_solid() const noexcept {
+        return all_opaque_solid || (uniform>0 && uniform!=int(water));
     }
 };
 }
