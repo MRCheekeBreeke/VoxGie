@@ -64,6 +64,7 @@ class VulkanScene {
     std::vector<Vertex> entity_frame_,sun_frame_;
     struct EntityPoseKey {
         std::uint64_t id,revision;Vec3 origin,pivot;double offset,angle;int axis,sign;std::size_t vertices;bool rotating;
+        bool is_6d=false;Vec3d com_pos{},local_com{};Quatd orient{};
         bool operator==(const EntityPoseKey&) const = default;
     };
     std::vector<EntityPoseKey> cached_entity_poses_;
@@ -77,7 +78,7 @@ class VulkanScene {
     std::size_t rejected_meshes_=0;
     std::uint64_t geometry_uploads_=0, geometry_upload_bytes_=0, upload_bytes_=0;
     Vec3 cached_origin_{std::numeric_limits<std::int64_t>::min(),0,0};
-    std::vector<Point> cached_players_;
+    std::vector<AvatarPose> cached_players_;
     std::uint64_t cached_skin_revision_=0;
     std::vector<Vertex> avatar_cache_;
     std::size_t rejected_entities_=0;
@@ -348,7 +349,13 @@ public:
         if(instance_ && vkDestroyInstance_) vkDestroyInstance_(instance_,nullptr);
         if(loader_) SDL_UnloadObject(loader_);
     }
-    const void* render(const std::shared_ptr<const Cache>& snapshot,const EntitySnapshot& entities,const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist,Hit selected,int brush,const std::shared_ptr<const ChunkOrderView>& order) {
+    template<class P> requires std::same_as<P, Point>
+    const void* render(const std::shared_ptr<const Cache>& snapshot,const EntitySnapshot& entities,const std::vector<P>& player_points,Vector eye,double yaw,double pitch,double maxdist,Hit selected,int brush,const std::shared_ptr<const ChunkOrderView>& order) {
+        std::vector<AvatarPose> poses;poses.reserve(player_points.size());
+        for(const auto& pt:player_points)poses.push_back(AvatarPose::from_point(pt));
+        return render(snapshot,entities,poses,eye,yaw,pitch,maxdist,selected,brush,order);
+    }
+    const void* render(const std::shared_ptr<const Cache>& snapshot,const EntitySnapshot& entities,const std::vector<AvatarPose>& players,Vector eye,double yaw,double pitch,double maxdist,Hit selected,int brush,const std::shared_ptr<const ChunkOrderView>& order) {
         try {
             const Cache& cache=*snapshot;
             priority_eye_=eye;farthest_valid_=false;Vec3 eye_chunk{std::int64_t(std::floor(eye.x/16)),std::int64_t(std::floor(eye.y/16)),std::int64_t(std::floor(eye.z/16))};
@@ -443,7 +450,8 @@ public:
                     else {built_entity=true;auto mesh=mesh_entity(*e);install_entity(e->id(),e->revision(),mesh.anchor,encode_entity(mesh));it=entity_meshes_.find(e->id());}
                 }
                 auto pivot=e->rotation_pivot();
-                poses.push_back({e->id(),e->revision(),e->origin(),pivot?pivot->pivot:Vec3{},e->offset_y(),e->rotation_angle(),pivot?pivot->axis:0,pivot?pivot->sign:0,it==entity_meshes_.end()?0:it->second.vertices.size(),bool(pivot)});
+                const auto& p6=e->pose6d();
+                poses.push_back({e->id(),e->revision(),e->origin(),pivot?pivot->pivot:Vec3{},e->offset_y(),e->rotation_angle(),pivot?pivot->axis:0,pivot?pivot->sign:0,it==entity_meshes_.end()?0:it->second.vertices.size(),bool(pivot),bool(p6),p6?p6->com_pos:Vec3d{},p6?p6->local_com:Vec3d{},p6?p6->orient:Quatd{}});
             }
             bool entity_geometry_changed=!entity_frame_valid_ || origin_changed || poses!=cached_entity_poses_;
             if(entity_geometry_changed) {
@@ -455,7 +463,7 @@ public:
                     float dx=float(double(o.x+m.anchor.x)-x_origin),dy=float(double(o.y+m.anchor.y)-y_origin+e->offset_y()),dz=float(double(o.z+m.anchor.z)-z_origin);
                     for(std::size_t i=first;i<entity_frame_.size();++i) {
                         auto& v=entity_frame_[i];
-                        if(e->rotation_pivot()) {
+                        if(e->rotation_pivot() || e->pose6d()) {
                             auto point=e->world_point({double(m.anchor.x)+v.x,double(m.anchor.y)+v.y,double(m.anchor.z)+v.z});
                             auto normal=e->world_direction({v.nx,v.ny,v.nz});
                             v.x=float(point.x-x_origin);v.y=float(point.y-y_origin);v.z=float(point.z-z_origin);
@@ -468,16 +476,15 @@ public:
             const auto avatar_model=active_player_voxel_model();
             bool players_changed=origin_changed || players.size()!=cached_players_.size() ||
                                  avatar_model->skin_revision!=cached_skin_revision_;
-            if(!players_changed) for(std::size_t i=0;i<players.size();++i)
-                if(players[i].x!=cached_players_[i].x || players[i].y!=cached_players_[i].y || players[i].z!=cached_players_[i].z) {players_changed=true;break;}
+            if(!players_changed && players!=cached_players_) players_changed=true;
             if(players_changed) {
                 avatar_cache_.clear();
                 avatar_cache_.reserve(players.size()*avatar_model->quads.size()*6u);
-                for(auto p:players) {
-                    const float bx=float(p.x-x_origin), by=float(p.y-y_origin), bz=float(p.z-z_origin);
-                    for(const auto& q:avatar_model->quads) {
+                for(const auto& pl:players) {
+                    for(const auto& src_q:avatar_model->quads) {
+                        const auto q=PlayerVoxelModel::transform_quad(src_q,pl,x_origin,y_origin,z_origin);
                         for(int vi:{0,1,2,0,2,3}) {
-                            avatar_cache_.push_back({bx+q.p[vi][0],by+q.p[vi][1],bz+q.p[vi][2],q.r,q.g,q.b,0,0,0});
+                            avatar_cache_.push_back({q.p[vi][0],q.p[vi][1],q.p[vi][2],q.r,q.g,q.b,0,0,0});
                         }
                     }
                 }
@@ -538,7 +545,7 @@ public:
             double m[]={sx*right.x,-sy*up.x,k*f.x,f.x,sx*right.y,-sy*up.y,k*f.y,f.y,sx*right.z,-sy*up.z,k*f.z,f.z,-sx*dot(right,rebased_eye),sy*dot(up,rebased_eye),-k*dot(f,rebased_eye)-near_plane*k,-dot(f,rebased_eye)};
             for(int i=0;i<16;++i) push.matrix[i]=float(m[i]);
             push.eye_distance[0]=float(rebased_eye.x);push.eye_distance[1]=float(rebased_eye.y);push.eye_distance[2]=float(rebased_eye.z);push.eye_distance[3]=float(maxdist);
-            push.selection[0]=static_cast<int32_t>(selected.voxel ? selected.cell.x-origin.x : 0);push.selection[1]=static_cast<int32_t>(selected.voxel ? selected.cell.y-origin.y : 0);push.selection[2]=static_cast<int32_t>(selected.voxel ? selected.cell.z-origin.z : 0);push.selection[3]=selected.voxel && !(selected.entity && selected.entity->rotation_pivot())?brush:-1;
+            push.selection[0]=static_cast<int32_t>(selected.voxel ? selected.cell.x-origin.x : 0);push.selection[1]=static_cast<int32_t>(selected.voxel ? selected.cell.y-origin.y : 0);push.selection[2]=static_cast<int32_t>(selected.voxel ? selected.cell.z-origin.z : 0);push.selection[3]=selected.voxel && !(selected.entity && (selected.entity->rotation_pivot() || selected.entity->pose6d()))?brush:-1;
             require(vkResetCommandBuffer_(command_,0),"reset command buffer");
             VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             require(vkBeginCommandBuffer_(command_,&begin),"begin command buffer");

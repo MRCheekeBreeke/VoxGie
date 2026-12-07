@@ -27,22 +27,31 @@ public:
     bool set_scene(World& world,const std::vector<std::pair<Vec3,Chunk>>& chunks,const std::vector<StoredBody>& bodies,std::string& error);
     // Call only after load() has recovered a pending transaction.
     std::vector<StoredBody> load_bodies() const;
+    // Live server gameplay uses atomic temp-write + rename without per-file hardware barriers
+    // so multi-chunk edits (tree felling, active grains) never stall the event loop for seconds.
+    void set_fast_io(bool enabled) noexcept { fast_io_ = enabled; }
+    bool fast_io() const noexcept { return fast_io_; }
+    void flush_durable() noexcept;
     bool poisoned() const noexcept { return poisoned_; }
     const std::filesystem::path& path() const { return directory_; }
 private:
     std::filesystem::path directory_;
     bool preexisting_world_=false;
     bool poisoned_=false;
+    bool fast_io_=false;
     bool body_format_=false;
     bool grain_format_=false;
     bool water_format_=false;
     bool rotation_format_=false;
+    bool rigid6d_format_=false;
     bool write_chunk(World& world, Vec3 c, const Chunk& chunk, std::string& error);
     void recover(World& world);
+    void write_format_metadata();
     void pin_body_format();
     void pin_grain_format();
     void pin_water_format();
     void pin_rotation_format();
+    void pin_rigid6d_format();
     bool commit(World& world,const std::vector<std::pair<Vec3,Chunk>>& chunks,const std::vector<std::uint8_t>* body_snapshot,std::string& error);
 #ifdef _WIN32
     void* lock_handle_ = nullptr;

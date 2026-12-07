@@ -94,7 +94,8 @@ int main(int argc, char** argv) {
     std::string screenshot, early_screenshot, host="127.0.0.1";
     bool exercise=false, fly_smoke=false, graphics_smoke=false, debug_smoke=false, brush_smoke=false, jump_smoke=false,
          gl_smoke=false, external=false, menu_smoke=false, experimental_smoke=false, loading_smoke=false,
-         lan_smoke=false, discover_smoke=false, social_smoke=false, social_menu_smoke=false, worlds_smoke=false;
+         lan_smoke=false, discover_smoke=false, social_smoke=false, social_menu_smoke=false, worlds_smoke=false,
+         third_person_smoke=false;
     std::filesystem::path world_path, worlds_dir, settings_path, secure_key, cert_file, private_file, server_cert;
     std::string nickname_override, secure_identity;
     bool session_logging=true;
@@ -142,6 +143,7 @@ int main(int argc, char** argv) {
         else if(arg=="--social-smoke") social_smoke=true;
         else if(arg=="--social-menu-smoke") {social_menu_smoke=true;social_smoke=true;}
         else if(arg=="--worlds-smoke") worlds_smoke=true;
+        else if(arg=="--third-person-smoke") third_person_smoke=true;
         else if(arg=="--skin" && i+1<argc) {
             PlayerSkin custom_skin=PlayerSkin::default_human();
             if(!custom_skin.load_png(argv[++i])) { std::cerr<<"Invalid player skin PNG\n"; return 1; }
@@ -149,7 +151,7 @@ int main(int argc, char** argv) {
         }
         else { std::cerr<<"Usage: voxgie_game [--port PORT] [--smoke screenshot.ppm] [--skin skin.png]\n";return 1; }
     }
-    if ((exercise || fly_smoke || graphics_smoke || debug_smoke || brush_smoke || jump_smoke || gl_smoke || menu_smoke || experimental_smoke || loading_smoke || lan_smoke || discover_smoke || social_smoke || worlds_smoke || !early_screenshot.empty()) && screenshot.empty()) { std::cerr << "--exercise requires --smoke\n"; return 1; }
+    if ((exercise || fly_smoke || graphics_smoke || debug_smoke || brush_smoke || jump_smoke || gl_smoke || menu_smoke || experimental_smoke || loading_smoke || lan_smoke || discover_smoke || social_smoke || worlds_smoke || third_person_smoke || !early_screenshot.empty()) && screenshot.empty()) { std::cerr << "--exercise requires --smoke\n"; return 1; }
     if(host!="127.0.0.1" && !external) { std::cerr<<"--host requires --port\n";return 1; }
     if (external && !world_path.empty()) { std::cerr << "--world cannot be used with --port\n"; return 1; }
     if((!secure_key.empty() || !cert_file.empty() || !private_file.empty() || !server_cert.empty()) && !external) {std::cerr<<"Secure transport requires --port\n";return 1;}
@@ -1011,6 +1013,10 @@ int main(int argc, char** argv) {
     std::string prev_last_social_msg;
     bool loading=screenshot.empty() || loading_smoke;
     bool have_spawn=false; int loading_count=0,loading_total=0;
+    int camera_mode=0;
+    double local_body_yaw=yaw, local_walk_phase=0.0, local_swing_until=-1.0;
+    Point prev_feet=player.feet;
+    double local_vx=0.0, local_vy=0.0, local_vz=0.0;
     double day_phase=0.23, cloud_time=0.0;
     auto step_time_of_day=[&]() noexcept {
         day_phase+=0.125;
@@ -1027,6 +1033,7 @@ int main(int argc, char** argv) {
 
     if (exercise || fly_smoke || brush_smoke || gl_smoke || worlds_smoke) { SDL_Event key{}; key.type=SDL_KEYDOWN; key.key.keysym.sym=SDLK_f; SDL_PushEvent(&key); }
     if (debug_smoke) { SDL_Event key{}; key.type=SDL_KEYDOWN; key.key.keysym.sym=SDLK_F3; SDL_PushEvent(&key); }
+    if (third_person_smoke) { SDL_Event key{}; key.type=SDL_KEYDOWN; key.key.keysym.sym=SDLK_F5; SDL_PushEvent(&key); }
 
     while(running) {
         auto now=Clock::now(); double dt=std::chrono::duration<double>(now-last).count();last=now;
@@ -1141,6 +1148,7 @@ int main(int argc, char** argv) {
                 if(!paused && key==SDLK_TAB) {show_players=true;continue;}
                 if(!paused && key==SDLK_t) {chat_active=true;chat_notice.clear();chat_input.clear();SDL_SetRelativeMouseMode(SDL_FALSE);SDL_StartTextInput();continue;}
                 if(key==SDLK_F3) { debug=!debug; continue; }
+                if(!paused && key==SDLK_F5) { camera_mode=(camera_mode+1)%3; continue; }
                 if(key==SDLK_ESCAPE) {
                     if(dragging_slider) { dragging_slider=0; save_config(); }
                     if(experimental) experimental=false;
@@ -1224,8 +1232,8 @@ int main(int argc, char** argv) {
                 continue;
             }
             if(!paused && e.type==SDL_MOUSEBUTTONDOWN && (e.button.button==SDL_BUTTON_LEFT || e.button.button==SDL_BUTTON_RIGHT) && network.connected()) {
+                local_swing_until=std::chrono::duration<double>(now.time_since_epoch()).count()+0.30;
                 std::string status;bool entities_ready=false;std::shared_ptr<const EntitySnapshot> entities;auto cache=network.snapshot(status,nullptr,nullptr,&entities,&entities_ready);
-                if(!entities_ready)continue;
                 Vector eye{player.feet.x,player.feet.y+16.2,player.feet.z};
                 const auto& picking=same_entity_geometry(visual_entities,*entities)?visual_entities:*entities;
                 auto hit=trace_scene(*cache,picking,eye,look(yaw,pitch),50,true);
@@ -1234,7 +1242,7 @@ int main(int argc, char** argv) {
                         if(hit.entity)network.remove_entity(hit.entity->id(),hit.entity->revision(),hit.local,brush_radius);
                         else network.remove(hit.cell,brush_radius);
                     }
-                    else if(!(hit.entity && hit.entity->rotation_pivot())) {
+                    else if(!(hit.entity && (hit.entity->rotation_pivot() || hit.entity->pose6d()))) {
                         Vec3 place{hit.cell.x+std::int64_t(hit.normal.x),hit.cell.y+std::int64_t(hit.normal.y),hit.cell.z+std::int64_t(hit.normal.z)};
                         auto a=address_of(place);
                         const Voxel cur_place=sample(*cache,place,false);
@@ -1245,22 +1253,20 @@ int main(int argc, char** argv) {
         }
         if (!running) break;
 
+        const double now_sec=std::chrono::duration<double>(now.time_since_epoch()).count();
         Point spawn;
-        if (network.take_spawn(spawn)) { player.feet=spawn; player.velocity_y=0; have_spawn=true; }
-        Vec3 pos{static_cast<std::int64_t>(std::floor(player.feet.x)),static_cast<std::int64_t>(std::floor(player.feet.y)),static_cast<std::int64_t>(std::floor(player.feet.z))};
-        network.update(address_of(pos).chunk, player.feet, effective_distance(settings.distance));
+        if (network.take_spawn(spawn)) { player.feet=spawn; prev_feet=spawn; player.velocity_y=0; local_vx=local_vy=local_vz=0.0; local_body_yaw=yaw; have_spawn=true; }
         std::vector<SocialPlayer> social_players;std::vector<SocialMessage> social_messages;int social_status=-1;std::uint64_t self_id=0;std::string social_notice;network.social_snapshot(social_players,social_messages,social_status,&self_id,&social_notice);
         std::string status; std::vector<RemotePlayer> authoritative_others; NetworkStats net_stats;bool entities_ready=false;std::shared_ptr<const EntitySnapshot> entities;
         auto cache_snapshot=network.snapshot(status,&authoritative_others,&net_stats,&entities,&entities_ready);const Cache& cache=*cache_snapshot;
-        auto others=player_interpolation.sample(authoritative_others,std::chrono::duration<double>(now.time_since_epoch()).count());
-        if(!entities_ready && network.connected())status="SYNCING ENTITIES";
+        auto others=player_interpolation.sample_avatars(authoritative_others,now_sec);
         const std::string localized_status = translate_status_label(i18n, status);
-        visual_entities=interpolation.sample(*entities,std::chrono::duration<double>(now.time_since_epoch()).count());
+        visual_entities=interpolation.sample(*entities,now_sec);
 
         if(loading) {
             loading_count=loading_total=0;
             if(have_spawn) {
-                auto centre=address_of(pos).chunk;
+                auto centre=address_of({static_cast<std::int64_t>(std::floor(player.feet.x)),static_cast<std::int64_t>(std::floor(player.feet.y)),static_cast<std::int64_t>(std::floor(player.feet.z))}).chunk;
                 for(int y=-1;y<=2;++y) for(int z=-1;z<=1;++z) for(int x=-1;x<=1;++x) {
                     Vec3 c{centre.x+x,centre.y+y,centre.z+z};if(!valid_chunk_position(c)) continue;
                     ++loading_total;if(cache.get(c)) ++loading_count;
@@ -1270,29 +1276,85 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        if(!paused && !loading && !chat_active && network.connected() && entities_ready) {
+        bool is_sprinting=false;
+        prev_feet=player.feet;
+        if(!paused && !loading && !chat_active && network.connected()) {
             if(jump_requested) player_jump(player,[&](Vec3 p){auto v=sample(cache,p,true);return (v!=air && v!=water) || entity_solid(*entities,p) || entity_solid(visual_entities,p);});
             const Uint8* keys=SDL_GetKeyboardState(nullptr);
             double forward=double(keys[SDL_SCANCODE_W])-double(keys[SDL_SCANCODE_S]);
             double strafe=double(keys[SDL_SCANCODE_D])-double(keys[SDL_SCANCODE_A]);
             double length=std::sqrt(forward*forward+strafe*strafe); if(length>1){forward/=length;strafe/=length;}
-            bool sprint=keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL];
-            double speed=35.0*(sprint?2.0:1.0)*std::min(dt,0.05);
+            is_sprinting=(keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL]) && length>0.01;
+            double speed=35.0*((keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL])?2.0:1.0)*std::min(dt,0.05);
             double vertical=double(keys[SDL_SCANCODE_SPACE])-double(keys[SDL_SCANCODE_LSHIFT]||keys[SDL_SCANCODE_RSHIFT]);
-            if(sprint) vertical*=2.0;
+            if(keys[SDL_SCANCODE_LCTRL] || keys[SDL_SCANCODE_RCTRL]) vertical*=2.0;
             move_player(player,(std::sin(yaw)*forward+std::cos(yaw)*strafe)*speed,(std::cos(yaw)*forward-std::sin(yaw)*strafe)*speed,vertical,dt,[&](Vec3 p){auto v=sample(cache,p,true);return (v!=air && v!=water) || entity_solid(*entities,p) || entity_solid(visual_entities,p);});
+        }
+        if(dt>1e-4 && !paused && !loading) {
+            const double inv_dt=1.0/std::max(dt,0.002);
+            local_vx=std::clamp((player.feet.x-prev_feet.x)*inv_dt,-300.0,300.0);
+            local_vy=std::clamp((player.feet.y-prev_feet.y)*inv_dt,-300.0,300.0);
+            local_vz=std::clamp((player.feet.z-prev_feet.z)*inv_dt,-300.0,300.0);
+        } else {
+            local_vx=local_vy=local_vz=0.0;
+        }
+        const auto solid_query=[&](Vec3 p){auto v=sample(cache,p,true);return (v!=air && v!=water) || entity_solid(*entities,p) || entity_solid(visual_entities,p);};
+        const bool local_grounded=!player.flying && std::abs(player.velocity_y)<0.05 &&
+                                  player_collides({player.feet.x,player.feet.y-0.05,player.feet.z},solid_query);
+        Vec3 pos{static_cast<std::int64_t>(std::floor(player.feet.x)),static_cast<std::int64_t>(std::floor(player.feet.y)),static_cast<std::int64_t>(std::floor(player.feet.z))};
+        {
+            std::uint32_t net_flags=avatar_flag_oriented;
+            if(local_grounded) net_flags|=avatar_flag_grounded;
+            if(is_sprinting) net_flags|=avatar_flag_sprinting;
+            if(now_sec<local_swing_until) net_flags|=avatar_flag_swing;
+            network.update(address_of(pos).chunk, player.feet, effective_distance(settings.distance),
+                           yaw, pitch, local_vx, local_vy, local_vz, net_flags);
         }
         if(!paused && !loading && dt>0) {
             const double sim_dt=std::min(dt,0.1);
             day_phase+=sim_dt/600.0;
             day_phase-=std::floor(day_phase);
             cloud_time+=sim_dt;
+            const double lhspeed=std::hypot(local_vx,local_vz);
+            if(lhspeed>0.8) {
+                local_walk_phase=std::fmod(local_walk_phase+sim_dt*std::clamp(lhspeed*0.24,2.5,14.5),6.283185307179586);
+            } else {
+                local_walk_phase-=std::sin(local_walk_phase)*std::clamp(sim_dt*9.0,0.0,0.8);
+            }
         }
         jump_requested=false;
         if(jump_stage) jump_peak=std::max(jump_peak,player.feet.y);
         Vector eye{player.feet.x,player.feet.y+16.2,player.feet.z};
         Hit selected;
-        if(!paused && !loading && !chat_active && network.connected() && entities_ready) selected=trace_scene(cache,visual_entities,eye,look(yaw,pitch),50,true);
+        if(!paused && !loading && !chat_active && network.connected() && camera_mode!=2) selected=trace_scene(cache,visual_entities,eye,look(yaw,pitch),50,true);
+
+        Vector render_eye=eye;
+        double render_yaw=yaw, render_pitch=pitch;
+        std::vector<AvatarPose> render_players=others;
+        if(camera_mode!=0) {
+            const double local_swing_prog=(local_swing_until>now_sec)?(1.0-(local_swing_until-now_sec)/0.30):0.0;
+            const AvatarPose self_pose=evaluate_avatar_kinematics(
+                self_id,player.feet,yaw,pitch,std::hypot(local_vx,local_vz),local_vy,
+                local_grounded,local_walk_phase,local_swing_prog,local_body_yaw,std::min(dt,0.1),true
+            );
+            render_players.push_back(self_pose);
+            const Vector cam_pivot{player.feet.x,player.feet.y+15.6,player.feet.z};
+            constexpr double max_cam_dist=36.0;
+            if(camera_mode==1) {
+                const Vector f_dir=look(yaw,pitch);
+                const Vector back_dir{-f_dir.x,-f_dir.y,-f_dir.z};
+                const auto cam_hit=trace_scene(cache,visual_entities,cam_pivot,back_dir,max_cam_dist,true);
+                const double pull=cam_hit.voxel?std::max(3.5,cam_hit.dist-2.2):max_cam_dist;
+                render_eye={cam_pivot.x+back_dir.x*pull,cam_pivot.y+back_dir.y*pull,cam_pivot.z+back_dir.z*pull};
+            } else {
+                const Vector front_dir=look(yaw,-pitch);
+                const auto cam_hit=trace_scene(cache,visual_entities,cam_pivot,front_dir,max_cam_dist,true);
+                const double pull=cam_hit.voxel?std::max(3.5,cam_hit.dist-2.2):max_cam_dist;
+                render_eye={cam_pivot.x+front_dir.x*pull,cam_pivot.y+front_dir.y*pull,cam_pivot.z+front_dir.z*pull};
+                render_yaw=wrap_angle_rad(yaw+3.14159265358979323846);
+                render_pitch=-pitch;
+            }
+        }
         const int native_dist=effective_distance(settings.distance);
         const int total_dist=effective_total_distance(settings);
         auto render_start=Clock::now();GLSceneTiming gl_timing{};
@@ -1314,7 +1376,7 @@ int main(int argc, char** argv) {
             const double gl_maxdist=double(total_dist*chunk_edge);
             const Vec3 stream_centre_chunk=address_of(pos).chunk;
             SDL_RenderFlush(renderer);
-            gl_scene->render(cache_snapshot,visual_entities,others,eye,yaw,pitch,gl_maxdist,selected,brush_radius,network.order_snapshot(),gl_timing_enabled?&gl_timing:nullptr,native_dist,total_dist,lod_terrain_ver,lod_edits,stream_centre_chunk,day_phase,cloud_time,lod_world_seed,network.optimistic_edit_epoch());
+            gl_scene->render(cache_snapshot,visual_entities,render_players,render_eye,render_yaw,render_pitch,gl_maxdist,selected,brush_radius,network.order_snapshot(),gl_timing_enabled?&gl_timing:nullptr,native_dist,total_dist,lod_terrain_ver,lod_edits,stream_centre_chunk,day_phase,cloud_time,lod_world_seed,network.optimistic_edit_epoch());
             if(!loading) {
                 const double cur_fog=gl_scene->current_fog_distance();
                 if(prev_fog_total_dist==total_dist && prev_fog_dist<=gl_maxdist+0.01 && cur_fog+0.01<prev_fog_dist) fog_regressed=true;
@@ -1328,7 +1390,7 @@ int main(int argc, char** argv) {
         }
         if(!running) break;
         if(!gl_scene) {
-            render_scene(pixels,rw,rh,cache,visual_entities,others,eye,yaw,pitch,settings.distance*double(chunk_edge),selected,brush_radius);SDL_UpdateTexture(tex,nullptr,pixels.data(),rw*4);
+            render_scene(pixels,rw,rh,cache,visual_entities,render_players,render_eye,render_yaw,render_pitch,settings.distance*double(chunk_edge),selected,brush_radius);SDL_UpdateTexture(tex,nullptr,pixels.data(),rw*4);
             SDL_RenderCopy(renderer,tex,nullptr,nullptr);
         }
 #else
@@ -1348,6 +1410,46 @@ int main(int argc, char** argv) {
         }
 
         if(!loading) {
+            // --- 3D-Projected Floating Player Nameplates above Remote Avatars ---
+            if(!others.empty() && !social_players.empty()) {
+                const Vector cam_f=look(render_yaw,render_pitch);
+                const Vector cam_r{std::cos(render_yaw),0.0,-std::sin(render_yaw)};
+                const Vector cam_u{-std::sin(render_yaw)*std::sin(render_pitch),std::cos(render_pitch),-std::cos(render_yaw)*std::sin(render_pitch)};
+                constexpr double aspect=960.0/540.0;
+                for(const auto& rp:others) {
+                    auto sit=std::find_if(social_players.begin(),social_players.end(),[&](const SocialPlayer& sp){return sp.id==rp.id;});
+                    const std::string nick=(sit!=social_players.end() && !sit->nickname.empty())?sit->nickname:("P"+std::to_string(rp.id));
+                    const Vector tag_pos{rp.position.x,rp.position.y+19.8,rp.position.z};
+                    const Vector rel{tag_pos.x-render_eye.x,tag_pos.y-render_eye.y,tag_pos.z-render_eye.z};
+                    const double cz=rel.x*cam_f.x+rel.y*cam_f.y+rel.z*cam_f.z;
+                    if(cz<=0.35 || cz>640.0)continue;
+                    const double cx=rel.x*cam_r.x+rel.y*cam_r.y+rel.z*cam_r.z;
+                    const double cy=rel.x*cam_u.x+rel.y*cam_u.y+rel.z*cam_u.z;
+                    const double ndc_x=cx/(cz*aspect*0.65);
+                    const double ndc_y=cy/(cz*0.65);
+                    if(std::abs(ndc_x)>1.12 || std::abs(ndc_y)>1.12)continue;
+                    const double dist3d=std::sqrt(rel.x*rel.x+rel.y*rel.y+rel.z*rel.z);
+                    bool occluded=false;
+                    if(dist3d>1.0) {
+                        const Vector ray_d{rel.x/dist3d,rel.y/dist3d,rel.z/dist3d};
+                        const auto los=trace_scene(cache,visual_entities,render_eye,ray_d,dist3d,true);
+                        if(los.voxel && los.dist+1.8<dist3d)occluded=true;
+                    }
+                    if(occluded && dist3d>240.0)continue;
+                    const int sx=static_cast<int>(std::lround((ndc_x*0.5+0.5)*960.0));
+                    const int sy=static_cast<int>(std::lround((0.5-ndc_y*0.5)*540.0));
+                    const int tw=std::clamp(measure_ui_text_width(nick,1)+14,32,240);
+                    const int tx=sx-tw/2;
+                    const int ty=sy-16;
+                    const Uint8 bg_a=occluded?Uint8(88):Uint8(178);
+                    const Uint8 bd_a=occluded?Uint8(70):Uint8(145);
+                    const Uint8 fg_a=occluded?Uint8(135):Uint8(255);
+                    rect(renderer,tx,ty,tw,15,{10,22,28,bg_a});
+                    rect_outline(renderer,tx,ty,tw,15,{96,192,158,bd_a});
+                    text_centered(renderer,tx,tw,ty+4,nick,1,{234,248,242,fg_a});
+                }
+            }
+
             // --- Top-Left Frosted Telemetry & Compass Pill ---
             ui_panel(renderer, 8, 6, 444, 36, {15, 32, 39, 214}, {10, 21, 27, 224}, {94, 184, 150, 125});
             const std::string world_banner = "VOXGIE 0.0.6  /  " + (active_world_title.empty() ? i18n.str("hud.world_default") : active_world_title);

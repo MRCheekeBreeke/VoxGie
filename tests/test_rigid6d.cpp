@@ -1,0 +1,404 @@
+#include "voxgie/rigid6d.hpp"
+#include "voxgie/body_storage.hpp"
+#include "voxgie/entity_interpolation.hpp"
+#include "voxgie/entity_mesh.hpp"
+#include "voxgie/entity_replica.hpp"
+#include "voxgie/entity_stream.hpp"
+#include "voxgie/player_interpolation.hpp"
+#include "voxgie/player_model.hpp"
+#include "voxgie/scene.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <string>
+
+#define CHECK(x)                                                                 \
+    do {                                                                         \
+        if (!(x)) {                                                              \
+            std::cerr << "FAIL " << __LINE__ << " " << #x << '\n';               \
+            std::exit(1);                                                        \
+        }                                                                        \
+    } while (0)
+
+using namespace voxgie;
+namespace fs = std::filesystem;
+
+int main() {
+    const auto base_dir = fs::temp_directory_path() /
+        ("voxgie-rigid6d-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(base_dir);
+
+    // 1. 3D Mass Properties & Asymmetric 3x3 Inertia Tensor + SPD Inverse
+    {
+        VoxelBody::Cells l_shape;
+        for (int x = 0; x < 6; ++x) l_shape[{x, 0, 0}] = oak_wood;
+        for (int y = 1; y < 5; ++y) l_shape[{0, y, 0}] = oak_wood;
+        for (int z = 1; z < 4; ++z) l_shape[{0, 4, z}] = stone;
+
+        const MassProps6D mp = MassProps6D::compute(l_shape);
+        CHECK(mp.mass_kg > 12.0 && mp.inv_mass > 0.0);
+        CHECK(std::abs(mp.mass_kg * mp.inv_mass - 1.0) < 1e-12);
+        CHECK(mp.local_com.x > 0.5 && mp.local_com.y > 0.5 && mp.local_com.z > 0.1);
+        // Asymmetric 3D shape must produce non-zero off-diagonal products of inertia.
+        CHECK(std::abs(mp.inertia_local(0, 1)) > 0.05 || std::abs(mp.inertia_local(1, 2)) > 0.05);
+        const Mat3d ident = mp.inertia_local * mp.inv_inertia_local;
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                CHECK(std::abs(ident(r, c) - (r == c ? 1.0 : 0.0)) < 1e-6);
+            }
+        }
+    }
+
+    // 2. Full 6-DOF Ledge Toppling, Arbitrary-Angle Settling, VGO03 Persistence & Reload
+    {
+        const auto ledge_dir = base_dir / "ledge";
+        fs::create_directories(ledge_dir);
+        Quatd saved_orient{};
+        Vec3d saved_com{};
+        {
+            World w;
+            Storage s(ledge_dir);
+            s.load(w);
+            s.set_fast_io(true);
+            std::string err;
+
+            // Anchor platform to natural terrain bedrock so the floor/ledge is true grounded terrain!
+            for (int y = 0; y <= 190; ++y) CHECK(s.set(w, {40, y, 0}, stone, err));
+            for (int x = 34; x <= 62; ++x)
+                for (int z = -10; z <= 10; ++z)
+                    CHECK(s.set(w, {x, 190, z}, stone, err));
+            for (int x = 40; x <= 42; ++x)
+                for (int z = -3; z <= 3; ++z)
+                    for (int y = 191; y <= 195; ++y)
+                        CHECK(s.set(w, {x, y, z}, stone, err));
+            // Diagonal ledge corner (supports only z <= -1 on x=43..44) so overhanging beam twists around BOTH X and Z!
+            for (int x = 43; x <= 44; ++x)
+                for (int z = -3; z <= -1; ++z)
+                    for (int y = 191; y <= 195; ++y)
+                        CHECK(s.set(w, {x, y, z}, stone, err));
+            for (int x = 48; x <= 50; ++x)
+                for (int z = 0; z <= 3; ++z)
+                    for (int y = 191; y <= 192; ++y)
+                        CHECK(s.set(w, {x, y, z}, stone, err));
+
+            // Build a 3D overhanging L-beam held by a single support block at (40, 196, 0) connected to the ledge:
+            // extends far out over the ledge (x=41..51, y=197..198) and asymmetrically in +Z so torque has multiple axes!
+            CHECK(s.set(w, {40, 196, 0}, oak_wood, err));
+            CHECK(s.set(w, {40, 197, 0}, oak_wood, err));
+            for (int x = 41; x <= 51; ++x) {
+                for (int z = -1; z <= 1; ++z) {
+                    CHECK(s.set(w, {x, 197, z}, oak_wood, err));
+                    CHECK(s.set(w, {x, 198, z}, oak_wood, err));
+                }
+            }
+            for (int z = 2; z <= 4; ++z) {
+                CHECK(s.set(w, {50, 197, z}, oak_wood, err));
+                CHECK(s.set(w, {51, 197, z}, oak_wood, err));
+            }
+
+            Scene scene(w, s);
+            scene.set_rigid6d_mode(true);
+            CHECK(scene.break_blocks({40, 196, 0}, 0) == "OK 1\n");
+            CHECK(scene.has_rigid6d());
+            CHECK(scene.bodies().size() == 1);
+            CHECK(scene.bodies()[0].rigid6d.has_value());
+
+            bool saw_multi_axis_rotation = false;
+            for (int step = 0; step < 220; ++step) {
+                scene.tick(0.05, [](Vec3) { return false; });
+                const auto& st = *scene.bodies()[0].rigid6d;
+                const double tilt = 2.0 * std::acos(std::clamp(std::abs(st.orient.w), 0.0, 1.0));
+                if (tilt > 0.15 && (std::abs(st.orient.x) > 0.01 || std::abs(st.orient.y) > 0.01) && std::abs(st.orient.z) > 0.05) {
+                    saw_multi_axis_rotation = true;
+                }
+                if (st.sleeping && step > 30) break;
+            }
+            CHECK(saw_multi_axis_rotation);
+
+            const auto& final_st = *scene.bodies()[0].rigid6d;
+            CHECK(final_st.com_pos.finite() && final_st.orient.finite());
+            // Must not tunnel through floor y=190, and must settle at a genuine non-orthogonal tilt!
+            CHECK(final_st.com_pos.y > 191.2 && final_st.com_pos.y < 200.0);
+            const double final_angle = 2.0 * std::acos(std::clamp(std::abs(final_st.orient.w), 0.0, 1.0));
+            CHECK(final_angle > 0.12);
+            // Not snapped to 0 or 90 degrees:
+            CHECK(std::abs(final_angle - 1.57079632679) > 0.05);
+
+            saved_orient = final_st.orient;
+            saved_com = final_st.com_pos;
+            s.set_fast_io(false);
+            CHECK(scene.checkpoint(err));
+            s.flush_durable();
+        }
+        // Reload from VGO03 on disk and verify exact 6-DOF pose preservation
+        {
+            World w2;
+            Storage s2(ledge_dir);
+            s2.load(w2);
+            Scene scene2(w2, s2);
+            CHECK(scene2.has_rigid6d());
+            CHECK(scene2.bodies().size() == 1 && scene2.bodies()[0].rigid6d.has_value());
+            const auto& reloaded = *scene2.bodies()[0].rigid6d;
+            CHECK((reloaded.com_pos - saved_com).norm() < 1e-9);
+            CHECK(std::abs(reloaded.orient.w - saved_orient.w) < 1e-9);
+            CHECK(std::abs(reloaded.orient.x - saved_orient.x) < 1e-9);
+            CHECK(std::abs(reloaded.orient.y - saved_orient.y) < 1e-9);
+            CHECK(std::abs(reloaded.orient.z - saved_orient.z) < 1e-9);
+        }
+    }
+
+    // 3. Body-to-Body 6-DOF Collision & Two-Way Player <-> 6-DOF Crate Interaction
+    {
+        const auto col_dir = base_dir / "collisions";
+        fs::create_directories(col_dir);
+        World w;
+        Storage s(col_dir);
+        s.load(w);
+        s.set_fast_io(true);
+        std::string err;
+        for (int y = 0; y <= 190; ++y) CHECK(s.set(w, {0, y, 0}, stone, err));
+        for (int x = -20; x <= 25; ++x)
+            for (int z = -20; z <= 20; ++z)
+                CHECK(s.set(w, {x, 190, z}, stone, err));
+
+        // Crate A supported at (0, 191, 0) under x=0..3, y=192..194, z=0..3 (48 oak_wood voxels > 32 grain threshold)
+        CHECK(s.set(w, {0, 191, 0}, oak_wood, err));
+        for (int x = 0; x < 4; ++x)
+            for (int y = 192; y < 195; ++y)
+                for (int z = 0; z < 4; ++z)
+                    CHECK(s.set(w, {x, y, z}, oak_wood, err));
+
+        // Grounded 2x2 stone pillar at x=5..6, z=0..1, y=191..205 + single stone cap (5, 206, 0)
+        // holding Crate B (x=2..5, y=207..209, z=0..3) so Crate B tips off the pillar and crashes onto Crate A!
+        for (int y = 191; y <= 205; ++y)
+            for (int z = 0; z <= 1; ++z)
+                for (int x = 5; x <= 6; ++x)
+                    CHECK(s.set(w, {x, y, z}, stone, err));
+        CHECK(s.set(w, {5, 206, 0}, stone, err));
+        for (int x = 2; x < 6; ++x)
+            for (int y = 207; y < 210; ++y)
+                for (int z = 0; z < 4; ++z)
+                    CHECK(s.set(w, {x, y, z}, oak_wood, err));
+
+        Scene scene(w, s);
+        scene.set_rigid6d_mode(true);
+        CHECK(scene.break_blocks({0, 191, 0}, 0, false) == "OK 1\n");
+        CHECK(scene.bodies().size() >= 1);
+        const double crate_a_initial_x = scene.bodies()[0].rigid6d->com_pos.x;
+        if (scene.bodies().size() == 1) {
+            CHECK(scene.break_blocks({5, 206, 0}, 0, false) == "OK 1\n");
+        }
+        CHECK(scene.bodies().size() == 2);
+        bool crate_a_pushed = false;
+        for (int i = 0; i < 80; ++i) {
+            scene.tick(0.05, [](Vec3) { return false; });
+            if (std::abs(scene.bodies()[0].rigid6d->com_pos.x - crate_a_initial_x) > 0.15) {
+                crate_a_pushed = true;
+            }
+        }
+        CHECK(crate_a_pushed);
+
+        // Now push Crate A horizontally with a moving PlayerActor6D!
+        const double before_push_x = scene.bodies()[0].rigid6d->com_pos.x;
+        const double crate_z = scene.bodies()[0].rigid6d->com_pos.z;
+        for (int i = 0; i < 25; ++i) {
+            const double px = (before_push_x - 3.6) + i * 0.28;
+            scene.set_player_actors({{{px, 191.0, crate_z}, {12.0, 0.0, 0.0}, 3.0, 18.0}});
+            scene.tick(0.05, [](Vec3) { return false; });
+        }
+        CHECK(scene.bodies()[0].rigid6d->com_pos.x > before_push_x + 0.35);
+    }
+
+    // 4. Aggressive Granular (`grain`) Crumbling & Zero-Freeze Tree Felling
+    {
+        const auto tree_dir = base_dir / "tree";
+        fs::create_directories(tree_dir);
+        World w;
+        Storage s(tree_dir);
+        s.load(w);
+        s.set_fast_io(true);
+        std::string err;
+
+        for (int y = 0; y <= 190; ++y) CHECK(s.set(w, {-10, y, 0}, stone, err));
+        for (int x = -24; x <= 24; ++x)
+            for (int z = -24; z <= 24; ++z)
+                CHECK(s.set(w, {x, 190, z}, grass, err));
+
+        // Build a realistic thick tree trunk (3x3x14 = 126 wood voxels) + thin twigs + ~450 canopy leaves
+        // plus an off-center branch weight on +X so the felled tree tips over onto the ground!
+        for (int y = 191; y <= 204; ++y)
+            for (int x = -1; x <= 1; ++x)
+                for (int z = -1; z <= 1; ++z)
+                    CHECK(s.set(w, {x, y, z}, oak_wood, err));
+        // Heavy +X bough so trunk topples sideways when undercut
+        for (int x = 2; x <= 7; ++x)
+            for (int z = -1; z <= 1; ++z)
+                CHECK(s.set(w, {x, 202, z}, oak_wood, err));
+        // Canopy leaves around top + detached small twig cluster that will sever on chop
+        for (int y = 203; y <= 208; ++y)
+            for (int x = -5; x <= 8; ++x)
+                for (int z = -5; z <= 5; ++z)
+                    if (w.get({x, y, z}) == air && (x * x + z * z <= 28))
+                        CHECK(s.set(w, {x, y, z}, oak_leaves, err));
+        // Small 6-voxel splinter branch attached only near base cut zone
+        for (int x = -4; x <= -2; ++x) {
+            CHECK(s.set(w, {x, 192, 0}, oak_wood, err));
+            CHECK(s.set(w, {x, 192, 1}, oak_wood, err));
+        }
+
+        Scene scene(w, s);
+        scene.set_rigid6d_mode(true);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        // Chop base with radius 2: severs trunk, small 6-voxel wood branch, and lower leaves!
+        const auto break_resp = scene.break_blocks({0, 191, 0}, 2);
+        CHECK(break_resp.starts_with("OK "));
+        const auto chop_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        // Must execute without any 2-second disk/fragmentation freeze!
+        CHECK(chop_ms < 250.0);
+
+        // Only the main structural trunk is a rigid 6-DOF body; small wood chips & loose leaves became grains!
+        CHECK(scene.bodies().size() == 1);
+        CHECK(scene.bodies()[0].rigid6d.has_value());
+        CHECK(!w.grains().empty());
+
+        const std::size_t initial_trunk_cells = scene.bodies()[0].body.cells().size();
+        for (int i = 0; i < 140; ++i) {
+            scene.tick(0.05, [](Vec3) { return false; });
+        }
+        // As the trunk topples and hits the ground, canopy leaves shatter into grains!
+        CHECK(scene.bodies()[0].body.cells().size() <= initial_trunk_cells);
+        const double trunk_tilt = 2.0 * std::acos(std::clamp(std::abs(scene.bodies()[0].rigid6d->orient.w), 0.0, 1.0));
+        CHECK(trunk_tilt > 0.35);
+    }
+
+    // 5. Client v12 EntityStream (2048-cell pages + seamless fallback_ready) + EntityInterpolation (SLERP) + 6-DOF Raycast
+    {
+        EntityStream stream(EntityProtocolMode::v12_rigid6d);
+
+        const Quatd q0 = Quatd::from_axis_angle({0.3, 0.8, 0.5}, 0.55);
+        const Quatd q1 = Quatd::from_axis_angle({0.3, 0.8, 0.5}, 1.05);
+        std::ostringstream list1;
+        list1 << std::setprecision(12)
+              << "OK 1 77 1 10.0 25.0 -4.0 1.5 1.5 1.5 "
+              << q0.w << ' ' << q0.x << ' ' << q0.y << ' ' << q0.z
+              << " 1.0 -2.0 0.5 0.1 0.4 -0.2 300";
+        CHECK(stream.apply_list(list1.str()));
+        auto req = stream.next_page();
+        CHECK(req.has_value() && *req == "ENTITY_PAGE 77 1 0 2048");
+
+        // Deliver all 300 cells in ONE single page (>128 old limit!)
+        std::ostringstream page1;
+        page1 << "OK 77 1 0 300 300";
+        std::vector<BodyCell> raw_cells;
+        for (int i = 0; i < 300; ++i) {
+            const int x = i % 10, y = (i / 10) % 6, z = i / 60;
+            page1 << ' ' << x << ' ' << y << ' ' << z << " 7";
+            raw_cells.push_back({{x, y, z}, oak_wood});
+        }
+        CHECK(stream.apply_page(page1.str()));
+        CHECK(stream.complete());
+        CHECK(stream.snapshot().size() == 1 && stream.snapshot()[0]->pose6d().has_value());
+
+        // Advance to revision 2 (e.g. leaves shed or player chipped a block):
+        // snapshot() MUST remain populated via fallback_ready using revision 1's geometry with live 6D pose!
+        std::ostringstream list2;
+        list2 << std::setprecision(12)
+              << "OK 1 77 2 10.2 24.6 -3.9 1.4 1.5 1.5 "
+              << q1.w << ' ' << q1.x << ' ' << q1.y << ' ' << q1.z
+              << " 1.0 -2.5 0.5 0.1 0.4 -0.2 295";
+        CHECK(stream.apply_list(list2.str()));
+        CHECK(!stream.complete());
+        CHECK(stream.snapshot().size() == 1 && stream.snapshot()[0]->pose6d().has_value());
+
+        // Test 6-DOF SLERP interpolation + tilted raycast & occupancy
+        EntityInterpolation interp;
+        EntityInterpolation::Snapshot snap0 = stream.snapshot();
+        (void)interp.sample(snap0, 1.05);
+
+        EntityPose6D target_pose = *snap0[0]->pose6d();
+        target_pose.com_pos = {12.0, 22.0, -3.0};
+        target_pose.orient = Quatd::from_axis_angle({0.0, 0.0, 1.0}, 1.25);
+        auto rep1_opt = EntityReplica::create_6d(77, 2, target_pose, raw_cells);
+        CHECK(rep1_opt.has_value());
+        auto rep1 = std::make_shared<const EntityReplica>(std::move(*rep1_opt));
+        EntityInterpolation::Snapshot snap1{rep1};
+        const auto mid = interp.sample(snap1, 1.075);
+        CHECK(mid.size() == 1 && mid[0]->pose6d().has_value());
+        CHECK(mid[0]->pose6d()->com_pos.x > 10.2 && mid[0]->pose6d()->com_pos.x < 12.0);
+
+        // Raycast directly against a tilted cell of `rep1` from outside along tilted local normal!
+        const EntityPoint cell_center = rep1->world_point({0.5, 0.5, 0.5});
+        const EntityPoint out_dir = rep1->world_direction({0.0, 0.0, -1.0});
+        const EntityPoint ray_orig{
+            cell_center.x + out_dir.x * 4.0,
+            cell_center.y + out_dir.y * 4.0,
+            cell_center.z + out_dir.z * 4.0
+        };
+        const EntityPoint ray_dir{-out_dir.x, -out_dir.y, -out_dir.z};
+        const auto rhit = rep1->trace(ray_orig, ray_dir, 10.0);
+        CHECK(rhit.has_value());
+        CHECK(rhit->local_cell == (Vec3{0, 0, 0}));
+        CHECK(rep1->intersects_cell({
+            static_cast<std::int64_t>(std::floor(cell_center.x)),
+            static_cast<std::int64_t>(std::floor(cell_center.y)),
+            static_cast<std::int64_t>(std::floor(cell_center.z))
+        }));
+    }
+
+    // 6. Articulated PlayerVoxelModel Kinematics, Quad Transform, Raycast & 50 Hz PlayerInterpolation
+    {
+        double body_yaw = 0.0;
+        // Player looking 0.5 rad right & 0.35 rad up while walking & swinging right arm
+        const AvatarPose pose = evaluate_avatar_kinematics(
+            7, {10.0, 40.0, 20.0}, 0.5, 0.35, 28.0, 0.0, true, 1.2, 0.45, body_yaw, 0.02, true
+        );
+        CHECK(pose.oriented);
+        CHECK(std::abs(pose.head_pitch - 0.35) < 1e-6);
+        CHECK(std::abs(pose.body_yaw + pose.head_yaw_rel - 0.5) < 1e-6);
+        CHECK(std::abs(pose.right_leg_pitch) > 0.25 && std::abs(pose.left_leg_pitch) > 0.25);
+        CHECK(pose.right_leg_pitch * pose.left_leg_pitch < 0.0); // counter-phase walk stride
+        // Mining/placing swing lifts right arm noticeably forward/up!
+        CHECK(pose.right_arm_pitch > 0.6);
+
+        const auto model = active_player_voxel_model();
+        CHECK(model && !model->quads.empty());
+        // Verify raycast hits the posed player's rotated head around y = 40 + 16.2 = 56.2
+        double hit_t = 0.0, hnx = 0.0, hny = 0.0, hnz = 0.0;
+        std::uint32_t hit_rgba = 0;
+        CHECK(model->trace_posed_ray(10.0, 56.2, 10.0, 0.0, 0.0, 1.0, pose, 25.0, hit_t, hnx, hny, hnz, hit_rgba));
+        CHECK(hit_t > 5.0 && hit_t < 15.0 && hit_rgba != 0);
+
+        // Verify 10-token v12 STATE parsing & 50 Hz smooth avatar sampling
+        std::vector<RemotePlayer> parsed;
+        CHECK(parse_player_state(
+            "OK 1 42 12.000000 40.000000 30.000000 0.800000 -0.250000 20.000000 0.000000 15.000000 " +
+                std::to_string(avatar_flag_grounded | avatar_flag_swing | avatar_flag_oriented),
+            999, parsed
+        ));
+        CHECK(parsed.size() == 1 && parsed[0].has_pose && parsed[0].id == 42);
+
+        PlayerInterpolation pinterp;
+        const auto sampled0 = pinterp.sample_avatars(parsed, 10.0);
+        CHECK(sampled0.size() == 1 && sampled0[0].oriented);
+
+        std::vector<RemotePlayer> parsed2;
+        CHECK(parse_player_state(
+            "OK 1 42 12.400000 40.000000 30.300000 1.000000 -0.200000 20.000000 0.000000 15.000000 " +
+                std::to_string(avatar_flag_grounded | avatar_flag_swing | avatar_flag_oriented),
+            999, parsed2
+        ));
+        const auto sampled1 = pinterp.sample_avatars(parsed2, 10.03);
+        CHECK(sampled1.size() == 1);
+        CHECK(sampled1[0].right_arm_pitch > 0.4); // remote arm swing active!
+    }
+
+    fs::remove_all(base_dir);
+    std::cout << "6-DOF rigid body physics, granular tree crumbling, VGO03 persistence, v12 streaming and articulated avatars verified\n";
+    return 0;
+}

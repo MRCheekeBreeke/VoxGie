@@ -46,7 +46,7 @@ public:
         std::unique_lock lock(mutex_); done_.wait(lock,[&]{ return finished_==3; });
     }
 };
-void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& cache,const EntitySnapshot& entities,const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist,Hit selected,int brush_radius) {
+void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& cache,const EntitySnapshot& entities,const std::vector<AvatarPose>& players,Vector eye,double yaw,double pitch,double maxdist,Hit selected,int brush_radius) {
     Vector f=look(yaw,pitch),right{std::cos(yaw),0,-std::sin(yaw)};
     Vector up{-std::sin(yaw)*std::sin(pitch),std::cos(pitch),-std::cos(yaw)*std::sin(pitch)};
     const auto avatar_model=players.empty()?nullptr:active_player_voxel_model();
@@ -62,7 +62,7 @@ void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& ca
         if(avatar_model) {
             for (const auto& p:players) {
                 double distance=0.0, nx=0.0, ny=0.0, nz=0.0; std::uint32_t hit_rgba=0u;
-                if (avatar_model->trace_ray(eye.x,eye.y,eye.z,d.x,d.y,d.z,p,hit.dist,distance,nx,ny,nz,hit_rgba)) {
+                if (avatar_model->trace_posed_ray(eye.x,eye.y,eye.z,d.x,d.y,d.z,p,hit.dist,distance,nx,ny,nz,hit_rgba)) {
                     hit.voxel=255;hit.dist=distance;hit.normal={nx,ny,nz};avatar_rgba=hit_rgba;
                 }
             }
@@ -126,3 +126,10 @@ void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& ca
     static RenderWorkers workers;
     workers.run(h,stripe);
 }
+template<class P> requires std::same_as<P, Point>
+inline void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& cache,const EntitySnapshot& entities,const std::vector<P>& player_points,Vector eye,double yaw,double pitch,double maxdist,Hit selected,int brush_radius) {
+    std::vector<AvatarPose> poses;poses.reserve(player_points.size());
+    for(const auto& pt:player_points)poses.push_back(AvatarPose::from_point(pt));
+    render_scene(pixels,w,h,cache,entities,poses,eye,yaw,pitch,maxdist,selected,brush_radius);
+}
+

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <concepts>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -252,10 +253,127 @@ struct PlayerSkin {
     }
 };
 
+enum AvatarAnimFlags : std::uint32_t {
+    avatar_flag_grounded  = 1u << 0,
+    avatar_flag_sprinting = 1u << 1,
+    avatar_flag_swing     = 1u << 2,
+    avatar_flag_crouching = 1u << 3,
+    avatar_flag_oriented  = 1u << 4,
+};
+
+struct AvatarPose {
+    std::uint64_t id = 0;
+    Point position{};
+    double body_yaw = 0.0;
+    double head_yaw_rel = 0.0;
+    double head_pitch = 0.0;
+    double right_arm_pitch = 0.0;
+    double right_arm_roll = 0.0;
+    double left_arm_pitch = 0.0;
+    double left_arm_roll = 0.0;
+    double right_leg_pitch = 0.0;
+    double left_leg_pitch = 0.0;
+    bool oriented = false;
+
+    static AvatarPose from_point(Point p, std::uint64_t pid = 0) noexcept {
+        AvatarPose pose{};
+        pose.id = pid;
+        pose.position = p;
+        pose.oriented = false;
+        return pose;
+    }
+
+    bool operator==(const AvatarPose& o) const noexcept {
+        return id == o.id &&
+               position.x == o.position.x && position.y == o.position.y && position.z == o.position.z &&
+               body_yaw == o.body_yaw && head_yaw_rel == o.head_yaw_rel && head_pitch == o.head_pitch &&
+               right_arm_pitch == o.right_arm_pitch && right_arm_roll == o.right_arm_roll &&
+               left_arm_pitch == o.left_arm_pitch && left_arm_roll == o.left_arm_roll &&
+               right_leg_pitch == o.right_leg_pitch && left_leg_pitch == o.left_leg_pitch &&
+               oriented == o.oriented;
+    }
+};
+
+inline double wrap_angle_rad(double a) noexcept {
+    constexpr double pi = 3.14159265358979323846;
+    constexpr double two_pi = 6.28318530717958647692;
+    a = std::fmod(a + pi, two_pi);
+    if (a < 0.0) a += two_pi;
+    return a - pi;
+}
+
+inline AvatarPose evaluate_avatar_kinematics(std::uint64_t id, Point pos, double yaw, double pitch,
+                                             double horiz_speed, double vy, bool grounded,
+                                             double walk_phase, double swing_progress,
+                                             double& io_body_yaw, double dt, bool oriented = true) noexcept {
+    AvatarPose pose{};
+    pose.id = id;
+    pose.position = pos;
+    pose.oriented = oriented;
+    if (!oriented) return pose;
+
+    // Smooth torso follow: aligns quickly while moving, allows +/-42 deg head look when standing still
+    double diff = wrap_angle_rad(yaw - io_body_yaw);
+    constexpr double max_head_twist = 0.75; // ~43 deg
+    if (horiz_speed > 1.5) {
+        const double rate = std::clamp(dt * 12.0, 0.0, 1.0);
+        io_body_yaw = wrap_angle_rad(io_body_yaw + diff * rate);
+        diff = wrap_angle_rad(yaw - io_body_yaw);
+    }
+    if (diff > max_head_twist) {
+        io_body_yaw = wrap_angle_rad(yaw - max_head_twist);
+        diff = max_head_twist;
+    } else if (diff < -max_head_twist) {
+        io_body_yaw = wrap_angle_rad(yaw + max_head_twist);
+        diff = -max_head_twist;
+    }
+    if (std::abs(diff) > 0.58 && horiz_speed <= 1.5) {
+        const double catchup = std::clamp(dt * 5.0, 0.0, 1.0);
+        io_body_yaw = wrap_angle_rad(io_body_yaw + diff * catchup);
+        diff = wrap_angle_rad(yaw - io_body_yaw);
+    }
+
+    pose.body_yaw = io_body_yaw;
+    pose.head_yaw_rel = std::clamp(diff, -0.85, 0.85);
+    pose.head_pitch = std::clamp(pitch, -1.25, 1.25);
+
+    const double speed_norm = std::clamp(horiz_speed / 44.0, 0.0, 1.35);
+    const double s = std::sin(walk_phase);
+    if (grounded) {
+        const double leg_amp = 0.72 * std::min(speed_norm, 1.15);
+        const double arm_amp = 0.62 * std::min(speed_norm, 1.15);
+        pose.right_leg_pitch =  s * leg_amp;
+        pose.left_leg_pitch  = -s * leg_amp;
+        pose.right_arm_pitch = -s * arm_amp;
+        pose.left_arm_pitch  =  s * arm_amp;
+        pose.right_arm_roll  =  0.04;
+        pose.left_arm_roll   = -0.04;
+    } else {
+        // Natural airborne / jump / fall posture
+        const double air_k = std::clamp(std::abs(vy) / 60.0, 0.25, 1.0);
+        pose.right_leg_pitch =  0.26 * air_k + 0.14 * s * std::min(speed_norm, 1.0);
+        pose.left_leg_pitch  = -0.22 * air_k - 0.14 * s * std::min(speed_norm, 1.0);
+        pose.right_arm_pitch =  0.28 * air_k;
+        pose.left_arm_pitch  =  0.28 * air_k;
+        pose.right_arm_roll  =  0.16 * air_k;
+        pose.left_arm_roll   = -0.16 * air_k;
+    }
+
+    // Break / place / attack right-arm swing arc
+    if (swing_progress > 0.0 && swing_progress < 1.0) {
+        constexpr double pi = 3.14159265358979323846;
+        const double arc = std::sin(std::pow(swing_progress, 0.72) * pi);
+        pose.right_arm_pitch = pose.right_arm_pitch * (1.0 - arc) + (1.35 + 0.30 * pose.head_pitch) * arc;
+        pose.right_arm_roll -= 0.28 * arc;
+    }
+    return pose;
+}
+
 struct PlayerModelQuad {
     float p[4][3]{};
     float nx = 0.0f, ny = 0.0f, nz = 0.0f;
     float r = 1.0f, g = 1.0f, b = 1.0f;
+    std::uint8_t anim_group = 0;
 };
 
 // Anatomical 2.5 cm micro-voxel human figure (24 x 72 x 24 micro-voxels = 0.60 m x 1.80 m x 0.60 m):
@@ -612,15 +730,32 @@ struct PlayerVoxelModel {
                    0xFF000000u;
         };
 
-        m.quads.reserve(768);
-        // Iterate all 6 face directions and run 2D greedy rectangle merging per slice
+        m.quads.reserve(896);
+        auto anim_group_of = [](Part pt) noexcept -> std::uint8_t {
+            switch (pt) {
+                case Part::Head:
+                case Part::HairOuter: return 1u;
+                case Part::RightArm:  return 2u;
+                case Part::LeftArm:   return 3u;
+                case Part::RightLeg:  return 4u;
+                case Part::LeftLeg:   return 5u;
+                default:              return 0u;
+            }
+        };
+        auto group_at = [&](int x, int y, int z) noexcept -> int {
+            if (x < 0 || x >= nx || y < 0 || y >= ny || z < 0 || z >= nz) return -1;
+            const Part pt = m.parts[cell_index(x, y, z)];
+            return (pt == Part::None) ? -1 : static_cast<int>(anim_group_of(pt));
+        };
+
+        // Iterate all 6 face directions and run 2D greedy rectangle merging per slice & articulated limb group
         for (int dir = 0; dir < 6; ++dir) {
             const int axis = dir / 2;
             const int sign = (dir & 1) ? 1 : -1;
             const int dim_s = (axis == 0) ? nx : ((axis == 1) ? ny : nz);
             const int dim_u = (axis == 0) ? nz : nx;
             const int dim_v = (axis == 1) ? nz : ny;
-            std::vector<std::uint32_t> mask(static_cast<std::size_t>(dim_u * dim_v), 0u);
+            std::vector<std::uint64_t> mask(static_cast<std::size_t>(dim_u * dim_v), 0u);
 
             for (int s = 0; s < dim_s; ++s) {
                 std::fill(mask.begin(), mask.end(), 0u);
@@ -629,28 +764,32 @@ struct PlayerVoxelModel {
                         const int ix = (axis == 0) ? s : u;
                         const int iy = (axis == 0) ? v : ((axis == 1) ? s : v);
                         const int iz = (axis == 0) ? u : ((axis == 1) ? v : s);
-                        if (!solid_at(ix, iy, iz)) continue;
+                        const int grp = group_at(ix, iy, iz);
+                        if (grp < 0) continue;
                         const int nix = ix + ((axis == 0) ? sign : 0);
                         const int niy = iy + ((axis == 1) ? sign : 0);
                         const int niz = iz + ((axis == 2) ? sign : 0);
-                        if (solid_at(nix, niy, niz)) continue;
+                        // Cull internal faces within the SAME articulated group, but keep closed caps across joints!
+                        if (group_at(nix, niy, niz) == grp) continue;
                         const std::size_t cidx = cell_index(ix, iy, iz);
-                        mask[static_cast<std::size_t>(v * dim_u + u)] =
+                        const std::uint32_t col =
                             quantize_lit(m.face_colors[cidx][static_cast<std::size_t>(dir)], dir, ix, iy, iz);
+                        mask[static_cast<std::size_t>(v * dim_u + u)] =
+                            static_cast<std::uint64_t>(col) | (static_cast<std::uint64_t>(grp + 1) << 32);
                     }
                 }
 
                 for (int v = 0; v < dim_v; ++v) {
                     for (int u = 0; u < dim_u;) {
-                        const std::uint32_t c = mask[static_cast<std::size_t>(v * dim_u + u)];
-                        if (c == 0u) { ++u; continue; }
+                        const std::uint64_t key = mask[static_cast<std::size_t>(v * dim_u + u)];
+                        if (key == 0u) { ++u; continue; }
                         int w = 1;
-                        while (u + w < dim_u && mask[static_cast<std::size_t>(v * dim_u + u + w)] == c) ++w;
+                        while (u + w < dim_u && mask[static_cast<std::size_t>(v * dim_u + u + w)] == key) ++w;
                         int h = 1;
                         while (v + h < dim_v) {
                             bool ok = true;
                             for (int k = 0; k < w; ++k) {
-                                if (mask[static_cast<std::size_t>((v + h) * dim_u + u + k)] != c) { ok = false; break; }
+                                if (mask[static_cast<std::size_t>((v + h) * dim_u + u + k)] != key) { ok = false; break; }
                             }
                             if (!ok) break;
                             ++h;
@@ -659,7 +798,9 @@ struct PlayerVoxelModel {
                             for (int du = 0; du < w; ++du)
                                 mask[static_cast<std::size_t>((v + dv) * dim_u + u + du)] = 0u;
 
+                        const std::uint32_t c = static_cast<std::uint32_t>(key & 0xFFFFFFFFu);
                         PlayerModelQuad q{};
+                        q.anim_group = static_cast<std::uint8_t>((key >> 32) - 1u);
                         q.r = static_cast<float>(c & 0xFFu) / 255.0f;
                         q.g = static_cast<float>((c >> 8) & 0xFFu) / 255.0f;
                         q.b = static_cast<float>((c >> 16) & 0xFFu) / 255.0f;
@@ -813,6 +954,162 @@ struct PlayerVoxelModel {
             }
         }
         return false;
+    }
+
+    // Transform an articulated quad into camera-rebased world space (pos - origin) with det=+1 rotations.
+    static PlayerModelQuad transform_quad(const PlayerModelQuad& src, const AvatarPose& pose,
+                                          double origin_x, double origin_y, double origin_z) noexcept {
+        const float ox = static_cast<float>(pose.position.x - origin_x);
+        const float oy = static_cast<float>(pose.position.y - origin_y);
+        const float oz = static_cast<float>(pose.position.z - origin_z);
+        if (!pose.oriented) {
+            PlayerModelQuad out = src;
+            for (int i = 0; i < 4; ++i) {
+                out.p[i][0] += ox;
+                out.p[i][1] += oy;
+                out.p[i][2] += oz;
+            }
+            return out;
+        }
+
+        // Joint pivot & local rotation angles in avatar space (front = -Z, right arm = -X, up = +Y)
+        double px = 0.0, py = 0.0, pz = 0.0;
+        double pitch_a = 0.0, roll_z = 0.0, yaw_y = 0.0;
+        switch (src.anim_group) {
+            case 1u: // Head + HairOuter
+                px = 0.0; py = 14.5; pz = 0.0;
+                pitch_a = pose.head_pitch;
+                yaw_y = pose.head_yaw_rel;
+                break;
+            case 2u: // RightArm
+                px = -2.25; py = 12.6; pz = 0.0;
+                pitch_a = pose.right_arm_pitch;
+                roll_z = pose.right_arm_roll;
+                break;
+            case 3u: // LeftArm
+                px = 2.25; py = 12.6; pz = 0.0;
+                pitch_a = pose.left_arm_pitch;
+                roll_z = pose.left_arm_roll;
+                break;
+            case 4u: // RightLeg
+                px = -0.80; py = 7.8; pz = 0.0;
+                pitch_a = pose.right_leg_pitch;
+                break;
+            case 5u: // LeftLeg
+                px = 0.80; py = 7.8; pz = 0.0;
+                pitch_a = pose.left_leg_pitch;
+                break;
+            default:
+                break;
+        }
+
+        const double cp = std::cos(pitch_a), sp = std::sin(pitch_a);
+        const double cr = std::cos(roll_z),  sr = std::sin(roll_z);
+        const double cy_h = std::cos(yaw_y), sy_h = std::sin(yaw_y);
+        const double cb = std::cos(pose.body_yaw), sb = std::sin(pose.body_yaw);
+
+        auto rot_vec = [&](double vx, double vy, double vz) noexcept -> std::array<double, 3> {
+            // 1. Local pitch around X (front -Z tilts +Y when pitch_a > 0)
+            double y1 = vy * cp - vz * sp;
+            double z1 = vy * sp + vz * cp;
+            double x1 = vx;
+            // 2. Local roll around Z (outward arm abduction)
+            double x2 = x1 * cr - y1 * sr;
+            double y2 = x1 * sr + y1 * cr;
+            double z2 = z1;
+            // 3. Head relative yaw around Y
+            //    When yaw increases, look(yaw) = (sin, 0, cos) turns right (+X -> -Z in world, which is -lx -> +lz in local)
+            double x3 =  x2 * cy_h - z2 * sy_h;
+            double z3 =  x2 * sy_h + z2 * cy_h;
+            // 4. Body yaw to world (det = +1: local -Z -> +look(body_yaw), local -X -> +right(body_yaw))
+            double wx = -x3 * cb - z3 * sb;
+            double wz =  x3 * sb - z3 * cb;
+            return {wx, y2, wz};
+        };
+
+        auto rot_point = [&](double lx, double ly, double lz) noexcept -> std::array<float, 3> {
+            const auto d = rot_vec(lx - px, ly - py, lz - pz);
+            // Transform pivot itself by body_yaw only
+            const double pwx = -px * cb - pz * sb;
+            const double pwz =  px * sb - pz * cb;
+            return {
+                static_cast<float>(ox + pwx + d[0]),
+                static_cast<float>(oy + py  + d[1]),
+                static_cast<float>(oz + pwz + d[2])
+            };
+        };
+
+        PlayerModelQuad out = src;
+        for (int i = 0; i < 4; ++i) {
+            const auto wp = rot_point(src.p[i][0], src.p[i][1], src.p[i][2]);
+            out.p[i][0] = wp[0];
+            out.p[i][1] = wp[1];
+            out.p[i][2] = wp[2];
+        }
+        const auto wn = rot_vec(src.nx, src.ny, src.nz);
+        out.nx = static_cast<float>(wn[0]);
+        out.ny = static_cast<float>(wn[1]);
+        out.nz = static_cast<float>(wn[2]);
+        return out;
+    }
+
+    bool trace_posed_ray(double ox, double oy, double oz,
+                         double dx, double dy, double dz,
+                         const AvatarPose& pose, double limit,
+                         double& out_distance,
+                         double& out_nx, double& out_ny, double& out_nz,
+                         std::uint32_t& out_rgba) const noexcept {
+        if (!pose.oriented) {
+            return trace_ray(ox, oy, oz, dx, dy, dz, pose.position, limit,
+                             out_distance, out_nx, out_ny, out_nz, out_rgba);
+        }
+        // Broad-phase sphere/cylinder reject around avatar
+        const double rcx = pose.position.x - ox;
+        const double rcy = (pose.position.y + 9.0) - oy;
+        const double rcz = pose.position.z - oz;
+        const double t_closest = std::clamp(rcx * dx + rcy * dy + rcz * dz, 0.0, limit);
+        const double ex = ox + dx * t_closest - pose.position.x;
+        const double ey = oy + dy * t_closest - (pose.position.y + 9.0);
+        const double ez = oz + dz * t_closest - pose.position.z;
+        if (ex * ex + ez * ez > 64.0 || ey * ey > 144.0) return false;
+
+        bool hit = false;
+        double best_t = limit;
+        for (const auto& src_q : quads) {
+            const PlayerModelQuad q = transform_quad(src_q, pose, 0.0, 0.0, 0.0);
+            const double denom = q.nx * dx + q.ny * dy + q.nz * dz;
+            if (denom >= -1e-8) continue;
+            const double t = ((q.p[0][0] - ox) * q.nx + (q.p[0][1] - oy) * q.ny + (q.p[0][2] - oz) * q.nz) / denom;
+            if (t < 0.0 || t >= best_t) continue;
+            const double hx = ox + dx * t;
+            const double hy = oy + dy * t;
+            const double hz = oz + dz * t;
+            // Point-in-convex-quad test using 4 edge cross products against face normal
+            bool inside = true;
+            for (int i = 0; i < 4; ++i) {
+                const int j = (i + 1) & 3;
+                const double ex_i = q.p[j][0] - q.p[i][0];
+                const double ey_i = q.p[j][1] - q.p[i][1];
+                const double ez_i = q.p[j][2] - q.p[i][2];
+                const double vx_i = hx - q.p[i][0];
+                const double vy_i = hy - q.p[i][1];
+                const double vz_i = hz - q.p[i][2];
+                const double cx_i = ey_i * vz_i - ez_i * vy_i;
+                const double cy_i = ez_i * vx_i - ex_i * vz_i;
+                const double cz_i = ex_i * vy_i - ey_i * vx_i;
+                if (cx_i * q.nx + cy_i * q.ny + cz_i * q.nz < -1e-5) { inside = false; break; }
+            }
+            if (!inside) continue;
+            best_t = t;
+            hit = true;
+            out_distance = t;
+            out_nx = q.nx; out_ny = q.ny; out_nz = q.nz;
+            const std::uint32_t r = static_cast<std::uint32_t>(std::clamp(static_cast<int>(std::lround(q.r * 255.0f)), 0, 255));
+            const std::uint32_t g = static_cast<std::uint32_t>(std::clamp(static_cast<int>(std::lround(q.g * 255.0f)), 0, 255));
+            const std::uint32_t b = static_cast<std::uint32_t>(std::clamp(static_cast<int>(std::lround(q.b * 255.0f)), 0, 255));
+            out_rgba = r | (g << 8) | (b << 16) | 0xFF000000u;
+        }
+        return hit;
     }
 };
 

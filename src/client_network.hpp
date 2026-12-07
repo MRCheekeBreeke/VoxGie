@@ -23,6 +23,8 @@ class Network {
     Vec3 centre_{0,2,0};
     int radius_=4;
     Point position_{8,40,8}, spawn_{};
+    double yaw_=0.0, pitch_=0.0, vx_=0.0, vy_=0.0, vz_=0.0;
+    std::uint32_t anim_flags_=0;
     bool spawn_ready_=false;
     int terrain_version_=0; // zero means the server did not provide world metadata
     std::uint64_t world_seed_=0;
@@ -284,10 +286,13 @@ class Network {
             return true;
         };
         std::string response;
-        if (!request("HELLO 11",response)) { close_fd(); fail("PROTOCOL ERROR"); return; }
-        if(response!="OK VOXGIE 11" && response!="OK VOXGIE 10" && response!="OK VOXGIE 9" && response!="OK VOXGIE 8")
+        if (!request("HELLO 12",response)) { close_fd(); fail("PROTOCOL ERROR"); return; }
+        if(response!="OK VOXGIE 12" && response!="OK VOXGIE 11" && response!="OK VOXGIE 10" && response!="OK VOXGIE 9" && response!="OK VOXGIE 8")
+            if (!request("HELLO 11",response)) { close_fd(); fail("PROTOCOL ERROR"); return; }
+        if(response!="OK VOXGIE 12" && response!="OK VOXGIE 11" && response!="OK VOXGIE 10" && response!="OK VOXGIE 9" && response!="OK VOXGIE 8")
             if(!request("HELLO 10",response)) { close_fd(); fail("PROTOCOL ERROR"); return; }
-        bool angular_mode=response=="OK VOXGIE 11" || response=="OK VOXGIE 10";
+        const bool rigid6d_mode=(response=="OK VOXGIE 12");
+        bool angular_mode=rigid6d_mode || response=="OK VOXGIE 11" || response=="OK VOXGIE 10";
         if(!angular_mode && response!="OK VOXGIE 9" && response!="OK VOXGIE 8")
             if(!request("HELLO 9",response)) {close_fd();fail("PROTOCOL ERROR");return;}
         const bool entity_mode=angular_mode || response=="OK VOXGIE 9";
@@ -323,7 +328,9 @@ class Network {
         std::uint64_t social_cursor=0;int social_ping=-1;std::vector<SocialPlayer> logged_social_players;
         auto last_social=Clock::time_point{},last_chat_send=Clock::time_point{};
         auto last_state=Clock::time_point{}, last_revision_check=Clock::time_point{},last_entities=Clock::time_point{};
-        EntityStream entity_stream(angular_mode);
+        EntityStream entity_stream(rigid6d_mode ? EntityProtocolMode::v12_rigid6d
+                                 : angular_mode ? EntityProtocolMode::v11_angular
+                                                : EntityProtocolMode::v9_vertical);
         bool chunk_entity_supported=entity_mode,chunk_sky_supported=entity_mode,state_entity_supported=entity_mode;
         bool chunk_entity_confirmed=false;
         std::unordered_map<Vec3,Entry,Vec3Hash> chunks;
@@ -420,6 +427,17 @@ class Network {
         auto publish_entities=[&](bool force_publish=false) {
             const bool complete=entity_stream.complete();
             if(!complete) {
+                if(rigid6d_mode) {
+                    auto partial=entity_stream.snapshot();
+                    if(!partial.empty()) {
+                        auto objects=std::make_shared<const EntitySnapshot>(std::move(partial));
+                        published_entities=objects;
+                        std::lock_guard lock(mutex_);
+                        entities_ready_=false;
+                        entities_=std::move(objects);
+                        return;
+                    }
+                }
                 std::lock_guard lock(mutex_);
                 entities_ready_=false;
                 return; // Retain the previous visible objects until replacement is complete.
@@ -515,13 +533,29 @@ class Network {
             }
             // Align staggered periodic polls without waiting: one may run up to
             // 50 ms early, but neither an entity refresh nor a page is delayed.
+            auto format_state_args=[&]() {
+                Point pos; double yaw=0,pitch=0,vx=0,vy=0,vz=0; std::uint32_t flags=0;
+                {
+                    std::lock_guard lock(mutex_);
+                    pos=position_; yaw=yaw_; pitch=pitch_;
+                    vx=vx_; vy=vy_; vz=vz_; flags=anim_flags_;
+                }
+                if(!rigid6d_mode) {
+                    return " "+std::to_string(pos.x)+" "+std::to_string(pos.y)+" "+std::to_string(pos.z);
+                }
+                std::ostringstream ss;
+                ss<<std::setprecision(9)<<' '<<pos.x<<' '<<pos.y<<' '<<pos.z
+                  <<' '<<yaw<<' '<<pitch<<' '<<vx<<' '<<vy<<' '<<vz<<' '<<flags;
+                return ss.str();
+            };
+            const auto entity_period=rigid6d_mode?std::chrono::milliseconds(50):std::chrono::milliseconds(100);
+            const auto state_period=rigid6d_mode?std::chrono::milliseconds(20):std::chrono::milliseconds(100);
             const auto now=Clock::now();
-            const bool entity_due=entity_stream.refresh_needed() || now-last_entities>=std::chrono::milliseconds(100);
-            const bool state_due=now-last_state>=std::chrono::milliseconds(100);
-            if(state_entity_supported && ((entity_due && now-last_state>=std::chrono::milliseconds(50)) ||
-                                          (state_due && now-last_entities>=std::chrono::milliseconds(50)))) {
-                Point pos; {std::lock_guard lock(mutex_);pos=position_;}
-                auto args=" "+std::to_string(pos.x)+" "+std::to_string(pos.y)+" "+std::to_string(pos.z);
+            const bool entity_due=entity_stream.refresh_needed() || now-last_entities>=entity_period;
+            const bool state_due=now-last_state>=state_period;
+            if(state_entity_supported && ((entity_due && now-last_state>=(rigid6d_mode?std::chrono::milliseconds(18):std::chrono::milliseconds(50))) ||
+                                          (state_due && now-last_entities>=(rigid6d_mode?std::chrono::milliseconds(40):std::chrono::milliseconds(50))))) {
+                auto args=format_state_args();
                 if(!request("STATE_ENTITY"+args,response)) {fail("CONNECTION LOST");break;}
                 if(response=="ERR command" || response=="ERR capacity")state_entity_supported=false;
                 else {
@@ -533,13 +567,20 @@ class Network {
                     publish_entities();last_state=last_entities=Clock::now();
                 }
             }
-            if(entity_mode && (entity_stream.refresh_needed() || Clock::now()-last_entities>=std::chrono::milliseconds(100))) {
+            if(entity_mode && (entity_stream.refresh_needed() || Clock::now()-last_entities>=entity_period)) {
                 if(!request("ENTITY_LIST",response) || !entity_stream.apply_list(response)) {fail("ENTITY LIST ERROR");break;}
                 publish_entities();last_entities=Clock::now();
             }
-            if(entity_mode) if(auto cmd=entity_stream.next_page()) {
-                if(!request(*cmd,response) || !entity_stream.apply_page(response)) {fail("ENTITY PAGE ERROR");break;}
-                publish_entities();
+            if(entity_mode) {
+                bool page_failed=false;
+                const int page_burst=rigid6d_mode?12:4;
+                for(int pi=0;pi<page_burst;++pi) {
+                    auto cmd=entity_stream.next_page();
+                    if(!cmd)break;
+                    if(!request(*cmd,response) || !entity_stream.apply_page(response)) {page_failed=true;break;}
+                    publish_entities();
+                }
+                if(page_failed) {fail("ENTITY PAGE ERROR");break;}
             }
             if (Clock::now()-last_revision_check >= std::chrono::milliseconds(500)) {
                 if (!revision_seen) {
@@ -568,9 +609,8 @@ class Network {
                 last_revision_check=Clock::now();
                 { std::lock_guard lock(mutex_); ++stats_.revision_checks; }
             }
-            if (Clock::now()-last_state >= std::chrono::milliseconds(100)) {
-                Point pos; { std::lock_guard lock(mutex_); pos=position_; }
-                auto state="STATE "+std::to_string(pos.x)+" "+std::to_string(pos.y)+" "+std::to_string(pos.z);
+            if (Clock::now()-last_state >= state_period) {
+                auto state="STATE"+format_state_args();
                 if (!request(state,response)) { fail("CONNECTION LOST"); break; }
                 std::vector<RemotePlayer> others;
                 if(!parse_player_state(response,id,others)) {fail("STATE ERROR");break;}
@@ -705,8 +745,9 @@ class Network {
             }
             if (!have) {
                 publish_cache_snapshot(!scan_pending);
-                if(!scan_pending) {
-                    auto wait=std::chrono::milliseconds(15);
+                const bool entity_pages_pending=entity_mode && !entity_stream.complete();
+                if(!scan_pending && !entity_pages_pending) {
+                    auto wait=rigid6d_mode?std::chrono::milliseconds(8):std::chrono::milliseconds(15);
                     {
                         std::lock_guard clock_guard(cache_mutex_);
                         if(cache_generation_!=snapshot_generation_) {
@@ -1118,6 +1159,18 @@ public:
         }
         if(moved) wake_cv_.notify_one();
     }
+    void update(Vec3 c, Point p, int radius, double yaw, double pitch, double vx, double vy, double vz, std::uint32_t anim_flags) {
+        bool moved=false;
+        {
+            std::lock_guard lock(mutex_);
+            moved=!(centre_==c) || radius_!=radius;
+            centre_=c; position_=p; radius_=radius;
+            yaw_=yaw; pitch_=pitch;
+            vx_=vx; vy_=vy; vz_=vz;
+            anim_flags_=anim_flags;
+        }
+        if(moved) wake_cv_.notify_one();
+    }
     bool take_spawn(Point& p) { std::lock_guard lock(mutex_); if(!spawn_ready_) return false; p=spawn_; spawn_ready_=false; return true; }
     std::shared_ptr<const Cache> snapshot(std::string& message, std::vector<RemotePlayer>* players=nullptr, NetworkStats* stats=nullptr, std::shared_ptr<const EntitySnapshot>* entities=nullptr, bool* ready=nullptr) {
         std::lock_guard lock(mutex_);
@@ -1143,7 +1196,7 @@ public:
                 seq=++next_edit_seq_;
                 edits_.push_back({p,radius,air,0,0,seq});
                 queued=true;
-                predict=connected_ && entities_ready_;
+                predict=connected_;
             } else {
                 message_="EDIT QUEUE FULL";
             }
@@ -1160,7 +1213,7 @@ public:
                 seq=++next_edit_seq_;
                 edits_.push_back({p,0,material,0,0,seq});
                 queued=true;
-                predict=connected_ && entities_ready_;
+                predict=connected_;
             } else {
                 message_="EDIT QUEUE FULL";
             }

@@ -304,7 +304,7 @@ Hit trace_scene(const Cache& cache,const EntitySnapshot& entities,Vector pos,Vec
         if(result && result->distance<hit.dist) {
             auto p=result->local_cell;
             auto centre=entity->world_point({double(p.x)+.5,double(p.y)+.5,double(p.z)+.5});
-            if(!entity->rotation_pivot())centre.y-=entity->offset_y();
+            if(!entity->rotation_pivot() && !entity->pose6d())centre.y-=entity->offset_y();
             auto n=entity->world_direction({double(result->normal.x),double(result->normal.y),double(result->normal.z)});
             hit={result->material,{std::int64_t(std::floor(centre.x)),std::int64_t(std::floor(centre.y)),std::int64_t(std::floor(centre.z))},
                  {n.x,n.y,n.z},result->distance,entity.get(),p,result->normal};

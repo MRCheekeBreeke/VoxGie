@@ -1,5 +1,6 @@
 #pragma once
 #include "voxgie/rigid_body.hpp"
+#include "voxgie/rigid6d.hpp"
 #include <optional>
 #include <memory>
 #include <vector>
@@ -15,16 +16,29 @@ struct EntityRayHit {
     Voxel material=air;
     double distance=0;
 };
+struct EntityPose6D {
+    Vec3d com_pos{};
+    Vec3d local_com{};
+    Quatd orient{1.0, 0.0, 0.0, 0.0};
+    Vec3d lin_vel{};
+    Vec3d ang_vel{};
+};
 class EntityReplica {
 public:
     static std::optional<EntityReplica> create(std::uint64_t id,std::uint64_t revision,
         Vec3 origin,double offset_y,const std::vector<BodyCell>& cells);
+    static std::optional<EntityReplica> create_6d(std::uint64_t id,std::uint64_t revision,
+        const EntityPose6D& pose,const std::vector<BodyCell>& cells);
     bool set_pose(Vec3 origin,double offset_y);
     // Rotation is around a body-local pivot in the X/Y or Z/Y plane. The
     // optional broad-phase occupancy is rebuilt atomically for this pose.
     bool set_rotation(std::optional<RotationPivot> pivot,double angle=0);
     std::optional<RotationPivot> rotation_pivot() const noexcept {return rotation_;}
     double rotation_angle() const noexcept {return angle_;}
+
+    bool set_pose6d(const EntityPose6D& pose) noexcept;
+    const std::optional<EntityPose6D>& pose6d() const noexcept { return pose6d_; }
+
     EntityPoint world_point(EntityPoint local) const noexcept;
     EntityPoint local_point(EntityPoint world) const noexcept;
     EntityPoint world_direction(EntityPoint local) const noexcept;
@@ -37,6 +51,8 @@ public:
     std::uint64_t revision() const noexcept {return revision_;}
     Vec3 origin() const noexcept {return origin_;}
     double offset_y() const noexcept {return offset_y_;}
+    Vec3 local_min() const noexcept {return min_;}
+    Vec3 local_max() const noexcept {return max_;}
     const VoxelBody::Cells& cells() const noexcept {return *cells_;}
     // Conservative cell occupancy, covering both voxel rows for a fractional Y.
     bool intersects_cell(Vec3 world_cell) const noexcept;
@@ -51,5 +67,6 @@ private:
     std::optional<RotationPivot> rotation_;
     double angle_=0;
     std::shared_ptr<const std::unordered_set<Vec3,Vec3Hash>> rotated_occupancy_;
+    std::optional<EntityPose6D> pose6d_;
 };
 }

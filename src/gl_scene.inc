@@ -730,7 +730,13 @@ public:
     std::uint64_t mesh_builds() const {return mesh_builds_;}
     std::size_t gpu_bytes() const {return gpu_bytes_;}
     bool entity_budget_hit() const {return rejected_entities_>0;}
-    void render(const std::shared_ptr<const Cache>& cache_snapshot, const EntitySnapshot& entities,const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist, Hit selected,int brush, const std::shared_ptr<const ChunkOrderView>& order, GLSceneTiming* timing=nullptr, int native_chunks=0, int total_chunks=0, TerrainVersion terrain_version=TerrainVersion::biomes, const std::shared_ptr<const LodEditSnapshot>& lod_edits=nullptr, std::optional<Vec3> stream_centre=std::nullopt, double day_phase=0.25, double cloud_time=0.0, std::uint64_t world_seed=0, std::optional<std::uint64_t> optimistic_edit_epoch=std::nullopt) {
+    template<class P> requires std::same_as<P, Point>
+    void render(const std::shared_ptr<const Cache>& cache_snapshot, const EntitySnapshot& entities,const std::vector<P>& player_points,Vector eye,double yaw,double pitch,double maxdist, Hit selected,int brush, const std::shared_ptr<const ChunkOrderView>& order, GLSceneTiming* timing=nullptr, int native_chunks=0, int total_chunks=0, TerrainVersion terrain_version=TerrainVersion::biomes, const std::shared_ptr<const LodEditSnapshot>& lod_edits=nullptr, std::optional<Vec3> stream_centre=std::nullopt, double day_phase=0.25, double cloud_time=0.0, std::uint64_t world_seed=0, std::optional<std::uint64_t> optimistic_edit_epoch=std::nullopt) {
+        std::vector<AvatarPose> poses;poses.reserve(player_points.size());
+        for(const auto& pt:player_points)poses.push_back(AvatarPose::from_point(pt));
+        render(cache_snapshot,entities,poses,eye,yaw,pitch,maxdist,selected,brush,order,timing,native_chunks,total_chunks,terrain_version,lod_edits,stream_centre,day_phase,cloud_time,world_seed,optimistic_edit_epoch);
+    }
+    void render(const std::shared_ptr<const Cache>& cache_snapshot, const EntitySnapshot& entities,const std::vector<AvatarPose>& players,Vector eye,double yaw,double pitch,double maxdist, Hit selected,int brush, const std::shared_ptr<const ChunkOrderView>& order, GLSceneTiming* timing=nullptr, int native_chunks=0, int total_chunks=0, TerrainVersion terrain_version=TerrainVersion::biomes, const std::shared_ptr<const LodEditSnapshot>& lod_edits=nullptr, std::optional<Vec3> stream_centre=std::nullopt, double day_phase=0.25, double cloud_time=0.0, std::uint64_t world_seed=0, std::optional<std::uint64_t> optimistic_edit_epoch=std::nullopt) {
         if(timing)*timing={};
         const auto frame_now=Clock::now();
         double frame_dt=0.016;
@@ -1528,7 +1534,28 @@ public:
             const auto& m=it->second;auto o=e->origin();
             auto x=o.x+m.anchor.x,y=o.y+m.anchor.y,z=o.z+m.anchor.z;
             if(enable_biome_tint && biome_uv_transform_>=0) {
-                uniform3f_(biome_uv_transform_,float((double(x)-biome_x0)/biome_span),float((double(z)-biome_z0)/biome_span),biome_scale_f);
+                const double bx=e->pose6d()?e->pose6d()->com_pos.x:double(x);
+                const double bz=e->pose6d()?e->pose6d()->com_pos.z:double(z);
+                uniform3f_(biome_uv_transform_,float((bx-biome_x0)/biome_span),float((bz-biome_z0)/biome_span),biome_scale_f);
+            }
+            if(const auto& p6=e->pose6d()) {
+                set_phase(
+                    float(static_cast<std::uint64_t>(m.anchor.x)&63u),
+                    float(static_cast<std::uint64_t>(m.anchor.y)&63u),
+                    float(static_cast<std::uint64_t>(m.anchor.z)&63u));
+                glPushMatrix_();
+                glTranslated_(p6->com_pos.x-x_origin,p6->com_pos.y-y_origin,p6->com_pos.z-z_origin);
+                Quatd q=p6->orient.normalized();
+                if(q.w<0.0)q={-q.w,-q.x,-q.y,-q.z};
+                const double s=std::sqrt(q.x*q.x+q.y*q.y+q.z*q.z);
+                if(s>1e-9) {
+                    constexpr double rad_to_deg=360.0/3.14159265358979323846;
+                    glRotated_(std::atan2(s,q.w)*rad_to_deg,q.x/s,q.y/s,q.z/s);
+                }
+                glTranslated_(double(m.anchor.x)-p6->local_com.x,double(m.anchor.y)-p6->local_com.y,double(m.anchor.z)-p6->local_com.z);
+                draw_vertices(m.buffer,m.count);
+                glPopMatrix_();
+                continue;
             }
             set_phase(
                 float(static_cast<std::uint64_t>(x)&63u),
@@ -1747,10 +1774,10 @@ public:
             const auto avatar_model=active_player_voxel_model();
             extra.reserve(extra.size()+players.size()*avatar_model->quads.size()*6u);
             for(const auto& pl:players) {
-                const float bx=float(pl.x-x_origin), by=float(pl.y-y_origin), bz=float(pl.z-z_origin);
-                for(const auto& q:avatar_model->quads) {
+                for(const auto& src_q:avatar_model->quads) {
+                    const auto q=PlayerVoxelModel::transform_quad(src_q,pl,x_origin,y_origin,z_origin);
                     for(int vi:{0,1,2,0,2,3}) {
-                        extra.push_back({bx+q.p[vi][0],by+q.p[vi][1],bz+q.p[vi][2],q.r,q.g,q.b,1.0f,0,0,0});
+                        extra.push_back({q.p[vi][0],q.p[vi][1],q.p[vi][2],q.r,q.g,q.b,1.0f,q.nx,q.ny,q.nz});
                     }
                 }
             }
@@ -1767,7 +1794,7 @@ public:
                     const Voxel sv=sample(cache,p,false);
                     if(sv==air || sv==water) continue;
                 }
-                if(selected.entity && selected.entity->rotation_pivot()) {
+                if(selected.entity && (selected.entity->rotation_pivot() || selected.entity->pose6d())) {
                     Vec3 local{selected.local.x+x,selected.local.y+y,selected.local.z+z};
                     constexpr int corners[8][3]={{0,0,0},{1,0,0},{1,1,0},{0,1,0},{0,0,1},{1,0,1},{1,1,1},{0,1,1}};
                     EntityPoint points[8];
