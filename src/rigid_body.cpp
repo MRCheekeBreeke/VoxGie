@@ -8,7 +8,7 @@
 
 namespace voxgie {
 namespace {
-constexpr std::array<Vec3,6> directions={Vec3{1,0,0},Vec3{-1,0,0},Vec3{0,1,0},Vec3{0,-1,0},Vec3{0,0,1},Vec3{0,0,-1}};
+constexpr std::array<Vec3,6> directions={Vec3{0,-1,0},Vec3{1,0,0},Vec3{-1,0,0},Vec3{0,0,1},Vec3{0,0,-1},Vec3{0,1,0}};
 bool less(Vec3 a,Vec3 b) {if(a.y!=b.y)return a.y<b.y;if(a.z!=b.z)return a.z<b.z;return a.x<b.x;}
 bool fits(Vec3 origin,Vec3 p) {
     return valid_voxel_position(origin) &&
@@ -50,7 +50,9 @@ StructureComponent find_structure(Vec3 seed,const StructureQuery& query,std::siz
             if(value==StructureCell::unknown){unknown=true;continue;}
             if(value!=StructureCell::rigid)continue;
             if(seen.size()>=max_cells)return {StructureStatus::limit,{}};
-            seen.insert(q);pending.push_back(q);
+            seen.insert(q);
+            if(d.y<0)pending.push_front(q);
+            else pending.push_back(q);
         }
     }
     if(unknown)return {StructureStatus::unknown,{}};
@@ -60,7 +62,7 @@ StructureComponent find_structure(Vec3 seed,const StructureQuery& query,std::siz
 std::optional<VoxelBody> VoxelBody::create(Vec3 origin,const std::vector<BodyCell>& cells) {
     if(cells.empty() || cells.size()>max_voxels || !valid_voxel_position(origin))return std::nullopt;
     VoxelBody body;body.origin_=origin;body.cells_.reserve(cells.size());
-    for(const auto& c:cells) if(!fits(origin,c.position) || c.material==air || c.material>blue_lamp || !body.cells_.emplace(c.position,c.material).second)return std::nullopt;
+    for(const auto& c:cells) if(!fits(origin,c.position) || !is_solid_material(c.material) || !body.cells_.emplace(c.position,c.material).second)return std::nullopt;
     if(components(body.cells_).size()!=1)return std::nullopt;
     return body;
 }
@@ -74,7 +76,7 @@ std::optional<std::vector<VoxelBody>> VoxelBody::edited(const std::vector<BodyCe
     if(edits.size()>max_voxels)return std::nullopt;
     auto copy=cells_;std::unordered_set<Vec3,Vec3Hash> changed;
     for(const auto& edit:edits) {
-        if(!fits(origin_,edit.position) || (edit.material!=air && offset_y_>0 && !fits(origin_,{edit.position.x,edit.position.y+1,edit.position.z})) || edit.material>blue_lamp || !changed.insert(edit.position).second)return std::nullopt;
+        if(!fits(origin_,edit.position) || (edit.material!=air && offset_y_>0 && !fits(origin_,{edit.position.x,edit.position.y+1,edit.position.z})) || (edit.material!=air && !is_solid_material(edit.material)) || !changed.insert(edit.position).second)return std::nullopt;
         if(edit.material==air)copy.erase(edit.position);else copy[edit.position]=edit.material;
     }
     if(copy.size()>max_voxels)return std::nullopt;

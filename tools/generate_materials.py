@@ -9,7 +9,18 @@ from pathlib import Path
 root = Path(__file__).resolve().parents[1]
 out = root/'assets'/'materials'; out.mkdir(parents=True, exist_ok=True)
 size=64
-materials=[('grass',(91,133,69)),('dirt',(130,94,65)),('stone',(137,140,140)),('sand',(202,186,139)),('gravel',(119,116,109)),('bark',(91,68,47)),('wood',(174,139,91)),('leaves',(68,130,52)),('spruce_bark',(83,64,50)),('spruce_wood',(170,140,100)),('spruce_leaves',(44,96,65)),('pine_bark',(115,75,48)),('pine_wood',(196,157,106)),('pine_leaves',(76,118,59)),('birch_bark',(210,207,189)),('birch_wood',(220,203,166)),('birch_leaves',(118,151,67)),('maple_bark',(98,80,68)),('maple_wood',(191,158,120)),('maple_leaves',(160,112,47)),('snow',(224,233,237)),('red_lamp',(218,74,67)),('green_lamp',(76,206,93)),('blue_lamp',(75,125,222)),('water',(48,123,181))]
+materials=[
+    ('grass',(91,133,69)),('dirt',(130,94,65)),('stone',(137,140,140)),('sand',(202,186,139)),('gravel',(119,116,109)),
+    ('bark',(91,68,47)),('wood',(174,139,91)),('leaves',(68,130,52)),
+    ('spruce_bark',(83,64,50)),('spruce_wood',(170,140,100)),('spruce_leaves',(44,96,65)),
+    ('pine_bark',(115,75,48)),('pine_wood',(196,157,106)),('pine_leaves',(76,118,59)),
+    ('birch_bark',(210,207,189)),('birch_wood',(220,203,166)),('birch_leaves',(118,151,67)),
+    ('maple_bark',(98,80,68)),('maple_wood',(191,158,120)),('maple_leaves',(160,112,47)),
+    ('snow',(224,233,237)),('red_lamp',(218,74,67)),('green_lamp',(76,206,93)),('blue_lamp',(75,125,222)),('water',(48,123,181)),
+    ('clay',(152,132,121)),('silt',(104,98,88)),('peat',(70,56,43)),('moss',(74,126,56)),('podzol',(118,82,50)),
+    ('limestone',(205,199,180)),('sandstone',(198,166,114)),('terracotta',(182,102,72)),('slate',(88,96,104)),
+    ('granite',(158,138,132)),('basalt',(66,68,74)),('ice',(164,210,238))
+]
 def png(path, pixels):
     def chunk(kind,data): return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data)&0xffffffff)
     scan=b''.join(b'\0'+bytes(c for p in pixels[y*size:(y+1)*size] for c in p) for y in range(size))

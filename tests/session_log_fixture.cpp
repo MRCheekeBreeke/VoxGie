@@ -14,6 +14,11 @@ int main(int argc,char** argv) {
     log.request("client","127.0.0.1","CHAT \xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82", "OK");
     for(int i=0;i<520;++i)log.request("client","local","CHUNK_ENTITY "+std::to_string(i)+" 2 3 -1", "C SAME | OK 0");
     log.request("client","local","CHUNK_ENTITY 1 2 3 -1", "ERR range");
+    // A peer can claim success for malformed input; never trust it to sanitize arguments.
+    log.request("client","local","CHUNK_ENTITY SECRET_NEVER_LOG_THIS", "OK");
+    log.request("client","local","STATE 1 2 3 SECRET_NEVER_LOG_THIS", "ERR arguments");
+    log.request("client","local","GET 1 2 3", "ERR SECRET_NEVER_LOG_THIS");
+    log.request("client","local","GET 1 2 3", "");
     for(int i=0;i<520;++i)log.local_chunk_snapshot("client",i,2,3,-1,7,"ok",true);
     log.write("malformed",{{"text",std::string("\xff\n\"",3)}});
     std::vector<std::thread> workers;

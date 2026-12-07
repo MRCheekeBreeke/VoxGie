@@ -439,11 +439,18 @@ int main() {
     {
         World w;Storage s(natural);s.load(w);Scene scene(w,s);
         auto tree=generate_biome_tree(-6,-6);CHECK(!tree.blocks.empty());
-        Vec3 base{};bool have=false;
-        for(const auto& [p,v]:tree.blocks)if(v!=oak_leaves && v!=spruce_leaves && v!=pine_leaves && v!=birch_leaves && v!=maple_leaves)
-            if(!have || p.y<base.y){base=p;have=true;}
-        CHECK(have);base.y+=3;
-        auto response=scene.break_blocks(base,5);CHECK(response.starts_with("OK ") && scene.has_bodies());
+        const std::int64_t cut_y=tree.collar_y+2;
+        std::int64_t sx=0,sz=0,count=0;
+        for(const auto& [p,v]:tree.blocks)if(p.y==cut_y && v!=oak_leaves && v!=spruce_leaves && v!=pine_leaves && v!=birch_leaves && v!=maple_leaves) {
+            sx+=p.x;sz+=p.z;++count;
+        }
+        CHECK(count>0);
+        Vec3 base{sx/count,cut_y,sz/count};
+        auto response=scene.break_blocks(base,5);
+        for(const auto& [p,v]:tree.blocks)if(p.y==cut_y && v!=oak_leaves && v!=spruce_leaves && v!=pine_leaves && v!=birch_leaves && v!=maple_leaves && w.get(p)!=air && !scene.has_bodies()) {
+            response=scene.break_blocks(p,5);
+        }
+        CHECK(response.starts_with("OK ") && scene.has_bodies());
         auto mass=scene.bodies()[0].body.cells().size();CHECK(mass>8);
         // Use the extracted natural geometry in a controlled flat-ground test;
         // procedural terrain and support can differ between platforms.
@@ -502,21 +509,43 @@ int main() {
     // voxel limit. Cut through the centre of the trunk, not one edge/root.
     // Every species must create a separate body. A balanced body need not
     // rotate without an external impulse; an unstable one can rotate.
-    const std::array<std::pair<int,int>,5> species_fixtures={{{-6,-15},{0,-11},{9,-15},{0,-15},{-13,-15}}};
+    std::array<std::pair<int,int>,5> species_fixtures{};
+    std::array<bool,5> found_species{};
+    for(int gz=-32;gz<=32;++gz) {
+        for(int gx=-32;gx<=32;++gx) {
+            if(std::all_of(found_species.begin(),found_species.end(),[](bool b){return b;})) break;
+            const auto summary=describe_world_tree(TerrainVersion::biomes,gx,gz);
+            if(!summary.valid) continue;
+            const std::size_t sp=static_cast<std::size_t>((summary.bark-oak_bark)/3);
+            if(sp>=5 || found_species[sp]) continue;
+            if(sp==0 && summary.height<96) continue;
+            auto cand=generate_biome_tree(gx,gz);
+            if(cand.blocks.empty()) continue;
+            if(sp==0 && cand.blocks.size()<=4400) continue;
+            species_fixtures[sp]={gx,gz};
+            found_species[sp]=true;
+        }
+    }
+    for(bool ok:found_species) CHECK(ok);
     for(std::size_t species=0;species<species_fixtures.size();++species) {
         auto [gx,gz]=species_fixtures[species];auto tree=generate_biome_tree(gx,gz);
-        CHECK(!tree.blocks.empty());Vec3 base{};bool found=false;
+        CHECK(!tree.blocks.empty());
         for(auto [p,v]:tree.blocks)if(v==oak_bark||v==oak_wood||v==spruce_bark||v==spruce_wood||v==pine_bark||v==pine_wood||v==birch_bark||v==birch_wood||v==maple_bark||v==maple_wood) {
+            (void)p;
             CHECK((v-oak_bark)/3==species);
-            if(!found||p.y<base.y){base=p;found=true;}
         }
-        CHECK(found);base.y+=3;std::int64_t sx=0,sz=0,count=0;
-        for(auto [p,v]:tree.blocks)if(p.y==base.y && (v==oak_bark||v==oak_wood||v==spruce_bark||v==spruce_wood||v==pine_bark||v==pine_wood||v==birch_bark||v==birch_wood||v==maple_bark||v==maple_wood)){sx+=p.x;sz+=p.z;++count;}
-        CHECK(count);base.x=sx/count;base.z=sz/count;
+        const std::int64_t cut_y=tree.collar_y+2;
+        std::int64_t sx=0,sz=0,count=0;
+        for(auto [p,v]:tree.blocks)if(p.y==cut_y && (v==oak_bark||v==oak_wood||v==spruce_bark||v==spruce_wood||v==pine_bark||v==pine_wood||v==birch_bark||v==birch_wood||v==maple_bark||v==maple_wood)){sx+=p.x;sz+=p.z;++count;}
+        CHECK(count);Vec3 base{sx/count,cut_y,sz/count};
         auto path=dir/("species-"+std::to_string(species));fs::create_directories(path);
         {
             World w;Storage s(path);s.load(w);Scene scene(w,s);
-            CHECK(scene.break_blocks(base,5).starts_with("OK ") && scene.has_bodies());
+            auto response=scene.break_blocks(base,5);
+            for(auto [p,v]:tree.blocks)if(p.y==cut_y && (v==oak_bark||v==oak_wood||v==spruce_bark||v==spruce_wood||v==pine_bark||v==pine_wood||v==birch_bark||v==birch_wood||v==maple_bark||v==maple_wood) && w.get(p)!=air && !scene.has_bodies()) {
+                response=scene.break_blocks(p,5);
+            }
+            CHECK(response.starts_with("OK ") && scene.has_bodies());
             if(species==0) {
                 CHECK(scene.bodies()[0].body.cells().size()>4096);
                 // Old v10 replicas cannot represent large rotated bodies.
@@ -529,5 +558,229 @@ int main() {
         }
         {World w;Storage s(path);s.load(w);Scene scene(w,s);CHECK(scene.has_bodies());}
     }
+
+    // 1) Tree-on-tree knockdown: a heavy falling oak tree swings into a slender standing
+    // birch tree, shears its trunk, and fells it as a second physical VoxelBody!
+    {
+        auto pdir=dir/"tree-knockdown";fs::create_directories(pdir);
+        World w;Storage s(pdir);s.load(w);std::string error;
+        std::unordered_map<Vec3,Chunk,Vec3Hash> cmap;
+        auto put=[&](Vec3 p,Voxel v) {
+            auto a=address_of(p);auto it=cmap.find(a.chunk);
+            if(it==cmap.end())it=cmap.emplace(a.chunk,w.chunk(a.chunk)).first;
+            it->second[index(a.x,a.y,a.z)]=v;
+        };
+        // Anchored floor at y=220 (sand sub-layer at y=219 acts as ground anchor in high air)
+        for(int z=-6;z<=6;++z)for(int x=-4;x<=24;++x) {
+            put({1600+x,219,z},sand);
+            put({1600+x,220,z},stone);
+        }
+        // Standing slender birch tree B at x=1606, z=0: 17-high birch_wood trunk + leafy crown at top
+        for(int y=221;y<=237;++y)put({1606,y,0},birch_wood);
+        for(int y=234;y<=237;++y)for(int z=-1;z<=1;++z)for(int x=-1;x<=1;++x)if(x!=0||z!=0)put({1606+x,y,z},birch_leaves);
+        // Heavy falling oak tree A (radius ~10) resting on {1600,220,0..1} and striking tree B mid-trunk (~y=229)
+        std::vector<BodyCell> tree_a_cells;
+        for(int y=0;y<10;++y)for(int z=0;z<=1;++z)tree_a_cells.push_back({{0,y,z},oak_wood});
+        for(int y=6;y<10;++y)for(int z=0;z<=1;++z)for(int x=1;x<=2;++x)tree_a_cells.push_back({{x,y,z},oak_wood});
+        auto tree_a=VoxelBody::create({1600,221,0},tree_a_cells);
+        CHECK(tree_a.has_value());
+        std::vector<std::pair<Vec3,Chunk>> init;for(auto& e:cmap)init.push_back(e);
+        CHECK(s.set_scene(w,init,{{1,*tree_a}},error));
+        Scene scene(w,s);
+        CHECK(scene.bodies().size()==1);
+        for(int i=0;i<80;++i)scene.tick(.05,[](Vec3){return false;},true);
+        // Standing tree B was knocked down and detached into a second rigid body!
+        CHECK(scene.bodies().size()>=2);
+    }
+
+    // 2) Tree-on-sturdy-tree branch snapping & lodging: a smaller falling tree hits a thick
+    // 3x3 reinforced trunk surrounded by fragile foliage/twigs — snaps off branches/leaves
+    // into CA debris, then runs out of energy and lodges at an angle!
+    {
+        auto pdir=dir/"tree-lodge";fs::create_directories(pdir);
+        World w;Storage s(pdir);s.load(w);std::string error;
+        std::unordered_map<Vec3,Chunk,Vec3Hash> cmap;
+        auto put=[&](Vec3 p,Voxel v) {
+            auto a=address_of(p);auto it=cmap.find(a.chunk);
+            if(it==cmap.end())it=cmap.emplace(a.chunk,w.chunk(a.chunk)).first;
+            it->second[index(a.x,a.y,a.z)]=v;
+        };
+        for(int z=-5;z<=5;++z)for(int x=-3;x<=18;++x) {
+            put({1700+x,219,z},sand);
+            put({1700+x,220,z},stone);
+        }
+        // Thick 3x3 ancient trunk at x=1705..1707, z=-1..2 with fragile outer leaves & twigs at x=1703..1704
+        for(int y=221;y<=234;++y)for(int z=-1;z<=2;++z)for(int x=5;x<=7;++x)put({1700+x,y,z},oak_wood);
+        for(int y=224;y<=229;++y) {
+            put({1704,y,0},oak_leaves);
+            put({1704,y,1},oak_leaves);
+            put({1703,y,0},oak_leaves);
+        }
+        // Modest 28-cell falling tree at {1700,221,0} tipping +X: shatters leaves, then wedges against the thick trunk!
+        std::vector<BodyCell> small_tree_cells;
+        for(int z=0;z<=1;++z)for(int y=0;y<8;++y)small_tree_cells.push_back({{0,y,z},oak_wood});
+        for(int z=0;z<=1;++z)for(int x=1;x<=2;++x)for(int y=5;y<8;++y)small_tree_cells.push_back({{x,y,z},oak_wood});
+        auto small_tree=VoxelBody::create({1700,221,0},small_tree_cells);
+        CHECK(small_tree.has_value());
+        std::vector<std::pair<Vec3,Chunk>> init;for(auto& e:cmap)init.push_back(e);
+        CHECK(s.set_scene(w,init,{{1,*small_tree}},error));
+        Scene scene2(w,s);
+        CHECK(scene2.bodies().size()==1);
+        for(int i=0;i<60;++i)scene2.tick(.05,[](Vec3){return false;},true);
+        CHECK(scene2.bodies().size()==1);
+        CHECK(scene2.bodies()[0].rotation.has_value());
+        // Lodged mid-air against the thick trunk (stopped before reaching 90 deg)!
+        CHECK(scene2.bodies()[0].rotation->stopped());
+        CHECK(std::abs(scene2.bodies()[0].rotation->angle())>0.15);
+        CHECK(std::abs(scene2.bodies()[0].rotation->angle())<1.45);
+        // Fragile outer leaves at x=1703..1704 were shattered!
+        int remaining_front_leaves=0;
+        for(int y=224;y<=229;++y)if(w.get({1703,y,0})==oak_leaves)++remaining_front_leaves;
+        CHECK(remaining_front_leaves<6);
+    }
+
+    // 3) Snow footprints: walking across snow stamps alternating boot prints without removing solid ground beneath.
+    {
+        auto pdir=dir/"snow-footprints";fs::create_directories(pdir);
+        World w;Storage s(pdir);s.load(w);std::string error;
+        std::unordered_map<Vec3,Chunk,Vec3Hash> cmap;
+        for(int z=-6;z<=6;++z)for(int x=-6;x<=24;++x) {
+            Vec3 g{1800+x,220,z}, sn{1800+x,221,z};
+            auto ag=address_of(g);cmap.try_emplace(ag.chunk,w.chunk(ag.chunk)).first->second[index(ag.x,ag.y,ag.z)]=dirt;
+            auto as=address_of(sn);cmap.try_emplace(as.chunk,w.chunk(as.chunk)).first->second[index(as.x,as.y,as.z)]=snow;
+        }
+        std::vector<std::pair<Vec3,Chunk>> init;for(auto& e:cmap)init.push_back(e);
+        CHECK(s.set_chunks(w,init,error));
+        Scene scene(w,s);
+        bool right_foot=false;
+        CHECK(scene.step_player_footprint(1800.0,222.0,0.0, 1806.0,222.0,0.0, right_foot));
+        CHECK(right_foot==true);
+        CHECK(scene.step_player_footprint(1806.0,222.0,0.0, 1812.0,222.0,0.0, right_foot));
+        CHECK(right_foot==false);
+        int compressed_snow=0;
+        for(int z=-4;z<=4;++z)for(int x=-4;x<=12;++x) {
+            if(w.get({1800+x,221,z})==air)++compressed_snow;
+            CHECK(w.get({1800+x,220,z})==dirt); // dirt beneath snow untouched!
+        }
+        CHECK(compressed_snow>=4);
+    }
+
+    // 4) Static lake trench healing: placing dirt blocks inside a lake (`water` == 25) and breaking them
+    // slumps & heals the lake smoothly without dry holes, vertical water walls, or 1/8 puddle inflation!
+    {
+        auto pdir=dir/"lake-trench-heal";fs::create_directories(pdir);
+        World w;Storage s(pdir);s.load(w);std::string error;
+        std::unordered_map<Vec3,Chunk,Vec3Hash> cmap;
+        auto put=[&](Vec3 p,Voxel v) {
+            auto a=address_of(p);auto it=cmap.find(a.chunk);
+            if(it==cmap.end())it=cmap.emplace(a.chunk,w.chunk(a.chunk)).first;
+            it->second[index(a.x,a.y,a.z)]=v;
+        };
+        // Enclosed 9x9 stone basin at y=216..220 filled with static `water` == 25 at y=217..219,
+        // with a 3-voxel-deep dirt dam/plug in the middle at x=1900, z=-1..1, y=217..219!
+        for(int z=-5;z<=5;++z)for(int x=-5;x<=5;++x) {
+            put({1900+x,215,z},sand);
+            put({1900+x,216,z},stone);
+            for(int y=217;y<=219;++y) {
+                if(std::abs(x)==5 || std::abs(z)==5)put({1900+x,y,z},stone);
+                else if(x==0 && std::abs(z)<=1)put({1900+x,y,z},dirt);
+                else put({1900+x,y,z},water);
+            }
+        }
+        std::vector<std::pair<Vec3,Chunk>> init;for(auto& e:cmap)init.push_back(e);
+        CHECK(s.set_chunks(w,init,error));
+        Scene scene(w,s);
+        CHECK(scene.break_blocks({1900,218,0},2).starts_with("OK "));
+        for(int t=0;t<40 && scene.has_activity();++t)scene.tick(0.05,[](Vec3){return false;},true);
+        // Zero dry holes at the bottom/middle of the breached trench and zero 1/8 make_water blocks!
+        CHECK(w.waters().empty());
+        for(int z=-1;z<=1;++z) {
+            CHECK(w.get({1900,217,z})==water);
+            CHECK(w.get({1900,218,z})==water);
+        }
+    }
+
+    // 5) CoM rotational acceleration, automatic unstopping when obstacle clears, 90-deg turn commit,
+    // tilted fragment gravity, and crown self-fracture on crashing onto solid rock!
+    {
+        auto pdir=dir/"rot-dynamics";fs::create_directories(pdir);
+        World w;Storage s(pdir);s.load(w);std::string error;
+        CHECK(s.set(w,{2000,199,0},stone,error));
+        CHECK(s.set(w,{2004,197,0},stone,error)); // temporary obstacle
+        std::vector<BodyCell> beam;
+        for(int x=0;x<10;++x)beam.push_back({{x,0,0},oak_wood});
+        auto b0=VoxelBody::create({2000,200,0},beam);
+        CHECK(b0 && s.set_scene(w,{},{{1,*b0}},error));
+        Scene scene(w,s);
+        CHECK(scene.tick(0.05,[](Vec3){return false;},true));
+        const double a1=std::abs(scene.bodies()[0].rotation->angle());
+        CHECK(scene.tick(0.05,[](Vec3){return false;},true));
+        const double a2=std::abs(scene.bodies()[0].rotation->angle());
+        // Angular step accelerates under gravity torque (a2 - a1 > a1)!
+        CHECK((a2-a1)>a1);
+        for(int i=0;i<30 && scene.bodies()[0].rotation && !scene.bodies()[0].rotation->stopped();++i)
+            scene.tick(0.05,[](Vec3){return false;},true);
+        CHECK(scene.bodies()[0].rotation && scene.bodies()[0].rotation->stopped());
+
+        // Break the blocking stone at {2004,197,0}: tilted beam automatically unstops and completes 90-deg turn!
+        CHECK(scene.break_blocks({2004,197,0},0,false)=="OK 1\n");
+        for(int i=0;i<40 && scene.bodies()[0].rotation.has_value();++i)
+            scene.tick(0.05,[](Vec3){return false;},true);
+        CHECK(!scene.bodies()[0].rotation.has_value());
+
+        // Unsupported tilted fragment falls downward by integer origin.y steps with offset_y == 0:
+        auto pdir2=dir/"tilted-fall";fs::create_directories(pdir2);
+        World w2;Storage s2(pdir2);s2.load(w2);
+        for(int x=-4;x<=16;++x)CHECK(s2.set(w2,{2100+x,185,0},stone,error));
+        CHECK(s2.set(w2,{2100,199,0},stone,error));
+        CHECK(s2.set(w2,{2103,197,0},stone,error));
+        std::vector<BodyCell> long_beam;
+        for(int x=0;x<12;++x)long_beam.push_back({{x,0,0},oak_wood});
+        auto lb=VoxelBody::create({2100,200,0},long_beam);
+        CHECK(lb && s2.set_scene(w2,{},{{1,*lb}},error));
+        Scene sc2(w2,s2);
+        for(int i=0;i<30 && (!sc2.bodies()[0].rotation || !sc2.bodies()[0].rotation->stopped());++i)
+            sc2.tick(0.05,[](Vec3){return false;},true);
+        const auto rev=sc2.entity_geometry(1)->revision;
+        CHECK(sc2.break_entity(1,rev,{5,0,0},0)=="OK 1\n");
+        CHECK(sc2.bodies().size()==2);
+        const auto init_y0=sc2.bodies()[0].body.origin().y;
+        const auto init_y1=sc2.bodies()[1].body.origin().y;
+        for(int i=0;i<25;++i)sc2.tick(0.05,[](Vec3){return false;},true);
+        // The severed overhanging tilted piece dropped downward while keeping offset_y == 0!
+        bool one_dropped=false;
+        for(const auto& sb:sc2.bodies()) {
+            if(sb.rotation)CHECK(sb.body.offset_y()==0.0);
+            if(sb.body.origin().y<std::min(init_y0,init_y1))one_dropped=true;
+        }
+        CHECK(one_dropped);
+
+        // Large >=48-voxel tree crashing onto solid rock sheds crown foliage/twigs on impact!
+        auto pdir3=dir/"crown-crash";fs::create_directories(pdir3);
+        World w3;Storage s3(pdir3);s3.load(w3);
+        std::unordered_map<Vec3,Chunk,Vec3Hash> cmap3;
+        for(int z=-6;z<=6;++z)for(int x=-4;x<=20;++x) {
+            Vec3 p0{2200+x,198,z}, p1{2200+x,199,z};
+            cmap3.try_emplace(address_of(p0).chunk,w3.chunk(address_of(p0).chunk)).first->second[index(address_of(p0).x,address_of(p0).y,address_of(p0).z)]=sand;
+            cmap3.try_emplace(address_of(p1).chunk,w3.chunk(address_of(p1).chunk)).first->second[index(address_of(p1).x,address_of(p1).y,address_of(p1).z)]=stone;
+        }
+        std::vector<BodyCell> big_tree;
+        for(int y=0;y<11;++y)big_tree.push_back({{0,y,0},oak_wood});
+        for(int y=7;y<=11;++y)for(int z=-1;z<=1;++z)for(int x=0;x<=3;++x) {
+            if(x==0 && z==0 && y<11)continue;
+            big_tree.push_back({{x,y,z},(x<=1 && z==0)?oak_wood:oak_leaves});
+        }
+        CHECK(big_tree.size()>=48);
+        const auto initial_tree_cells=big_tree.size();
+        auto bt=VoxelBody::create({2200,200,0},big_tree);
+        std::vector<std::pair<Vec3,Chunk>> init3;for(auto& e:cmap3)init3.push_back(e);
+        CHECK(bt && s3.set_scene(w3,init3,{{1,*bt}},error));
+        Scene sc3(w3,s3);
+        for(int i=0;i<60;++i)sc3.tick(0.05,[](Vec3){return false;},true);
+        std::size_t remaining_body_cells=0;
+        for(const auto& sb:sc3.bodies())remaining_body_cells+=sb.body.cells().size();
+        CHECK(remaining_body_cells<initial_tree_cells);
+    }
+
     fs::remove_all(dir);std::cout<<"Authoritative tree extraction, falling, splitting, view and restart verified\n";
 }

@@ -1,0 +1,604 @@
+// Multi-script UI text, styled voxel-sandbox panels, animated backdrop & HUD helpers
+// (ASCII, Cyrillic, DE/ES Latin-1, 12x12 CJK).
+
+const char* glyph(char c) {
+    return ascii_glyph_5x7(c);
+}
+
+void text(SDL_Renderer* r, int x, int y, const std::string& s, int scale, SDL_Color color) {
+    if (scale <= 0 || s.empty()) return;
+    SDL_SetRenderDrawColor(r, color.r, color.g, color.b, color.a);
+    const int start = x;
+    thread_local std::vector<SDL_Rect> runs;
+    runs.clear();
+    if (runs.capacity() < s.size() * 8) runs.reserve(s.size() * 8);
+    for (std::size_t i = 0; i < s.size();) {
+        if (s[i] == '\n') {
+            ++i;
+            x = start;
+            y += 9 * scale;
+            continue;
+        }
+        const std::uint32_t cp = next_utf8_codepoint(s, i);
+        const GlyphSpan g = lookup_ui_glyph(cp);
+        const int w = int(g.width);
+        const int h = int(g.height);
+        const int y0 = y + int(g.y_offset) * scale;
+        for (int row = 0; row < h; ++row) {
+            const std::uint16_t mask = g.rows[std::size_t(row)];
+            if (mask == 0) continue;
+            for (int col = 0; col < w;) {
+                const bool lit = (mask & static_cast<std::uint16_t>(1u << (w - 1 - col))) != 0;
+                if (!lit) { ++col; continue; }
+                const int first = col;
+                while (col < w && (mask & static_cast<std::uint16_t>(1u << (w - 1 - col))) != 0) ++col;
+                runs.push_back({x + first * scale, y0 + row * scale, (col - first) * scale, scale});
+            }
+        }
+        x += int(g.advance) * scale;
+    }
+    if (!runs.empty()) SDL_RenderFillRects(r, runs.data(), static_cast<int>(runs.size()));
+}
+
+void text_shadowed(SDL_Renderer* r, int x, int y, const std::string& s, int scale, SDL_Color color, std::uint8_t shadow_alpha = 185) {
+    if (scale <= 0 || s.empty()) return;
+    const int off = (scale >= 3) ? 2 : 1;
+    text(r, x + off, y + off, s, scale, {4, 10, 14, shadow_alpha});
+    text(r, x, y, s, scale, color);
+}
+
+// Draw UTF-8 text clamped cleanly within max_w by stepping down scale if needed.
+void text_fit(SDL_Renderer* r, int x, int y, int max_w, const std::string& s, int max_scale, SDL_Color color) {
+    int sc = std::max(1, max_scale);
+    while (sc > 1 && measure_ui_text_width(s, sc) > max_w) --sc;
+    const int y_adj = y + (max_scale - sc) * 3;
+    text_shadowed(r, x, y_adj, s, sc, color);
+}
+
+// Draw UTF-8 text horizontally centered inside [box_x, box_x + box_w], auto-fitting scale if needed.
+void text_centered(SDL_Renderer* r, int box_x, int box_w, int y, const std::string& s, int max_scale, SDL_Color color) {
+    int sc = std::max(1, max_scale);
+    int tw = measure_ui_text_width(s, sc);
+    const int pad = 12;
+    while (sc > 1 && tw > box_w - pad) {
+        --sc;
+        tw = measure_ui_text_width(s, sc);
+    }
+    const int draw_x = box_x + std::max(6, (box_w - tw) / 2);
+    const int y_adj = y + (max_scale - sc) * 3;
+    text_shadowed(r, draw_x, y_adj, s, sc, color);
+}
+
+// Arbitrary-angle, floating-scale UTF-8 bitmap text rendered via SDL_RenderGeometry
+// (used for the tilted, pulsing main-menu splash subtitle).
+void text_rotated(SDL_Renderer* r, float cx, float cy, std::string_view s, float scale, float angle_rad, SDL_Color color) {
+    if (scale <= 0.05f || s.empty()) return;
+    int unscaled_w = 0;
+    for (std::size_t i = 0; i < s.size();) {
+        const std::uint32_t cp = next_utf8_codepoint(s, i);
+        unscaled_w += int(lookup_ui_glyph(cp).advance);
+    }
+    if (unscaled_w > 0) --unscaled_w;
+    const float total_w = float(unscaled_w) * scale;
+    const float total_h = 7.0f * scale;
+    const float cs = std::cos(angle_rad);
+    const float sn = std::sin(angle_rad);
+
+    thread_local std::vector<SDL_Vertex> verts;
+    thread_local std::vector<int> indices;
+    verts.clear();
+    indices.clear();
+
+    auto emit_quad = [&](float lx0, float ly0, float lx1, float ly1, SDL_Color col) {
+        const int base = static_cast<int>(verts.size());
+        auto rot_pt = [&](float lx, float ly) -> SDL_FPoint {
+            return {cx + lx * cs - ly * sn, cy + lx * sn + ly * cs};
+        };
+        verts.push_back({rot_pt(lx0, ly0), col, {0.0f, 0.0f}});
+        verts.push_back({rot_pt(lx1, ly0), col, {0.0f, 0.0f}});
+        verts.push_back({rot_pt(lx1, ly1), col, {0.0f, 0.0f}});
+        verts.push_back({rot_pt(lx0, ly1), col, {0.0f, 0.0f}});
+        indices.push_back(base + 0);
+        indices.push_back(base + 1);
+        indices.push_back(base + 2);
+        indices.push_back(base + 0);
+        indices.push_back(base + 2);
+        indices.push_back(base + 3);
+    };
+
+    auto append_pass = [&](float ox, float oy, SDL_Color col) {
+        float cur_x = -total_w * 0.5f + ox;
+        const float base_y = -total_h * 0.5f + oy;
+        for (std::size_t i = 0; i < s.size();) {
+            const std::uint32_t cp = next_utf8_codepoint(s, i);
+            const GlyphSpan g = lookup_ui_glyph(cp);
+            const int w = int(g.width);
+            const int h = int(g.height);
+            const float y0 = base_y + float(g.y_offset) * scale;
+            for (int row = 0; row < h; ++row) {
+                const std::uint16_t mask = g.rows[std::size_t(row)];
+                if (mask == 0) continue;
+                for (int col_i = 0; col_i < w;) {
+                    const bool lit = (mask & static_cast<std::uint16_t>(1u << (w - 1 - col_i))) != 0;
+                    if (!lit) { ++col_i; continue; }
+                    const int first = col_i;
+                    while (col_i < w && (mask & static_cast<std::uint16_t>(1u << (w - 1 - col_i))) != 0) ++col_i;
+                    emit_quad(cur_x + float(first) * scale,
+                              y0 + float(row) * scale,
+                              cur_x + float(col_i) * scale,
+                              y0 + float(row + 1) * scale,
+                              col);
+                }
+            }
+            cur_x += float(g.advance) * scale;
+        }
+    };
+
+    append_pass(scale * 0.75f, scale * 0.85f, {8, 12, 16, static_cast<Uint8>(std::min(235, int(color.a)))});
+    append_pass(0.0f, 0.0f, color);
+    if (!verts.empty()) {
+        SDL_RenderGeometry(r, nullptr, verts.data(), static_cast<int>(verts.size()),
+                           indices.data(), static_cast<int>(indices.size()));
+    }
+}
+
+void erase_last_utf8(std::string& value) {
+    pop_utf8_codepoint(value);
+}
+
+void rect(SDL_Renderer* r, int x, int y, int w, int h, SDL_Color c) {
+    if (w <= 0 || h <= 0) return;
+    SDL_SetRenderDrawColor(r, c.r, c.g, c.b, c.a);
+    SDL_Rect a{x, y, w, h};
+    SDL_RenderFillRect(r, &a);
+}
+
+void rect_outline(SDL_Renderer* r, int x, int y, int w, int h, SDL_Color c) {
+    if (w <= 0 || h <= 0) return;
+    SDL_SetRenderDrawColor(r, c.r, c.g, c.b, c.a);
+    SDL_Rect a{x, y, w, h};
+    SDL_RenderDrawRect(r, &a);
+}
+
+void vgrad_rect(SDL_Renderer* r, int x, int y, int w, int h, SDL_Color top_c, SDL_Color bot_c) {
+    if (w <= 0 || h <= 0) return;
+    const float fx0 = float(x), fy0 = float(y), fx1 = float(x + w), fy1 = float(y + h);
+    SDL_Vertex v[4] = {
+        {{fx0, fy0}, top_c, {0.f, 0.f}},
+        {{fx1, fy0}, top_c, {0.f, 0.f}},
+        {{fx1, fy1}, bot_c, {0.f, 0.f}},
+        {{fx0, fy1}, bot_c, {0.f, 0.f}},
+    };
+    const int idx[6] = {0, 1, 2, 0, 2, 3};
+    SDL_RenderGeometry(r, nullptr, v, 4, idx, 6);
+}
+
+void hgrad_rect(SDL_Renderer* r, int x, int y, int w, int h, SDL_Color left_c, SDL_Color right_c) {
+    if (w <= 0 || h <= 0) return;
+    const float fx0 = float(x), fy0 = float(y), fx1 = float(x + w), fy1 = float(y + h);
+    SDL_Vertex v[4] = {
+        {{fx0, fy0}, left_c,  {0.f, 0.f}},
+        {{fx1, fy0}, right_c, {0.f, 0.f}},
+        {{fx1, fy1}, right_c, {0.f, 0.f}},
+        {{fx0, fy1}, left_c,  {0.f, 0.f}},
+    };
+    const int idx[6] = {0, 1, 2, 0, 2, 3};
+    SDL_RenderGeometry(r, nullptr, v, 4, idx, 6);
+}
+
+// Styled chamfered voxel panel with soft drop-shadow, vertical glass gradient,
+// outer dark border, inner specular rim, and subtle top accent stripe.
+void ui_panel(SDL_Renderer* r, int x, int y, int w, int h,
+              SDL_Color top_bg = {18, 36, 44, 236},
+              SDL_Color bot_bg = {11, 22, 29, 244},
+              SDL_Color rim_col = {96, 178, 146, 130}) {
+    if (w <= 4 || h <= 4) return;
+    rect(r, x + 4, y + 5, w, h, {2, 6, 10, 120});
+    rect(r, x + 2, y + 3, w, h, {2, 6, 10, 75});
+    vgrad_rect(r, x + 1, y + 1, w - 2, h - 2, top_bg, bot_bg);
+    // Outer slate border
+    rect(r, x + 2, y, w - 4, 1, {6, 14, 18, 245});
+    rect(r, x + 2, y + h - 1, w - 4, 1, {6, 14, 18, 245});
+    rect(r, x, y + 2, 1, h - 4, {6, 14, 18, 245});
+    rect(r, x + w - 1, y + 2, 1, h - 4, {6, 14, 18, 245});
+    // Inner glowing rim
+    rect_outline(r, x + 1, y + 1, w - 2, h - 2, {52, 92, 88, 155});
+    hgrad_rect(r, x + 2, y + 1, (w - 4) / 2, 2, {rim_col.r, rim_col.g, rim_col.b, 35}, rim_col);
+    hgrad_rect(r, x + 2 + (w - 4) / 2, y + 1, (w - 4) - (w - 4) / 2, 2, rim_col, {rim_col.r, rim_col.g, rim_col.b, 35});
+    // Pixel corner rivets
+    rect(r, x + 3, y + 3, 2, 2, rim_col);
+    rect(r, x + w - 5, y + 3, 2, 2, rim_col);
+}
+
+enum class UiBtnStyle {
+    primary,    // Bright emerald/jade CTA
+    secondary,  // Slate-pine standard button
+    accent,     // Cool cyan-cerulean utility/language button
+    danger,     // Crimson-amber destructive/quit button
+    locked,     // Muted locked card
+    input       // Recessed text input field
+};
+
+inline bool pt_in_rect(int px, int py, int x, int y, int w, int h) noexcept {
+    return px >= x && px <= x + w && py >= y && py < y + h;
+}
+
+void ui_button(SDL_Renderer* r, int x, int y, int w, int h, const std::string& label, int max_scale,
+               UiBtnStyle style, bool hovered = false, bool active = false) {
+    SDL_Color top_c{42, 74, 68, 248}, bot_c{26, 48, 46, 252};
+    SDL_Color border_c{76, 132, 114, 210}, hi_c{135, 215, 178, 90}, txt_c{236, 247, 240, 255};
+
+    switch (style) {
+    case UiBtnStyle::primary:
+        top_c = hovered ? SDL_Color{96, 188, 136, 255} : SDL_Color{72, 154, 108, 252};
+        bot_c = hovered ? SDL_Color{56, 128, 88, 255}  : SDL_Color{42, 102, 72, 255};
+        border_c = hovered ? SDL_Color{205, 255, 224, 255} : SDL_Color{126, 220, 166, 235};
+        hi_c = {215, 255, 230, 145};
+        txt_c = {246, 255, 249, 255};
+        break;
+    case UiBtnStyle::secondary:
+        top_c = active ? SDL_Color{68, 132, 102, 255} : (hovered ? SDL_Color{58, 98, 90, 252} : SDL_Color{38, 66, 63, 246});
+        bot_c = active ? SDL_Color{42, 92, 70, 255}   : (hovered ? SDL_Color{36, 66, 62, 255} : SDL_Color{24, 43, 43, 250});
+        border_c = (hovered || active) ? SDL_Color{164, 240, 198, 245} : SDL_Color{68, 112, 104, 200};
+        hi_c = {150, 225, 192, static_cast<Uint8>((hovered || active) ? 120 : 55)};
+        break;
+    case UiBtnStyle::accent:
+        top_c = active ? SDL_Color{68, 132, 164, 255} : (hovered ? SDL_Color{58, 106, 132, 252} : SDL_Color{38, 72, 92, 246});
+        bot_c = active ? SDL_Color{40, 88, 114, 255}  : (hovered ? SDL_Color{34, 68, 88, 255}  : SDL_Color{22, 46, 62, 250});
+        border_c = (hovered || active) ? SDL_Color{156, 228, 255, 245} : SDL_Color{76, 128, 158, 205};
+        hi_c = {165, 230, 255, static_cast<Uint8>((hovered || active) ? 120 : 60)};
+        txt_c = {224, 244, 255, 255};
+        break;
+    case UiBtnStyle::danger:
+        top_c = active ? SDL_Color{194, 68, 62, 255} : (hovered ? SDL_Color{146, 62, 60, 252} : SDL_Color{88, 44, 48, 246});
+        bot_c = active ? SDL_Color{136, 38, 36, 255} : (hovered ? SDL_Color{98, 36, 38, 255}  : SDL_Color{56, 26, 30, 250});
+        border_c = (hovered || active) ? SDL_Color{255, 168, 156, 245} : SDL_Color{142, 74, 76, 205};
+        hi_c = {255, 175, 165, 95};
+        txt_c = {255, 238, 236, 255};
+        break;
+    case UiBtnStyle::locked:
+        top_c = {28, 38, 44, 225};
+        bot_c = {20, 28, 34, 235};
+        border_c = {68, 84, 92, 175};
+        hi_c = {90, 108, 116, 35};
+        txt_c = {148, 168, 174, 255};
+        break;
+    case UiBtnStyle::input:
+        top_c = active ? SDL_Color{18, 38, 38, 252} : (hovered ? SDL_Color{20, 36, 40, 248} : SDL_Color{14, 26, 31, 248});
+        bot_c = active ? SDL_Color{28, 56, 52, 252} : SDL_Color{20, 36, 41, 248};
+        border_c = active ? SDL_Color{142, 242, 192, 255} : (hovered ? SDL_Color{96, 168, 148, 230} : SDL_Color{58, 96, 94, 210});
+        hi_c = {10, 18, 22, 160};
+        break;
+    }
+
+    // Subtle button drop-shadow & bevelled body
+    rect(r, x + 2, y + 3, w, h, {3, 8, 12, 115});
+    rect(r, x, y, w, h, {8, 16, 20, 245});
+    vgrad_rect(r, x + 1, y + 1, w - 2, h - 2, top_c, bot_c);
+    rect(r, x + 2, y + 1, w - 4, 1, hi_c);
+    rect_outline(r, x + 1, y + 1, w - 2, h - 2, border_c);
+
+    // Subtle left accent bar when hovered or active
+    if ((hovered || active) && style != UiBtnStyle::input && style != UiBtnStyle::locked) {
+        rect(r, x + 3, y + 5, 3, h - 10, border_c);
+    }
+
+    if (!label.empty()) {
+        const int ty = y + (h - 7 * max_scale) / 2;
+        if (style == UiBtnStyle::input) {
+            text_fit(r, x + 12, ty, w - 24, label, max_scale, txt_c);
+        } else {
+            text_centered(r, x, w, ty, label, max_scale, txt_c);
+        }
+    }
+}
+
+void ui_slider(SDL_Renderer* r, int x, int y, int w, int h, int track_x, int track_w,
+               std::size_t step_idx, std::size_t step_count, bool hovered, bool dragging) {
+    ui_button(r, x, y, w, h, "", 1, UiBtnStyle::secondary, hovered, dragging);
+    const int cy = y + h / 2;
+    const int frac_w = (step_count > 1) ? int(step_idx * std::size_t(track_w) / (step_count - 1)) : track_w;
+
+    // Recessed dark groove + glowing emerald filled bar
+    rect(r, track_x - 1, cy - 4, track_w + 2, 8, {10, 18, 22, 235});
+    rect_outline(r, track_x - 1, cy - 4, track_w + 2, 8, {54, 90, 88, 190});
+    if (frac_w > 0) {
+        hgrad_rect(r, track_x, cy - 3, frac_w, 6, {62, 152, 114, 255}, {136, 236, 184, 255});
+    }
+    // Step tick pips
+    if (step_count > 1 && step_count <= 16) {
+        for (std::size_t i = 0; i < step_count; ++i) {
+            const int tx = track_x + int(i * std::size_t(track_w) / (step_count - 1));
+            const bool lit = (i <= step_idx);
+            rect(r, tx, cy + 6, 1, 3, lit ? SDL_Color{140, 225, 182, 190} : SDL_Color{76, 108, 104, 150});
+        }
+    }
+    // Bevelled slider thumb
+    const int knob_x = track_x + frac_w;
+    rect(r, knob_x - 6, cy - 11, 12, 22, {6, 14, 18, 240});
+    vgrad_rect(r, knob_x - 5, cy - 10, 10, 20,
+               (hovered || dragging) ? SDL_Color{198, 255, 222, 255} : SDL_Color{150, 232, 186, 255},
+               (hovered || dragging) ? SDL_Color{104, 198, 148, 255} : SDL_Color{78, 158, 118, 255});
+    rect_outline(r, knob_x - 5, cy - 10, 10, 20, {225, 255, 238, 240});
+    rect(r, knob_x - 1, cy - 5, 2, 10, {32, 78, 58, 210});
+}
+
+// Render an isometric 3D voxel block icon directly from MaterialAtlas pixels!
+void draw_voxel_iso_icon(SDL_Renderer* r, float cx, float cy, float radius,
+                         const MaterialAtlas& atlas, Voxel mat, std::uint8_t alpha = 255) {
+    const Voxel mv = material_of(mat);
+    if (mv == air) return;
+
+    auto sample_color = [&](int gx, int gy, float shade) -> SDL_Color {
+        if (mv == water || is_water(mat)) {
+            const int wave = ((gx + gy) & 1) ? 12 : 0;
+            return {
+                static_cast<Uint8>(std::clamp(int((42 + wave) * shade), 0, 255)),
+                static_cast<Uint8>(std::clamp(int((138 + wave) * shade), 0, 255)),
+                static_cast<Uint8>(std::clamp(int((226 + wave / 2) * shade), 0, 255)),
+                static_cast<Uint8>(std::min<int>(alpha, 232))
+            };
+        }
+        const std::size_t layer = static_cast<std::size_t>(std::clamp<int>(int(mv) - 1, 0, int(atlas.layer_count()) - 1));
+        const std::uint32_t* px = atlas.layer_pixels(layer);
+        if (!px) return {180, 180, 180, alpha};
+        const int sx = std::clamp(gx * 16 + 7, 0, 63);
+        const int sy = std::clamp(gy * 16 + 7, 0, 63);
+        const std::uint32_t rgba = px[std::size_t(sy) * 64u + std::size_t(sx)];
+        const int rr = int(rgba & 0xFFu);
+        const int gg = int((rgba >> 8) & 0xFFu);
+        const int bb = int((rgba >> 16) & 0xFFu);
+        return {
+            static_cast<Uint8>(std::clamp(int(rr * shade), 0, 255)),
+            static_cast<Uint8>(std::clamp(int(gg * shade), 0, 255)),
+            static_cast<Uint8>(std::clamp(int(bb * shade), 0, 255)),
+            alpha
+        };
+    };
+
+    // Isometric basis vectors (4x4 sub-quads per visible cube face = 48 mini-quads)
+    const float dx = radius * 0.866f;
+    const float dy = radius * 0.50f;
+    const float dz = radius * 0.96f;
+
+    thread_local std::vector<SDL_Vertex> verts;
+    thread_local std::vector<int> idx;
+    verts.clear();
+    idx.clear();
+
+    auto push_quad = [&](SDL_FPoint p0, SDL_FPoint p1, SDL_FPoint p2, SDL_FPoint p3, SDL_Color c) {
+        const int b = static_cast<int>(verts.size());
+        verts.push_back({p0, c, {0.f, 0.f}});
+        verts.push_back({p1, c, {0.f, 0.f}});
+        verts.push_back({p2, c, {0.f, 0.f}});
+        verts.push_back({p3, c, {0.f, 0.f}});
+        idx.push_back(b); idx.push_back(b + 1); idx.push_back(b + 2);
+        idx.push_back(b); idx.push_back(b + 2); idx.push_back(b + 3);
+    };
+
+    const bool emissive = (mv == red_lamp || mv == green_lamp || mv == blue_lamp);
+    const float s_top   = emissive ? 1.12f : 1.06f;
+    const float s_left  = emissive ? 0.95f : 0.80f;
+    const float s_right = emissive ? 0.82f : 0.62f;
+
+    // Soft glow behind lamp blocks
+    if (emissive) {
+        SDL_Color glow = (mv == red_lamp) ? SDL_Color{255, 90, 75, 55}
+                       : (mv == green_lamp) ? SDL_Color{85, 255, 140, 55}
+                                            : SDL_Color{85, 165, 255, 60};
+        const int gr = int(radius * 1.15f);
+        rect(r, int(cx) - gr, int(cy) - gr, gr * 2, gr * 2, glow);
+    }
+
+    const SDL_FPoint top_origin{cx, cy - dz};
+    constexpr int N = 4;
+    const float invN = 1.0f / float(N);
+    for (int j = 0; j < N; ++j) {
+        for (int i = 0; i < N; ++i) {
+            const float u0 = float(i) * invN, u1 = float(i + 1) * invN;
+            const float v0 = float(j) * invN, v1 = float(j + 1) * invN;
+            // Top face: P(u,v) = top_origin + u*(dx, dy) + v*(-dx, dy)
+            auto pt_top = [&](float u, float v) -> SDL_FPoint {
+                return {top_origin.x + (u - v) * dx, top_origin.y + (u + v) * dy};
+            };
+            push_quad(pt_top(u0, v0), pt_top(u1, v0), pt_top(u1, v1), pt_top(u0, v1), sample_color(i, j, s_top));
+
+            // Left face: P(u,v) = (cx - dx, cy - dz + dy) + u*(dx, dy) + v*(0, dz)
+            auto pt_left = [&](float u, float v) -> SDL_FPoint {
+                return {cx - dx + u * dx, cy - dz + dy + u * dy + v * dz};
+            };
+            push_quad(pt_left(u0, v0), pt_left(u1, v0), pt_left(u1, v1), pt_left(u0, v1), sample_color(i, j, s_left));
+
+            // Right face: P(u,v) = (cx, cy - dz + 2*dy) + u*(dx, -dy) + v*(0, dz)
+            auto pt_right = [&](float u, float v) -> SDL_FPoint {
+                return {cx + u * dx, cy - dz + 2.0f * dy - u * dy + v * dz};
+            };
+            push_quad(pt_right(u0, v0), pt_right(u1, v0), pt_right(u1, v1), pt_right(u0, v1), sample_color(i, j, s_right));
+        }
+    }
+    SDL_RenderGeometry(r, nullptr, verts.data(), static_cast<int>(verts.size()), idx.data(), static_cast<int>(idx.size()));
+}
+
+// Animated voxel-horizon diorama backdrop for the Main Menu & Loading Screens
+void draw_menu_backdrop(SDL_Renderer* r, double t) {
+    // 3-band twilight alpine sky gradient
+    vgrad_rect(r, 0, 0, 960, 210, {8, 17, 30, 255}, {17, 44, 58, 255});
+    vgrad_rect(r, 0, 210, 960, 175, {17, 44, 58, 255}, {36, 82, 78, 255});
+    vgrad_rect(r, 0, 385, 960, 155, {36, 82, 78, 255}, {14, 30, 32, 255});
+
+    // Subtle twinkling pixel stars in upper sky
+    for (int i = 0; i < 36; ++i) {
+        const int sx = (i * 173 + 29) % 948 + 6;
+        const int sy = (i * 67 + 13) % 185 + 8;
+        const double pulse = 0.55 + 0.45 * std::sin(t * (1.4 + (i % 5) * 0.35) + i * 1.7);
+        const Uint8 a = static_cast<Uint8>(45 + 115 * pulse);
+        const int sz = (i % 7 == 0) ? 2 : 1;
+        rect(r, sx, sy, sz, sz, {210, 240, 255, a});
+    }
+
+    // Warm voxel horizon sun/moon glow behind distant peaks
+    const int sun_x = 742, sun_y = 248;
+    rect(r, sun_x - 54, sun_y - 54, 108, 108, {120, 215, 175, 18});
+    rect(r, sun_x - 36, sun_y - 36, 72, 72, {165, 238, 195, 32});
+    rect(r, sun_x - 20, sun_y - 20, 40, 40, {225, 250, 210, 72});
+    rect(r, sun_x - 12, sun_y - 12, 24, 24, {252, 248, 212, 165});
+
+    // Drifting layered pixel clouds
+    for (int ci = 0; ci < 7; ++ci) {
+        const double speed = 6.0 + (ci % 3) * 3.5;
+        const int cw = 84 + (ci * 29) % 68;
+        const int cx = int(std::fmod(ci * 165.0 + t * speed, 960.0 + cw)) - cw;
+        const int cy = 62 + (ci * 31) % 125;
+        rect(r, cx + 12, cy - 6, cw - 24, 6, {155, 210, 208, 28});
+        rect(r, cx, cy, cw, 8, {175, 228, 222, 36});
+        rect(r, cx + 8, cy + 8, cw - 16, 4, {95, 148, 152, 26});
+    }
+
+    // Stepped voxel mountain ridges (3 parallax bands, 8px voxel columns!)
+    const int scroll1 = int(t * 2.2);
+    const int scroll2 = int(t * 4.5);
+    const int scroll3 = int(t * 8.0);
+    for (int x = 0; x < 960; x += 8) {
+        const double u1 = (x + scroll1) * 0.0085;
+        const int h1 = int(78.0 + 36.0 * std::sin(u1) + 20.0 * std::cos(u1 * 2.3 + 1.1));
+        const int y1 = (540 - h1 - 92) & ~3;
+        rect(r, x, y1, 8, 540 - y1, {21, 52, 56, 220});
+        if (h1 > 106) rect(r, x, y1, 8, 6, {185, 224, 222, 95}); // snow-capped distant peaks!
+    }
+    for (int x = 0; x < 960; x += 8) {
+        const double u2 = (x + scroll2) * 0.0125 + 2.4;
+        const int h2 = int(66.0 + 28.0 * std::sin(u2) + 16.0 * std::sin(u2 * 2.9));
+        const int y2 = (540 - h2 - 44) & ~3;
+        rect(r, x, y2, 8, 540 - y2, {15, 38, 41, 242});
+        rect(r, x, y2, 8, 4, {42, 92, 78, 140});
+    }
+    for (int x = 0; x < 960; x += 8) {
+        const double u3 = (x + scroll3) * 0.018 + 0.7;
+        const int base_h = int(42.0 + 16.0 * std::sin(u3) + 10.0 * std::cos(u3 * 2.1));
+        const int tree_spire = (((x + scroll3) / 8) % 5 == 0) ? 16 : ((((x + scroll3) / 8) % 5 == 1) ? 8 : 0);
+        const int y3 = (540 - base_h - tree_spire) & ~3;
+        rect(r, x, y3, 8, 540 - y3, {9, 22, 26, 255});
+    }
+
+    // Subtle top & bottom framing vignette
+    vgrad_rect(r, 0, 0, 960, 44, {4, 10, 16, 130}, {4, 10, 16, 0});
+    vgrad_rect(r, 0, 492, 960, 48, {4, 10, 14, 0}, {4, 10, 14, 185});
+}
+
+// 3D extruded "VOXGIE" title banner + tilted, pulsing golden splash text!
+void draw_voxgie_hero(SDL_Renderer* r, int y, double t, std::string_view splash_text, bool show_splash) {
+    const std::string title = "VOXGIE";
+    const int sc = 7;
+    const int tw = measure_ui_text_width(title, sc);
+    const int tx = (960 - tw) / 2;
+
+    // Soft emerald glow behind title
+    hgrad_rect(r, 480 - 210, y + 18, 210, 26, {45, 160, 120, 0}, {75, 210, 155, 42});
+    hgrad_rect(r, 480, y + 18, 210, 26, {75, 210, 155, 42}, {45, 160, 120, 0});
+
+    // 3D voxel block extrusion layers
+    text(r, tx + 5, y + 6, title, sc, {5, 13, 18, 230});
+    text(r, tx + 3, y + 4, title, sc, {22, 68, 56, 255});
+    text(r, tx + 2, y + 2, title, sc, {52, 136, 102, 255});
+    const Uint8 shimmer = static_cast<Uint8>(214 + 28 * (0.5 + 0.5 * std::sin(t * 2.4)));
+    text(r, tx, y, title, sc, {168, 246, shimmer, 255});
+
+    // Version badge pill on the upper-left shoulder of the logo
+    rect(r, tx - 52, y + 4, 44, 15, {18, 42, 48, 225});
+    rect_outline(r, tx - 52, y + 4, 44, 15, {88, 172, 148, 195});
+    text_centered(r, tx - 52, 44, y + 8, "0.0.6", 1, {178, 238, 210, 255});
+
+    // Classic voxel-sandbox tilted pulsing splash near the right side of the logo!
+    if (show_splash && !splash_text.empty()) {
+        const int raw_len = measure_ui_text_width(splash_text, 1);
+        float base_scale = 2.20f;
+        if (raw_len > 195) base_scale = 1.72f;
+        else if (raw_len > 160) base_scale = 1.88f;
+        else if (raw_len > 125) base_scale = 2.04f;
+        const float pulse = 1.0f + 0.062f * static_cast<float>(std::sin(t * 5.2));
+        const float splash_cx = std::min(785.0f, float(tx + tw + 26));
+        const float splash_cy = float(y + 48);
+        text_rotated(r, splash_cx, splash_cy, splash_text, base_scale * pulse, -0.215f, {255, 230, 88, 255});
+    }
+}
+
+// Refined high-contrast crosshair with 1px dark outline + subtle target brackets when aiming at a voxel
+void draw_hud_crosshair(SDL_Renderer* r, bool has_target, bool is_entity_target) {
+    const int cx = 480, cy = 270;
+    const SDL_Color arm_col = is_entity_target ? SDL_Color{255, 224, 118, 235}
+                            : has_target       ? SDL_Color{235, 255, 242, 235}
+                                               : SDL_Color{225, 238, 232, 195};
+    const SDL_Color out_col{6, 12, 16, 185};
+    // 4 crisp arms with 3px open center gap so the aimed voxel stays unobstructed
+    rect(r, cx - 9, cy - 2, 6, 4, out_col);
+    rect(r, cx + 3, cy - 2, 6, 4, out_col);
+    rect(r, cx - 2, cy - 9, 4, 6, out_col);
+    rect(r, cx - 2, cy + 3, 4, 6, out_col);
+
+    rect(r, cx - 8, cy - 1, 5, 2, arm_col);
+    rect(r, cx + 3, cy - 1, 5, 2, arm_col);
+    rect(r, cx - 1, cy - 8, 2, 5, arm_col);
+    rect(r, cx - 1, cy + 3, 2, 5, arm_col);
+    rect(r, cx - 1, cy - 1, 2, 2, {255, 255, 255, 165});
+
+    if (has_target) {
+        const SDL_Color br = is_entity_target ? SDL_Color{255, 212, 98, 175} : SDL_Color{136, 238, 184, 150};
+        // Subtle 4-corner framing brackets
+        rect(r, cx - 12, cy - 12, 4, 1, br); rect(r, cx - 12, cy - 12, 1, 4, br);
+        rect(r, cx + 9,  cy - 12, 4, 1, br); rect(r, cx + 12, cy - 12, 1, 4, br);
+        rect(r, cx - 12, cy + 12, 4, 1, br); rect(r, cx - 12, cy + 9,  1, 4, br);
+        rect(r, cx + 9,  cy + 12, 4, 1, br); rect(r, cx + 12, cy + 9,  1, 4, br);
+    }
+}
+
+bool valid_world_title_input(std::string_view s) noexcept {
+    if (s.size() > 64) return false;
+    if (count_utf8_codepoints(s) > 26) return false;
+    for (std::size_t i = 0; i < s.size();) {
+        const std::uint32_t cp = next_utf8_codepoint(s, i);
+        if (cp < 32u || cp == 127u) return false;
+        if (!has_ui_glyph(cp) && cp != ' ') return false;
+    }
+    return true;
+}
+
+std::string translate_status_label(const Localization& i18n, std::string_view raw) {
+    if (raw == "CONNECTING") return i18n.str("hud.connecting");
+    if (raw == "CONNECTED") return i18n.str("hud.connected");
+    if (raw == "SYNCING ENTITIES") return i18n.str("hud.syncing_entities");
+    if (raw == "SERVER UNAVAILABLE") return i18n.str("status.server_unavailable");
+    if (raw == "INVALID IPV4 ADDRESS") return i18n.str("status.invalid_ipv4");
+    if (raw == "SOCKET ERROR") return i18n.str("status.socket_error");
+    if (raw == "PROTOCOL ERROR") return i18n.str("status.protocol_error");
+    if (raw == "WORLD INFO ERROR") return i18n.str("status.world_info_error");
+    if (raw == "JOIN FAILED") return i18n.str("status.join_failed");
+    if (raw == "CONNECTION LOST") return i18n.str("status.connection_lost");
+    if (raw == "SECURE SETUP FAILED") return i18n.str("status.secure_setup_failed");
+    if (raw == "SECURE HANDSHAKE FAILED") return i18n.str("status.secure_handshake_failed");
+    if (raw == "EDIT QUEUE FULL") return i18n.str("status.edit_queue_full");
+    if (raw == "NICKNAME REJECTED - USING DEFAULT") return i18n.str("status.nick_rejected");
+    return std::string(raw);
+}
+
+bool save_screenshot(SDL_Renderer* renderer, const char* path) {
+    int width = 0, height = 0;
+    if (SDL_GetRendererOutputSize(renderer, &width, &height) != 0 ||
+        width <= 0 || height <= 0 || width > 16384 || height > 16384) {
+        return false;
+    }
+    std::vector<std::uint32_t> data(static_cast<std::size_t>(width) * height);
+    // Read the whole drawable, not only the letterboxed logical viewport.
+    int logical_w = 0, logical_h = 0;
+    SDL_RenderGetLogicalSize(renderer, &logical_w, &logical_h);
+    SDL_RenderSetLogicalSize(renderer, 0, 0);
+    const int rc = SDL_RenderReadPixels(renderer, nullptr, SDL_PIXELFORMAT_ARGB8888, data.data(), width * 4);
+    SDL_RenderSetLogicalSize(renderer, logical_w, logical_h);
+    if (rc != 0) return false;
+    std::ofstream out(path, std::ios::binary);
+    out << "P6\n" << width << " " << height << "\n255\n";
+    for (auto p : data) {
+        char c[3] = {char(p >> 16), char(p >> 8), char(p)};
+        out.write(c, 3);
+    }
+    return bool(out);
+}

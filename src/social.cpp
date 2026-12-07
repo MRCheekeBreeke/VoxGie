@@ -5,6 +5,32 @@
 #include <unordered_set>
 namespace voxgie {
 namespace {
+bool is_supported_latin1_letter(unsigned cp) noexcept {
+    switch (cp) {
+        case 0x00DF: // ß
+        case 0x00C4: case 0x00D6: case 0x00DC: case 0x00E4: case 0x00F6: case 0x00FC: // ÄÖÜäöü
+        case 0x00CB: case 0x00CF: case 0x00EB: case 0x00EF:
+        case 0x00C1: case 0x00C9: case 0x00CD: case 0x00D3: case 0x00DA: case 0x00DD: // ÁÉÍÓÚÝ
+        case 0x00E1: case 0x00E9: case 0x00ED: case 0x00F3: case 0x00FA: case 0x00FD:
+        case 0x00C0: case 0x00C8: case 0x00CC: case 0x00D2: case 0x00D9:
+        case 0x00E0: case 0x00E8: case 0x00EC: case 0x00F2: case 0x00F9:
+        case 0x00D1: case 0x00F1: case 0x00C3: case 0x00E3: case 0x00D5: case 0x00F5: // ÑñÃãÕõ
+        case 0x00C7: case 0x00E7: // Çç
+            return true;
+        default:
+            return false;
+    }
+}
+bool is_supported_cjk_punct(unsigned cp) noexcept {
+    switch (cp) {
+        case 0x3001: case 0x3002: case 0x300A: case 0x300B: case 0x300C: case 0x300D:
+        case 0x3010: case 0x3011: case 0xFF01: case 0xFF08: case 0xFF09: case 0xFF0C:
+        case 0xFF1A: case 0xFF1B: case 0xFF1F:
+            return true;
+        default:
+            return false;
+    }
+}
 bool supported(std::string_view text,bool nick) {
     if(text.empty() || text.size()>(nick?social_nick_bytes:social_chat_bytes))return false;
     std::size_t chars=0;bool visible=false;
@@ -14,12 +40,28 @@ bool supported(std::string_view text,bool nick) {
             if(nick) {if(!((c>='A'&&c<='Z') || (c>='a'&&c<='z') || (c>='0'&&c<='9') || c=='_' || c=='-'))return false;}
             else if(c<32 || c>126)return false;
             visible|=c!=' ';++i;
-        } else {
-            if(i+1>=text.size() || (c!=0xd0 && c!=0xd1))return false;
+        } else if((c&0xe0u)==0xc0u) {
+            if(i+1>=text.size())return false;
             auto d=static_cast<unsigned char>(text[i+1]);
+            if((d&0xc0u)!=0x80u)return false;
             unsigned cp=((c&31u)<<6)|(d&63u);
-            if((d&0xc0)!=0x80 || !((cp>=0x410 && cp<=0x44f) || cp==0x401 || cp==0x451))return false;
+            if(cp<0x80u)return false;
+            const bool cyr = (cp>=0x410u && cp<=0x44fu) || cp==0x401u || cp==0x451u;
+            const bool lat = is_supported_latin1_letter(cp) || (!nick && (cp==0x00A1u || cp==0x00BFu));
+            if(!cyr && !lat)return false;
             i+=2;visible=true;
+        } else if((c&0xf0u)==0xe0u) {
+            if(i+2>=text.size())return false;
+            auto d=static_cast<unsigned char>(text[i+1]);
+            auto e=static_cast<unsigned char>(text[i+2]);
+            if((d&0xc0u)!=0x80u || (e&0xc0u)!=0x80u)return false;
+            unsigned cp=((c&15u)<<12)|((d&63u)<<6)|(e&63u);
+            if(cp<0x800u || (cp>=0xD800u && cp<=0xDFFFu))return false;
+            const bool cjk = (cp>=0x4E00u && cp<=0x9FFFu) || (!nick && is_supported_cjk_punct(cp));
+            if(!cjk)return false;
+            i+=3;visible=true;
+        } else {
+            return false;
         }
         if(++chars>(nick?16u:96u))return false;
     }
@@ -37,11 +79,23 @@ std::string social_nickname_key(std::string_view text) {
     for(std::size_t i=0;i<text.size();) {
         auto c=static_cast<unsigned char>(text[i++]);
         if(c<128) {out+=static_cast<char>(c>='a' && c<='z'?c-32:c);continue;}
-        if(i>=text.size())break;
-        auto d=static_cast<unsigned char>(text[i++]);
-        unsigned cp=((c&31u)<<6)|(d&63u);
-        if(cp>=0x430 && cp<=0x44f)cp-=0x20;else if(cp==0x451)cp=0x401;
-        out+=static_cast<char>(0xc0|(cp>>6));out+=static_cast<char>(0x80|(cp&63));
+        if((c&0xe0u)==0xc0u) {
+            if(i>=text.size())break;
+            auto d=static_cast<unsigned char>(text[i++]);
+            unsigned cp=((c&31u)<<6)|(d&63u);
+            if(cp>=0x430u && cp<=0x44fu)cp-=0x20u;
+            else if(cp==0x451u)cp=0x401u;
+            else if(cp>=0xE0u && cp<=0xFEu && cp!=0xF7u)cp-=0x20u;
+            out+=static_cast<char>(0xc0u|(cp>>6));out+=static_cast<char>(0x80u|(cp&63u));
+            continue;
+        }
+        if((c&0xf0u)==0xe0u) {
+            if(i+1>=text.size())break;
+            out+=static_cast<char>(c);
+            out+=text[i++];
+            out+=text[i++];
+            continue;
+        }
     }
     return out;
 }

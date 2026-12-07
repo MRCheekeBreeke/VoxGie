@@ -9,7 +9,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install SDL2
         run: sudo apt-get update && sudo apt-get install -y libsdl2-dev xvfb xauth libgl1-mesa-dri mesa-vulkan-drivers vulkan-validationlayers
-      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DVOXGIE_TEST_ARCHIVED_VULKAN=ON
       - run: cmake --build build --parallel
       - name: Test
         shell: bash
@@ -27,17 +27,18 @@ jobs:
           build/voxgie_ray_tests --terrain-worker-benchmark | tee terrain-bench-log.txt
           while IFS= read -r line; do echo "::notice::$line"; done < terrain-bench-log.txt
       - name: OpenGL scene on Mesa software rasterizer
+        shell: bash
         run: |
-          xvfb-run -a -s '-screen 0 1024x768x24' python3 tests/test_opengl.py build/voxgie_server build/voxgie_game
-          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1024x768x24' build/voxgie_ray_tests --gl-height
-      - name: Vulkan scene on Mesa lavapipe with validation
+          xvfb-run -a -s '-screen 0 1024x768x24' python3 tests/test_opengl.py build/voxgie_server build/voxgie_game >gl-smoke-log.txt 2>&1 || { cat gl-smoke-log.txt; tail -25 gl-smoke-log.txt | while IFS= read -r line; do echo "::error::$line"; done; exit 1; }
+          cat gl-smoke-log.txt
+          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1024x768x24' build/voxgie_ray_tests --gl-height >gl-height-log.txt 2>&1 || { cat gl-height-log.txt; tail -25 gl-height-log.txt | while IFS= read -r line; do echo "::error::$line"; done; exit 1; }
+          cat gl-height-log.txt
+      - name: Archived Vulkan fixture on Mesa lavapipe with validation
         shell: bash
         run: |
           export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name '*lvp*.json' | head -1)"
           test -n "$VK_ICD_FILENAMES"
           export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
-          xvfb-run -a -s '-screen 0 1024x768x24' python3 tests/test_vulkan.py build/voxgie_server build/voxgie_game >vk-test-log.txt 2>&1 || { cat vk-test-log.txt; while IFS= read -r line; do echo "::error::$line"; done < vk-test-log.txt; exit 1; }
-          cat vk-test-log.txt
           SDL_VIDEODRIVER=dummy build/voxgie_ray_tests --vulkan-height >vk-height-log.txt 2>&1 || { cat vk-height-log.txt; while IFS= read -r line; do echo "::error::$line"; done < vk-height-log.txt; exit 1; }
           cat vk-height-log.txt
           if grep -E 'Validation Error|VUID-' vk-height-log.txt; then echo '::error::Vulkan validation reported an error'; exit 1; fi
@@ -87,6 +88,8 @@ jobs:
           New-Item -ItemType Directory -Path package | Out-Null
           Copy-Item build/Release/voxgie_game.exe,build/Release/voxgie_server.exe,build/Release/voxgie_client.exe,build/Release/voxgie_viewer.exe -Destination package/
           Copy-Item PLAY.bat,SERVER.bat,WINDOWS.txt,README.md -Destination package/
+          Copy-Item assets -Destination package/assets -Recurse
+          Copy-Item resourcepacks -Destination package/resourcepacks -Recurse
           Copy-Item docs -Destination package/docs -Recurse
           Copy-Item licenses -Destination package/licenses -Recurse
           Compress-Archive -Path package/* -DestinationPath VoxGie-dev-windows-x64.zip

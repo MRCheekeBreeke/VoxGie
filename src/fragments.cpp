@@ -9,7 +9,19 @@ bool less(Vec3 a,Vec3 b) {if(a.y!=b.y)return a.y<b.y;if(a.z!=b.z)return a.z<b.z;
 std::uint64_t default_voxel_mass_grams(Voxel material) noexcept {
     switch(material) {
     case grass: case dirt:return 1400;
+    case podzol:return 1200;
+    case peat:return 900;
+    case moss:return 550;
+    case clay:return 1800;
+    case silt:return 1650;
     case stone:return 2600;
+    case limestone:return 2400;
+    case sandstone:return 2250;
+    case terracotta:return 2300;
+    case slate:return 2700;
+    case granite:return 2750;
+    case basalt:return 2900;
+    case ice:return 920;
     case sand:return 1600;
     case gravel:return 1700;
     case snow:return 300;

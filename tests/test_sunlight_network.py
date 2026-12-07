@@ -19,7 +19,7 @@ with tempfile.TemporaryDirectory() as directory:
             sock.settimeout(10)
             def req(cmd):
                 sock.sendall((cmd+'\n').encode()); result=f.readline().decode().strip(); assert result; return result
-            assert req('SKY 999999 0')=='ERR range'
+            assert req('SKY 549755813888 0')=='ERR range'
             assert req('SKY 0')=='ERR arguments'
             heights=req('SKY 0 0').split();assert heights[0]=='OK' and len(heights)==257
             layers=req('SKY2 0 0').split();assert layers[0]=='OK' and len(layers)==513

@@ -1,9 +1,12 @@
 #include "voxgie/server.hpp"
 #include "voxgie/storage.hpp"
+#include "voxgie/generators.hpp"
 #include "voxgie/secure_transport.hpp"
 #include <charconv>
 #include <csignal>
+#include <fstream>
 #include <iostream>
+#include <optional>
 #include <string>
 namespace { volatile sig_atomic_t running = 1; void stop(int) { running=0; } }
 int main(int argc, char** argv) {
@@ -16,10 +19,26 @@ int main(int argc, char** argv) {
         std::cout<<"Certificate and private key created. Never share the private key.\n";return 0;
     }
     unsigned port=27020;
-    bool enable_log=true, lan_enabled=false;int positional=0;std::string world;std::filesystem::path secure_key,secure_users,cert_file,private_file,cert_users;
+    bool enable_log=true, lan_enabled=false, enable_physics=true;int positional=0;std::string world;std::filesystem::path secure_key,secure_users,cert_file,private_file,cert_users;
+    std::optional<voxgie::WorldGeneratorPreset> requested_gen;
+    std::optional<std::string> requested_seed;
     for(int i=1;i<argc;++i) {
         std::string arg=argv[i];
-        if(arg=="--secure-key") {
+        if(arg=="--generator") {
+            if(i+1>=argc || requested_gen.has_value()) {std::cerr<<"--generator requires realistic|classic|flat|islands\n";return 1;}
+            std::string g=argv[++i];
+            if(g=="realistic" || g=="default") requested_gen=voxgie::WorldGeneratorPreset::realistic;
+            else if(g=="classic") requested_gen=voxgie::WorldGeneratorPreset::classic;
+            else if(g=="flat") requested_gen=voxgie::WorldGeneratorPreset::flat;
+            else if(g=="islands") requested_gen=voxgie::WorldGeneratorPreset::islands;
+            else if(g=="custom") {std::cerr<<"Custom generator is currently locked\n";return 1;}
+            else {std::cerr<<"Unknown generator: "<<g<<"\n";return 1;}
+        }
+        else if(arg=="--seed") {
+            if(i+1>=argc || requested_seed.has_value()) {std::cerr<<"--seed requires a value\n";return 1;}
+            requested_seed=std::string(argv[++i]);
+        }
+        else if(arg=="--secure-key") {
             if(i+1>=argc || !secure_key.empty() || !argv[i+1][0] || std::string(argv[i+1]).starts_with("--")) {std::cerr<<"--secure-key requires one key file\n";return 1;}
             secure_key=argv[++i];
         }
@@ -34,6 +53,7 @@ int main(int argc, char** argv) {
         }
         else if(arg=="--lan") {if(lan_enabled) {std::cerr<<"Duplicate --lan\n";return 1;} lan_enabled=true;}
         else if(arg=="--no-session-log") enable_log=false;
+        else if(arg=="--no-physics") enable_physics=false;
         else if(arg.starts_with("--")) {std::cerr<<"Unknown option: "<<arg<<'\n';return 1;}
         else if(positional==0) {
             auto [end,ec]=std::from_chars(arg.data(),arg.data()+arg.size(),port);
@@ -52,7 +72,17 @@ int main(int argc, char** argv) {
     std::signal(SIGINT,stop); std::signal(SIGTERM,stop);
     try {
         auto path=positional>=2 ? std::filesystem::path(world) : voxgie::executable_directory(argv[0])/"worlds"/"default";
+        if(requested_gen.has_value() && !std::filesystem::exists(path/"generator.txt")) {
+            std::filesystem::create_directories(path);
+            std::ofstream out(path/"generator.txt",std::ios::binary|std::ios::trunc);
+            out << voxgie::terrain_version_tag(voxgie::preset_to_terrain_version(*requested_gen)) << "\n";
+        }
+        if(requested_seed.has_value() && !std::filesystem::exists(path/"seed.txt")) {
+            std::filesystem::create_directories(path);
+            std::ofstream sout(path/"seed.txt",std::ios::binary|std::ios::trunc);
+            sout << voxgie::parse_world_seed_input(*requested_seed) << "\n";
+        }
         voxgie::LanControl lan; if(lan_enabled) lan.requested=true;
-        return voxgie::run_server(port,path,[]{return running!=0;},nullptr,&lan,{},enable_log,secure);
+        return voxgie::run_server(port,path,[]{return running!=0;},nullptr,&lan,{},enable_log,secure,enable_physics);
     } catch(const std::exception& e) { std::cerr<<"Server failed: "<<e.what()<<'\n'; return 1; }
 }

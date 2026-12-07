@@ -46,9 +46,10 @@ public:
         std::unique_lock lock(mutex_); done_.wait(lock,[&]{ return finished_==3; });
     }
 };
-void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& cache,const EntitySnapshot& entities,const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist,Hit selected,int brush_radius) {
+void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& cache,const EntitySnapshot& entities,const std::vector<AvatarPose>& players,Vector eye,double yaw,double pitch,double maxdist,Hit selected,int brush_radius) {
     Vector f=look(yaw,pitch),right{std::cos(yaw),0,-std::sin(yaw)};
     Vector up{-std::sin(yaw)*std::sin(pitch),std::cos(pitch),-std::cos(yaw)*std::sin(pitch)};
+    const auto avatar_model=players.empty()?nullptr:active_player_voxel_model();
     auto stripe = [&](int first, int last) {
     std::unordered_map<Vec3,std::shared_ptr<const LightCells>,Vec3Hash> light_chunks;
     std::unordered_map<Vec3,std::shared_ptr<const SkyField>,Vec3Hash> sky_chunks;
@@ -57,9 +58,14 @@ void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& ca
     for(int y=first;y<last;++y) for(int x=0;x<w;++x) {
         double px=(2.0*(x+0.5)/w-1)*(double(w)/h)*0.65,py=(1-2.0*(y+0.5)/h)*0.65;
         Vector d=normalize(f+right*px+up*py); auto hit=trace_scene(cache,entities,eye,d,maxdist);
-        for (const auto& p:players) {
-            double distance; Vector normal;
-            if (avatar_hit(eye,d,p,hit.dist,distance,normal)) { hit.voxel=255;hit.dist=distance;hit.normal=normal; }
+        std::uint32_t avatar_rgba=0u;
+        if(avatar_model) {
+            for (const auto& p:players) {
+                double distance=0.0, nx=0.0, ny=0.0, nz=0.0; std::uint32_t hit_rgba=0u;
+                if (avatar_model->trace_posed_ray(eye.x,eye.y,eye.z,d.x,d.y,d.z,p,hit.dist,distance,nx,ny,nz,hit_rgba)) {
+                    hit.voxel=255;hit.dist=distance;hit.normal={nx,ny,nz};avatar_rgba=hit_rgba;
+                }
+            }
         }
         double sky=std::clamp(d.y*0.5+0.5,0.0,1.0);
         double br=175-48*sky,bg=205-40*sky,bb=220-25*sky;
@@ -69,7 +75,7 @@ void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& ca
             Vector face=hit.entity?Vector{double(hit.local_normal.x),double(hit.local_normal.y),double(hit.local_normal.z)}:hit.normal;
             int axis=face.x!=0 ? 0 : face.y!=0 ? 1 : 2;
             int direction=axis==0 ? (face.x>0?1:-1) : axis==1 ? (face.y>0?1:-1) : (face.z>0?1:-1);
-            auto pixel=material_pixel(hit.voxel,hit.cell,axis,direction);
+            auto pixel=(hit.voxel==255)?avatar_rgba:material_pixel(hit.voxel,hit.cell,axis,direction);
             double r=double(pixel&255),g=double((pixel>>8)&255),b=double((pixel>>16)&255);
             if(hit.voxel!=255) {
                 Vec3 outside{hit.cell.x+std::int64_t(hit.normal.x),hit.cell.y+std::int64_t(hit.normal.y),hit.cell.z+std::int64_t(hit.normal.z)};
@@ -120,3 +126,10 @@ void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& ca
     static RenderWorkers workers;
     workers.run(h,stripe);
 }
+template<class P> requires std::same_as<P, Point>
+inline void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& cache,const EntitySnapshot& entities,const std::vector<P>& player_points,Vector eye,double yaw,double pitch,double maxdist,Hit selected,int brush_radius) {
+    std::vector<AvatarPose> poses;poses.reserve(player_points.size());
+    for(const auto& pt:player_points)poses.push_back(AvatarPose::from_point(pt));
+    render_scene(pixels,w,h,cache,entities,poses,eye,yaw,pitch,maxdist,selected,brush_radius);
+}
+

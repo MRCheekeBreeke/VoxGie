@@ -27,25 +27,42 @@ std::string handle_request(World& w, std::string_view line, Storage* storage, bo
         bool ok=include_body_view?w.changes_since(static_cast<std::uint64_t>(since),changes):w.terrain_changes_since(static_cast<std::uint64_t>(since),changes);
         if(!ok)return "RESET " + std::to_string(sequence) + "\n";
         std::string out="OK " + std::to_string(sequence) + " " + std::to_string(changes.size());
-        for(const auto& c:changes) out += " " + std::to_string(c.x) + " " + std::to_string(c.y) + " " + std::to_string(c.z);
-        return out + "\n";
+        out.reserve(out.size() + changes.size() * 12 + 2);
+        for(const auto& c:changes) {
+            out.push_back(' '); out += std::to_string(c.x);
+            out.push_back(' '); out += std::to_string(c.y);
+            out.push_back(' '); out += std::to_string(c.z);
+        }
+        out.push_back('\n');
+        return out;
     }
     if (!t.empty() && t[0] == "WORLD_INFO") {
         if(t.size()!=1)return "ERR arguments\n";
-        return "OK " + std::to_string(static_cast<int>(w.terrain_version())) + "\n";
+        std::string out = "OK " + std::to_string(static_cast<int>(w.terrain_version()));
+        if (w.seed() != 0) out += " " + std::to_string(w.seed());
+        out.push_back('\n');
+        return out;
     }
     if (!t.empty() && t[0]=="SKY2") {
         std::int64_t x=0,z=0;
         if(t.size()!=3 || !number(t[1],x) || !number(t[2],z))return "ERR arguments\n";
         auto heights=w.sky_layers(x,z);if(!heights)return "ERR range\n";
-        std::string out="OK";for(auto h:heights->all)out+=" "+std::to_string(h);
-        for(auto h:heights->solid)out+=" "+std::to_string(h);return out+"\n";
+        std::string out="OK";
+        out.reserve(3072);
+        for(auto h:heights->all) { out.push_back(' '); out+=std::to_string(h); }
+        for(auto h:heights->solid) { out.push_back(' '); out+=std::to_string(h); }
+        out.push_back('\n');
+        return out;
     }
     if (!t.empty() && t[0]=="SKY") {
         std::int64_t x=0,z=0;
         if(t.size()!=3 || !number(t[1],x) || !number(t[2],z))return "ERR arguments\n";
         auto heights=w.sky_occluders(x,z);if(!heights)return "ERR range\n";
-        std::string out="OK";for(auto h:*heights)out+=" "+std::to_string(h);return out+"\n";
+        std::string out="OK";
+        out.reserve(1536);
+        for(auto h:*heights) { out.push_back(' '); out+=std::to_string(h); }
+        out.push_back('\n');
+        return out;
     }
     if (t.size() == 1 && t[0] == "STATS") return "OK " + std::to_string(w.modified_chunks()) + "\n";
     if (t.empty() || (t[0] != "GET" && t[0] != "WATER" && t[0] != "SET" && t[0] != "CHUNK" && t[0] != "CHUNK_IF" && t[0] != "CHUNK_PACK" && t[0] != "BREAK" && t[0] != "PLACE")) return "ERR command\n";
@@ -79,7 +96,7 @@ std::string handle_request(World& w, std::string_view line, Storage* storage, bo
         for(int dy=-r;dy<=r;++dy) for(int dz=-r;dz<=r;++dz) for(int dx=-r;dx<=r;++dx) {
             if(dx*dx+dy*dy+dz*dz>r*r) continue;
             Vec3 q{p.x+dx,p.y+dy,p.z+dz};
-            if(!valid_voxel_position(q) || w.get(q)==air) continue;
+            if(!valid_voxel_position(q) || w.get(q)==air || w.get(q)==water) continue;
             auto a=address_of(q); auto it=changed.find(a.chunk);
             if(it==changed.end()) it=changed.emplace(a.chunk,w.chunk(a.chunk)).first;
             it->second[index(a.x,a.y,a.z)]=air; ++count;
@@ -97,7 +114,7 @@ std::string handle_request(World& w, std::string_view line, Storage* storage, bo
     if (t[0] == "WATER") return "OK " + std::to_string(water_amount(w.get(p))) + "\n";
     if (t[0] == "PLACE") {
         if(material < red_lamp || material > water) return "ERR material\n";
-        if(w.view_get(p)!=air || w.has_body_voxel(p)) return "ERR occupied\n";
+        if((w.view_get(p)!=air && w.get(p)!=water) || w.has_body_voxel(p)) return "ERR occupied\n";
     } else {
         if (material < 0 || material > max_material) return "ERR material\n";
         if (w.has_body_voxel(p)) return "ERR occupied\n";

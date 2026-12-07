@@ -1,7 +1,12 @@
-VoxGie development build (prototype, Windows x64)
+VoxGie 0.0.6 development build (prototype, Windows x64)
 
 1. Extract the ENTIRE archive to a folder you can write to (not Program Files).
-2. Run PLAY.bat and choose Singleplayer, Servers, Settings or Quit.
+2. Run PLAY.bat and choose Singleplayer, Servers, Settings, Language or Quit.
+   Singleplayer opens the Unlimited Worlds browser: create as many worlds as
+   you want, name them in any supported language, and pick one of 4 generators:
+   Realistic (biomes-7), Classic (canopy-6), Flat (flat-8) or Islands (islands-9).
+   Switch between 6 UI languages (English, Russian, German, Spanish, Simplified
+   Chinese and Zoomer) and custom resourcepacks/ live without restarting.
    Singleplayer runs a local server inside the game process.
 3. In a singleplayer world press Esc, click Open to LAN twice to confirm.
    Other players choose Servers; local games are discovered automatically, or
@@ -10,61 +15,57 @@ VoxGie development build (prototype, Windows x64)
    LAN HAS NO PASSWORD, AUTHENTICATION OR ENCRYPTION. Any client can edit the
    world. Use trusted networks only, restrict firewall access, and do not expose
    these ports to the internet. There is no public server directory.
-4. To run a separate local server use SERVER.bat, then PLAY.bat --port 27020.
+4. To run a separate local server use SERVER.bat (or voxgie_server.exe 27020
+   worlds\my_world --generator islands), then PLAY.bat --port 27020.
    Do not open the same save simultaneously in singleplayer and a server.
 
-Controls: WASD move, mouse look, left click remove, 1/2/3 select red/green/blue lamp, 4 selects water, right click place, Space jump, F flight, Space up,
-Shift down while flying, Shift + mouse wheel changes the break radius (0-5),
-Ctrl sprint, Esc pause, F3 debug, Q quit while paused.
-Graphics settings are in the pause menu. The distance slider requests up to 1024
-chunks. X/Z are bounded; height streams around the player with a temporary
-63-chunk loading radius per axis. Large distances can be slow. OpenGL
-and experimental Vulkan scene rendering are selectable. Vulkan renders offscreen
-at 960x540 by default and uses a one-frame pipelined CPU readback for SDL presentation; it is not a swapchain.
-Press R in Graphics to switch Vulkan to 640x360 or 480x270 for less work.
-VSync is off by default; press T in Graphics to toggle it when supported.
-It is tested with software Vulkan, not yet validated on real Windows GPUs.
+Controls:
+- WASD move, Ctrl sprint, mouse look, Space jump (walk mode).
+- F toggle flight (Space up, Shift down while flying).
+- Left click break blocks, Shift + mouse wheel changes break radius (0-5).
+- 1 / 2 / 3 select red / green / blue lamp, 4 selects water; right click places.
+- N steps time of day (dawn, day, sunset, night); time also advances smoothly.
+- T opens chat, Tab shows player list & ping, F3 toggles debug HUD & block inspector.
+- Esc pause, Q quit while paused.
 
-New worlds contain procedural biomes and oak, birch, maple, spruce and pine
-with voxel-built foliage. Existing worlds keep their pinned generator.
-World-aligned pixel art materials use one color pixel per voxel face.
-Existing worlds retain their generator; create a new world directory for
-new terrain and leaves, for example: PLAY.bat --world worlds\new Keep generator.txt with the saved world and make backups. Multi-chunk changes use a recovery journal; do not copy a running world.
-World saves: worlds\default beside the game executable. Copy this folder to back up
-world changes. The X/Z boundary is 1048576 x 1048576 chunks; Y has a distant numeric
-guard. Player positions are not saved. The local server only exposes LAN after
-explicit confirmation. All renderers are prototypes, not a final performance target.
+Graphics & Distant LOD:
+- Open Pause -> Graphics (or Settings in the main menu).
+- OpenGL 2.1 is the active game renderer (legacy RayCast/Vulkan settings migrate
+  automatically to OpenGL). VSync is off by default (press T in Graphics to toggle).
+- D / Native Detail sets full-resolution voxel streaming radius (up to 63 chunks).
+- L / Total View enables multi-level Clipmap LOD rings (LOD 1..6, up to 2048 chunks)
+  with watertight inter-ring skirts, hydrological water surfaces, distant trees/canopies
+  and stabilized horizon fog.
+- E / Experimental -> X toggles LOD_DISTANT_X2 (doubles clipmap horizon up to
+  4096 chunks / ~6.5 km using LOD 7). High distances increase RAM/VRAM/GPU load.
 
-This build negotiates protocol v11, with v10/v9/v8 fallback when compatible.
-Keys 1-3 select RGB lamps; key 4 selects a portion of water. Right click places
-the selected material. World physics is temporarily disabled: structures, sand,
-gravel and water do not move. Existing saved bodies and water remain in place.
-Player movement and collisions still work. The experimental physics engine is not
-complete and is not active in the world.
+World Generation, 12 Biomes, Hydrology & 12 New Natural Blocks:
+- New worlds (generator biomes-7) feature cave-free planetary relief at 1 voxel = 10 cm
+  (player height 18 voxels = 1.8 m): continental valleys, rolling hills & sopki, sheer
+  limestone/badlands escarpments, ravines, hummocks, sinkholes, high mountain ranges
+  with snowline and glaciers, meandering rivers, lowland lakes and alpine tarns.
+- 12 biomes: Temperate, Forest, Birch Grove, Taiga, Tundra, Steppe, Desert, Wetland,
+  Karst, Badlands, Alpine and Glacier, with smooth GPU turf tinting and 5 tree species
+  (oak, birch, maple, spruce, pine).
+- 12 new natural geological blocks (IDs 26..37): clay (26), silt (27), peat (28),
+  moss (29), podzol (30), limestone (31), sandstone (32), terracotta (33), slate (34),
+  granite (35), basalt (36) and glacial blue ice (37), plus translucent static water (25)
+  with specular sun reflections and underwater fog.
+- High-altitude volumetric 3D cumulus & cirrus clouds drift across the sky and respond
+  to dawn, noon, sunset and night lighting alongside sun, moon and stars.
+- Existing worlds keep their pinned generator in generator.txt. Create a new world
+  directory to explore the overhauled terrain, e.g.: PLAY.bat --world worlds\new
+  Make backups before upgrading; older builds cannot open saves containing new block IDs.
 
-Static sunlight and RGB lamps illuminate terrain. Sunlight dims in enclosed areas
-and narrow shafts, while foliage filters some daylight; the sun is fixed overhead. There is no night or day cycle.
-Servers without SKY2 use legacy foliage shadows; servers without SKY use constant daylight. Light propagation and
-GPU lighting of saved independent bodies have limitations; see README.md.
-Saves with objects/grains/water/rotation cannot be opened by older builds.
-Back up worlds before upgrading; do not copy a running world.
+World Physics & Saves:
+- World saves default to worlds\default beside the game executable. The X/Z boundary is
+  1048576 x 1048576 chunks; Y has a distant numeric guard. Multi-chunk edits use a
+  recovery journal; do not copy a running world.
+- Dynamic world physics remains disabled in gameplay: structures, sand, gravel and water
+  stay static (players can wade/swim through static water and break/place blocks in it).
 
-Session logs are created locally under %LOCALAPPDATA%\VoxGie\logs. They can
-contain IP addresses, player activity and (when implemented) chat; warn players
-and review files before sharing. Logs are not uploaded automatically. Stop the
-program before deleting them. Add --no-session-log to disable logging for that
-process (the game's option also disables its embedded server log). The remote
-server's operator controls its own log. Each segment is limited to 8 MiB;
-a session rotates through up to 32 segments by default. Collection is incomplete,
-not a full audit. See docs/session-logs.md for details and privacy.
-
-In the main menu click NICK to set a nickname (empty means automatic); Enter
-saves, Escape cancels. Hold Tab for the player list and estimated ping; press T
-for chat, Enter to send, Escape to cancel. Latin and Russian characters are
-supported; emoji and other alphabets are not yet supported. Text is displayed
-in uppercase. Chat/nicknames and IP addresses can be stored in session logs.
-Servers without this extension do not support the list or chat. Nicknames are
-not authenticated in legacy or group-key mode; the optional individual-key
-registry locks them to the configured identity. Ping is client-reported. Legacy LAN and connections without --secure-key remain UNENCRYPTED.
-For the separate authenticated TLS server, mutual certificates or PSK, provisioning,
-risks and command-line instructions, see docs/protocol.md. Never share keys with logs.
+Session Logs & Networking:
+- This build negotiates protocol v11, with v10/v9/v8 fallback when compatible.
+- Session logs are stored locally under %LOCALAPPDATA%\VoxGie\logs (up to 32 x 8 MiB
+  segments) and can record IP addresses, nicknames and chat; pass --no-session-log to
+  disable. Never share keys with logs. See docs/session-logs.md and docs/protocol.md.

@@ -1,4 +1,5 @@
 #include "voxgie/settings.hpp"
+#include "voxgie/i18n.hpp"
 #include "voxgie/social.hpp"
 #include <sstream>
 #include <fstream>
@@ -16,25 +17,34 @@
 namespace voxgie {
 GraphicsSettings load_settings(const std::filesystem::path& path) {
     GraphicsSettings s; std::ifstream in(path); std::string line;
+    bool saw_distance=false, saw_total_distance=false;
     while(std::getline(in,line)) {
         std::istringstream row(line);std::string key,raw,extra;
         if(!(row>>key>>raw) || (row>>extra))continue;
         if(key=="nickname_hex") {std::string nick;if(social_unhex(raw,nick,social_nick_bytes) && valid_nickname(nick))s.nickname=std::move(nick);continue;}
+        if(key=="language") {if(valid_language_code(raw))s.language=raw;continue;}
+        if(key=="resource_pack") {
+            if(raw=="default" || raw=="-") s.resource_pack.clear();
+            else if(raw.size()<=64 && raw!="." && raw!=".." && raw.find_first_of("/\\:")==std::string::npos) s.resource_pack=raw;
+            continue;
+        }
         int value=0;std::istringstream number(raw);if(!(number>>value) || !number.eof())continue;
-        if (key=="distance" && valid_distance(value)) s.distance=value;
+        if (key=="distance" && valid_distance(value)) { s.distance=value; saw_distance=true; }
+        else if (key=="total_distance" && valid_total_distance(value)) { s.total_distance=value; saw_total_distance=true; }
+        else if (key=="lod_distant_x2" && (value==0 || value==1)) s.lod_distant_x2=value!=0;
         else if (key=="resolution" && (value==240 || value==320 || value==400)) s.resolution=value;
-        else if (key=="vulkan_width" && (value==480 || value==640 || value==960)) s.vulkan_width=value;
         else if (key=="vsync" && (value==0 || value==1)) s.vsync=value!=0;
         else if (key=="fullscreen" && (value==0 || value==1)) s.fullscreen=value!=0;
         else if (key=="renderer" && (value==0 || value==1 || value==2)) {
 #ifdef VOXGIE_HEADLESS_TEST
-            s.renderer=value;
+            s.renderer=value==2?0:value; // Vulkan is disabled; software is test-only
 #else
-            s.renderer=value==0?1:value; // migrate old RayCast settings
+            s.renderer=1; // migrate all legacy backends to OpenGL
 #endif
         }
         else if (key=="opengl_present" && (value==0 || value==1)) s.opengl_present=value!=0;
     }
+    if(saw_distance && !saw_total_distance) s.total_distance=s.distance;
     return s;
 }
 bool save_settings(const std::filesystem::path& path, const GraphicsSettings& s, std::string& error) {
@@ -48,7 +58,15 @@ bool save_settings(const std::filesystem::path& path, const GraphicsSettings& s,
     {
         std::ofstream out(tmp,std::ios::trunc);
         if (!out) { error="Cannot write settings"; return false; }
-        out << "distance " << s.distance << "\nresolution " << s.resolution << "\nvulkan_width " << s.vulkan_width << "\nfullscreen " << s.fullscreen << "\nvsync " << s.vsync << "\nopengl_present " << s.opengl_present << "\nrenderer " << s.renderer << '\n';
+        out << "distance " << s.distance << "\ntotal_distance " << s.total_distance << "\nlod_distant_x2 " << s.lod_distant_x2 << "\nresolution " << s.resolution << "\nfullscreen " << s.fullscreen << "\nvsync " << s.vsync << "\nopengl_present " << s.opengl_present << "\nrenderer "
+#ifdef VOXGIE_HEADLESS_TEST
+            << s.renderer
+#else
+            << 1
+#endif
+            << '\n';
+        if(!s.language.empty() && valid_language_code(s.language))out << "language " << s.language << '\n';
+        if(!s.resource_pack.empty() && s.resource_pack.find_first_of(" \t/\\:")==std::string::npos)out << "resource_pack " << s.resource_pack << '\n';
         if(!s.nickname.empty() && valid_nickname(s.nickname))out << "nickname_hex " << social_hex(s.nickname) << '\n';
         out.close();
         if (!out) { std::error_code ignored; std::filesystem::remove(tmp,ignored); error="Cannot write settings"; return false; }

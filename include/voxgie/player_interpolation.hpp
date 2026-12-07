@@ -1,11 +1,19 @@
 #pragma once
 #include "voxgie/player.hpp"
+#include "voxgie/player_model.hpp"
 #include <cstdint>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 namespace voxgie {
-struct RemotePlayer {std::uint64_t id=0;Point position;};
+struct RemotePlayer {
+    std::uint64_t id=0;
+    Point position{};
+    double yaw=0.0, pitch=0.0;
+    double vx=0.0, vy=0.0, vz=0.0;
+    std::uint32_t anim_flags=0;
+    bool has_pose=false;
+};
 bool valid_player_position(Point position);
 bool parse_player_join(std::string_view response,std::uint64_t& id,Point& position);
 // Validates the entire response before publishing any player positions.
@@ -13,8 +21,25 @@ bool parse_player_state(std::string_view response,std::uint64_t self,std::vector
 // Presentation only: no extrapolation, physics, prediction or authority.
 class PlayerInterpolation {
     struct Motion {Point from,to;double started;};
+    struct AvatarTrack {
+        Point from{}, to{};
+        double from_yaw=0.0, to_yaw=0.0;
+        double from_pitch=0.0, to_pitch=0.0;
+        double body_yaw=0.0;
+        double vx=0.0, vy=0.0, vz=0.0;
+        std::uint32_t anim_flags=0;
+        double walk_phase=0.0;
+        double swing_until=-1.0;
+        bool prev_swing_flag=false;
+        double started=0.0;
+        double last_eval=0.0;
+        double duration=0.045;
+        bool oriented=false;
+    };
     std::unordered_map<std::uint64_t,Motion> motions_;
+    std::unordered_map<std::uint64_t,AvatarTrack> avatar_tracks_;
 public:
     std::vector<Point> sample(const std::vector<RemotePlayer>& players,double now);
+    std::vector<AvatarPose> sample_avatars(const std::vector<RemotePlayer>& players,double now);
 };
 }

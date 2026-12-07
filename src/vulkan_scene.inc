@@ -64,6 +64,7 @@ class VulkanScene {
     std::vector<Vertex> entity_frame_,sun_frame_;
     struct EntityPoseKey {
         std::uint64_t id,revision;Vec3 origin,pivot;double offset,angle;int axis,sign;std::size_t vertices;bool rotating;
+        bool is_6d=false;Vec3d com_pos{},local_com{};Quatd orient{};
         bool operator==(const EntityPoseKey&) const = default;
     };
     std::vector<EntityPoseKey> cached_entity_poses_;
@@ -77,7 +78,8 @@ class VulkanScene {
     std::size_t rejected_meshes_=0;
     std::uint64_t geometry_uploads_=0, geometry_upload_bytes_=0, upload_bytes_=0;
     Vec3 cached_origin_{std::numeric_limits<std::int64_t>::min(),0,0};
-    std::vector<Point> cached_players_;
+    std::vector<AvatarPose> cached_players_;
+    std::uint64_t cached_skin_revision_=0;
     std::vector<Vertex> avatar_cache_;
     std::size_t rejected_entities_=0;
     static constexpr std::array<Vec3,6> neighbors={Vec3{-1,0,0},Vec3{1,0,0},Vec3{0,-1,0},Vec3{0,1,0},Vec3{0,0,-1},Vec3{0,0,1}};
@@ -135,6 +137,13 @@ class VulkanScene {
     }
     static std::vector<Vertex> encode_entity(const EntityMesh& mesh) {return encode_mesh(mesh.quads);}
     void install_entity(std::uint64_t id,std::uint64_t revision,Vec3 anchor,std::vector<Vertex> vertices) {
+        auto old=entity_meshes_.find(id);
+        if(old!=entity_meshes_.end()) {
+            auto old_bytes=old->second.vertices.size()*sizeof(Vertex);
+            mesh_bytes_-=old_bytes;if(old_bytes)++memory_generation_;
+            if(old->second.rejected)--rejected_entities_;
+            entity_meshes_.erase(old);
+        }
         EntityMeshCache out{revision,anchor,{}};auto bytes=vertices.size()*sizeof(Vertex);
         if(bytes<=max_mesh_bytes_-mesh_bytes_) {out.vertices=std::move(vertices);mesh_bytes_+=bytes;}
         else {out.rejected=true;out.memory_generation=memory_generation_;++rejected_entities_;}
@@ -347,7 +356,13 @@ public:
         if(instance_ && vkDestroyInstance_) vkDestroyInstance_(instance_,nullptr);
         if(loader_) SDL_UnloadObject(loader_);
     }
-    const void* render(const std::shared_ptr<const Cache>& snapshot,const EntitySnapshot& entities,const std::vector<Point>& players,Vector eye,double yaw,double pitch,double maxdist,Hit selected,int brush,const std::shared_ptr<const ChunkOrderView>& order) {
+    template<class P> requires std::same_as<P, Point>
+    const void* render(const std::shared_ptr<const Cache>& snapshot,const EntitySnapshot& entities,const std::vector<P>& player_points,Vector eye,double yaw,double pitch,double maxdist,Hit selected,int brush,const std::shared_ptr<const ChunkOrderView>& order) {
+        std::vector<AvatarPose> poses;poses.reserve(player_points.size());
+        for(const auto& pt:player_points)poses.push_back(AvatarPose::from_point(pt));
+        return render(snapshot,entities,poses,eye,yaw,pitch,maxdist,selected,brush,order);
+    }
+    const void* render(const std::shared_ptr<const Cache>& snapshot,const EntitySnapshot& entities,const std::vector<AvatarPose>& players,Vector eye,double yaw,double pitch,double maxdist,Hit selected,int brush,const std::shared_ptr<const ChunkOrderView>& order) {
         try {
             const Cache& cache=*snapshot;
             priority_eye_=eye;farthest_valid_=false;Vec3 eye_chunk{std::int64_t(std::floor(eye.x/16)),std::int64_t(std::floor(eye.y/16)),std::int64_t(std::floor(eye.z/16))};
@@ -393,7 +408,9 @@ public:
                 consider(ordered[cursor_++]);++scanned;
             }
             if(previous_cache_!=snapshot) {
-                for(auto it=meshes_.begin();it!=meshes_.end();) {auto chunk=cache.get(it->first);if(!chunk || chunk->empty) {auto old=it++;erase(old);} else ++it;}
+                if(!previous_cache_ || !cache.retains_mesh_chunks(*previous_cache_)) {
+                    for(auto it=meshes_.begin();it!=meshes_.end();) {auto chunk=cache.get(it->first);if(!chunk || chunk->empty) {auto old=it++;erase(old);} else ++it;}
+                }
                 previous_cache_=snapshot;
             }
             Vector f=look(yaw,pitch),right{std::cos(yaw),0,-std::sin(yaw)};
@@ -418,7 +435,7 @@ public:
             entity_revisions.reserve(entities.size());for(const auto& e:entities)entity_revisions[e->id()]=e->revision();
             for(auto it=entity_meshes_.begin();it!=entity_meshes_.end();) {
                 auto found=entity_revisions.find(it->first);
-                if(found==entity_revisions.end() || found->second!=it->second.revision) {auto bytes=it->second.vertices.size()*sizeof(Vertex);mesh_bytes_-=bytes;if(bytes)++memory_generation_;if(it->second.rejected)--rejected_entities_;it=entity_meshes_.erase(it);}else ++it;
+                if(found==entity_revisions.end() || (!entity_worker_ && found->second!=it->second.revision)) {auto bytes=it->second.vertices.size()*sizeof(Vertex);mesh_bytes_-=bytes;if(bytes)++memory_generation_;if(it->second.rejected)--rejected_entities_;it=entity_meshes_.erase(it);}else ++it;
             }
             if(entity_worker_) {
                 entity_worker_->discard_stale(entity_revisions);
@@ -429,18 +446,28 @@ public:
                     if(found!=entity_revisions.end() && found->second==result.revision)install_entity(result.id,result.revision,result.anchor,std::move(result.vertices));
                 }
             }
-            bool built_entity=false;std::vector<EntityPoseKey> poses;poses.reserve(entities.size());
+            int submitted_entities=0;
+            bool sync_built_entity=false;
+            std::vector<EntityPoseKey> poses;poses.reserve(entities.size());
             for(const auto& e:entities) {
                 auto it=entity_meshes_.find(e->id());
-                if(it!=entity_meshes_.end() && it->second.rejected && it->second.memory_generation!=memory_generation_ && !built_entity) {
+                if(it!=entity_meshes_.end() && it->second.rejected && it->second.memory_generation!=memory_generation_ && !sync_built_entity) {
                     --rejected_entities_;entity_meshes_.erase(it);it=entity_meshes_.end();
                 }
-                if(it==entity_meshes_.end() && !built_entity) {
-                    if(entity_worker_) {if(entity_worker_->submit(e))built_entity=true;}
-                    else {built_entity=true;auto mesh=mesh_entity(*e);install_entity(e->id(),e->revision(),mesh.anchor,encode_entity(mesh));it=entity_meshes_.find(e->id());}
+                const bool needs_build=(it==entity_meshes_.end() || it->second.revision!=e->revision());
+                if(needs_build) {
+                    if(entity_worker_) {
+                        if(submitted_entities<8 && entity_worker_->submit(e))++submitted_entities;
+                    } else if(!sync_built_entity) {
+                        sync_built_entity=true;
+                        auto mesh=mesh_entity(*e);
+                        install_entity(e->id(),e->revision(),mesh.anchor,encode_entity(mesh));
+                        it=entity_meshes_.find(e->id());
+                    }
                 }
                 auto pivot=e->rotation_pivot();
-                poses.push_back({e->id(),e->revision(),e->origin(),pivot?pivot->pivot:Vec3{},e->offset_y(),e->rotation_angle(),pivot?pivot->axis:0,pivot?pivot->sign:0,it==entity_meshes_.end()?0:it->second.vertices.size(),bool(pivot)});
+                const auto& p6=e->pose6d();
+                poses.push_back({e->id(),it==entity_meshes_.end()?0:it->second.revision,e->origin(),pivot?pivot->pivot:Vec3{},e->offset_y(),e->rotation_angle(),pivot?pivot->axis:0,pivot?pivot->sign:0,it==entity_meshes_.end()?0:it->second.vertices.size(),bool(pivot),bool(p6),p6?p6->com_pos:Vec3d{},p6?p6->local_com:Vec3d{},p6?p6->orient:Quatd{}});
             }
             bool entity_geometry_changed=!entity_frame_valid_ || origin_changed || poses!=cached_entity_poses_;
             if(entity_geometry_changed) {
@@ -449,30 +476,56 @@ public:
                     auto it=entity_meshes_.find(e->id());if(it==entity_meshes_.end())continue;
                     const auto& m=it->second;auto o=e->origin();auto first=entity_frame_.size();
                     entity_frame_.insert(entity_frame_.end(),m.vertices.begin(),m.vertices.end());
-                    float dx=float(double(o.x+m.anchor.x)-x_origin),dy=float(double(o.y+m.anchor.y)-y_origin+e->offset_y()),dz=float(double(o.z+m.anchor.z)-z_origin);
-                    for(std::size_t i=first;i<entity_frame_.size();++i) {
-                        auto& v=entity_frame_[i];
-                        if(e->rotation_pivot()) {
+                    if(const auto& p6=e->pose6d()) {
+                        const Mat3d rot=p6->orient.to_mat3();
+                        const double off_lx=double(m.anchor.x)-p6->local_com.x;
+                        const double off_ly=double(m.anchor.y)-p6->local_com.y;
+                        const double off_lz=double(m.anchor.z)-p6->local_com.z;
+                        const double base_wx=p6->com_pos.x-x_origin;
+                        const double base_wy=p6->com_pos.y-y_origin;
+                        const double base_wz=p6->com_pos.z-z_origin;
+                        for(std::size_t i=first;i<entity_frame_.size();++i) {
+                            auto& v=entity_frame_[i];
+                            const Vec3d wp=rot.mul({off_lx+double(v.x),off_ly+double(v.y),off_lz+double(v.z)});
+                            const Vec3d wn=rot.mul({double(v.nx),double(v.ny),double(v.nz)});
+                            v.x=float(base_wx+wp.x);v.y=float(base_wy+wp.y);v.z=float(base_wz+wp.z);
+                            v.nx=float(wn.x);v.ny=float(wn.y);v.nz=float(wn.z);
+                        }
+                    } else if(e->rotation_pivot()) {
+                        for(std::size_t i=first;i<entity_frame_.size();++i) {
+                            auto& v=entity_frame_[i];
                             auto point=e->world_point({double(m.anchor.x)+v.x,double(m.anchor.y)+v.y,double(m.anchor.z)+v.z});
                             auto normal=e->world_direction({v.nx,v.ny,v.nz});
                             v.x=float(point.x-x_origin);v.y=float(point.y-y_origin);v.z=float(point.z-z_origin);
                             v.nx=float(normal.x);v.ny=float(normal.y);v.nz=float(normal.z);
-                        } else {v.x+=dx;v.y+=dy;v.z+=dz;}
+                        }
+                    } else {
+                        float dx=float(double(o.x+m.anchor.x)-x_origin),dy=float(double(o.y+m.anchor.y)-y_origin+e->offset_y()),dz=float(double(o.z+m.anchor.z)-z_origin);
+                        for(std::size_t i=first;i<entity_frame_.size();++i) {
+                            auto& v=entity_frame_[i];
+                            v.x+=dx;v.y+=dy;v.z+=dz;
+                        }
                     }
                 }
                 cached_entity_poses_=std::move(poses);entity_frame_valid_=true;
             }
-            bool players_changed=origin_changed || players.size()!=cached_players_.size();
-            if(!players_changed) for(std::size_t i=0;i<players.size();++i)
-                if(players[i].x!=cached_players_[i].x || players[i].y!=cached_players_[i].y || players[i].z!=cached_players_[i].z) {players_changed=true;break;}
+            const auto avatar_model=active_player_voxel_model();
+            bool players_changed=origin_changed || players.size()!=cached_players_.size() ||
+                                 avatar_model->skin_revision!=cached_skin_revision_;
+            if(!players_changed && players!=cached_players_) players_changed=true;
             if(players_changed) {
                 avatar_cache_.clear();
-                for(auto p:players) {
-                    float x0=float(p.x-x_origin-3),x1=float(p.x-x_origin+3),y0=float(p.y-y_origin),y1=float(p.y-y_origin+18),z0=float(p.z-z_origin-3),z1=float(p.z-z_origin+3);
-                    const float points[8][3]={{x0,y0,z0},{x1,y0,z0},{x1,y1,z0},{x0,y1,z0},{x0,y0,z1},{x1,y0,z1},{x1,y1,z1},{x0,y1,z1}};
-                    for(int i : {0,1,2,0,2,3,4,6,5,4,7,6,0,4,5,0,5,1,3,2,6,3,6,7,0,3,7,0,7,4,1,5,6,1,6,2}) avatar_cache_.push_back({points[i][0],points[i][1],points[i][2],.88f,.47f,.33f,0,0,0});
+                avatar_cache_.reserve(players.size()*avatar_model->quads.size()*6u);
+                for(const auto& pl:players) {
+                    for(const auto& src_q:avatar_model->quads) {
+                        const auto q=PlayerVoxelModel::transform_quad(src_q,pl,x_origin,y_origin,z_origin);
+                        for(int vi:{0,1,2,0,2,3}) {
+                            avatar_cache_.push_back({q.p[vi][0],q.p[vi][1],q.p[vi][2],q.r,q.g,q.b,0,0,0});
+                        }
+                    }
                 }
                 cached_players_=players;
+                cached_skin_revision_=avatar_model->skin_revision;
             }
             // The sun is a distant, depth-tested billboard, behind the world.
             sun_frame_.clear();
@@ -528,7 +581,7 @@ public:
             double m[]={sx*right.x,-sy*up.x,k*f.x,f.x,sx*right.y,-sy*up.y,k*f.y,f.y,sx*right.z,-sy*up.z,k*f.z,f.z,-sx*dot(right,rebased_eye),sy*dot(up,rebased_eye),-k*dot(f,rebased_eye)-near_plane*k,-dot(f,rebased_eye)};
             for(int i=0;i<16;++i) push.matrix[i]=float(m[i]);
             push.eye_distance[0]=float(rebased_eye.x);push.eye_distance[1]=float(rebased_eye.y);push.eye_distance[2]=float(rebased_eye.z);push.eye_distance[3]=float(maxdist);
-            push.selection[0]=static_cast<int32_t>(selected.voxel ? selected.cell.x-origin.x : 0);push.selection[1]=static_cast<int32_t>(selected.voxel ? selected.cell.y-origin.y : 0);push.selection[2]=static_cast<int32_t>(selected.voxel ? selected.cell.z-origin.z : 0);push.selection[3]=selected.voxel && !(selected.entity && selected.entity->rotation_pivot())?brush:-1;
+            push.selection[0]=static_cast<int32_t>(selected.voxel ? selected.cell.x-origin.x : 0);push.selection[1]=static_cast<int32_t>(selected.voxel ? selected.cell.y-origin.y : 0);push.selection[2]=static_cast<int32_t>(selected.voxel ? selected.cell.z-origin.z : 0);push.selection[3]=selected.voxel && !(selected.entity && (selected.entity->rotation_pivot() || selected.entity->pose6d()))?brush:-1;
             require(vkResetCommandBuffer_(command_,0),"reset command buffer");
             VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             require(vkBeginCommandBuffer_(command_,&begin),"begin command buffer");
