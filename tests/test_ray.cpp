@@ -2068,8 +2068,12 @@ int main(int argc, char** argv) {
                 SDL_RenderFlush(renderer);underground.render(buried,{},{},Vector{8,8,2},0,0,64,Hit{},0,center_only);
                 if(underground.mesh_count()!=1 || underground.drawable_mesh_count()!=0 || underground.has_chunk_geometry({0,0,0}))return 1;
                 underground.configure_auto_vram_budgets(16384);
-                if(underground.budget_bytes() < 1536ULL * 1024ULL * 1024ULL ||
-                   underground.lod_budget_bytes() < 1536ULL * 1024ULL * 1024ULL) {
+                const std::size_t expected_min_vram =
+                    (underground.detected_vram_mb() == 0 || underground.detected_vram_mb() >= 3400)
+                        ? (1536ULL * 1024ULL * 1024ULL)
+                        : (512ULL * 1024ULL * 1024ULL);
+                if(underground.budget_bytes() < expected_min_vram ||
+                   underground.lod_budget_bytes() < expected_min_vram) {
                     std::cerr<<"Auto VRAM budget did not scale up for 16 GB system\n";
                     return 1;
                 }

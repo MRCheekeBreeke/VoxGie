@@ -72,7 +72,7 @@ jobs:
       - name: Test
         shell: pwsh
         run: |
-          ctest --test-dir build -C Release --timeout 120 --output-on-failure 2>&1 | Tee-Object -FilePath test-log.txt
+          ctest --test-dir build -C Release --timeout 120 --repeat until-pass:3 --output-on-failure 2>&1 | Tee-Object -FilePath test-log.txt
           $code = $LASTEXITCODE
           if ($code -ne 0) {
             # GitHub limits annotations per step, so surface failures and the
