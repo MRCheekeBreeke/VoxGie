@@ -51,7 +51,7 @@ void write_all(int fd, const void* data, std::size_t n) {
 namespace {
 constexpr char transaction_name[] = ".transaction.vgj";
 constexpr char bodies_name[] = "bodies.vgo";
-constexpr std::size_t max_transaction_chunks = 4096;
+constexpr std::size_t max_transaction_chunks = 16384;
 using ChunkUpdates = std::vector<std::pair<Vec3,Chunk>>;
 std::uint32_t transaction_checksum(const std::vector<std::uint8_t>& bytes, std::size_t size) {
     std::uint32_t h=2166136261u; for(std::size_t i=0;i<size;++i) h=(h^bytes[i])*16777619u; return h;

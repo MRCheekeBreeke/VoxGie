@@ -445,11 +445,11 @@ inline void add_footwear_foley_base(std::vector<float>& out,
     }
 }
 
-// Authentic Minnaert-Devin-Van den Doel Acoustic Water Bubble Oscillator:
-// Air cavities entrained in liquid resonate at f0 = 3.26 / R_m with Devin (1959) thermal/radiation/viscous
-// quality factor Q ~ 14..34 and Van den Doel (2005) upward pitch chirp as the bubble rises toward the free
-// water surface (reduced added fluid mass above the bubble -> clean, unmistakably wet liquid "blup/ploop"!).
-// ZERO dry contact click at onset!
+// Authentic Minnaert-Devin-Van den Doel Acoustic Water Bubble Oscillator with Hydrodynamic DSP Conditioning:
+// Air cavities entrained in liquid resonate at f0 = 3.26 / R_m with natural liquid radiation/thermal/viscous
+// damping, a soft hydrodynamic cavity pinch-off transient (band-limited pink water film), subtle turbulent
+// wall-shape FM/AM breathing, and viscous fluid low-pass smoothing — delivering lush, organic liquid bubbles
+// with ZERO dry synthetic sine-wave ringing!
 inline void render_minnaert_bubble(std::vector<float>& mix,
                                    std::size_t start_sample,
                                    float radius_mm,
@@ -459,24 +459,34 @@ inline void render_minnaert_bubble(std::vector<float>& mix,
                                    float q_override = 0.0f,
                                    float sr = kSampleRate) {
     if (start_sample >= mix.size() || amplitude <= 0.0f) return;
-    const float r_mm = std::clamp(radius_mm, 0.28f, 24.0f);
-    const float f0 = std::clamp(3260.0f / r_mm, 135.0f, 11500.0f);
+    const float r_mm = std::clamp(radius_mm, 0.32f, 24.0f);
+    const float f0 = std::clamp(3260.0f / r_mm, 135.0f, 9200.0f);
 
+    // Realistic turbulent-water radiation damping by default; honors explicit calm-pool Q overrides (e.g. cave drips)
     const float q_bubble = (q_override > 0.5f)
-        ? q_override
-        : std::clamp(30.5f - 0.55f * r_mm + rng.range(-2.0f, 2.5f), 12.5f, 34.0f);
+        ? std::clamp(q_override, 6.5f, 36.0f)
+        : std::clamp(19.0f - 0.42f * r_mm + rng.range(-1.8f, 2.0f), 7.5f, 20.5f);
+    const bool calm_droplet = (q_bubble > 24.5f);
     const float decay_rate = kPi * f0 / q_bubble;
-    const float dur_sec = std::clamp(5.2f / decay_rate, 0.007f, 0.24f);
+    const float dur_sec = std::clamp(5.4f / decay_rate, 0.008f, 0.22f);
     const std::size_t dur = static_cast<std::size_t>(dur_sec * sr);
     const std::size_t end = std::min(mix.size(), start_sample + dur);
-    const std::size_t attack = std::max<std::size_t>(10, static_cast<std::size_t>(0.00075f * sr));
-    const float chirp = std::clamp(chirp_amount, -0.08f, 0.95f);
+    const std::size_t attack = std::max<std::size_t>(16, static_cast<std::size_t>(0.00125f * sr));
+    const float chirp = std::clamp(chirp_amount, -0.06f, 0.72f);
 
-    // Large cavities (> 4.5 mm) exhibit subtle Strasberg shape-mode wobbling ("glug" fullness)
-    const float wobble_depth = (r_mm > 4.5f) ? std::clamp((r_mm - 4.5f) * 0.022f, 0.0f, 0.22f) : 0.0f;
-    const float wobble_hz = f0 * 0.14f;
+    // Strasberg ellipsoidal liquid-wall breathing + organic turbulence micro-drift
+    const float wobble_depth = std::clamp(0.06f + (r_mm > 3.2f ? (r_mm - 3.2f) * 0.024f : 0.0f), 0.05f, 0.28f);
+    const float wobble_hz = f0 * rng.range(0.11f, 0.17f);
     float phase = rng.range(0.0f, kTwoPi);
     float w_phase = rng.range(0.0f, kTwoPi);
+
+    PinkNoise film_pink;
+    Biquad pinch_bp;
+    pinch_bp.set_bandpass(std::clamp(f0 * 1.18f, 180.0f, 5400.0f), 1.65f);
+    OnePoleLP turb_fm_lp, fluid_lp;
+    turb_fm_lp.set_cutoff(std::clamp(f0 * 0.22f, 35.0f, 260.0f), sr);
+    fluid_lp.set_cutoff(std::clamp(f0 * 2.65f + 650.0f, 950.0f, 9600.0f), sr);
+    const float pinch_tau = std::clamp(0.0022f + 0.00035f * r_mm, 0.0020f, 0.0068f);
 
     for (std::size_t i = start_sample; i < end; ++i) {
         const std::size_t k = i - start_sample;
@@ -484,23 +494,56 @@ inline void render_minnaert_bubble(std::vector<float>& mix,
         const float att = (k < attack)
             ? (0.5f - 0.5f * std::cos(kPi * static_cast<float>(k) / static_cast<float>(attack)))
             : 1.0f;
-        const float env = att * std::exp(-decay_rate * t);
+        // Two-stage radiation + viscous envelope eliminates lingering pure-tone tails in turbulent streams
+        const float visc_k = calm_droplet ? 0.06f : 0.28f;
+        const float env = att * std::exp(-decay_rate * t * (1.0f + visc_k * (t / dur_sec)));
         if (k >= attack && env < 1e-4f) break;
+
         const float norm_t = t / dur_sec;
-        const float inst_f = std::min(sr * 0.44f, f0 * (1.0f + chirp * norm_t * std::sqrt(norm_t)));
+        const float turb_fm = turb_fm_lp.tick(rng.bipolar()) * (calm_droplet ? 0.012f : 0.045f);
+        const float inst_f = std::min(sr * 0.42f,
+            f0 * (1.0f + chirp * norm_t * std::sqrt(norm_t) + turb_fm));
         phase += kTwoPi * inst_f / sr;
         if (phase > kTwoPi) phase -= kTwoPi;
         w_phase += kTwoPi * wobble_hz / sr;
         if (w_phase > kTwoPi) w_phase -= kTwoPi;
-        const float shape_mod = 1.0f + wobble_depth * std::sin(w_phase);
-        const float wave = std::sin(phase) + (r_mm > 5.0f ? 0.07f * std::sin(2.0f * phase) : 0.0f);
-        mix[i] += amplitude * env * shape_mod * wave;
+
+        const float shape_mod = 1.0f + (calm_droplet ? wobble_depth * 0.35f : wobble_depth) * std::sin(w_phase);
+        const float body_osc = std::sin(phase + 0.14f * wobble_depth * std::cos(w_phase))
+                             + (0.085f * std::exp(-2.2f * norm_t)) * std::sin(2.0f * phase);
+        // Hydrodynamic cavity pinch-off & surface film release blends bubble into real water
+        const float pinch_env = att * std::exp(-t / pinch_tau);
+        const float pinch_gain = calm_droplet ? 0.08f : 1.0f;
+        const float wet_pinch = pinch_bp.tick(film_pink.tick(rng)) * (0.42f * pinch_env + 0.11f * env) * pinch_gain;
+        const float s = fluid_lp.tick(env * shape_mod * body_osc + wet_pinch);
+        mix[i] += amplitude * s;
     }
 }
 
-// Stochastic Liquid Bubble Population (Van den Doel 2005, "Physically-based Models for Liquid Sounds"):
-// Real water splashes, wading steps, strokes, pours, and streams owe >90% of their recognizable "wetness"
-// to dense, overlapping ensembles of power-law-distributed air bubbles rising & chirping to the surface!
+template<std::size_t MaxDelay>
+struct LiquidAllpass {
+    std::array<float, MaxDelay> buf{};
+    std::size_t delay = 32;
+    std::size_t idx = 0;
+    float g = 0.45f;
+    void configure(std::size_t d, float gain) noexcept {
+        delay = std::clamp<std::size_t>(d, 1, MaxDelay - 1);
+        g = std::clamp(gain, -0.75f, 0.75f);
+        idx = 0;
+    }
+    float tick(float x) noexcept {
+        const float d = buf[idx];
+        const float w = x + g * d;
+        buf[idx] = w;
+        idx = (idx + 1) % delay;
+        return d - g * w;
+    }
+};
+
+// Stochastic Liquid Bubble Population (Van den Doel 2005) with Multi-Path Fluid Diffusion:
+// Renders an ensemble of power-law-distributed rising bubbles into a dedicated liquid sub-bus and
+// passes it through dual hydrodynamic allpass diffusers + warm water-body coupling so individual
+// bubbles fuse into rich, unmistakable, non-synthetic liquid movement!
 inline void render_liquid_bubble_stream(std::vector<float>& mix,
                                         float t_start_sec,
                                         float t_span_sec,
@@ -515,36 +558,59 @@ inline void render_liquid_bubble_stream(std::vector<float>& mix,
                                         float q_scale = 1.0f,
                                         float sr = kSampleRate) {
     if (mix.empty() || bubble_count <= 0 || t_span_sec <= 0.002f) return;
-    const float lo_r = std::max(0.35f, std::min(r_min_mm, r_max_mm));
+    const float lo_r = std::max(0.38f, std::min(r_min_mm, r_max_mm));
     const float hi_r = std::max(lo_r + 0.05f, std::max(r_min_mm, r_max_mm));
 
-    for (int b = 0; b < bubble_count; ++b) {
-        // Clustered natural timing (denser right after splash/cavity pinch-off, trailing droplets later)
-        const float u_t = std::pow(rng.uniform01(), 1.32f);
-        const float t_sec = t_start_sec + u_t * t_span_sec;
-        const auto pos = static_cast<std::size_t>(std::max(0.0f, t_sec) * sr);
-        if (pos >= mix.size()) continue;
+    const std::size_t i0 = std::min<std::size_t>(
+        mix.size(), static_cast<std::size_t>(std::max(0.0f, t_start_sec) * sr));
+    if (i0 >= mix.size()) return;
+    const std::size_t tail_pad = static_cast<std::size_t>(0.22f * sr);
+    const std::size_t span_n = std::min<std::size_t>(
+        mix.size() - i0, static_cast<std::size_t>(t_span_sec * sr) + tail_pad);
+    if (span_n < 16) return;
 
-        // Power-law bubble size spectrum: many crisp mid/small bubbles, fewer deep cavities
+    std::vector<float> sub(span_n, 0.0f);
+    for (int b = 0; b < bubble_count; ++b) {
+        const float u_t = std::pow(rng.uniform01(), 1.32f);
+        const auto pos = static_cast<std::size_t>(u_t * t_span_sec * sr);
+        if (pos >= span_n) continue;
+
         const float u_r = std::pow(rng.uniform01(), std::max(0.4f, radius_skew));
         const float r_mm = lo_r + (hi_r - lo_r) * u_r;
 
-        // Acoustic radiation scales gently with bubble size, tapering over splash tail
         const float size_gain = 0.48f + 0.52f * std::sqrt((r_mm - lo_r) / (hi_r - lo_r));
         const float env_t = std::sin(kPi * std::min(1.0f, 0.12f + 0.88f * u_t)) * (1.0f - 0.52f * u_t);
         const float amp = base_amp * size_gain * (0.45f + 0.55f * env_t) * rng.range(0.55f, 1.25f);
 
-        // Smaller near-surface bubbles chirp more strongly than deep submerged pockets (Van den Doel)
         const float surf_prob = rng.uniform01();
-        const float chirp = (surf_prob < 0.25f)
-            ? rng.range(0.03f, std::max(0.06f, chirp_min)) // deep submerged bubble (minimal chirp)
-            : rng.range(chirp_min, chirp_max);             // rising surface bubble (classic liquid chirp!)
-        const float q_base = std::clamp(29.0f - 0.52f * r_mm, 12.0f, 32.0f) * q_scale;
-        render_minnaert_bubble(mix, pos, r_mm, amp, chirp, rng, q_base, sr);
+        const float chirp = (surf_prob < 0.28f)
+            ? rng.range(0.03f, std::max(0.06f, chirp_min))
+            : rng.range(chirp_min, chirp_max * 0.86f);
+        const float q_base = std::clamp(20.0f - 0.45f * r_mm, 8.5f, 21.0f) * q_scale;
+        render_minnaert_bubble(sub, pos, r_mm, amp, chirp, rng, q_base, sr);
+    }
+
+    // Acoustic fluid-surface multi-path diffusion & gentle meniscus warmth
+    LiquidAllpass<64> ap1;
+    LiquidAllpass<128> ap2;
+    ap1.configure(static_cast<std::size_t>(rng.range(19.0f, 43.0f)), 0.48f);
+    ap2.configure(static_cast<std::size_t>(rng.range(53.0f, 103.0f)), 0.42f);
+    OnePoleLP meniscus_lp;
+    const float mean_f = 3260.0f / std::max(0.6f, 0.5f * (lo_r + hi_r));
+    meniscus_lp.set_cutoff(std::clamp(mean_f * 2.8f + 900.0f, 1600.0f, 9800.0f), sr);
+    Biquad body_warmth;
+    body_warmth.set_bandpass(std::clamp(mean_f * 0.72f, 180.0f, 1400.0f), 1.15f);
+
+    for (std::size_t k = 0; k < span_n; ++k) {
+        const float dry = sub[k];
+        const float diff = ap2.tick(ap1.tick(dry));
+        const float wet = meniscus_lp.tick(dry * 0.58f + diff * 0.46f) + body_warmth.tick(diff) * 0.18f;
+        mix[i0 + k] += wet;
     }
 }
 
-// Seamless wrap-around stereo bubble renderer for looping brook / underwater streams (zero seam click!).
+// Seamless wrap-around stereo bubble renderer for looping brook / underwater streams (zero seam click,
+// hydrodynamically damped & diffused so stream bubbles sound lush and organic!).
 inline void render_looped_stereo_bubble(std::vector<float>& stereo_lr,
                                         std::size_t total_frames,
                                         std::size_t start_frame,
@@ -555,33 +621,46 @@ inline void render_looped_stereo_bubble(std::vector<float>& stereo_lr,
                                         Rng& rng,
                                         float sr = kSampleRate) {
     if (total_frames == 0 || stereo_lr.size() < total_frames * 2 || amp <= 0.0f) return;
-    const float r_mm = std::clamp(radius_mm, 0.45f, 14.0f);
-    const float f0 = std::clamp(3260.0f / r_mm, 220.0f, 7200.0f);
-    const float q_bubble = std::clamp(26.0f - 0.55f * r_mm + rng.range(-2.0f, 2.0f), 12.0f, 28.0f);
+    const float r_mm = std::clamp(radius_mm, 0.48f, 14.0f);
+    const float f0 = std::clamp(3260.0f / r_mm, 220.0f, 6400.0f);
+    const float q_bubble = std::clamp(17.5f - 0.42f * r_mm + rng.range(-1.6f, 1.8f), 7.5f, 19.0f);
     const float decay_rate = kPi * f0 / q_bubble;
-    const float dur_sec = std::clamp(5.0f / decay_rate, 0.008f, 0.16f);
+    const float dur_sec = std::clamp(4.8f / decay_rate, 0.008f, 0.15f);
     const std::size_t dur = static_cast<std::size_t>(dur_sec * sr);
-    const std::size_t attack = std::max<std::size_t>(12, static_cast<std::size_t>(0.0008f * sr));
-    const float ang = (std::clamp(pan, -0.95f, 0.95f) + 1.0f) * (kPi * 0.25f);
+    const std::size_t attack = std::max<std::size_t>(16, static_cast<std::size_t>(0.0012f * sr));
+    const float ang = (std::clamp(pan, -0.92f, 0.92f) + 1.0f) * (kPi * 0.25f);
     const float gl = std::cos(ang) * amp;
     const float gr = std::sin(ang) * amp;
+    const std::size_t itd_r = static_cast<std::size_t>(std::max(0.0f, -pan) * 11.0f);
+    const std::size_t itd_l = static_cast<std::size_t>(std::max(0.0f,  pan) * 11.0f);
+
+    PinkNoise film_pink;
+    Biquad pinch_bp;
+    pinch_bp.set_bandpass(std::clamp(f0 * 1.15f, 220.0f, 4800.0f), 1.6f);
+    OnePoleLP fluid_lp, turb_lp;
+    fluid_lp.set_cutoff(std::clamp(f0 * 2.5f + 600.0f, 1100.0f, 8800.0f), sr);
+    turb_lp.set_cutoff(120.0f, sr);
 
     float phase = rng.range(0.0f, kTwoPi);
+    const float chirp = std::clamp(chirp_amount * 0.85f, 0.0f, 0.58f);
     for (std::size_t k = 0; k < dur; ++k) {
         const float t = static_cast<float>(k) / sr;
         const float att = (k < attack)
             ? (0.5f - 0.5f * std::cos(kPi * static_cast<float>(k) / static_cast<float>(attack)))
             : 1.0f;
-        const float env = att * std::exp(-decay_rate * t);
+        const float env = att * std::exp(-decay_rate * t * (1.0f + 0.25f * (t / dur_sec)));
         if (k >= attack && env < 1e-4f) break;
         const float norm_t = t / dur_sec;
-        const float inst_f = std::min(sr * 0.44f, f0 * (1.0f + chirp_amount * norm_t * std::sqrt(norm_t)));
+        const float inst_f = std::min(sr * 0.42f,
+            f0 * (1.0f + chirp * norm_t * std::sqrt(norm_t) + turb_lp.tick(rng.bipolar()) * 0.04f));
         phase += kTwoPi * inst_f / sr;
         if (phase > kTwoPi) phase -= kTwoPi;
-        const float s = env * std::sin(phase);
-        const std::size_t idx = ((start_frame + k) % total_frames) * 2;
-        stereo_lr[idx]     += s * gl;
-        stereo_lr[idx + 1] += s * gr;
+        const float pinch = pinch_bp.tick(film_pink.tick(rng)) * (0.36f * att * std::exp(-t * 360.0f) + 0.10f * env);
+        const float s = fluid_lp.tick(env * (std::sin(phase) + 0.07f * std::sin(2.0f * phase)) + pinch);
+        const std::size_t idx_l = ((start_frame + k + itd_l) % total_frames) * 2;
+        const std::size_t idx_r = ((start_frame + k + itd_r) % total_frames) * 2 + 1;
+        stereo_lr[idx_l] += s * gl;
+        stereo_lr[idx_r] += s * gr;
     }
 }
 

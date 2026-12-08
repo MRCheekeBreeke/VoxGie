@@ -3,7 +3,7 @@
 #include <array>
 #include <cstdint>
 namespace voxgie {
-inline constexpr int texture_size=64, texture_layers=37;
+inline constexpr int texture_size=64, texture_layers=63;
 // RGBA8, packed as R in the low byte. The map is 6.4 m across, not per-block.
 inline constexpr std::array<std::uint32_t,texture_size*texture_size*texture_layers> material_pixels={
 #include "material_pixels.inc"

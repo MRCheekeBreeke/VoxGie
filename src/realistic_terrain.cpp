@@ -404,11 +404,8 @@ MacroNode sample_macro_fields(std::int64_t ix, std::int64_t iz, std::uint64_t sm
     return out;
 }
 
-Biome classify_surface_biome_at_elevation(const RealisticClimate& c, double x, double z,
-                                          int elev_y, int slope, std::uint64_t sm) noexcept {
-    // Organic treeline / snowline warp (+-180 m) so altitudinal zones trace natural couloirs & ridges!
-    const double zone_warp = fbm2(x, z, 720.0, 2, sm ^ 0xB301ULL) * 1450.0 +
-                             vnoise2(x, z, 180.0, sm ^ 0xB302ULL) * 420.0;
+Biome classify_realistic_surface_biome(const RealisticClimate& c, int elev_y, int slope,
+                                       double zone_warp, std::uint8_t flags, std::int8_t lithology) noexcept {
     const double eff_y = double(elev_y) + zone_warp - c.temp * 2600.0;
 
     // 1. Nival / Glacier & Snowcap Zone (> ~1.62 km in temperate, lower in cold climates, higher in warm)
@@ -419,47 +416,98 @@ Biome classify_surface_biome_at_elevation(const RealisticClimate& c, double x, d
     if (eff_y >= 10500.0 || (elev_y >= 7800 && slope >= 12)) {
         return Biome::alpine;
     }
-    // 3. Subalpine / Boreal Conifer Treeline (~680 m .. 1.05 km)
+    // Volcanic basalt-tuff-obsidian province on dry dark-lithology uplands & calderas:
+    if (lithology <= -3 && c.mesa_prov < -0.20 && c.moisture < 0.08 && elev_y >= 36) {
+        return Biome::volcanic_wastes;
+    }
+    // 3. Subalpine / Boreal Conifer & Golden Larch Treeline (~680 m .. 1.05 km)
     if (eff_y >= 6800.0) {
-        return (c.moisture < -0.18) ? Biome::tundra : Biome::taiga;
+        if (c.moisture < -0.18) return Biome::tundra;
+        return (c.birch_prov > 0.14) ? Biome::larch_taiga : Biome::taiga;
     }
     // 4. Montane Forested Foothills (~300 m .. 680 m)
     if (eff_y >= 3000.0) {
         if (c.temp > 0.38 && c.mesa_prov > 0.16) return Biome::badlands;
         if (c.karst_prov > 0.26 && c.moisture > 0.05) return Biome::karst;
-        if (c.temp < -0.14) return Biome::taiga;
+        if (c.temp < -0.14) return (c.birch_prov > 0.16) ? Biome::larch_taiga : Biome::taiga;
+        if (c.moisture > 0.36 && c.karst_prov < -0.06 && c.temp <= 0.32) return Biome::redwood_forest;
+        if (c.birch_prov > 0.34 && c.mesa_prov > 0.04 && c.temp >= 0.02) return Biome::cherry_blossom_grove;
+        if (c.birch_prov > 0.18 && c.mesa_prov < -0.08) return Biome::autumn_woodland;
         return (c.birch_prov > 0.24) ? Biome::birch_grove : Biome::forest;
     }
 
-    // 5. Broad Lowland & Upland Provinces:
+    // Blighted / drought-scorched deadwood basins:
+    if (c.karst_prov < -0.34 && c.birch_prov < -0.18 && c.moisture > -0.24 && c.moisture < 0.22 && elev_y >= 10) {
+        return Biome::dead_forest;
+    }
+
+    // 5. Cold & Subarctic Provinces:
     if (c.temp < -0.44) {
         if (c.temp < -0.72 && c.moisture > 0.12) return Biome::glacier;
-        return (c.moisture > 0.08) ? Biome::taiga : Biome::tundra;
+        if (c.moisture > 0.08) return (c.birch_prov > 0.16) ? Biome::larch_taiga : Biome::taiga;
+        return Biome::tundra;
     }
     if (c.temp < -0.14) {
         if (c.moisture > 0.38 && elev_y < 140) return Biome::wetland;
-        return (c.moisture > -0.12) ? Biome::taiga : Biome::tundra;
-    }
-    if (c.temp > 0.40) {
-        if (c.moisture < -0.22) {
-            return (c.mesa_prov > 0.18) ? Biome::badlands : Biome::desert;
-        }
-        if (c.moisture < 0.18) {
-            return (c.mesa_prov > 0.34) ? Biome::badlands : Biome::steppe;
-        }
-        if (c.karst_prov > 0.24) return Biome::karst;
-        return (elev_y < 75 && c.moisture > 0.48) ? Biome::wetland : Biome::forest;
+        if (c.moisture > -0.12) return (c.birch_prov > 0.18) ? Biome::larch_taiga : Biome::taiga;
+        return Biome::tundra;
     }
 
-    // Temperate belt (-0.14 <= temp <= 0.40):
-    if (c.moisture > 0.48 && elev_y < 110) return Biome::wetland;
+    // 6. Subtropical & Equatorial Provinces (temp > 0.38):
+    if (c.temp > 0.38) {
+        // Lush palm oasis in arid riverbeds / desert springs & low basins:
+        if (c.moisture < -0.04 &&
+            (((flags & 3u) != 0u && elev_y < 220) ||
+             (elev_y >= 2 && elev_y < 26 && c.moisture > -0.26 && c.birch_prov > 0.18))) {
+            return Biome::oasis;
+        }
+        if (c.moisture < -0.22) {
+            if (c.mesa_prov > 0.24) return Biome::badlands;
+            if (c.mesa_prov > -0.04) return Biome::red_desert;
+            return Biome::desert;
+        }
+        if (c.moisture < 0.16) {
+            if (c.mesa_prov > 0.34) return Biome::badlands;
+            return (c.birch_prov > -0.16) ? Biome::savanna : Biome::shrubland;
+        }
+        if (c.karst_prov > 0.26) return Biome::karst;
+        if (elev_y < 75 && c.moisture > 0.52) return (c.birch_prov > 0.05) ? Biome::willow_fen : Biome::wetland;
+        if (c.moisture >= 0.26) return Biome::tropical_rainforest;
+        return Biome::savanna;
+    }
+
+    // 7. Temperate Belt (-0.14 <= temp <= 0.38):
+    if (c.moisture > 0.46 && elev_y < 115) {
+        return (c.temp >= -0.04 && c.birch_prov > 0.02) ? Biome::willow_fen : Biome::wetland;
+    }
     if (c.karst_prov > 0.30 && c.moisture > 0.05) return Biome::karst;
     if (c.moisture < -0.28) return Biome::steppe;
+    if (c.moisture < -0.10) {
+        return (c.birch_prov < 0.10 && c.temp > -0.02) ? Biome::shrubland : Biome::steppe;
+    }
+    if (c.moisture > 0.36 && c.karst_prov < -0.08 && c.temp >= -0.06) {
+        return Biome::redwood_forest;
+    }
+    if (c.birch_prov > 0.34 && c.mesa_prov > 0.02 && c.temp >= 0.02 && c.moisture > 0.04) {
+        return Biome::cherry_blossom_grove;
+    }
+    if (c.birch_prov > 0.16 && c.mesa_prov < -0.10 && c.moisture > 0.06) {
+        return Biome::autumn_woodland;
+    }
     if (c.moisture > 0.16) {
         return (c.birch_prov > 0.22) ? Biome::birch_grove : Biome::forest;
     }
     if (c.birch_prov > 0.36 && c.moisture > -0.05) return Biome::birch_grove;
     return Biome::temperate;
+}
+
+Biome classify_surface_biome_at_elevation(const RealisticClimate& c, double x, double z,
+                                          int elev_y, int slope, std::uint64_t sm,
+                                          std::uint8_t flags = 0, std::int8_t lithology = 0) noexcept {
+    // Organic treeline / snowline warp (+-180 m) so altitudinal zones trace natural couloirs & ridges!
+    const double zone_warp = fbm2(x, z, 720.0, 2, sm ^ 0xB301ULL) * 1450.0 +
+                             vnoise2(x, z, 180.0, sm ^ 0xB302ULL) * 420.0;
+    return classify_realistic_surface_biome(c, elev_y, slope, zone_warp, flags, lithology);
 }
 
 // --- Core Tectonic Elevation + Open Plains + Natural Foothills & Snow-Capped Ranges ---
@@ -665,7 +713,7 @@ EarthColumn finalize_realistic_column(std::int64_t x, std::int64_t z,
     col.slope = static_cast<std::uint8_t>(std::clamp((dx + dz) * 2, 0, 255));
     if (col.slope >= 14) col.flags |= 8u;
     col.biome = classify_surface_biome_at_elevation(
-        c0.climate, double(x), double(z), std::max(col.ground_y, col.water_y), int(col.slope), sm);
+        c0.climate, double(x), double(z), std::max(col.ground_y, col.water_y), int(col.slope), sm, col.flags, col.lithology);
     return col;
 }
 
@@ -1167,39 +1215,6 @@ std::shared_ptr<const ChunkRealisticColumns> lookup_chunk_realistic_columns(std:
     eval_fbm2_grid<16, 16>(wx0, wz0, 0.0, 0.0, 720.0, 2, sm ^ 0xB301ULL, g_zw0, false);
     eval_vnoise2_grid<16, 16>(wx0, wz0, 0.0, 0.0, 180.0, sm ^ 0xB302ULL, g_zw1, false);
 
-    auto classify_with_warp = [&](const RealisticClimate& c, int elev_y, int slope, double zone_warp) noexcept -> Biome {
-        const double eff_y = double(elev_y) + zone_warp - c.temp * 2600.0;
-        if (eff_y >= 16200.0 || (c.temp < -0.58 && c.moisture > -0.10 && eff_y >= 3800.0)) return Biome::glacier;
-        if (eff_y >= 10500.0 || (elev_y >= 7800 && slope >= 12)) return Biome::alpine;
-        if (eff_y >= 6800.0) return (c.moisture < -0.18) ? Biome::tundra : Biome::taiga;
-        if (eff_y >= 3000.0) {
-            if (c.temp > 0.38 && c.mesa_prov > 0.16) return Biome::badlands;
-            if (c.karst_prov > 0.26 && c.moisture > 0.05) return Biome::karst;
-            if (c.temp < -0.14) return Biome::taiga;
-            return (c.birch_prov > 0.24) ? Biome::birch_grove : Biome::forest;
-        }
-        if (c.temp < -0.44) {
-            if (c.temp < -0.72 && c.moisture > 0.12) return Biome::glacier;
-            return (c.moisture > 0.08) ? Biome::taiga : Biome::tundra;
-        }
-        if (c.temp < -0.14) {
-            if (c.moisture > 0.38 && elev_y < 140) return Biome::wetland;
-            return (c.moisture > -0.12) ? Biome::taiga : Biome::tundra;
-        }
-        if (c.temp > 0.40) {
-            if (c.moisture < -0.22) return (c.mesa_prov > 0.18) ? Biome::badlands : Biome::desert;
-            if (c.moisture < 0.18) return (c.mesa_prov > 0.34) ? Biome::badlands : Biome::steppe;
-            if (c.karst_prov > 0.24) return Biome::karst;
-            return (elev_y < 75 && c.moisture > 0.48) ? Biome::wetland : Biome::forest;
-        }
-        if (c.moisture > 0.48 && elev_y < 110) return Biome::wetland;
-        if (c.karst_prov > 0.30 && c.moisture > 0.05) return Biome::karst;
-        if (c.moisture < -0.28) return Biome::steppe;
-        if (c.moisture > 0.16) return (c.birch_prov > 0.22) ? Biome::birch_grove : Biome::forest;
-        if (c.birch_prov > 0.36 && c.moisture > -0.05) return Biome::birch_grove;
-        return Biome::temperate;
-    };
-
     auto built = std::make_shared<ChunkRealisticColumns>();
     for (int lz = 0; lz < chunk_edge; ++lz) {
         for (int lx = 0; lx < chunk_edge; ++lx) {
@@ -1217,11 +1232,14 @@ std::shared_ptr<const ChunkRealisticColumns> lookup_chunk_realistic_columns(std:
             if (col.slope >= 14) col.flags |= 8u;
             const std::size_t cidx16 = std::size_t(lz * 16 + lx);
             const double zone_warp = g_zw0[cidx16] * 1450.0 + g_zw1[cidx16] * 420.0;
-            col.biome = classify_with_warp(c0.climate, std::max(col.ground_y, col.water_y), int(col.slope), zone_warp);
+            col.biome = classify_realistic_surface_biome(
+                c0.climate, std::max(col.ground_y, col.water_y), int(col.slope), zone_warp, col.flags, col.lithology);
             built->cols[cidx16] = col;
             built->min_ground_y = std::min(built->min_ground_y, col.ground_y);
             built->max_surf_y = std::max(built->max_surf_y, std::max(col.ground_y, col.water_y));
-            if (col.biome == Biome::desert || col.biome == Biome::badlands || col.ground_y > 6000) {
+            if (col.biome == Biome::desert || col.biome == Biome::red_desert ||
+                col.biome == Biome::badlands || col.biome == Biome::volcanic_wastes ||
+                col.ground_y > 6000) {
                 built->has_non_stone_deep_bedrock = true;
             }
         }
@@ -1518,7 +1536,10 @@ Voxel eval_solid_stratum(const EarthColumn& col, std::int64_t x, std::int64_t y,
     if (depth == 0) {
         // Sandy / gravel shore along lowland lakes & seas:
         if ((col.flags & 3u) == 0u && col.ground_y >= -4 && col.ground_y <= 2 && col.slope <= 5 &&
-            col.biome != Biome::wetland && col.biome != Biome::glacier && col.biome != Biome::tundra) {
+            col.biome != Biome::wetland && col.biome != Biome::willow_fen &&
+            col.biome != Biome::glacier && col.biome != Biome::tundra) {
+            if (col.biome == Biome::red_desert) return red_sand;
+            if (col.biome == Biome::volcanic_wastes) return (jitter < 3) ? basalt : tuff;
             return (jitter == 0) ? gravel : sand;
         }
         switch (col.biome) {
@@ -1529,13 +1550,48 @@ Voxel eval_solid_stratum(const EarthColumn& col, std::int64_t x, std::int64_t y,
                 if (col.slope >= 15) return cliff_rock();
                 if (col.slope >= 10) return (jitter < 4) ? gravel : snow;
                 return (col.ground_y > 12500 || jitter < 6) ? snow : gravel;
+            case Biome::volcanic_wastes:
+                if (col.slope >= 12) return (jitter == 0) ? obsidian : basalt;
+                if (jitter == 0) return obsidian;
+                return (jitter < 4) ? basalt : tuff;
             case Biome::desert:
                 return (col.slope >= 9) ? sandstone : sand;
+            case Biome::red_desert:
+                return (col.slope >= 9) ? terracotta : red_sand;
+            case Biome::oasis:
+                if (col.slope >= 9) return sandstone;
+                return (jitter < 2) ? loam : ((jitter == 2) ? moss : grass);
             case Biome::badlands: {
                 const int band = int(((y % 18) + 18) % 18);
                 if (col.slope >= 6 || band < 12) return (band < 5) ? sandstone : terracotta;
-                return (jitter < 3) ? sand : terracotta;
+                return (jitter < 3) ? red_sand : terracotta;
             }
+            case Biome::savanna:
+                if (col.slope >= 10) return sandstone;
+                return (jitter == 0) ? red_sand : ((jitter == 1) ? loam : dry_grass);
+            case Biome::shrubland:
+                if (col.slope >= 10) return cliff_rock();
+                return (jitter == 0) ? gravel : ((jitter < 3) ? grass : dry_grass);
+            case Biome::tropical_rainforest:
+                if (col.slope >= 13) return cliff_rock();
+                return (jitter < 3) ? loam : ((jitter < 5) ? moss : grass);
+            case Biome::redwood_forest:
+                if (col.slope >= 13) return cliff_rock();
+                return (jitter < 3) ? podzol : ((jitter < 5) ? moss : ((jitter == 5) ? loam : grass));
+            case Biome::cherry_blossom_grove:
+                if (col.slope >= 12) return cliff_rock();
+                return (jitter == 0) ? moss : ((jitter == 1) ? loam : grass);
+            case Biome::autumn_woodland:
+                if (col.slope >= 12) return cliff_rock();
+                return (jitter < 2) ? podzol : ((jitter == 2) ? loam : grass);
+            case Biome::larch_taiga:
+                if (col.slope >= 12) return cliff_rock();
+                return (jitter < 3) ? podzol : ((jitter < 5) ? moss : dry_grass);
+            case Biome::willow_fen:
+                return (jitter < 3) ? loam : ((jitter < 5) ? moss : ((jitter == 5) ? peat : grass));
+            case Biome::dead_forest:
+                if (col.slope >= 11) return cliff_rock();
+                return (jitter < 3) ? podzol : ((jitter < 5) ? dry_grass : ((jitter < 7) ? peat : tuff));
             case Biome::karst:
                 if (col.slope >= 9) return limestone;
                 return (jitter < 2) ? moss : grass;
@@ -1548,7 +1604,7 @@ Voxel eval_solid_stratum(const EarthColumn& col, std::int64_t x, std::int64_t y,
             case Biome::wetland:
                 return (jitter < 3) ? peat : ((jitter < 5) ? moss : grass);
             case Biome::steppe:
-                return (col.slope >= 10) ? sandstone : grass;
+                return (col.slope >= 10) ? sandstone : ((jitter < 2) ? dry_grass : grass);
             case Biome::forest:
             case Biome::birch_grove:
             case Biome::temperate:
@@ -1563,23 +1619,39 @@ Voxel eval_solid_stratum(const EarthColumn& col, std::int64_t x, std::int64_t y,
     const int soil_thickness = std::max(2, 13 - int(col.slope));
     if (depth <= soil_thickness) {
         switch (col.biome) {
-            case Biome::glacier:     return (depth <= 6) ? snow : ice;
-            case Biome::alpine:      return (col.slope >= 13) ? cliff_rock() : Voxel((depth <= 4) ? snow : gravel);
-            case Biome::desert:      return (depth <= 6) ? sand : sandstone;
-            case Biome::badlands:    return (((y % 14) + 14) % 14 < 7) ? terracotta : sandstone;
-            case Biome::tundra:      return (depth <= 4) ? peat : gravel;
-            case Biome::wetland:     return (depth <= 5) ? peat : clay;
-            case Biome::taiga:       return (depth <= 3) ? podzol : dirt;
-            case Biome::karst:       return (depth <= 3 && col.slope < 6) ? dirt : limestone;
-            default:                 return (col.slope >= 12) ? cliff_rock() : Voxel(dirt);
+            case Biome::glacier:             return (depth <= 6) ? snow : ice;
+            case Biome::alpine:              return (col.slope >= 13) ? cliff_rock() : Voxel((depth <= 4) ? snow : gravel);
+            case Biome::volcanic_wastes:     return (depth <= 4) ? tuff : ((jitter == 0) ? obsidian : basalt);
+            case Biome::desert:              return (depth <= 6) ? sand : sandstone;
+            case Biome::red_desert:          return (depth <= 6) ? red_sand : terracotta;
+            case Biome::oasis:               return (depth <= 5) ? loam : sandstone;
+            case Biome::badlands:            return (((y % 14) + 14) % 14 < 7) ? terracotta : sandstone;
+            case Biome::savanna:
+            case Biome::shrubland:           return (depth <= 4) ? loam : dirt;
+            case Biome::tropical_rainforest:
+            case Biome::redwood_forest:
+            case Biome::cherry_blossom_grove:return (depth <= 5) ? loam : dirt;
+            case Biome::willow_fen:          return (depth <= 4) ? loam : clay;
+            case Biome::dead_forest:         return (depth <= 4) ? peat : tuff;
+            case Biome::tundra:              return (depth <= 4) ? peat : gravel;
+            case Biome::wetland:             return (depth <= 5) ? peat : clay;
+            case Biome::taiga:
+            case Biome::larch_taiga:
+            case Biome::autumn_woodland:     return (depth <= 3) ? podzol : dirt;
+            case Biome::karst:               return (depth <= 3 && col.slope < 6) ? dirt : limestone;
+            default:                         return (col.slope >= 12) ? cliff_rock() : Voxel(dirt);
         }
     }
 
     // Deep geological bedrock strata (strictly natural rock types, NO ORES):
     if (y < -1450) {
+        if (col.biome == Biome::volcanic_wastes && jitter == 0) return obsidian;
         return (jitter == 0) ? granite : ((jitter < 5) ? basalt : slate);
     }
-    if (col.biome == Biome::badlands || col.biome == Biome::desert) {
+    if (col.biome == Biome::volcanic_wastes) {
+        return (depth < 80) ? ((jitter < 3) ? tuff : basalt) : ((jitter == 0) ? obsidian : basalt);
+    }
+    if (col.biome == Biome::badlands || col.biome == Biome::desert || col.biome == Biome::red_desert) {
         return (depth < 72) ? sandstone : ((col.lithology >= 0) ? granite : stone);
     }
     if (col.biome == Biome::karst) {
@@ -1684,7 +1756,7 @@ EarthColumn sample_realistic_column_fast(std::int64_t x, std::int64_t z, std::ui
     // instead of falsely marking high-altitude plateaus/peaks as steep vertical cliffs!
     col.slope = 0;
     col.biome = classify_surface_biome_at_elevation(
-        c0.climate, double(x), double(z), std::max(col.ground_y, col.water_y), 0, sm);
+        c0.climate, double(x), double(z), std::max(col.ground_y, col.water_y), 0, sm, col.flags, col.lithology);
     return col;
 }
 
@@ -1731,7 +1803,7 @@ EarthColumn sample_realistic_lod_cell(std::int64_t wx0, std::int64_t wz0, std::i
         out.lithology = r.lithology;
         out.biome = classify_surface_biome_at_elevation(
             r.climate, double(pts[std::size_t(best_wet_idx)].first), double(pts[std::size_t(best_wet_idx)].second),
-            std::max(out.ground_y, out.water_y), 0, sm);
+            std::max(out.ground_y, out.water_y), 0, sm, out.flags, out.lithology);
         return out;
     }
 
@@ -1755,7 +1827,7 @@ EarthColumn sample_realistic_lod_cell(std::int64_t wx0, std::int64_t wz0, std::i
     out.lithology = r.lithology;
     out.biome = classify_surface_biome_at_elevation(
         r.climate, double(pts[std::size_t(best_idx)].first), double(pts[std::size_t(best_idx)].second),
-        out.ground_y, 0, sm);
+        out.ground_y, 0, sm, out.flags, out.lithology);
     return out;
 }
 
@@ -1784,7 +1856,8 @@ Biome sample_realistic_biome_3d(Vec3 pos, std::uint64_t seed) noexcept {
     const int ref_y = static_cast<int>(std::clamp<std::int64_t>(
         std::max<std::int64_t>(pos.y, std::max(raw.ground_y, raw.water_y)),
         realistic_stone_floor, realistic_max_summit_y));
-    return classify_surface_biome_at_elevation(raw.climate, double(pos.x), double(pos.z), ref_y, 0, sm);
+    return classify_surface_biome_at_elevation(
+        raw.climate, double(pos.x), double(pos.z), ref_y, 0, sm, raw.flags, raw.lithology);
 }
 
 std::array<float, 3> realistic_grass_tint(std::int64_t x, std::int64_t z, std::uint64_t seed) noexcept {
@@ -2167,6 +2240,33 @@ void generate_realistic_chunk(Vec3 c, std::uint64_t seed, Chunk& out) {
             }
         }
     }
+
+    // Stamp procedural multi-stemmed woody bushes (40-voxel grid, below subalpine shrubline < ~1,380 m):
+    if (crc->min_ground_y < 13800 &&
+        top_y >= std::int64_t(crc->min_ground_y) - 4 &&
+        base_y <= std::int64_t(crc->max_surf_y) + 28) {
+        const std::int64_t bx0 = fdiv(wx0 + 8, bush_grid_step);
+        const std::int64_t bz0 = fdiv(wz0 + 8, bush_grid_step);
+        for (std::int64_t dz = -1; dz <= 1; ++dz) {
+            for (std::int64_t dx = -1; dx <= 1; ++dx) {
+                const auto bdesc = describe_world_bush(TerrainVersion::realistic, bx0 + dx, bz0 + dz, seed);
+                if (!bdesc.valid) continue;
+                const std::int64_t reach = bdesc.radius + 10;
+                if (wx0 + 16 < bdesc.x - reach || wx0 > bdesc.x + reach ||
+                    wz0 + 16 < bdesc.z - reach || wz0 > bdesc.z + reach ||
+                    top_y < bdesc.base_y - 4 || base_y > bdesc.base_y + bdesc.height + 6) {
+                    continue;
+                }
+                const auto bush = cached_world_bush(TerrainVersion::realistic, bx0 + dx, bz0 + dz, seed);
+                if (!bush || !bush->contains_chunk_box(c)) continue;
+                auto it = bush->by_chunk.find(c);
+                if (it == bush->by_chunk.end()) continue;
+                for (auto [idx, v] : it->second) {
+                    out[idx] = overlay_tree_voxel(out[idx], v);
+                }
+            }
+        }
+    }
 }
 
 const std::array<EarthColumn, chunk_edge * chunk_edge>& cached_realistic_chunk_cols(
@@ -2223,6 +2323,29 @@ Voxel sample_realistic_world_voxel(Vec3 p, std::uint64_t seed) {
                 if (!tree || tree->blocks.empty()) continue;
                 auto it = tree->blocks.find(p);
                 if (it != tree->blocks.end()) {
+                    v = overlay_tree_voxel(v, it->second);
+                }
+            }
+        }
+    }
+    if (crc->min_ground_y < 13800 &&
+        p.y >= std::int64_t(crc->min_ground_y) - 4 &&
+        p.y <= std::int64_t(crc->max_surf_y) + 28) {
+        const std::int64_t bx0 = fdiv(p.x + 8 - lx, bush_grid_step);
+        const std::int64_t bz0 = fdiv(p.z + 8 - lz, bush_grid_step);
+        for (std::int64_t dz = -1; dz <= 1; ++dz) {
+            for (std::int64_t dx = -1; dx <= 1; ++dx) {
+                const auto bdesc = describe_world_bush(TerrainVersion::realistic, bx0 + dx, bz0 + dz, seed);
+                if (!bdesc.valid) continue;
+                const std::int64_t reach = bdesc.radius + 10;
+                if (std::abs(p.x - bdesc.x) > reach || std::abs(p.z - bdesc.z) > reach ||
+                    p.y < bdesc.base_y - 4 || p.y > bdesc.base_y + bdesc.height + 6) {
+                    continue;
+                }
+                const auto bush = cached_world_bush(TerrainVersion::realistic, bx0 + dx, bz0 + dz, seed);
+                if (!bush || bush->blocks.empty()) continue;
+                auto it = bush->blocks.find(p);
+                if (it != bush->blocks.end()) {
                     v = overlay_tree_voxel(v, it->second);
                 }
             }

@@ -200,6 +200,18 @@ std::string Localization::biome_name(int terrain_version, Vec3 pos, std::uint64_
         case Biome::lush_caverns: return str("biome.lush_caverns");
         case Biome::ice_caverns: return str("biome.ice_caverns");
         case Biome::basalt_depths: return str("biome.basalt_depths");
+        case Biome::savanna: return str("biome.savanna");
+        case Biome::tropical_rainforest: return str("biome.tropical_rainforest");
+        case Biome::redwood_forest: return str("biome.redwood_forest");
+        case Biome::cherry_blossom_grove: return str("biome.cherry_blossom_grove");
+        case Biome::larch_taiga: return str("biome.larch_taiga");
+        case Biome::willow_fen: return str("biome.willow_fen");
+        case Biome::volcanic_wastes: return str("biome.volcanic_wastes");
+        case Biome::red_desert: return str("biome.red_desert");
+        case Biome::shrubland: return str("biome.shrubland");
+        case Biome::autumn_woodland: return str("biome.autumn_woodland");
+        case Biome::oasis: return str("biome.oasis");
+        case Biome::dead_forest: return str("biome.dead_forest");
     }
     return str("biome.unknown");
 }

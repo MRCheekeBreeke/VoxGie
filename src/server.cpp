@@ -514,7 +514,7 @@ double request_cost(const std::string& line) {
     if(cmd=="ENTITY_PAGE" || cmd=="CHUNK_ENTITY" || cmd=="JOIN")return 2;
     return 1;
 }
-constexpr std::size_t max_clients = 32, max_line = 256, max_output = 65536;
+constexpr std::size_t max_clients = 32, max_line = 256, max_output = 4194304;
 }
 int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                        const std::function<bool()>& should_run, std::promise<ServerStart>* ready, LanControl* lan, std::shared_ptr<LocalTransport> local, bool enable_log, std::shared_ptr<SecureConfig> secure, bool enable_physics) {

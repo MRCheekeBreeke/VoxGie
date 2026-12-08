@@ -310,7 +310,7 @@ int main() {
         CHECK(lowland_b != deep_b && lowland_b != cave_b);
         std::cout << "Realistic-10 stats: max_peak_y=" << max_peak_y << " (" << (max_peak_y / 10) << " m), open_plain_cols=" << open_plain_cols << "\n";
 
-        // Verify realistic cave carving underground AND strictly valid non-ore materials (0..37)
+        // Verify realistic cave carving underground AND strictly valid natural materials (0..max_material = 63)
         World real_w;
         real_w.set_terrain_version(TerrainVersion::realistic);
         real_w.set_seed(777777ULL);
@@ -321,7 +321,7 @@ int main() {
                 const auto col = sample_earth_column_fast(TerrainVersion::realistic, x, z, 777777ULL);
                 for (int d = 60; d <= 900; d += 28) {
                     const Voxel v = real_w.get({x, std::int64_t(col.ground_y) - d, z});
-                    CHECK(v <= basalt); // Strictly existing natural materials 0..37 (zero ores!)
+                    CHECK(v <= max_material);
                     if (v == air) ++cave_air_voxels;
                     else ++cave_solid_voxels;
                 }
@@ -434,6 +434,58 @@ int main() {
                 }
             }
             CHECK(verified_tall_canopy);
+
+            // Verify new realistic biomes (16..27), diverse tree species, leafless deadwood snags, & branching bushes!
+            int new_biome_hits = 0, new_species_trees = 0, dead_trees = 0, valid_bushes = 0;
+            bool verified_bush_chunk = false;
+            for (std::int64_t gz = -180; gz <= 180; gz += 3) {
+                for (std::int64_t gx = -180; gx <= 180; gx += 3) {
+                    const Biome b = biome_at(gx * 128, gz * 128, 777777ULL);
+                    (void)b;
+                    const Biome rb = biome_at_3d(TerrainVersion::realistic, 777777ULL,
+                        {gx * 128, sample_earth_column_fast(TerrainVersion::realistic, gx * 128, gz * 128, 777777ULL).ground_y, gz * 128});
+                    if (static_cast<std::uint8_t>(rb) >= static_cast<std::uint8_t>(Biome::savanna)) ++new_biome_hits;
+                    const auto dt = describe_world_tree(TerrainVersion::realistic, gx, gz, 777777ULL);
+                    if (dt.valid) {
+                        if (dt.bark >= willow_bark && dt.bark <= dead_bark) ++new_species_trees;
+                        if (dt.dead) {
+                            CHECK(dt.leaves == air);
+                            if (dead_trees == 0) {
+                                const auto dead_ot = generate_biome_tree(gx, gz, 777777ULL, TerrainVersion::realistic);
+                                for (const auto& [_, vec] : dead_ot.by_chunk)
+                                    for (const auto& [__, mv] : vec)
+                                        CHECK(!is_foliage(mv) && is_wood_or_bark_material(mv));
+                            }
+                            ++dead_trees;
+                        }
+                    }
+                    const auto db = describe_world_bush(TerrainVersion::realistic, gx, gz, 777777ULL);
+                    if (db.valid && !db.dead) {
+                        ++valid_bushes;
+                        if (!verified_bush_chunk) {
+                            const auto bush_ot = generate_world_bush(gx, gz, 777777ULL, TerrainVersion::realistic);
+                            bool has_stem = false, has_leaf = false;
+                            for (const auto& [bc, vec] : bush_ot.by_chunk) {
+                                for (const auto& [_, mv] : vec) {
+                                    if (is_wood_or_bark_material(mv)) has_stem = true;
+                                    if (is_foliage(mv)) has_leaf = true;
+                                }
+                                const Chunk bch = real_w.chunk(bc);
+                                for (int y = 0; y < 16; ++y)
+                                    for (int z = 0; z < 16; ++z)
+                                        for (int x = 0; x < 16; ++x)
+                                            CHECK(bch[index(x, y, z)] == real_w.get({bc.x * 16 + x, bc.y * 16 + y, bc.z * 16 + z}));
+                            }
+                            CHECK(has_stem && has_leaf);
+                            verified_bush_chunk = true;
+                        }
+                    }
+                }
+            }
+            CHECK(new_biome_hits > 50);
+            CHECK(new_species_trees > 20);
+            CHECK(dead_trees > 0);
+            CHECK(valid_bushes > 20 && verified_bush_chunk);
         }
     }
 

@@ -89,24 +89,26 @@ bool RigidState6D::valid() const noexcept {
 
 void material_surface_props(Voxel m, double& friction, double& restitution) noexcept {
     m = material_of(m);
+    if (is_foliage(m)) {
+        friction = 0.68; restitution = 0.05; return;
+    }
+    if (is_wood_or_bark_material(m)) {
+        friction = 0.52; restitution = 0.22; return;
+    }
     switch (m) {
         case ice:
             friction = 0.06; restitution = 0.24; break;
         case snow:
             friction = 0.72; restitution = 0.03; break;
-        case sand: case gravel: case silt:
+        case sand: case red_sand: case gravel: case silt:
             friction = 0.74; restitution = 0.04; break;
-        case grass: case dirt: case podzol: case peat: case moss: case clay:
+        case grass: case dry_grass: case dirt: case loam: case podzol: case peat: case moss: case clay:
             friction = 0.64; restitution = 0.07; break;
-        case oak_leaves: case spruce_leaves: case pine_leaves: case birch_leaves: case maple_leaves:
-            friction = 0.68; restitution = 0.05; break;
-        case oak_bark: case oak_wood: case spruce_bark: case spruce_wood:
-        case pine_bark: case pine_wood: case birch_bark: case birch_wood:
-        case maple_bark: case maple_wood:
-            friction = 0.52; restitution = 0.22; break;
+        case obsidian:
+            friction = 0.48; restitution = 0.24; break;
         case red_lamp: case green_lamp: case blue_lamp:
             friction = 0.42; restitution = 0.28; break;
-        default: // stone, granite, basalt, limestone, sandstone, slate, terracotta
+        default: // stone, granite, basalt, limestone, sandstone, slate, terracotta, tuff
             friction = 0.66; restitution = 0.16; break;
     }
 }
@@ -534,9 +536,7 @@ constexpr bool is_solid_terrain_voxel(Voxel v) noexcept {
 }
 
 constexpr bool is_wood_or_bark(Voxel v) noexcept {
-    return v == oak_bark || v == oak_wood || v == spruce_bark || v == spruce_wood ||
-           v == pine_bark || v == pine_wood || v == birch_bark || v == birch_wood ||
-           v == maple_bark || v == maple_wood;
+    return is_wood_or_bark_material(v);
 }
 
 constexpr bool is_soft_crushable_voxel(Voxel v) noexcept {
@@ -1094,12 +1094,23 @@ bool step_rigid6d_simulation(
             contacts.insert(contacts.end(), body_world_soft.begin(), body_world_soft.end());
         }
 
-        // 2. Body vs Body 3D narrowphase (exact hull proxies vs rotated local dense voxel grids)
-        for (std::size_t i = 0; i < nb; ++i) {
-            for (std::size_t j = i + 1; j < nb; ++j) {
+        // 2. Body vs Body 3D narrowphase (Sweep-and-Prune along X + exact hull proxies vs rotated local dense voxel grids)
+        thread_local std::vector<std::size_t> sap_order;
+        sap_order.resize(nb);
+        for (std::size_t k = 0; k < nb; ++k) sap_order[k] = k;
+        std::sort(sap_order.begin(), sap_order.end(), [&](std::size_t lhs, std::size_t rhs) noexcept {
+            return aabb_min[lhs].x < aabb_min[rhs].x;
+        });
+        for (std::size_t si = 0; si < nb; ++si) {
+            const std::size_t u = sap_order[si];
+            const double u_max_x = aabb_max[u].x;
+            for (std::size_t sj = si + 1; sj < nb; ++sj) {
+                const std::size_t v = sap_order[sj];
+                if (aabb_min[v].x > u_max_x) break;
+                const std::size_t i = std::min(u, v);
+                const std::size_t j = std::max(u, v);
                 if (bodies[i].state->sleeping && bodies[j].state->sleeping) continue;
-                if (aabb_max[i].x < aabb_min[j].x || aabb_min[i].x > aabb_max[j].x ||
-                    aabb_max[i].y < aabb_min[j].y || aabb_min[i].y > aabb_max[j].y ||
+                if (aabb_max[i].y < aabb_min[j].y || aabb_min[i].y > aabb_max[j].y ||
                     aabb_max[i].z < aabb_min[j].z || aabb_min[i].z > aabb_max[j].z) {
                     continue;
                 }

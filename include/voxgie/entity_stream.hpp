@@ -53,6 +53,7 @@ private:
     EntityProtocolMode mode_=EntityProtocolMode::v9_vertical;
     std::vector<Record> records_;
     std::optional<Download> download_;
+    std::string last_list_payload_;
     bool refresh_needed_=false;
 };
 }

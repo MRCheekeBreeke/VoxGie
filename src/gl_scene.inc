@@ -146,6 +146,7 @@ class GLScene {
     GLint pixel_world_scale_=-1, unified_fog_=-1, lod_scale_=-1;
     GLint biome_map_loc_=-1, biome_tint_strength_=-1, biome_uv_transform_=-1;
     GLint sky_fog_color_=-1, sun_light_color_=-1, ambient_floor_=-1;
+    GLint fullbright_mode_=-1, cave_enclosure_=-1;
     GLint eye_rel_origin_=-1, sun_world_dir_=-1, water_time_=-1;
     GLint view_to_world_rot_=-1, sun_shadow_mvp_=-1, shadow_map_loc_=-1, has_shadow_map_=-1, shadow_texel_=-1;
     std::string gpu_renderer_str_, gpu_version_str_;
@@ -200,6 +201,10 @@ class GLScene {
     std::unordered_set<Vec3,Vec3Hash> held_lod1_cells_;
     std::unordered_set<Vec3,Vec3Hash> held_lod2_cells_;
     std::unordered_set<LodCell,LodCellHash> suppressed_lod_cells_;
+    std::unordered_set<LodCell,LodCellHash> active_retiring_set_;
+    Clock::time_point lod_last_anchor_shift_time_{};
+    bool fullbright_=false;
+    double smooth_cave_enclosure_=0.0;
     std::vector<LodTarget> lod_b0_fallback_targets_;
     bool lod_b0_all_native_ready_=false;
     ChunkVisibilityCuller vis_culler_;
@@ -948,6 +953,8 @@ public:
         sun_light_color_=uniform_location_(program_,"sun_light_color");
         ambient_floor_=uniform_location_(program_,"ambient_floor");
         eye_rel_origin_=uniform_location_(program_,"eye_rel_origin");
+        fullbright_mode_=uniform_location_(program_,"fullbright_mode");
+        cave_enclosure_=uniform_location_(program_,"cave_enclosure");
         sun_world_dir_=uniform_location_(program_,"sun_world_dir");
         water_time_=uniform_location_(program_,"water_time");
         view_to_world_rot_=uniform_location_(program_,"view_to_world_rot");
@@ -1162,6 +1169,8 @@ public:
     }
     const std::string& gpu_renderer() const noexcept {return gpu_renderer_str_;}
     const std::string& gpu_version() const noexcept {return gpu_version_str_;}
+    void set_fullbright(bool on) noexcept {fullbright_=on;}
+    bool fullbright() const noexcept {return fullbright_;}
     bool entity_budget_hit() const {return rejected_entities_>0;}
     template<class P> requires std::same_as<P, Point>
     void render(const std::shared_ptr<const Cache>& cache_snapshot, const EntitySnapshot& entities,const std::vector<P>& player_points,Vector eye,double yaw,double pitch,double maxdist, Hit selected,int brush, const std::shared_ptr<const ChunkOrderView>& order, GLSceneTiming* timing=nullptr, int native_chunks=0, int total_chunks=0, TerrainVersion terrain_version=TerrainVersion::biomes, const std::shared_ptr<const LodEditSnapshot>& lod_edits=nullptr, std::optional<Vec3> stream_centre=std::nullopt, double day_phase=0.25, double cloud_time=0.0, std::uint64_t world_seed=0, std::optional<std::uint64_t> optimistic_edit_epoch=std::nullopt, const AvatarPose* shadow_self=nullptr) {
@@ -1471,6 +1480,7 @@ public:
         held_lod1_cells_.clear();
         held_lod2_cells_.clear();
         suppressed_lod_cells_.clear();
+        active_retiring_set_.clear();
         if(!lod_requested) {
             // Keep existing LOD VBOs alive briefly while smooth_fog_dist_ glides inward,
             // then release them once fully hidden behind the fog horizon.
@@ -1512,6 +1522,7 @@ public:
                 lod_anchor_=clipmap_centre;
                 lod_prev_native_=native_chunks;
                 lod_prev_total_=total_chunks;
+                lod_last_anchor_shift_time_=frame_now;
             }
             const LodLayout desired_layout=anchor_shifted
                 ? LodLayout::compute(lod_anchor_,native_chunks,total_chunks)
@@ -1639,24 +1650,46 @@ public:
                         const LodCell parent{new_level,{floor_div_lod(probe.x,pg),floor_div_lod(probe.y,pg),floor_div_lod(probe.z,pg)}};
                         if(is_lod_cell_ready(parent,terrain_version,lod_edits.get(),world_seed)) {erase_lod_defer_delete(it);continue;}
                         submit_lod_urgent(parent);
+                        active_retiring_set_.insert(cell);
                         retiring_lod_cells_[write_idx++]=cell;continue;
                     }
                     if(new_level==0) {
                         if(cell.level>2) {erase_lod_defer_delete(it);continue;}
                         const int span=(1<<cell.level);
+                        // Never allow any coarse LOD block to linger near the player's camera or hang past a brief handoff window!
+                        const double min_wx=double(probe.x*16), max_wx=double((probe.x+span)*16);
+                        const double min_wy=double(probe.y*16), max_wy=double((probe.y+span)*16);
+                        const double min_wz=double(probe.z*16), max_wz=double((probe.z+span)*16);
+                        const double near_dx=(eye.x<min_wx)?(min_wx-eye.x):((eye.x>max_wx)?(eye.x-max_wx):0.0);
+                        const double near_dy=(eye.y<min_wy)?(min_wy-eye.y):((eye.y>max_wy)?(eye.y-max_wy):0.0);
+                        const double near_dz=(eye.z<min_wz)?(min_wz-eye.z):((eye.z>max_wz)?(eye.z-max_wz):0.0);
+                        const double near_d2=near_dx*near_dx+near_dy*near_dy+near_dz*near_dz;
+                        const double since_shift=(lod_last_anchor_shift_time_!=Clock::time_point{})
+                            ? std::chrono::duration<double>(frame_now-lod_last_anchor_shift_time_).count()
+                            : 10.0;
+                        if(near_d2<=28.0*28.0 || since_shift>0.65) {
+                            erase_lod_defer_delete(it);
+                            continue;
+                        }
                         bool all_native_ready=true;
                         for(int dy=0;dy<span && all_native_ready;++dy)
                             for(int dz=0;dz<span && all_native_ready;++dz)
                                 for(int dx=0;dx<span && all_native_ready;++dx) {
                                     const Vec3 nc{probe.x+dx,probe.y+dy,probe.z+dz};
                                     auto ch=cache.get(nc);
-                                    if(ch && ch->empty)continue;
+                                    if(!ch) {
+                                        all_native_ready=false;
+                                        continue;
+                                    }
+                                    if(ch->empty)continue;
+                                    if(native_chunks>0 && worker_ && !vis_culler_.is_visible(nc))continue;
                                     auto mit=meshes_.find(nc);
-                                    if(!ch || mit==meshes_.end() || mit->second.rejected)all_native_ready=false;
+                                    if(mit==meshes_.end() || mit->second.rejected)all_native_ready=false;
                                 }
                         if(all_native_ready) {erase_lod_defer_delete(it);continue;}
                         if(cell.level==1)held_lod1_cells_.insert(cell.coord);
                         else held_lod2_cells_.insert(cell.coord);
+                        active_retiring_set_.insert(cell);
                         retiring_lod_cells_[write_idx++]=cell;continue;
                     }
                     const int shift=cell.level-new_level;
@@ -1677,9 +1710,21 @@ public:
                         for(int dz=0;dz<sub;++dz)
                             for(int dx=0;dx<sub;++dx)
                                 suppressed_lod_cells_.insert(LodCell{new_level,{cell.coord.x*sub+dx,cell.coord.y*sub+dy,cell.coord.z*sub+dz}});
+                    active_retiring_set_.insert(cell);
                     retiring_lod_cells_[write_idx++]=cell;
                 }
                 retiring_lod_cells_.resize(write_idx);
+                flush_doomed_buffers();
+            } else if(!lod_meshes_.empty()) {
+                // Defensive sweep: evict any orphan LOD cell outside active clipmap shells!
+                for(auto it=lod_meshes_.begin();it!=lod_meshes_.end();) {
+                    if(!lod_layout_.contains_lod_cell(it->first) && !lod_layout_.contains_b0_fallback_cell(it->first)) {
+                        auto doomed=it++;
+                        erase_lod_defer_delete(doomed);
+                    } else {
+                        ++it;
+                    }
+                }
                 flush_doomed_buffers();
             }
 
@@ -1855,7 +1900,7 @@ public:
         sky_g+=(0.49f-sky_g)*tw_sky;
         sky_b+=(0.34f-sky_b)*tw_sky;
 
-        const float amb_floor=float(0.035+(0.08-0.035)*day_f);
+        float amb_floor=float(0.035+(0.08-0.035)*day_f);
         float sun_lr=float(0.10+(0.92-0.10)*day_f);
         float sun_lg=float(0.14+(0.92-0.14)*day_f);
         float sun_lb=float(0.23+(0.92-0.23)*day_f);
@@ -1864,11 +1909,67 @@ public:
         sun_lg+=(0.58f-sun_lg)*tw_light;
         sun_lb+=(0.36f-sun_lb)*tw_light;
 
-        const bool eye_underwater=(sample(cache,Vec3{
-            static_cast<std::int64_t>(std::floor(eye.x)),
-            static_cast<std::int64_t>(std::floor(eye.y)),
-            static_cast<std::int64_t>(std::floor(eye.z))},false)==water);
-        if(eye_underwater) {
+        const std::int64_t eye_ix=static_cast<std::int64_t>(std::floor(eye.x));
+        const std::int64_t eye_iy=static_cast<std::int64_t>(std::floor(eye.y));
+        const std::int64_t eye_iz=static_cast<std::int64_t>(std::floor(eye.z));
+        const bool eye_underwater=(sample(cache,Vec3{eye_ix,eye_iy,eye_iz},false)==water);
+
+        // Subterranean cave enclosure & natural dark adaptation:
+        // Eliminates blue sky clear/fog glow inside caves while smoothly adapting ambient vision!
+        double target_cave_enclosure=0.0;
+        if(use_unified_fog && !eye_underwater) {
+            int rock_roof_hits=0;
+            for(int dy=1;dy<=42;++dy) {
+                const Voxel rv=material_of(sample(cache,Vec3{eye_ix,eye_iy+dy,eye_iz},false));
+                if(rv!=air && rv!=water && !is_foliage(rv)) {
+                    ++rock_roof_hits;
+                    if(rock_roof_hits>=3)break;
+                }
+            }
+            if(rock_roof_hits>=2) {
+                auto probe_local_skylight=[&](std::int64_t px,std::int64_t py,std::int64_t pz)->double {
+                    const Vec3 wp{px,py,pz};
+                    if(!valid_voxel_position(wp))return 1.0;
+                    const auto addr=address_of(wp);
+                    const auto* ch=cache.get(addr.chunk);
+                    if(!ch)return 0.0;
+                    const auto sky=cache.sky_chunk(addr.chunk);
+                    if(!sky)return 0.0;
+                    return double(sky->at(wp))/15.0;
+                };
+                double max_sky=probe_local_skylight(eye_ix,eye_iy,eye_iz);
+                double sum_sky=max_sky;
+                static constexpr std::array<std::pair<int,int>,8> offsets={{
+                    {5,0},{-5,0},{0,5},{0,-5},{10,0},{-10,0},{0,10},{0,-10}
+                }};
+                for(const auto& [ox,oz]:offsets) {
+                    const double s_val=probe_local_skylight(eye_ix+ox,eye_iy,eye_iz+oz);
+                    max_sky=std::max(max_sky,s_val);
+                    sum_sky+=s_val;
+                }
+                const double avg_sky=sum_sky/9.0;
+                const double sky_metric=std::max(avg_sky*1.35,max_sky*0.75);
+                target_cave_enclosure=std::clamp(1.0-sstep(0.02,0.42,sky_metric),0.0,1.0);
+            }
+        }
+        {
+            const double adapt_rate=(target_cave_enclosure>smooth_cave_enclosure_)?2.2:3.4;
+            const double adapt_alpha=1.0-std::exp(-frame_dt*adapt_rate);
+            smooth_cave_enclosure_+=(target_cave_enclosure-smooth_cave_enclosure_)*adapt_alpha;
+            smooth_cave_enclosure_=std::clamp(smooth_cave_enclosure_,0.0,1.0);
+        }
+        const float cave_f=fullbright_ ? 0.0f : float(smooth_cave_enclosure_);
+        if(cave_f>0.001f) {
+            constexpr float cave_bg_r=0.007f, cave_bg_g=0.008f, cave_bg_b=0.011f;
+            sky_r=sky_r+(cave_bg_r-sky_r)*cave_f;
+            sky_g=sky_g+(cave_bg_g-sky_g)*cave_f;
+            sky_b=sky_b+(cave_bg_b-sky_b)*cave_f;
+            amb_floor=amb_floor+(0.022f-amb_floor)*cave_f;
+        }
+        if(fullbright_) {
+            amb_floor=1.0f;
+        }
+        if(eye_underwater && !fullbright_) {
             const float uw_scale=float(0.24+0.76*day_f);
             sky_r=0.09f*uw_scale;
             sky_g=0.40f*uw_scale;
@@ -2145,6 +2246,8 @@ public:
         if(sky_fog_color_>=0)uniform3f_(sky_fog_color_,sky_r,sky_g,sky_b);
         if(sun_light_color_>=0)uniform3f_(sun_light_color_,sun_lr,sun_lg,sun_lb);
         if(ambient_floor_>=0)uniform1f_(ambient_floor_,amb_floor);
+        if(fullbright_mode_>=0)uniform1f_(fullbright_mode_,fullbright_?1.0f:0.0f);
+        if(cave_enclosure_>=0)uniform1f_(cave_enclosure_,cave_f);
         if(eye_rel_origin_>=0)uniform3f_(eye_rel_origin_,float(rebased_eye.x),float(rebased_eye.y),float(rebased_eye.z));
         if(sun_world_dir_>=0)uniform3f_(sun_world_dir_,float(sun_dir.x),float(sun_dir.y),float(sun_dir.z));
         if(water_time_>=0)uniform1f_(water_time_,float(std::fmod(cloud_time,10000.0)));
@@ -2231,6 +2334,13 @@ public:
                 if(!m.page_id || m.page_id>lod_pages_.size())continue;
                 const int lvl=m.cell.level;
                 if(lvl<1 || lvl>max_lod_level)continue;
+                if(!lod_layout_.contains_lod_cell(m.cell)) {
+                    if(lod_layout_.contains_b0_fallback_cell(m.cell)) {
+                        if(!held_lod1_cells_.contains(m.cell.coord))continue;
+                    } else if(!active_retiring_set_.contains(m.cell)) {
+                        continue;
+                    }
+                }
                 Vector offset{m.wx0+8.0*m.scale-eye.x,m.wy0+8.0*m.scale-eye.y,m.wz0+8.0*m.scale-eye.z};
                 if(can_fog_cull && (m.wy0+16.0*m.scale)<7500.0) {
                     const double r_lim=fog_cull_base+14.0*m.scale;
@@ -2239,7 +2349,6 @@ public:
                 double z=dot(offset,forward),x=dot(offset,right),y=dot(offset,up);
                 if(!frustum.visible_scaled(x,y,z,m.scale))continue;
                 if(check_suppressed && suppressed_lod_cells_.contains(m.cell))continue;
-                if(lod_layout_.contains_b0_fallback_cell(m.cell) && !held_lod1_cells_.contains(m.cell.coord))continue;
                 const int ocount=m.count-m.water_count;
                 if(ocount>0) {
                     lod_page_batches_[lvl][m.page_id-1u].push(m.first,ocount);
@@ -2421,6 +2530,9 @@ public:
         };
 
         auto sample_player_env=[&](double wx,double wy,double wz,float& out_sky,float& out_sun_vis,float& lr,float& lg,float& lb) {
+            if(fullbright_) {
+                out_sky=1.0f;out_sun_vis=1.0f;lr=lg=lb=0.35f;return;
+            }
             const std::int64_t ix=static_cast<std::int64_t>(std::floor(wx));
             const std::int64_t iy=static_cast<std::int64_t>(std::floor(wy));
             const std::int64_t iz=static_cast<std::int64_t>(std::floor(wz));
@@ -2597,7 +2709,7 @@ public:
 
         // Pass 3: Volumetric 3D clouds AFTER opaque terrain, players, AND water surface so scene_depth_texture_
         // contains both mountain slopes and lakes/rivers — water never bleeds through clouds from above!
-        if(use_unified_fog && cloud_program_ && !eye_underwater) {
+        if(use_unified_fog && cloud_program_ && !eye_underwater && cave_f<0.88f) {
             glDisable_(GL_FOG);
             glDepthMask_(GL_FALSE);
             struct CloudDeckSpec {

@@ -19,12 +19,15 @@ MaterialAcousticProps classify_voxel_acoustics(Voxel v) noexcept {
     switch (material_of(v)) {
         case grass:         return {AcousticMaterial::turf,          1.00f, 1.00f, 1.00f, false};
         case moss:          return {AcousticMaterial::turf,          0.88f, 1.15f, 0.82f, false};
+        case dry_grass:     return {AcousticMaterial::turf,          1.09f, 0.92f, 1.06f, true};
 
         case dirt:          return {AcousticMaterial::soil,          1.00f, 1.00f, 1.00f, false};
         case podzol:        return {AcousticMaterial::soil,          1.06f, 0.95f, 1.10f, true};
         case peat:          return {AcousticMaterial::soil,          0.84f, 1.22f, 0.78f, false};
+        case loam:          return {AcousticMaterial::soil,          0.93f, 1.08f, 0.92f, false};
 
         case sand:          return {AcousticMaterial::sand,          1.00f, 1.00f, 1.05f, false};
+        case red_sand:      return {AcousticMaterial::sand,          0.96f, 1.03f, 1.04f, false};
         case gravel:        return {AcousticMaterial::gravel,        1.00f, 1.00f, 1.08f, false};
 
         case stone:         return {AcousticMaterial::stone,         1.00f, 1.00f, 1.00f, false};
@@ -32,9 +35,11 @@ MaterialAcousticProps classify_voxel_acoustics(Voxel v) noexcept {
         case sandstone:     return {AcousticMaterial::stone,         0.92f, 1.12f, 0.92f, false};
         case granite:       return {AcousticMaterial::stone,         1.13f, 0.88f, 1.12f, false};
         case basalt:        return {AcousticMaterial::stone,         0.85f, 0.96f, 0.94f, false};
+        case tuff:          return {AcousticMaterial::stone,         0.89f, 1.16f, 0.88f, false};
 
         case slate:         return {AcousticMaterial::slate_ceramic, 0.96f, 0.92f, 1.08f, false};
         case terracotta:    return {AcousticMaterial::slate_ceramic, 1.08f, 0.88f, 1.12f, false};
+        case obsidian:      return {AcousticMaterial::slate_ceramic, 1.18f, 0.84f, 1.18f, false};
 
         case clay:          return {AcousticMaterial::wet_mud,       0.94f, 1.08f, 0.88f, false};
         case silt:          return {AcousticMaterial::wet_mud,       1.08f, 1.00f, 0.95f, false};
@@ -44,18 +49,39 @@ MaterialAcousticProps classify_voxel_acoustics(Voxel v) noexcept {
         case pine_bark:     return {AcousticMaterial::wood_bark,     0.91f, 1.08f, 0.96f, true};
         case birch_bark:    return {AcousticMaterial::wood_bark,     1.11f, 0.92f, 1.08f, false};
         case maple_bark:    return {AcousticMaterial::wood_bark,     1.05f, 0.95f, 1.04f, false};
+        case willow_bark:   return {AcousticMaterial::wood_bark,     0.95f, 1.07f, 0.93f, false};
+        case acacia_bark:   return {AcousticMaterial::wood_bark,     1.08f, 0.93f, 1.07f, false};
+        case redwood_bark:  return {AcousticMaterial::wood_bark,     0.86f, 1.14f, 0.90f, true};
+        case cherry_bark:   return {AcousticMaterial::wood_bark,     1.09f, 0.94f, 1.05f, false};
+        case jungle_bark:   return {AcousticMaterial::wood_bark,     0.97f, 1.04f, 0.98f, false};
+        case dead_bark:     return {AcousticMaterial::wood_bark,     1.14f, 0.86f, 1.12f, true};
 
         case oak_wood:      return {AcousticMaterial::wood_timber,   1.00f, 1.00f, 1.00f, false};
         case spruce_wood:   return {AcousticMaterial::wood_timber,   0.94f, 1.05f, 0.96f, true};
         case pine_wood:     return {AcousticMaterial::wood_timber,   0.92f, 1.06f, 0.96f, true};
         case birch_wood:    return {AcousticMaterial::wood_timber,   1.09f, 0.93f, 1.06f, false};
         case maple_wood:    return {AcousticMaterial::wood_timber,   1.06f, 0.92f, 1.05f, false};
+        case willow_wood:   return {AcousticMaterial::wood_timber,   0.95f, 1.06f, 0.94f, false};
+        case acacia_wood:   return {AcousticMaterial::wood_timber,   1.08f, 0.91f, 1.08f, false};
+        case redwood_wood:  return {AcousticMaterial::wood_timber,   0.88f, 1.10f, 0.93f, true};
+        case cherry_wood:   return {AcousticMaterial::wood_timber,   1.07f, 0.94f, 1.04f, false};
+        case jungle_wood:   return {AcousticMaterial::wood_timber,   0.98f, 1.03f, 0.98f, false};
+        case dead_wood:     return {AcousticMaterial::wood_timber,   1.13f, 0.85f, 1.10f, true};
 
-        case oak_leaves:    return {AcousticMaterial::foliage,       1.00f, 1.00f, 1.00f, false};
-        case birch_leaves:  return {AcousticMaterial::foliage,       1.08f, 0.96f, 1.06f, false};
-        case maple_leaves:  return {AcousticMaterial::foliage,       0.96f, 1.02f, 0.98f, false};
-        case spruce_leaves: return {AcousticMaterial::foliage,       1.16f, 0.92f, 1.15f, true};
-        case pine_leaves:   return {AcousticMaterial::foliage,       1.20f, 0.90f, 1.18f, true};
+        case oak_leaves:            return {AcousticMaterial::foliage, 1.00f, 1.00f, 1.00f, false};
+        case birch_leaves:          return {AcousticMaterial::foliage, 1.08f, 0.96f, 1.06f, false};
+        case maple_leaves:          return {AcousticMaterial::foliage, 0.96f, 1.02f, 0.98f, false};
+        case spruce_leaves:         return {AcousticMaterial::foliage, 1.16f, 0.92f, 1.15f, true};
+        case pine_leaves:           return {AcousticMaterial::foliage, 1.20f, 0.90f, 1.18f, true};
+        case willow_leaves:         return {AcousticMaterial::foliage, 0.94f, 1.06f, 0.94f, false};
+        case acacia_leaves:         return {AcousticMaterial::foliage, 1.06f, 0.96f, 1.04f, false};
+        case redwood_leaves:        return {AcousticMaterial::foliage, 1.14f, 0.94f, 1.12f, true};
+        case cherry_leaves:         return {AcousticMaterial::foliage, 1.10f, 0.98f, 1.02f, false};
+        case jungle_leaves:         return {AcousticMaterial::foliage, 0.90f, 1.08f, 0.92f, false};
+        case larch_leaves:          return {AcousticMaterial::foliage, 1.18f, 0.92f, 1.14f, true};
+        case bush_leaves:           return {AcousticMaterial::foliage, 1.04f, 0.98f, 1.05f, true};
+        case flowering_bush_leaves: return {AcousticMaterial::foliage, 1.07f, 0.99f, 1.03f, false};
+        case berry_bush_leaves:     return {AcousticMaterial::foliage, 1.05f, 0.97f, 1.06f, true};
 
         case snow:          return {AcousticMaterial::snow,          1.00f, 1.00f, 1.05f, false};
         case ice:           return {AcousticMaterial::ice,           1.00f, 1.00f, 1.15f, false};

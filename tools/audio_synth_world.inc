@@ -60,29 +60,47 @@ AudioClip synthesize_effect_variation(WorldSoundEffect eff, std::uint64_t seed) 
                         + spray_bp.tick(p) * (crown_env * 0.36f + spray_env * (heavy ? 0.38f : 0.28f));
             }
 
-            // Stage 1: Deep collapsing water wall & heavy sloshing lobes
+            // Underlying turbulent fluid mass displacement
             dsp::render_turbulent_water_churn(
-                out, 0.004f, heavy ? 0.48f : (med ? 0.34f : 0.22f),
-                heavy ? 18 : (med ? 12 : 8),
-                heavy ? 16 : (med ? 10 : 6),
+                out, 0.004f, heavy ? 0.46f : (med ? 0.32f : 0.20f),
+                heavy ? 10 : (med ? 7 : 5),
+                heavy ? 10 : (med ? 6 : 4),
                 heavy ? 165.0f : 220.0f, heavy ? 640.0f : 780.0f,
-                heavy ? 0.36f : (med ? 0.28f : 0.22f),
-                heavy ? 0.42f : 0.32f, rng);
+                heavy ? 0.20f : (med ? 0.15f : 0.12f),
+                heavy ? 0.32f : 0.24f, rng);
 
-            // Stage 2: Secondary surface wavelets & settling spray shower
-            dsp::render_turbulent_water_churn(
-                out, cav_delay + 0.03f, dur - cav_delay - 0.05f,
-                heavy ? 24 : (med ? 16 : 10),
-                heavy ? 38 : (med ? 24 : 14),
-                320.0f, 1380.0f,
-                heavy ? 0.24f : (med ? 0.19f : 0.15f),
-                0.36f, rng);
+            // Stage 1: Initial surface-break splash foam bubbles
+            dsp::render_liquid_bubble_stream(
+                out, 0.004f, cav_delay + 0.05f,
+                heavy ? 28 : (med ? 18 : 12),
+                1.2f, 5.2f, 1.65f,
+                heavy ? 0.115f : 0.092f, 0.18f, 0.46f, rng, 0.54f);
+
+            // Stage 2: Deep cavity pinch-off (big resonant air pockets rising & glugging to the surface!)
+            dsp::render_liquid_bubble_stream(
+                out, cav_delay, heavy ? 0.34f : (med ? 0.22f : 0.14f),
+                heavy ? 28 : (med ? 18 : 10),
+                heavy ? 6.0f : 4.2f, heavy ? 18.0f : (med ? 13.0f : 9.2f), 1.38f,
+                heavy ? 0.19f : (med ? 0.15f : 0.12f), 0.14f, 0.38f, rng, 0.58f);
+
+            // Stage 3: Dense turbulent bubble churn & cascading droplet shower raining back onto the pool!
+            dsp::render_liquid_bubble_stream(
+                out, cav_delay + 0.02f, dur * 0.65f,
+                heavy ? 105 : (med ? 68 : 42),
+                1.3f, 5.4f, 1.72f,
+                heavy ? 0.105f : (med ? 0.088f : 0.074f), 0.20f, 0.50f, rng, 0.60f);
+
+            dsp::render_liquid_bubble_stream(
+                out, cav_delay + 0.08f, dur - cav_delay - 0.10f,
+                heavy ? 64 : (med ? 42 : 24),
+                0.76f, 2.4f, 1.85f,
+                heavy ? 0.082f : 0.068f, 0.24f, 0.54f, rng, 0.72f);
 
             return make_clip(std::move(out), heavy ? 0.92f : (med ? 0.84f : 0.74f), 0.6f, 12.0f, 14500.0f);
         }
 
         case WorldSoundEffect::water_exit: {
-            // Rising out of water: heavy water sheet sheeting off body & clothes + natural runoff slosh!
+            // Rising out of water: heavy water sheet sheeting off body + diffused runoff bubbles & droplets!
             const float dur = 0.88f;
             const std::size_t n = static_cast<std::size_t>(dur * dsp::kSampleRate);
             std::vector<float> out(n, 0.0f);
@@ -101,20 +119,26 @@ AudioClip synthesize_effect_variation(WorldSoundEffect eff, std::uint64_t seed) 
                 const float surge = std::sin(dsp::kPi * std::min(1.0f, t * 5.8f)) * std::exp(-3.2f * t);
                 const float drain = std::sin(dsp::kPi * std::min(1.0f, t * 3.4f)) * std::exp(-2.0f * t);
                 const float p = pink.tick(rng);
-                out[i] += surge_lp.tick(brown.tick(rng)) * surge * 0.46f
-                        + sheet_bp.tick(p) * (surge * 0.52f + drain * 0.34f)
-                        + pour_hi.tick(p) * drain * 0.30f;
+                out[i] += surge_lp.tick(brown.tick(rng)) * surge * 0.38f
+                        + sheet_bp.tick(p) * (surge * 0.42f + drain * 0.28f)
+                        + pour_hi.tick(p) * drain * 0.24f;
             }
 
             dsp::render_turbulent_water_churn(
-                out, 0.01f, dur - 0.08f, 18, 30, 280.0f, 1250.0f, 0.22f, 0.32f, rng);
+                out, 0.01f, dur - 0.08f, 10, 14, 280.0f, 1200.0f, 0.13f, 0.22f, rng);
+            // Initial lift-out slosh bubbles
+            dsp::render_liquid_bubble_stream(
+                out, 0.01f, 0.30f, 34, 2.0f, 7.2f, 1.60f, 0.115f, 0.18f, 0.46f, rng, 0.58f);
+            // Cascading runoff droplets hitting the pool surface!
+            dsp::render_liquid_bubble_stream(
+                out, 0.06f, dur - 0.12f, 70, 0.78f, 3.2f, 1.85f, 0.085f, 0.24f, 0.56f, rng, 0.74f);
 
             return make_clip(std::move(out), 0.78f, 0.8f, 12.0f, 14500.0f);
         }
 
         case WorldSoundEffect::water_swim_surface:
         case WorldSoundEffect::water_swim_underwater: {
-            // Smooth hydrodynamic arm pull & water displacement wake (deep fluid push, zero cartoon bubbles!):
+            // Smooth hydrodynamic arm pull & water displacement wake + organic entrained stroke bubbles:
             const bool uw = (eff == WorldSoundEffect::water_swim_underwater);
             const float dur = 0.62f;
             const std::size_t n = static_cast<std::size_t>(dur * dsp::kSampleRate);
@@ -136,20 +160,26 @@ AudioClip synthesize_effect_variation(WorldSoundEffect eff, std::uint64_t seed) 
                 }
                 const float b = brown.tick(rng);
                 const float p = pink.tick(rng);
-                out[i] += mass_lp.tick(b) * pull_env * (uw ? 0.72f : 0.44f)
-                        + wake_bp.tick(p * 0.65f + b * 0.35f) * pull_env * (uw ? 0.58f : 0.56f)
-                        + fold_bp.tick(p) * pull_env * (uw ? 0.24f : 0.38f)
-                        + (uw ? 0.0f : sheet_bp.tick(p) * pull_env * 0.26f);
+                out[i] += mass_lp.tick(b) * pull_env * (uw ? 0.60f : 0.36f)
+                        + wake_bp.tick(p * 0.65f + b * 0.35f) * pull_env * (uw ? 0.48f : 0.46f)
+                        + fold_bp.tick(p) * pull_env * (uw ? 0.18f : 0.28f)
+                        + (uw ? 0.0f : sheet_bp.tick(p) * pull_env * 0.22f);
             }
 
             if (uw) {
                 dsp::render_turbulent_water_churn(
-                    out, 0.03f, 0.46f, 8, 4, 130.0f, 380.0f, 0.22f, 0.0f, rng);
+                    out, 0.03f, 0.46f, 5, 2, 130.0f, 360.0f, 0.14f, 0.0f, rng);
+                dsp::render_liquid_bubble_stream(
+                    out, 0.025f, 0.44f, 28, 3.8f, 14.0f, 1.45f, 0.14f, 0.08f, 0.24f, rng, 0.56f);
             } else {
                 dsp::render_turbulent_water_churn(
-                    out, 0.02f, 0.50f, 12, 16, 240.0f, 980.0f, 0.22f, 0.30f, rng);
+                    out, 0.02f, 0.50f, 7, 8, 240.0f, 940.0f, 0.13f, 0.20f, rng);
+                dsp::render_liquid_bubble_stream(
+                    out, 0.015f, 0.26f, 16, 3.8f, 10.0f, 1.50f, 0.12f, 0.16f, 0.38f, rng, 0.54f);
+                dsp::render_liquid_bubble_stream(
+                    out, 0.030f, 0.48f, 56, 0.92f, 4.2f, 1.80f, 0.090f, 0.20f, 0.50f, rng, 0.60f);
             }
-            return make_clip(std::move(out), uw ? 0.72f : 0.78f, 3.0f, 14.0f, uw ? 1650.0f : 14000.0f);
+            return make_clip(std::move(out), uw ? 0.72f : 0.78f, 3.0f, 14.0f, uw ? 1800.0f : 14500.0f);
         }
 
         case WorldSoundEffect::water_submerge:
@@ -173,18 +203,26 @@ AudioClip synthesize_effect_variation(WorldSoundEffect eff, std::uint64_t seed) 
                 const float env = std::sin(dsp::kPi * std::min(1.0f, std::pow(u, 0.55f))) * std::exp(-2.0f * u);
                 const float p = pink.tick(rng);
                 const float b = brown.tick(rng);
-                out[i] += ear_lp.tick(p * 0.42f + b * 0.58f) * env * 0.52f
-                        + rush_bp.tick(p * 0.65f + b * 0.35f) * env * 0.48f;
+                out[i] += ear_lp.tick(p * 0.42f + b * 0.58f) * env * 0.42f
+                        + rush_bp.tick(p * 0.65f + b * 0.35f) * env * 0.36f;
             }
 
             if (sub) {
+                // Water engulfing the ears: warm deep gurgling bubble cloud
                 dsp::render_turbulent_water_churn(
-                    out, 0.015f, 0.54f, 11, 6, 150.0f, 520.0f, 0.26f, 0.08f, rng);
+                    out, 0.015f, 0.54f, 6, 3, 150.0f, 480.0f, 0.14f, 0.06f, rng);
+                dsp::render_liquid_bubble_stream(
+                    out, 0.015f, 0.52f, 28, 2.8f, 13.5f, 1.45f, 0.17f, 0.12f, 0.36f, rng, 0.78f);
             } else {
+                // Breaking the surface into fresh air + droplets trickling down!
                 dsp::render_turbulent_water_churn(
-                    out, 0.015f, 0.58f, 13, 20, 240.0f, 1150.0f, 0.24f, 0.32f, rng);
+                    out, 0.015f, 0.58f, 7, 10, 240.0f, 1100.0f, 0.14f, 0.22f, rng);
+                dsp::render_liquid_bubble_stream(
+                    out, 0.015f, 0.25f, 16, 2.6f, 8.5f, 1.55f, 0.16f, 0.20f, 0.48f, rng, 0.80f);
+                dsp::render_liquid_bubble_stream(
+                    out, 0.12f, 0.55f, 36, 0.85f, 3.2f, 1.85f, 0.105f, 0.24f, 0.56f, rng, 0.84f);
             }
-            return make_clip(std::move(out), 0.78f, 2.5f, 14.0f, sub ? 3600.0f : 14500.0f);
+            return make_clip(std::move(out), 0.78f, 2.5f, 14.0f, sub ? 4000.0f : 14800.0f);
         }
 
         case WorldSoundEffect::water_flow_place: {
@@ -204,13 +242,15 @@ AudioClip synthesize_effect_variation(WorldSoundEffect eff, std::uint64_t seed) 
                 }
                 const float env = std::sin(dsp::kPi * std::min(1.0f, u * 4.5f)) * std::exp(-2.4f * u);
                 const float p = pink.tick(rng);
-                out[i] += gush_lp.tick(brown.tick(rng)) * env * 0.42f
-                        + pour_bp.tick(p) * env * 0.48f
-                        + spread_bp.tick(p) * env * 0.28f;
+                out[i] += gush_lp.tick(brown.tick(rng)) * env * 0.34f
+                        + pour_bp.tick(p) * env * 0.38f
+                        + spread_bp.tick(p) * env * 0.22f;
             }
             dsp::render_turbulent_water_churn(
-                out, 0.01f, 0.62f, 16, 22, 240.0f, 1180.0f, 0.26f, 0.30f, rng);
-            return make_clip(std::move(out), 0.80f, 0.8f, 12.0f, 14500.0f);
+                out, 0.01f, 0.62f, 9, 12, 240.0f, 1140.0f, 0.15f, 0.20f, rng);
+            dsp::render_liquid_bubble_stream(
+                out, 0.01f, 0.58f, 44, 1.1f, 7.8f, 1.70f, 0.145f, 0.22f, 0.54f, rng, 0.80f);
+            return make_clip(std::move(out), 0.80f, 0.8f, 12.0f, 14800.0f);
         }
 
         case WorldSoundEffect::physics_tree_crack_fall: {

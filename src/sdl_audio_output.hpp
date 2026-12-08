@@ -948,7 +948,7 @@ private:
                         water_acc.x += dx * inv; water_acc.y += dy * inv; water_acc.z += dz * inv;
                     } else if (is_foliage(v)) {
                         ++leaf_hits;
-                        if (v == spruce_leaves || v == pine_leaves) ++conifer_hits;
+                        if (v == spruce_leaves || v == pine_leaves || v == redwood_leaves || v == larch_leaves) ++conifer_hits;
                         const double inv = 1.0 / std::sqrt(double(dx * dx + dy * dy + dz * dz));
                         leaf_acc.x += dx * inv; leaf_acc.y += dy * inv; leaf_acc.z += dz * inv;
                     }
@@ -973,20 +973,35 @@ private:
             case Biome::ice_caverns:
                 env.temperature = 0.08f; env.humidity = 0.35f; break;
             case Biome::taiga:
+            case Biome::larch_taiga:
+            case Biome::dead_forest:
                 env.temperature = 0.28f; env.humidity = 0.55f; break;
             case Biome::desert:
+            case Biome::red_desert:
             case Biome::badlands:
+            case Biome::volcanic_wastes:
                 env.temperature = 0.92f; env.humidity = 0.08f; break;
+            case Biome::savanna:
+            case Biome::shrubland:
+                env.temperature = 0.80f; env.humidity = 0.28f; break;
+            case Biome::tropical_rainforest:
+                env.temperature = 0.86f; env.humidity = 0.95f; break;
+            case Biome::oasis:
+                env.temperature = 0.84f; env.humidity = 0.72f; break;
             case Biome::wetland:
+            case Biome::willow_fen:
             case Biome::lush_caverns:
                 env.temperature = 0.62f; env.humidity = 0.92f; break;
             case Biome::forest:
             case Biome::birch_grove:
+            case Biome::redwood_forest:
+            case Biome::cherry_blossom_grove:
+            case Biome::autumn_woodland:
                 env.temperature = 0.56f; env.humidity = 0.68f; break;
             default:
                 env.temperature = 0.55f; env.humidity = 0.50f; break;
         }
-        if (b3 == Biome::basalt_depths) env.volcanic_depths = true;
+        if (b3 == Biome::basalt_depths || b3 == Biome::volcanic_wastes) env.volcanic_depths = true;
         if (b3 == Biome::ice_caverns || b3 == Biome::glacier) {
             env.ice_wall_ratio = std::max(env.ice_wall_ratio, 0.8f);
         }

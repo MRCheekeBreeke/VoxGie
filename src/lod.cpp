@@ -47,11 +47,7 @@ constexpr int cidx(int gx, int gz) noexcept {
 }
 
 bool is_wood_or_bark(Voxel v) noexcept {
-    return v == oak_bark || v == oak_wood ||
-           v == spruce_bark || v == spruce_wood ||
-           v == pine_bark || v == pine_wood ||
-           v == birch_bark || v == birch_wood ||
-           v == maple_bark || v == maple_wood;
+    return is_wood_or_bark_material(v);
 }
 
 struct LodColumnSample {
@@ -920,7 +916,7 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
             };
             MeshQuad q{};
             q.material = rock;
-            q.light_key = 1u;
+            q.light_key = 0u;
             q.axis = axis;
             q.direction = dir;
             q.ambient = {1, 1, 1, 1};
@@ -1149,6 +1145,8 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
                 }
 
                 // True 3D -Y / +Y octree seam stitching:
+                // Never clip gy=16 (`gy_cap = 15`) when terrain continues above `top_plane_wy` into the cell above,
+                // eliminating horizontal shelf seams slicing through mountains and hills!
                 if (inner_mask & (1u << 2)) {
                     const auto f00 = sample_lod_column_top(version, level - 1, wx0,        wz0,        world_seed);
                     const auto f10 = sample_lod_column_top(version, level - 1, wx0 + s_in, wz0,        world_seed);
@@ -1159,11 +1157,7 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
                     if (max_f > origin.y) {
                         top_world = std::max(top_world, origin.y + s);
                     }
-                    if (min_f < origin.y) {
-                        gy_lo = 0;
-                    }
-                } else if (outer_mask & (1u << 2)) {
-                    if (top_world <= origin.y + 3 * s) {
+                    if (min_f < origin.y && top_world <= origin.y + s) {
                         gy_lo = 0;
                     }
                 }
@@ -1177,13 +1171,12 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
                     const auto max_f = std::max({f00, f10, f01, f11});
                     const auto min_f = std::min({f00, f10, f01, f11});
                     if (max_f > top_plane_wy) {
-                        top_world = std::max(top_world, top_plane_wy);
-                    }
-                    if (min_f <= top_plane_wy) {
+                        top_world = std::max(top_world, top_plane_wy + s);
+                    } else if (min_f <= top_plane_wy && top_world <= top_plane_wy) {
                         gy_cap = 15;
                     }
                 } else if (outer_mask & (1u << 3)) {
-                    if (top_world <= top_plane_wy + 2 * s) {
+                    if (top_world <= top_plane_wy) {
                         gy_cap = 15;
                     }
                 }
@@ -1257,9 +1250,10 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
                     ? std::min(gy_surf - 8, static_cast<int>(floor_div_i64(std::int64_t(h_world - local_drop) - 6 * s, s) - lod_coord.y * 16))
                     : 10000;
                 const bool gentle_turf_cover = (col_lod.slope < 5 && col_sample.water_y <= h_world);
+                const int turf_skirt_floor = std::min(gy_surf - 2, surface_skirt_top);
 
                 for (int gy = gy_lo; gy <= gy_hi; ++gy) {
-                    const bool use_surface_mat = (gy == gy_surf) || (gentle_turf_cover && gy >= gy_surf - 2);
+                    const bool use_surface_mat = (gy == gy_surf) || (gentle_turf_cover && gy >= turf_skirt_floor);
                     const std::int64_t wy = use_surface_mat
                         ? std::int64_t(h_world)
                         : std::int64_t(h_world) - std::int64_t(gy_surf - gy) * s;
@@ -1334,6 +1328,42 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
                     case Biome::alpine:
                         density_pct = (h_world <= (version == TerrainVersion::realistic ? 13200 : 215)) ? 18 : 0;
                         leaf_mat = (sp_pick < 4) ? pine_leaves : spruce_leaves;
+                        break;
+                    case Biome::tropical_rainforest:
+                        density_pct = 82;
+                        leaf_mat = (sp_pick < 7) ? jungle_leaves : oak_leaves;
+                        break;
+                    case Biome::redwood_forest:
+                        density_pct = 74;
+                        leaf_mat = (sp_pick < 7) ? redwood_leaves : spruce_leaves;
+                        break;
+                    case Biome::larch_taiga:
+                        density_pct = 68;
+                        leaf_mat = (sp_pick < 6) ? larch_leaves : (sp_pick < 8 ? spruce_leaves : pine_leaves);
+                        break;
+                    case Biome::autumn_woodland:
+                        density_pct = 70;
+                        leaf_mat = (sp_pick < 6) ? maple_leaves : (sp_pick < 8 ? birch_leaves : larch_leaves);
+                        break;
+                    case Biome::cherry_blossom_grove:
+                        density_pct = 62;
+                        leaf_mat = (sp_pick < 7) ? cherry_leaves : birch_leaves;
+                        break;
+                    case Biome::willow_fen:
+                        density_pct = 54;
+                        leaf_mat = (sp_pick < 7) ? willow_leaves : birch_leaves;
+                        break;
+                    case Biome::savanna:
+                        density_pct = 24;
+                        leaf_mat = acacia_leaves;
+                        break;
+                    case Biome::shrubland:
+                        density_pct = 26;
+                        leaf_mat = (sp_pick < 5) ? bush_leaves : (sp_pick < 8 ? acacia_leaves : pine_leaves);
+                        break;
+                    case Biome::oasis:
+                        density_pct = 38;
+                        leaf_mat = (sp_pick < 7) ? jungle_leaves : acacia_leaves;
                         break;
                     default:
                         density_pct = 0;
@@ -1417,7 +1447,7 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
                 (void)tx; (void)tz;
                 if (t.base_y + t.height + 16 < min_wy || t.base_y - 2 > max_wy) continue;
                 if (level >= 6) {
-                    if (t.height < s / 2) continue;
+                    if (t.dead || t.leaves == air || t.height < s / 2) continue;
                     const std::int64_t cx_top = t.x + std::int64_t(std::llround(t.lean_x * 0.65));
                     const std::int64_t cz_top = t.z + std::int64_t(std::llround(t.lean_z * 0.65));
                     const auto gx64 = floor_div_i64(cx_top - origin.x, s);
@@ -1435,10 +1465,11 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
                     continue;
                 }
                 if (t.height < (s * 3) / 4) continue;
-                // Trunk cells (following trunk lean)
+                // Trunk cells (following trunk lean; full height for leafless deadwood snags)
                 {
+                    const std::int64_t trunk_top = t.dead ? (t.base_y + t.height) : (t.base_y + t.height * 2 / 3);
                     const int gy_lo = int(std::max<std::int64_t>(-1, floor_div_i64(t.base_y - origin.y, s)));
-                    const int gy_hi = int(std::min<std::int64_t>(16, floor_div_i64(t.base_y + t.height * 2 / 3 - origin.y, s)));
+                    const int gy_hi = int(std::min<std::int64_t>(16, floor_div_i64(trunk_top - origin.y, s)));
                     for (int gy = gy_lo; gy <= gy_hi; ++gy) {
                         const double wy = double(origin.y + std::int64_t(gy) * s) + 0.5 * double(s);
                         const double tf = std::clamp((wy - double(t.base_y)) / std::max(1.0, double(t.height)), 0.0, 1.0);
@@ -1451,6 +1482,7 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
                         }
                     }
                 }
+                if (t.dead || t.leaves == air) continue;
                 // Multi-lobed broadleaf / whorled conifer crown volume for natural silhouettes
                 const std::uint64_t tree_seed = mix64(static_cast<std::uint64_t>(t.x) ^ mix64(static_cast<std::uint64_t>(t.z) + 911));
                 const double phase_a = double(tree_seed & 1023u) * (6.283185307179586 / 1024.0);
@@ -1505,6 +1537,50 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
                             }
                             if (inside && (dst == air || is_wood_or_bark(dst))) dst = t.leaves;
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2b. Splat deterministic branching bushes on LOD 1 (s = 2) in realistic worlds so near shrubland transitions seamlessly.
+    if (level == 1 && version == TerrainVersion::realistic && min_wy <= top_sky) {
+        const std::int64_t nc_x0 = floor_div_i64(origin.x - s, 16);
+        const std::int64_t nc_x1 = floor_div_i64(origin.x + 17 * s - 1, 16);
+        const std::int64_t nc_y0 = floor_div_i64(origin.y - s, 16);
+        const std::int64_t nc_y1 = floor_div_i64(origin.y + 17 * s - 1, 16);
+        const std::int64_t nc_z0 = floor_div_i64(origin.z - s, 16);
+        const std::int64_t nc_z1 = floor_div_i64(origin.z + 17 * s - 1, 16);
+        const std::int64_t bx0 = floor_div_i64(origin.x - 16, bush_grid_step);
+        const std::int64_t bx1 = floor_div_i64(origin.x + 17 * s + 16, bush_grid_step);
+        const std::int64_t bz0 = floor_div_i64(origin.z - 16, bush_grid_step);
+        const std::int64_t bz1 = floor_div_i64(origin.z + 17 * s + 16, bush_grid_step);
+        for (std::int64_t bz = bz0; bz <= bz1; ++bz) {
+            for (std::int64_t bx = bx0; bx <= bx1; ++bx) {
+                const auto bsum = describe_world_bush(version, bx, bz, world_seed);
+                if (!bsum.valid || bsum.base_y + bsum.height + 6 < min_wy || bsum.base_y - 4 > max_wy) continue;
+                auto bush = cached_world_bush(version, bx, bz, world_seed);
+                if (!bush || bush->by_chunk.empty()) continue;
+                for (const auto& [bc, blocks] : bush->by_chunk) {
+                    if (bc.x < nc_x0 || bc.x > nc_x1 ||
+                        bc.y < nc_y0 || bc.y > nc_y1 ||
+                        bc.z < nc_z0 || bc.z > nc_z1) continue;
+                    const std::int64_t base_wx = bc.x * 16 - origin.x;
+                    const std::int64_t base_wy = bc.y * 16 - origin.y;
+                    const std::int64_t base_wz = bc.z * 16 - origin.z;
+                    for (const auto& [bidx, mat] : blocks) {
+                        const int lx = int(bidx & 15u);
+                        const int lz = int((bidx >> 4) & 15u);
+                        const int ly = int((bidx >> 8) & 15u);
+                        const auto gx64 = floor_div_i64(base_wx + lx, s);
+                        const auto gy64 = floor_div_i64(base_wy + ly, s);
+                        const auto gz64 = floor_div_i64(base_wz + lz, s);
+                        if (gx64 < -1 || gx64 > 16 || gy64 < -1 || gy64 > 16 || gz64 < -1 || gz64 > 16) continue;
+                        const int gx = int(gx64), gy = int(gy64), gz = int(gz64);
+                        if (is_skirt_halo(gx, gy, gz)) continue;
+                        Voxel& dst = padded[pidx(gx, gy, gz)];
+                        if (gy <= ground_surf_gy[cidx(gx, gz)] && dst != air) continue;
+                        if (dst == air) dst = mat;
                     }
                 }
             }
@@ -1631,6 +1707,7 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
     if (!nearby_trees.empty() && origin.y + 16 * s <= top_sky) {
         for (const auto& [tx, tz, t] : nearby_trees) {
             (void)tx; (void)tz;
+            if (t.dead || t.leaves == air) continue;
             const int crown_top_gy = int(floor_div_i64(t.base_y + t.height - origin.y, s));
             if (crown_top_gy <= 16) continue;
             const double r = t.crown_radius * 0.85;
@@ -1724,7 +1801,7 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
             }
             if (is_deep_subterranean_cap) {
                 q.ambient = {1, 1, 1, 1};
-                q.light_key = (q.light_key & ~15u) | 2u;
+                q.light_key = (q.light_key & ~15u);
             } else {
                 q.ambient = {3, 3, 3, 3};
                 if ((q.light_key & 15u) < 11u) {

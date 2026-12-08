@@ -323,6 +323,9 @@ int main(int argc, char** argv) {
     static_assert(default_control_bindings[static_cast<std::size_t>(ControlAction::sprint)] == SDLK_LCTRL);
     static_assert(default_control_bindings[static_cast<std::size_t>(ControlAction::camera_mode)] == SDLK_F5);
     static_assert(default_control_bindings[static_cast<std::size_t>(ControlAction::debug_overlay)] == SDLK_F3);
+    bool fullbright_enabled = false;
+    bool f3_held = false;
+    bool f3_toggled_debug_this_hold = false;
 
     bool running=true, paused=false, options_hub=false, graphics=false, audio_open=false, controls_open=false, lang_in_pause=false, experimental=false, debug=false, jump_requested=false, catalog_open=false;
     int dragging_slider=0;
@@ -1476,7 +1479,15 @@ int main(int argc, char** argv) {
         SDL_Event e;
         while(SDL_PollEvent(&e)) {
             if(e.type==SDL_QUIT) running=false;
-            if(e.type==SDL_WINDOWEVENT && e.window.event==SDL_WINDOWEVENT_FOCUS_LOST)show_players=false;
+            if(e.type==SDL_WINDOWEVENT && e.window.event==SDL_WINDOWEVENT_FOCUS_LOST) {
+                show_players=false;
+                f3_held=false;
+                f3_toggled_debug_this_hold=false;
+            }
+            if(e.type==SDL_KEYUP && e.key.keysym.sym==SDLK_F3) {
+                f3_held=false;
+                f3_toggled_debug_this_hold=false;
+            }
             if(e.type==SDL_KEYUP && e.key.keysym.sym==SDLK_TAB)show_players=false;
             if(loading) {
                 if(e.type==SDL_KEYDOWN && e.key.keysym.sym==SDLK_ESCAPE) {
@@ -1528,10 +1539,10 @@ int main(int argc, char** argv) {
                         int win_mx=0,win_my=0; SDL_GetMouseState(&win_mx,&win_my);
                         float lx=0.f,ly=0.f; SDL_RenderWindowToLogical(renderer,win_mx,win_my,&lx,&ly);
                         const int cx=int(lx), cy=int(ly);
-                        if(cx>=246 && cx<714 && cy>=126 && cy<386) {
-                            const int col=(cx-246)/52, row=(cy-126)/52;
+                        if(cx>=246 && cx<714 && cy>=78 && cy<386) {
+                            const int col=(cx-246)/52, row=(cy-78)/44;
                             const int idx=row*9+col;
-                            if(col>=0 && col<9 && row>=0 && row<5 && ((cx-246)%52)<46 && ((cy-126)%52)<46 && idx>=0 && idx<int(max_material)) {
+                            if(col>=0 && col<9 && row>=0 && row<7 && ((cx-246)%52)<46 && ((cy-78)%44)<40 && idx>=0 && idx<int(max_material)) {
                                 hotbar_slots[static_cast<std::size_t>(target_slot)]=static_cast<Voxel>(idx+1);
                                 hotbar_slot=target_slot;
                                 hotbar_label_timer=2.2;
@@ -1541,17 +1552,17 @@ int main(int argc, char** argv) {
                     }
                 } else if(e.type==SDL_MOUSEBUTTONDOWN && e.button.button==SDL_BUTTON_LEFT) {
                     const int cx=e.button.x, cy=e.button.y;
-                    if(cx>=246 && cx<714 && cy>=126 && cy<386) {
-                        const int col=(cx-246)/52, row=(cy-126)/52;
+                    if(cx>=246 && cx<714 && cy>=78 && cy<386) {
+                        const int col=(cx-246)/52, row=(cy-78)/44;
                         const int idx=row*9+col;
-                        if(col>=0 && col<9 && row>=0 && row<5 && ((cx-246)%52)<46 && ((cy-126)%52)<46 && idx>=0 && idx<int(max_material)) {
+                        if(col>=0 && col<9 && row>=0 && row<7 && ((cx-246)%52)<46 && ((cy-78)%44)<40 && idx>=0 && idx<int(max_material)) {
                             hotbar_slots[static_cast<std::size_t>(hotbar_slot)]=static_cast<Voxel>(idx+1);
                             hotbar_label_timer=2.2;
                             catalog_open=false;
                             audio_engine.play_ui(WorldSoundEffect::ui_pick_block, 0.72f);
                             SDL_SetRelativeMouseMode(SDL_TRUE);
                         }
-                    } else if(!pt_in_rect(cx,cy,220,76,520,388)) {
+                    } else if(!pt_in_rect(cx,cy,220,32,520,440)) {
                         catalog_open=false;
                         audio_engine.play_ui(WorldSoundEffect::ui_catalog_close);
                         SDL_SetRelativeMouseMode(SDL_TRUE);
@@ -1567,9 +1578,29 @@ int main(int argc, char** argv) {
             }
             if(e.type==SDL_KEYDOWN && !e.key.repeat) {
                 auto key=e.key.keysym.sym;
+                const Uint8* kb_state=SDL_GetKeyboardState(nullptr);
+                const bool f3_combo_active=f3_held || (kb_state && kb_state[SDL_SCANCODE_F3]!=0);
+                if(!paused && key==SDLK_f && f3_combo_active) {
+                    if(f3_toggled_debug_this_hold) {
+                        debug=!debug;
+                        f3_toggled_debug_this_hold=false;
+                    }
+                    fullbright_enabled=!fullbright_enabled;
+                    if(gl_scene) gl_scene->set_fullbright(fullbright_enabled);
+                    graphics_message=i18n.str(fullbright_enabled ? "hud.fullbright_on" : "hud.fullbright_off");
+                    audio_engine.play_ui(WorldSoundEffect::ui_click, 0.62f, fullbright_enabled ? 1.12f : 0.92f);
+                    continue;
+                }
                 if(!paused && key==SDLK_TAB) {show_players=true;continue;}
                 if(!paused && key==SDLK_t) {chat_active=true;chat_notice.clear();chat_input.clear();SDL_SetRelativeMouseMode(SDL_FALSE);SDL_StartTextInput();continue;}
-                if(matches_binding_event(ControlAction::debug_overlay,e)) { debug=!debug; continue; }
+                if(matches_binding_event(ControlAction::debug_overlay,e)) {
+                    debug=!debug;
+                    if(key==SDLK_F3) {
+                        f3_held=true;
+                        f3_toggled_debug_this_hold=true;
+                    }
+                    continue;
+                }
                 if(!paused && matches_binding_event(ControlAction::camera_mode,e)) { camera_mode=(camera_mode+1)%3; continue; }
                 if(!paused && matches_binding_event(ControlAction::inventory,e)) {
                     catalog_open=true;
@@ -2027,6 +2058,7 @@ int main(int argc, char** argv) {
             if(total_dist>native_dist)lod_edits=std::move(all_edits);
             const double gl_maxdist=double(total_dist*chunk_edge);
             const Vec3 stream_centre_chunk=address_of(pos).chunk;
+            gl_scene->set_fullbright(fullbright_enabled);
             SDL_RenderFlush(renderer);
             gl_scene->render(cache_snapshot,visual_entities,render_players,render_eye,render_yaw,render_pitch,gl_maxdist,selected,brush_radius,network.order_snapshot(),gl_timing_enabled?&gl_timing:nullptr,native_dist,total_dist,lod_terrain_ver,lod_edits,stream_centre_chunk,day_phase,cloud_time,lod_world_seed,network.optimistic_edit_epoch(),first_person_shadow);
             if(!loading) {
@@ -2165,33 +2197,33 @@ int main(int argc, char** argv) {
                     text_centered(renderer, (960 - nw) / 2, nw, bar_y - 17, item_name, 1, {242, 252, 246, a_u});
                 }
 
-                // Full 37-Block Creative Selection Catalog ('E' by default)
+                // Full 63-Block Creative Selection Catalog (9x7 grid, 'E' by default)
                 if (catalog_open) {
                     vgrad_rect(renderer, 0, 0, 960, 480, {4, 10, 15, 148}, {6, 16, 20, 176});
-                    ui_panel(renderer, 220, 76, 520, 388);
-                    text_centered(renderer, 240, 480, 94, i18n.str("catalog.title"), 2, {234, 248, 238, 255});
+                    ui_panel(renderer, 220, 32, 520, 440);
+                    text_centered(renderer, 240, 480, 46, i18n.str("catalog.title"), 2, {234, 248, 238, 255});
                     Voxel hovered_mat = air;
                     for (int idx = 0; idx < int(max_material); ++idx) {
                         const int col = idx % 9, row = idx / 9;
                         const int cx = 246 + col * 52;
-                        const int cy = 126 + row * 52;
+                        const int cy = 78 + row * 44;
                         const Voxel mat = static_cast<Voxel>(idx + 1);
-                        const bool hov = pt_in_rect(ui_mx, ui_my, cx, cy, 46, 46);
+                        const bool hov = pt_in_rect(ui_mx, ui_my, cx, cy, 46, 40);
                         const bool in_cur = (hotbar_slots[static_cast<std::size_t>(hotbar_slot)] == mat);
                         if (hov) hovered_mat = mat;
-                        vgrad_rect(renderer, cx, cy, 46, 46,
+                        vgrad_rect(renderer, cx, cy, 46, 40,
                                    hov ? SDL_Color{58, 116, 94, 248} : SDL_Color{20, 38, 44, 236},
                                    hov ? SDL_Color{32, 72, 58, 250}  : SDL_Color{12, 24, 30, 242});
-                        rect_outline(renderer, cx, cy, 46, 46,
+                        rect_outline(renderer, cx, cy, 46, 40,
                                      hov ? SDL_Color{255, 236, 122, 255}
                                          : (in_cur ? SDL_Color{142, 240, 192, 230} : SDL_Color{58, 96, 92, 185}));
-                        draw_voxel_iso_icon(renderer, float(cx + 23), float(cy + 26), hov ? 12.2f : 10.8f, material_atlas, mat);
+                        draw_voxel_iso_icon(renderer, float(cx + 23), float(cy + 22), hov ? 11.4f : 10.0f, material_atlas, mat);
                     }
                     const std::string hover_lbl = (hovered_mat != air)
                         ? (i18n.block_name(hovered_mat) + "  (#" + std::to_string(unsigned(hovered_mat)) + ")")
                         : i18n.block_name(hotbar_slots[static_cast<std::size_t>(hotbar_slot)]);
-                    text_centered(renderer, 240, 480, 404, hover_lbl, 2, {182, 244, 208, 255});
-                    text_centered(renderer, 232, 496, 436, i18n.str("catalog.hint"), 1, {172, 208, 192, 240});
+                    text_centered(renderer, 240, 480, 398, hover_lbl, 2, {182, 244, 208, 255});
+                    text_centered(renderer, 232, 496, 434, i18n.str("catalog.hint"), 1, {172, 208, 192, 240});
                 }
             }
         }

@@ -220,8 +220,8 @@ Voxel overlay_tree(Voxel base,Voxel tree) {
     if(base==water) return base;
     if(base==air || is_foliage(base)) return tree;
     if(!is_foliage(tree)) {
-        if((base==oak_bark && tree==oak_wood) || (base==spruce_bark && tree==spruce_wood) || (base==pine_bark && tree==pine_wood) || (base==birch_bark && tree==birch_wood) || (base==maple_bark && tree==maple_wood)) return tree;
-        if(is_solid_material(base) && !(base>=oak_bark && base<=maple_leaves) && !(base>=red_lamp && base<=blue_lamp)) return tree;
+        if(is_bark_material(base) && is_wood_material(tree)) return tree;
+        if(is_solid_material(base) && !is_wood_or_bark_material(base) && !(base>=red_lamp && base<=blue_lamp)) return tree;
     }
     return base;
 }
@@ -953,6 +953,8 @@ struct BiomeTreePlan {
     double main_lean_x = 0.0, main_lean_z = 0.0;
     double main_bow_x = 0.0, main_bow_z = 0.0;
     int bend_mode = 0; // 0 single C-arc, 1 S-bend
+    bool dead = false;
+    std::uint8_t crown_shape = 0;
     std::uint64_t detail_seed = 0;
     Voxel bark = oak_bark, wood = oak_wood, leaves = oak_leaves;
 };
@@ -993,12 +995,26 @@ BiomeTreePlan plan_biome_tree(std::int64_t gx, std::int64_t gz,
 
     const auto biome = col.biome;
     const auto choice = mix(std::uint64_t(gx) ^ mix(std::uint64_t(gz) + (11233ULL ^ sm)));
-    if (biome == Biome::desert || biome == Biome::glacier) return out;
-    if (biome == Biome::badlands && choice % 16 != 0) return out;
-    if (biome == Biome::tundra && choice % 5 != 0) return out;
-    if (biome == Biome::alpine && (ground_y > (is_real ? 11200 : 220) || choice % 3 != 0)) return out;
-    if (biome == Biome::steppe && choice % 6 != 0) return out;
-    if (biome == Biome::wetland && choice % 3 == 0) return out;
+    if (biome == Biome::glacier) return out;
+    if (!is_real) {
+        if (biome == Biome::desert) return out;
+        if (biome == Biome::badlands && choice % 16 != 0) return out;
+        if (biome == Biome::tundra && choice % 5 != 0) return out;
+        if (biome == Biome::alpine && (ground_y > 220 || choice % 3 != 0)) return out;
+        if (biome == Biome::steppe && choice % 6 != 0) return out;
+        if (biome == Biome::wetland && choice % 3 == 0) return out;
+    } else {
+        if ((biome == Biome::desert || biome == Biome::red_desert) && choice % 28 != 0) return out;
+        if (biome == Biome::volcanic_wastes && choice % 18 != 0) return out;
+        if (biome == Biome::badlands && choice % 14 != 0) return out;
+        if (biome == Biome::tundra && choice % 5 != 0) return out;
+        if (biome == Biome::alpine && (ground_y > 11200 || choice % 3 != 0)) return out;
+        if (biome == Biome::steppe && choice % 6 != 0) return out;
+        if (biome == Biome::shrubland && choice % 4 != 0) return out;
+        if (biome == Biome::savanna && choice % 3 != 0) return out;
+        if (biome == Biome::dead_forest && choice % 5 == 0) return out;
+        if (biome == Biome::wetland && choice % 3 == 0) return out;
+    }
 
     {
         auto sample_foot_heights = [&](std::int64_t sx, std::int64_t sz, int& gy, int& wy) noexcept {
@@ -1025,15 +1041,98 @@ BiomeTreePlan plan_biome_tree(std::int64_t gx, std::int64_t gz,
     }
 
     int species = 0;
-    if (biome == Biome::taiga) species = (choice % 5 == 0 ? 1 : choice % 2 ? 3 : 4);
-    else if (biome == Biome::tundra) species = 3;
-    else if (biome == Biome::alpine) species = (choice % 3 == 0 ? 4 : 3);
-    else if (biome == Biome::badlands) species = 4;
-    else if (biome == Biome::steppe) species = (choice % 3 == 0 ? 1 : 4);
-    else if (biome == Biome::birch_grove) { int n = int(choice % 10); species = n < 7 ? 1 : (n < 9 ? 2 : 0); }
-    else if (biome == Biome::wetland) { int n = int(choice % 6); species = n < 3 ? 1 : (n < 5 ? 0 : 3); }
-    else if (biome == Biome::karst) { int n = int(choice % 7); species = n < 3 ? 0 : (n < 5 ? 2 : 4); }
-    else { int n = int(choice % 9); species = n < 3 ? 0 : n < 5 ? 1 : n < 7 ? 2 : n == 7 ? 4 : 3; }
+    bool is_dead = false;
+    if (!is_real) {
+        if (biome == Biome::taiga) species = (choice % 5 == 0 ? 1 : choice % 2 ? 3 : 4);
+        else if (biome == Biome::tundra) species = 3;
+        else if (biome == Biome::alpine) species = (choice % 3 == 0 ? 4 : 3);
+        else if (biome == Biome::badlands) species = 4;
+        else if (biome == Biome::steppe) species = (choice % 3 == 0 ? 1 : 4);
+        else if (biome == Biome::birch_grove) { int n = int(choice % 10); species = n < 7 ? 1 : (n < 9 ? 2 : 0); }
+        else if (biome == Biome::wetland) { int n = int(choice % 6); species = n < 3 ? 1 : (n < 5 ? 0 : 3); }
+        else if (biome == Biome::karst) { int n = int(choice % 7); species = n < 3 ? 0 : (n < 5 ? 2 : 4); }
+        else { int n = int(choice % 9); species = n < 3 ? 0 : n < 5 ? 1 : n < 7 ? 2 : n == 7 ? 4 : 3; }
+    } else {
+        const unsigned r100 = unsigned((choice >> 12) % 100u);
+        switch (biome) {
+            case Biome::savanna:
+                species = (r100 < 68) ? 6 : ((r100 < 88) ? 12 : 0); // umbrella acacia + baobab + dry oak
+                break;
+            case Biome::tropical_rainforest:
+                species = (r100 < 72) ? 9 : ((r100 < 88) ? 11 : 5); // giant jungle kapok + palms + riverside willow
+                break;
+            case Biome::redwood_forest:
+                species = (r100 < 72) ? 7 : ((r100 < 90) ? 3 : 4);  // towering coast redwood + spruce + pine
+                break;
+            case Biome::cherry_blossom_grove:
+                species = (r100 < 74) ? 8 : ((r100 < 88) ? 2 : 1);  // sakura cherry + maple + birch
+                break;
+            case Biome::larch_taiga:
+                species = (r100 < 68) ? 10 : ((r100 < 88) ? 3 : 1); // golden larch + spruce + birch
+                break;
+            case Biome::willow_fen:
+                species = (r100 < 72) ? 5 : ((r100 < 88) ? 1 : 0);  // weeping willow + birch + swamp oak
+                break;
+            case Biome::oasis:
+                species = (r100 < 78) ? 11 : ((r100 < 92) ? 6 : 5); // date palm + acacia + willow
+                break;
+            case Biome::autumn_woodland:
+                species = (r100 < 52) ? 2 : ((r100 < 78) ? 1 : ((r100 < 92) ? 10 : 0)); // crimson maple + birch + golden larch + oak
+                break;
+            case Biome::shrubland:
+                species = (r100 < 45) ? 13 : ((r100 < 78) ? 6 : 4); // columnar cypress + scrub acacia + pine
+                break;
+            case Biome::dead_forest:
+                species = (r100 < 40) ? 0 : ((r100 < 75) ? 4 : 3);
+                break;
+            case Biome::volcanic_wastes:
+            case Biome::desert:
+            case Biome::red_desert:
+                species = (r100 < 55) ? 6 : 4;
+                break;
+            case Biome::taiga:
+                species = (r100 < 15) ? 1 : ((r100 < 28) ? 10 : ((r100 < 66) ? 3 : 4));
+                break;
+            case Biome::tundra:
+                species = (r100 < 35) ? 10 : 3;
+                break;
+            case Biome::alpine:
+                species = (r100 < 30) ? 10 : ((r100 < 60) ? 4 : 3);
+                break;
+            case Biome::badlands:
+                species = (r100 < 50) ? 4 : 6;
+                break;
+            case Biome::steppe:
+                species = (r100 < 30) ? 1 : ((r100 < 65) ? 4 : 13);
+                break;
+            case Biome::birch_grove:
+                species = (r100 < 68) ? 1 : ((r100 < 84) ? 2 : ((r100 < 93) ? 8 : 0));
+                break;
+            case Biome::wetland:
+                species = (r100 < 46) ? 5 : ((r100 < 72) ? 1 : ((r100 < 88) ? 0 : 3));
+                break;
+            case Biome::karst:
+                species = (r100 < 32) ? 0 : ((r100 < 54) ? 2 : ((r100 < 76) ? 13 : 4));
+                break;
+            default: {
+                species = (r100 < 28) ? 0 : ((r100 < 48) ? 1 : ((r100 < 66) ? 2 :
+                          ((r100 < 76) ? 4 : ((r100 < 85) ? 3 : ((r100 < 93) ? 5 : 8)))));
+                break;
+            }
+        }
+
+        // Conditional leafless deadwood snags driven by climate, drought, volcanism, waterlogging & treeline stress:
+        const unsigned dead_roll = unsigned((mix(choice ^ 0xDEAD5EEDULL) >> 16) % 1000u);
+        unsigned dead_permille = 35u; // ~3.5% natural ancient forest snags
+        if (biome == Biome::dead_forest) dead_permille = 880u;
+        else if (biome == Biome::volcanic_wastes || biome == Biome::desert || biome == Biome::red_desert) dead_permille = 1000u;
+        else if (biome == Biome::badlands) dead_permille = 560u;
+        else if (biome == Biome::tundra || (biome == Biome::alpine && ground_y > 8600)) dead_permille = 190u;
+        else if (biome == Biome::savanna || biome == Biome::steppe || biome == Biome::shrubland) dead_permille = 135u;
+        else if (biome == Biome::wetland || biome == Biome::willow_fen) dead_permille = 115u;
+        else if (biome == Biome::oasis || biome == Biome::cherry_blossom_grove) dead_permille = 15u;
+        is_dead = (dead_roll < dead_permille);
+    }
 
     std::uint64_t tseed = mix(seed ^ 0xd6e8feb86659fd93ULL);
     auto trnd = [&] { tseed = mix(tseed); return double(tseed % 1000000) / 1000000.0; };
@@ -1041,11 +1140,34 @@ BiomeTreePlan plan_biome_tree(std::int64_t gx, std::int64_t gz,
     const double u_size = trnd();
     const double u_inner = trnd();
     int h = 56;
-    if (biome == Biome::tundra || biome == Biome::alpine || biome == Biome::badlands) {
+    if (species == 7) {
+        // Giant Coast Redwood: towering cathedrals up to ~18.5 m!
+        if (u_size < 0.18) h = 48 + int(u_inner * 28.0);
+        else if (u_size < 0.56) h = 88 + int(u_inner * 42.0);
+        else h = 132 + int(u_inner * 52.0); // 132..184
+    } else if (species == 9) {
+        // Tropical Emergent Kapok / Jungle tree:
+        if (u_size < 0.22) h = 36 + int(u_inner * 24.0);
+        else if (u_size < 0.65) h = 68 + int(u_inner * 38.0);
+        else h = 108 + int(u_inner * 54.0); // 108..162
+    } else if (species == 11) {
+        // Oasis Date Palm: graceful curved trunk 3.5..9.5 m
+        h = 34 + int((u_size * 0.65 + u_inner * 0.35) * 58.0);
+    } else if (species == 12) {
+        // Savanna Baobab: thick bottle trunk 4.2..9.8 m
+        h = 42 + int((u_size * 0.6 + u_inner * 0.4) * 56.0);
+    } else if (species == 13) {
+        // Columnar Cypress: slender spire 3.6..11.2 m
+        h = 36 + int((u_size * 0.7 + u_inner * 0.3) * 76.0);
+    } else if (species == 6) {
+        // Umbrella Acacia: 2.8..7.8 m wide flat-topped savanna crown
+        h = 28 + int((u_size * 0.6 + u_inner * 0.4) * 50.0);
+    } else if (biome == Biome::tundra || biome == Biome::alpine || biome == Biome::badlands ||
+               biome == Biome::desert || biome == Biome::red_desert || biome == Biome::volcanic_wastes) {
         if (u_size < 0.45) h = 16 + int(u_inner * 11.0);      // 16..26 (human-height tundra/alpine sapling)
         else if (u_size < 0.84) h = 27 + int(u_inner * 17.0); // 27..43
         else h = 44 + int(u_inner * 17.0);                    // 44..60
-    } else if (biome == Biome::steppe) {
+    } else if (biome == Biome::steppe || biome == Biome::shrubland) {
         if (u_size < 0.42) h = 18 + int(u_inner * 14.0);
         else h = 33 + int(u_inner * 28.0);
     } else {
@@ -1058,18 +1180,23 @@ BiomeTreePlan plan_biome_tree(std::int64_t gx, std::int64_t gz,
         } else if (u_size < 0.89) {
             h = 81 + int(u_inner * 33.0); // 81..113 (tall canopy tree)
         } else {
-            // Colossal ancient giant (cathedral spruces, pines, oaks, birches, maples)
-            if (species == 3 || species == 4) h = 118 + int(u_inner * 41.0); // 118..158 (up to ~16m!)
-            else h = 112 + int(u_inner * 35.0);                              // 112..146
+            // Colossal ancient giant (cathedral spruces, pines, oaks, birches, maples, larches, willows, cherries)
+            if (species == 3 || species == 4 || species == 10) h = 118 + int(u_inner * 41.0); // 118..158
+            else h = 112 + int(u_inner * 35.0);                                              // 112..146
         }
     }
+    if (is_dead) {
+        // Broken weathered snags are slightly shorter than living crowns:
+        h = std::max(16, int(std::lround(double(h) * (0.68 + 0.24 * u_inner))));
+    }
     if (is_real) {
+        const int max_h_cap = (species == 7) ? 186 : ((species == 9) ? 164 : 158);
         // Natural subalpine treeline taper from 1,000 m up to 1,850 m:
         if (ground_y > 10000) {
             const double taper = std::clamp(1.0 - double(ground_y - 10000) / 9500.0, 0.18, 1.0);
             h = int(std::lround(double(h) * taper));
         }
-        h = std::clamp(h, 16, 158);
+        h = std::clamp(h, 16, max_h_cap);
     } else {
         const double r_origin = std::hypot(double(x), double(z));
         const int sky_cap = (r_origin < 1120.0) ? 176 : 446;
@@ -1079,23 +1206,28 @@ BiomeTreePlan plan_biome_tree(std::int64_t gx, std::int64_t gz,
     const double u_trunks = trnd();
     const double u_trunks2 = trnd();
     int trunks = 1;
-    if (h >= 21) {
+    if (h >= 21 && species != 7 && species != 11 && species != 12 && species != 13) {
         double multi_prob = 0.24;
-        if (species == 1) multi_prob = 0.40;      // birch frequently grows 2..3 stems
-        else if (species == 0 || species == 2) multi_prob = 0.32; // oak / maple
-        else if (species == 4) multi_prob = 0.25; // forked / twin pine
-        else multi_prob = 0.19;                   // twin / triple sister spruce
+        if (species == 1 || species == 6 || species == 8) multi_prob = 0.42; // birch, acacia, cherry fork often
+        else if (species == 5) multi_prob = 0.38;                            // willow multi-stem
+        else if (species == 0 || species == 2) multi_prob = 0.32;            // oak / maple
+        else if (species == 4 || species == 9) multi_prob = 0.24;            // pine / jungle
+        else multi_prob = 0.19;                                              // spruce / larch
         if (h < 30) multi_prob *= 0.55;
         if (u_trunks < multi_prob) trunks = (u_trunks2 < 0.30 && h >= 28) ? 3 : 2;
     }
 
     const double u_posture = trnd();
     int posture = 1;
-    if (species == 3) {
+    if (species == 7 || species == 13) {
+        posture = (u_posture < 0.78) ? 0 : 1; // redwoods & cypresses stand straight and tall
+    } else if (species == 11 || species == 6 || species == 5 || species == 8) {
+        posture = (u_posture < 0.12) ? 0 : ((u_posture < 0.48) ? 1 : 2); // palms, acacias, willows, cherries arch gracefully
+    } else if (species == 3 || species == 10) {
         posture = (biome == Biome::tundra)
             ? (u_posture < 0.25 ? 0 : (u_posture < 0.60 ? 1 : 2))
             : (u_posture < 0.46 ? 0 : (u_posture < 0.80 ? 1 : 2));
-    } else if (species == 4 || species == 0) {
+    } else if (species == 4 || species == 0 || species == 12) {
         posture = u_posture < 0.24 ? 0 : (u_posture < 0.62 ? 1 : 2);
     } else {
         posture = u_posture < 0.30 ? 0 : (u_posture < 0.72 ? 1 : 2);
@@ -1115,8 +1247,6 @@ BiomeTreePlan plan_biome_tree(std::int64_t gx, std::int64_t gz,
         lean_mag = std::clamp(h * (0.12 + 0.14 * trnd()), 3.0, 16.5);
         bow_mag = std::clamp(h * (0.06 + 0.09 * trnd()), 2.0, 10.5);
     }
-    // Natural phototropism / crown shyness: strong leans bend toward the open
-    // interior of the 80x80 cell so neighboring giant crowns never fuse together.
     if (lean_mag > 3.5) {
         const double cell_cx = double(gx * 80) + 39.5;
         const double cell_cz = double(gz * 80) + 39.5;
@@ -1132,27 +1262,59 @@ BiomeTreePlan plan_biome_tree(std::int64_t gx, std::int64_t gz,
     else if (h < 82) base_r = 2.10 + (h - 48) * 0.028;
     else if (h < 115) base_r = 3.05 + (h - 82) * 0.022;
     else base_r = 3.75 + (h - 115) * 0.014;
-    if (species == 0) base_r *= 1.12;      // stout oak
-    else if (species == 1) base_r *= 0.82; // slender birch
-    else if (species == 3) base_r *= 0.90; // tapered spruce
+    if (species == 12) base_r = std::clamp(base_r * 1.68 + 0.9, 2.4, 4.65); // bottle-trunk baobab
+    else if (species == 7) base_r = std::clamp(base_r * 1.28, 1.8, 4.55);   // massive redwood trunk
+    else if (species == 9) base_r *= 1.18;                                  // buttressed jungle trunk
+    else if (species == 0 || species == 5) base_r *= 1.12;                  // stout oak & willow
+    else if (species == 1 || species == 11 || species == 13) base_r *= 0.80;// slender birch, palm, cypress
+    else if (species == 3 || species == 10) base_r *= 0.90;                 // spruce & larch
     if (trunks == 2) base_r *= 0.82;
     else if (trunks >= 3) base_r *= 0.72;
-    base_r = std::clamp(base_r, 0.80, 4.10);
+    base_r = std::clamp(base_r, 0.80, 4.65);
 
     int crown_start = int(h * 0.38);
     double crown_r = 12.0;
-    if (species == 3) {
+    std::uint8_t crown_shape = 0;
+    if (species == 3 || species == 10) {
         crown_start = std::max(3, int(h * (0.17 + 0.07 * trnd())));
         crown_r = std::clamp(2.5 + h * 0.195, 3.2, 24.0);
+        crown_shape = 1;
+    } else if (species == 7) {
+        crown_start = std::max(12, int(h * (0.38 + 0.12 * trnd())));
+        crown_r = std::clamp(4.0 + h * 0.155, 5.0, 24.0);
+        crown_shape = 1;
+    } else if (species == 13) {
+        crown_start = std::max(3, int(h * 0.16));
+        crown_r = std::clamp(2.0 + h * 0.085, 2.4, 9.5);
+        crown_shape = 5;
     } else if (species == 4) {
         crown_start = std::max(5, int(h * (h < 32 ? 0.38 : (0.50 + 0.14 * trnd()))));
         crown_r = std::clamp(2.8 + h * 0.175, 3.5, 22.5);
+        crown_shape = 2;
+    } else if (species == 6) {
+        crown_start = std::max(6, int(h * (0.56 + 0.12 * trnd())));
+        crown_r = std::clamp(4.5 + h * 0.28, 5.5, 26.0);
+        crown_shape = 2;
+    } else if (species == 11) {
+        crown_start = std::max(6, h - 8);
+        crown_r = std::clamp(5.0 + h * 0.17, 6.0, 18.0);
+        crown_shape = 4;
+    } else if (species == 5) {
+        crown_start = std::max(4, int(h * 0.26));
+        crown_r = std::clamp(4.0 + h * 0.26, 5.0, 26.0);
+        crown_shape = 3;
+    } else if (species == 9 || species == 12) {
+        crown_start = std::max(8, int(h * 0.56));
+        crown_r = std::clamp(5.0 + h * 0.23, 6.0, 27.5);
+        crown_shape = 2;
     } else {
         crown_start = std::max(4, int(h * (0.33 + 0.11 * trnd())));
-        const double width_factor = (species == 0) ? 0.27 : (species == 2 ? 0.24 : 0.20);
+        const double width_factor = (species == 0 || species == 8) ? 0.27 : (species == 2 ? 0.24 : 0.20);
         crown_r = std::clamp(3.2 + h * width_factor, 4.0, 27.0);
+        crown_shape = 0;
     }
     if (trunks > 1) crown_r = std::min(29.0, crown_r + (trunks - 1) * std::min(3.5, h * 0.05));
+    if (is_dead) crown_r = std::max(3.0, crown_r * 0.62);
 
     out.valid = true;
     out.species = species;
@@ -1171,12 +1333,32 @@ BiomeTreePlan plan_biome_tree(std::int64_t gx, std::int64_t gz,
     out.main_bow_x = std::cos(bow_ang) * bow_mag;
     out.main_bow_z = std::sin(bow_ang) * bow_mag;
     out.bend_mode = bend_mode;
+    out.dead = is_dead;
+    out.crown_shape = crown_shape;
     out.detail_seed = tseed;
-    if (species == 0) { out.bark = oak_bark; out.wood = oak_wood; out.leaves = oak_leaves; }
-    else if (species == 1) { out.bark = birch_bark; out.wood = birch_wood; out.leaves = birch_leaves; }
-    else if (species == 2) { out.bark = maple_bark; out.wood = maple_wood; out.leaves = maple_leaves; }
-    else if (species == 3) { out.bark = spruce_bark; out.wood = spruce_wood; out.leaves = spruce_leaves; }
-    else { out.bark = pine_bark; out.wood = pine_wood; out.leaves = pine_leaves; }
+    if (is_dead) {
+        out.bark = dead_bark;
+        out.wood = dead_wood;
+        out.leaves = air;
+    } else {
+        switch (species) {
+            case 0:  out.bark = oak_bark;     out.wood = oak_wood;     out.leaves = oak_leaves;     break;
+            case 1:  out.bark = birch_bark;   out.wood = birch_wood;   out.leaves = birch_leaves;   break;
+            case 2:  out.bark = maple_bark;   out.wood = maple_wood;   out.leaves = maple_leaves;   break;
+            case 3:  out.bark = spruce_bark;  out.wood = spruce_wood;  out.leaves = spruce_leaves;  break;
+            case 4:  out.bark = pine_bark;    out.wood = pine_wood;    out.leaves = pine_leaves;    break;
+            case 5:  out.bark = willow_bark;  out.wood = willow_wood;  out.leaves = willow_leaves;  break;
+            case 6:  out.bark = acacia_bark;  out.wood = acacia_wood;  out.leaves = acacia_leaves;  break;
+            case 7:  out.bark = redwood_bark; out.wood = redwood_wood; out.leaves = redwood_leaves; break;
+            case 8:  out.bark = cherry_bark;  out.wood = cherry_wood;  out.leaves = cherry_leaves;  break;
+            case 9:  out.bark = jungle_bark;  out.wood = jungle_wood;  out.leaves = jungle_leaves;  break;
+            case 10: out.bark = spruce_bark;  out.wood = spruce_wood;  out.leaves = larch_leaves;   break;
+            case 11: out.bark = jungle_bark;  out.wood = jungle_wood;  out.leaves = jungle_leaves;  break;
+            case 12: out.bark = acacia_bark;  out.wood = acacia_wood;  out.leaves = acacia_leaves;  break;
+            case 13: out.bark = pine_bark;    out.wood = pine_wood;    out.leaves = spruce_leaves;  break;
+            default: out.bark = oak_bark;     out.wood = oak_wood;     out.leaves = oak_leaves;     break;
+        }
+    }
     return out;
 }
 } // namespace
@@ -1246,7 +1428,9 @@ DistantTreeSummary describe_world_tree(TerrainVersion version, std::int64_t gx, 
             const auto plan=plan_biome_tree(gx,gz,wseed,version);
             if(!plan.valid) return out;
             out.valid=true;
-            out.conical=(plan.species>=3);
+            out.conical=(plan.species==3 || plan.species==4 || plan.species==7 || plan.species==10 || plan.species==13);
+            out.dead=plan.dead;
+            out.crown_shape=plan.crown_shape;
             out.x=plan.x; out.base_y=plan.base_y; out.z=plan.z;
             out.height=plan.height;
             out.crown_start=plan.crown_start;
@@ -1464,6 +1648,7 @@ OrganicTree generate_biome_tree(std::int64_t gx, std::int64_t gz, std::uint64_t 
         if (!added && (v == wood || is_foliage(it->second))) it->second = v;
     };
     auto put_leaf = [&](Vec3 p) {
+        if (plan.dead || leaves == air) return;
         if (valid_voxel_position(p) && p.x >= cell_min_x && p.x <= cell_max_x && p.z >= cell_min_z && p.z <= cell_max_z && p.y <= max_leaf_y) {
             if (p.y <= std::int64_t(terrain_ground_height(version, p.x, p.z, wseed) + 2)) return;
             tree.blocks.try_emplace(p, leaves);
@@ -1735,38 +1920,57 @@ OrganicTree generate_biome_tree(std::int64_t gx, std::int64_t gz, std::uint64_t 
     }
 
     // 3. Crown, branches, twigs, and foliage for each trunk & species.
-    if (plan.species == 3) {
-        // SPRUCE: from tiny 1.6m sapling to towering 16m cathedral spruce.
+    if (plan.species == 3 || plan.species == 7 || plan.species == 10 || plan.species == 13) {
+        // CONICAL / COLUMNAR CONIFERS: Spruce (3), Giant Redwood (7), Golden Larch (10), Columnar Cypress (13).
         for (int tk = 0; tk < int(built_trunks.size()); ++tk) {
             const auto& bt = built_trunks[std::size_t(tk)];
             const int hk = bt.height;
-            const int first = std::max(6, int(hk * (tk == 0 ? 0.21 : 0.28)));
-            const int base_step = (hk < 27) ? 2 : (hk < 55 ? 3 : (hk < 95 ? 4 : (hk < 128 ? 5 : 6)));
+            const bool is_cypress = (plan.species == 13);
+            const bool is_redwood = (plan.species == 7);
+            const int first = is_redwood
+                ? std::max(10, int(hk * 0.36))
+                : (is_cypress ? std::max(4, int(hk * 0.16)) : std::max(6, int(hk * (tk == 0 ? 0.21 : 0.28))));
+            const int base_step = is_cypress
+                ? ((hk < 45) ? 2 : 3)
+                : ((hk < 27) ? 2 : (hk < 55 ? 3 : (hk < 95 ? 4 : (hk < 128 ? 5 : 6))));
             const int whorl_step = base_step + (plan.trunks >= 2 && hk >= 85 ? 1 : 0);
-            const int branches_per_whorl = (hk < 24) ? 4 : (hk < 48 ? 5 : (hk < 95 ? 6 : (plan.trunks > 1 ? 5 : 6)));
-            const double max_bough = std::clamp(hk * 0.165 + 1.2, 2.2, 20.0) * (tk == 0 ? 1.0 : 0.78);
+            const int branches_per_whorl = is_cypress ? 4 : ((hk < 24) ? 4 : (hk < 48 ? 5 : (hk < 95 ? 6 : (plan.trunks > 1 ? 5 : 6))));
+            const double max_bough = is_cypress
+                ? std::clamp(hk * 0.075 + 1.0, 1.8, 7.5)
+                : (std::clamp(hk * (is_redwood ? 0.145 : 0.165) + 1.2, 2.2, 21.0) * (tk == 0 ? 1.0 : 0.78));
+
+            if (is_redwood && hk >= 60) {
+                // Weathered lower redwood branch stubs below high canopy
+                for (int sy = 14; sy < first - 4; sy += 9) {
+                    const double sa = rnd() * tau;
+                    const int slen = 2 + int(rnd() * 3.0);
+                    const Vec3 st = bt.spine[std::size_t(sy)];
+                    step_branch_line(st, {st.x + std::int64_t(std::llround(std::cos(sa) * slen)), st.y, st.z + std::int64_t(std::llround(std::sin(sa) * slen))}, 1);
+                }
+            }
 
             for (int y = first; y <= hk - 2; y += whorl_step) {
                 const double frac = std::clamp(double(hk - y) / double(std::max(1, hk - first)), 0.0, 1.0);
-                const double profile = std::pow(frac, 0.86) * (0.86 + 0.24 * rnd());
-                const int len = std::max(1, int(std::llround(1.2 + max_bough * profile)));
+                const double profile = is_cypress
+                    ? (std::sin(pi * std::clamp(0.15 + 0.78 * frac, 0.08, 0.96)) * (0.88 + 0.20 * rnd()))
+                    : (std::pow(frac, is_redwood ? 0.68 : 0.86) * (0.86 + 0.24 * rnd()));
+                const int len = std::max(1, int(std::llround(1.2 + max_bough * profile * (plan.dead ? 0.68 : 1.0))));
                 const double ang_off = rnd() * tau;
                 const Vec3 start = bt.spine[std::size_t(y)];
 
                 for (int b = 0; b < branches_per_whorl; ++b) {
                     const double a = ang_off + tau * (double(b) / double(branches_per_whorl)) + (rnd() - 0.5) * 0.22;
                     const double ca = std::cos(a), sa = std::sin(a);
-                    // Lower heavy spruce boughs droop gracefully; upper shoots angle slightly upward.
-                    const int dy_tip = (hk < 28)
-                        ? 0
-                        : (frac > 0.55 ? -int(1 + len / 7) : (frac < 0.22 ? 1 : 0));
+                    const int dy_tip = is_cypress
+                        ? std::max(1, len / 2)
+                        : ((hk < 28) ? 0 : (frac > 0.55 ? -int(1 + len / 7) : (frac < 0.22 ? 1 : 0)));
                     const Vec3 end = clamp_goal({
                         start.x + std::int64_t(std::llround(ca * len)),
                         start.y + dy_tip,
                         start.z + std::int64_t(std::llround(sa * len))
                     });
                     const Vec3 side = (std::abs(ca) > std::abs(sa)) ? Vec3{0, 0, 1} : Vec3{1, 0, 0};
-                    const int skirt_drop = (hk < 26) ? 1 : ((len >= 10 && frac > 0.35) ? 3 : 2);
+                    const int skirt_drop = is_cypress ? 1 : ((hk < 26) ? 1 : ((len >= 10 && frac > 0.35) ? 3 : 2));
                     auto spruce_needles = [&](Vec3 p, bool dense_tip) {
                         for (int d = 1; d <= skirt_drop; ++d) put_leaf({p.x, p.y - d, p.z});
                         put_leaf({p.x + side.x, p.y, p.z + side.z});
@@ -1775,7 +1979,7 @@ OrganicTree generate_biome_tree(std::int64_t gx, std::int64_t gz, std::uint64_t 
                             put_leaf({p.x + side.x, p.y - 1, p.z + side.z});
                             put_leaf({p.x - side.x, p.y - 1, p.z - side.z});
                         }
-                        if (dense_tip) put_leaf({p.x, p.y + 1, p.z});
+                        if (dense_tip || is_cypress) put_leaf({p.x, p.y + 1, p.z});
                     };
 
                     Vec3 cur = start;
@@ -1791,7 +1995,6 @@ OrganicTree generate_biome_tree(std::int64_t gx, std::int64_t gz, std::uint64_t 
                         while (cur.y != goal.y) { cur.y += (cur.y < goal.y ? 1 : -1); put_wood(cur, bark); spruce_needles(cur, i == len); }
                         while (cur.z != goal.z) { cur.z += (cur.z < goal.z ? 1 : -1); put_wood(cur, thick >= 2 && i < len / 2 ? wood : bark); spruce_needles(cur, i == len); }
 
-                        // Side feather-shoots on long boughs of tall & colossal spruces
                         if (len >= 9 && (i == len / 2 || i == (len * 3) / 4)) {
                             for (int sdir : {-1, 1}) {
                                 const double sa2 = a + sdir * 0.62;
@@ -1814,7 +2017,6 @@ OrganicTree generate_biome_tree(std::int64_t gx, std::int64_t gz, std::uint64_t 
                     tree.branch_levels = std::max(tree.branch_levels, 2);
                 }
             }
-            // Pointed evergreen leader spire
             const Vec3 apex = bt.spine.back();
             const int spire_h = (hk < 26) ? 2 : (hk < 80 ? 3 : 5);
             Vec3 scur = apex;
@@ -1829,15 +2031,57 @@ OrganicTree generate_biome_tree(std::int64_t gx, std::int64_t gz, std::uint64_t 
                 }
             }
         }
-    } else if (plan.species == 4) {
-        // PINE: bare/stubbed lower trunk + layered umbrella needle pads (sapling to ancient giant!)
+    } else if (plan.species == 11) {
+        // OASIS DATE PALM (11): curved unbranched trunk crowned by arched radiating palm fronds!
+        for (int tk = 0; tk < int(built_trunks.size()); ++tk) {
+            const auto& bt = built_trunks[std::size_t(tk)];
+            const Vec3 apex = bt.spine.back();
+            const int fronds = 7 + int(rnd() * 4.0);
+            const double frond_len = std::clamp(bt.height * 0.22 + 4.0, 6.0, 16.0) * (plan.dead ? 0.45 : 1.0);
+            const double a0 = rnd() * tau;
+            for (int fi = 0; fi < fronds; ++fi) {
+                const double a = a0 + tau * (double(fi) / double(fronds)) + (rnd() - 0.5) * 0.18;
+                const double ca = std::cos(a), sa = std::sin(a);
+                const Vec3 lat = (std::abs(ca) > std::abs(sa)) ? Vec3{0, 0, 1} : Vec3{1, 0, 0};
+                const int steps = std::max(3, int(std::llround(frond_len)));
+                Vec3 cur = apex;
+                for (int s = 1; s <= steps; ++s) {
+                    const double ft = double(s) / double(steps);
+                    const double arch_y = 2.6 * std::sin(pi * ft * 0.88) - 4.2 * ft * ft;
+                    const Vec3 goal = clamp_goal({
+                        apex.x + std::int64_t(std::llround(ca * frond_len * ft)),
+                        apex.y + std::int64_t(std::llround(arch_y)),
+                        apex.z + std::int64_t(std::llround(sa * frond_len * ft))
+                    });
+                    if (s <= std::max(2, steps / 3)) {
+                        cur = step_branch_line(cur, goal, 1);
+                    } else {
+                        while (cur.x != goal.x) { cur.x += (cur.x < goal.x ? 1 : -1); put_leaf(cur); }
+                        while (cur.y != goal.y) { cur.y += (cur.y < goal.y ? 1 : -1); put_leaf(cur); }
+                        while (cur.z != goal.z) { cur.z += (cur.z < goal.z ? 1 : -1); put_leaf(cur); }
+                    }
+                    put_leaf(cur);
+                    if (s >= 2 && s < steps) {
+                        put_leaf({cur.x + lat.x, cur.y - (s > steps / 2 ? 1 : 0), cur.z + lat.z});
+                        put_leaf({cur.x - lat.x, cur.y - (s > steps / 2 ? 1 : 0), cur.z - lat.z});
+                    }
+                }
+                tree.branch_levels = std::max(tree.branch_levels, 2);
+            }
+            put_leaf({apex.x, apex.y + 1, apex.z});
+            put_leaf({apex.x, apex.y + 2, apex.z});
+        }
+    } else if (plan.species == 4 || plan.species == 6) {
+        // PINE (4) & SAVANNA UMBRELLA ACACIA (6): bare/angled lower trunk + wide flat umbrella pads!
+        const bool is_acacia = (plan.species == 6);
         for (int tk = 0; tk < int(built_trunks.size()); ++tk) {
             const auto& bt = built_trunks[std::size_t(tk)];
             const int hk = bt.height;
-            const int first = std::max(4, int(hk * (hk < 30 ? 0.36 : (0.48 + 0.12 * rnd()))));
+            const int first = is_acacia
+                ? std::max(5, int(hk * (0.55 + 0.12 * rnd())))
+                : std::max(4, int(hk * (hk < 30 ? 0.36 : (0.48 + 0.12 * rnd()))));
 
-            // Occasional short deadwood branch stubs on the lower bare trunk of mature/giant pines
-            if (hk >= 44) {
+            if (!is_acacia && hk >= 44) {
                 const int stubs = 1 + int(rnd() * 3);
                 for (int s = 0; s < stubs; ++s) {
                     const int sy = std::clamp(first / 2 + s * 6, 6, first - 2);
@@ -1848,8 +2092,7 @@ OrganicTree generate_biome_tree(std::int64_t gx, std::int64_t gz, std::uint64_t 
                 }
             }
 
-            auto pine_pad = [&](Vec3 tip, int rx, int rz) {
-                // Flat layered umbrella pad face-connected outward from tip
+            auto umbrella_pad = [&](Vec3 tip, int rx, int rz) {
                 put_leaf({tip.x, tip.y + 1, tip.z});
                 for (int r = 1; r <= std::max(rx, rz); ++r) {
                     for (int dz = -r; dz <= r; ++dz) {
@@ -1859,7 +2102,7 @@ OrganicTree generate_biome_tree(std::int64_t gx, std::int64_t gz, std::uint64_t 
                             const double nz = double(dz) / double(std::max(1, rz));
                             if (nx * nx + nz * nz <= 1.15) {
                                 put_leaf({tip.x + dx, tip.y, tip.z + dz});
-                                if (nx * nx + nz * nz <= 0.62) {
+                                if (nx * nx + nz * nz <= (is_acacia ? 0.52 : 0.62)) {
                                     put_leaf({tip.x + dx, tip.y + 1, tip.z + dz});
                                 }
                             }
@@ -1868,28 +2111,32 @@ OrganicTree generate_biome_tree(std::int64_t gx, std::int64_t gz, std::uint64_t 
                 }
             };
 
-            const int base_tiers = (hk < 27) ? 3 : std::clamp((hk - first) / 6 + 2, 4, 11);
-            const int tiers = (plan.trunks == 1) ? base_tiers : std::max(3, (base_tiers * 2) / 3);
+            const int base_tiers = is_acacia
+                ? ((hk < 34) ? 2 : 3)
+                : ((hk < 27) ? 3 : std::clamp((hk - first) / 6 + 2, 4, 11));
+            const int tiers = (plan.trunks == 1) ? base_tiers : std::max(2, (base_tiers * 2) / 3);
             for (int ti = 0; ti < tiers; ++ti) {
                 const double tf = double(ti) / double(std::max(1, tiers - 1));
                 const int y = std::clamp(first + int(std::llround(tf * double(hk - 2 - first))), 2, hk - 1);
                 const Vec3 start = bt.spine[std::size_t(y)];
-                const int bcount = (hk < 27) ? 3 : (3 + int(rnd() * 3));
-                const double env = std::sin(pi * (0.22 + 0.68 * (1.0 - tf)));
-                const double max_len = std::clamp(hk * 0.165 + 1.5, 2.5, 20.0) * env * (tk == 0 ? 1.0 : 0.82);
+                const int bcount = is_acacia ? (4 + int(rnd() * 3)) : ((hk < 27) ? 3 : (3 + int(rnd() * 3)));
+                const double env = is_acacia ? (0.78 + 0.28 * tf) : std::sin(pi * (0.22 + 0.68 * (1.0 - tf)));
+                const double max_len = std::clamp(hk * (is_acacia ? 0.26 : 0.165) + 1.8, 3.0, 22.0) *
+                                       env * (tk == 0 ? 1.0 : 0.82) * (plan.dead ? 0.72 : 1.0);
                 const double a0 = rnd() * tau;
 
                 for (int b = 0; b < bcount; ++b) {
                     const double a = a0 + tau * (double(b) / double(bcount)) + (rnd() - 0.5) * 0.35;
                     const int len = std::max(2, int(std::llround(max_len * (0.78 + 0.38 * rnd()))));
+                    const int rise = is_acacia ? std::max(2, int(len * 0.42)) : (hk < 28 ? 1 : int(1 + len / 5));
                     const Vec3 end = clamp_goal({
                         start.x + std::int64_t(std::llround(std::cos(a) * len)),
-                        start.y + (hk < 28 ? 1 : int(1 + len / 5)),
+                        start.y + rise,
                         start.z + std::int64_t(std::llround(std::sin(a) * len))
                     });
                     const Vec3 tip = step_branch_line(start, end, (len >= 10 ? 2 : 1));
-                    const int pad_r = (hk < 27) ? 2 : std::clamp(2 + len / 4, 2, 5);
-                    pine_pad(tip, pad_r, pad_r);
+                    const int pad_r = (hk < 27) ? 2 : std::clamp(2 + len / (is_acacia ? 3 : 4), 2, is_acacia ? 7 : 5);
+                    umbrella_pad(tip, pad_r, pad_r);
                     tree.branch_levels = std::max(tree.branch_levels, 2);
 
                     if (len >= 6) {
@@ -1898,24 +2145,28 @@ OrganicTree generate_biome_tree(std::int64_t gx, std::int64_t gz, std::uint64_t 
                         const int flen = std::max(2, len / 2);
                         const Vec3 ftip = step_branch_line(mid, {
                             mid.x + std::int64_t(std::llround(std::cos(fa) * flen)),
-                            mid.y + 1,
+                            mid.y + (is_acacia ? 2 : 1),
                             mid.z + std::int64_t(std::llround(std::sin(fa) * flen))
                         }, 1);
-                        pine_pad(ftip, std::max(2, pad_r - 1), std::max(2, pad_r - 1));
+                        umbrella_pad(ftip, std::max(2, pad_r - 1), std::max(2, pad_r - 1));
                         tree.branch_levels = std::max(tree.branch_levels, 3);
                     }
                 }
             }
-            // Crown umbrella dome at the very top of the pine trunk
             const Vec3 apex = bt.spine.back();
-            pine_pad(apex, hk < 27 ? 2 : std::clamp(3 + hk / 28, 3, 6), hk < 27 ? 2 : std::clamp(3 + hk / 28, 3, 6));
+            const int top_pad = hk < 27 ? 2 : std::clamp(3 + hk / (is_acacia ? 20 : 28), 3, is_acacia ? 8 : 6);
+            umbrella_pad(apex, top_pad, top_pad);
         }
     } else {
-        // BROADLEAF (0 Oak, 1 Birch, 2 Maple): tiny saplings to colossal ancient multi-trunk giants!
+        // BROADLEAF: Oak (0), Birch (1), Maple (2), Weeping Willow (5), Cherry Blossom (8), Jungle Kapok (9), Baobab (12)!
+        const bool is_willow = (plan.species == 5);
+        const bool is_cherry = (plan.species == 8);
+        const bool is_jungle = (plan.species == 9);
+        const bool is_baobab = (plan.species == 12);
         for (int tk = 0; tk < int(built_trunks.size()); ++tk) {
             const auto& bt = built_trunks[std::size_t(tk)];
             const int hk = bt.height;
-            const int blade_len = (hk < 24) ? 2 : (hk < 38 ? 3 : (hk < 95 ? 5 : 5));
+            const int blade_len = (hk < 24) ? 2 : (hk < 38 ? 3 : 5);
             const int base_branches = (hk < 25)
                 ? (4 + int(rnd() * 3))
                 : (hk < 48 ? (6 + int(rnd() * 3))
@@ -1923,36 +2174,56 @@ OrganicTree generate_biome_tree(std::int64_t gx, std::int64_t gz, std::uint64_t 
                            : (10 + int(rnd() * 3))));
             const double stem_share = (plan.trunks == 1) ? 1.0 : (plan.trunks == 2 ? 0.68 : 0.52);
             const int branches = std::max(3, int(std::llround(double(base_branches) * stem_share)));
-            const double len_scale = (plan.species == 0 ? 1.12 : (plan.species == 1 ? 0.84 : 1.0)) * (tk == 0 ? 1.0 : 0.84);
+            const double sp_len_mult = (plan.species == 0 || is_willow || is_cherry || is_jungle) ? 1.14
+                                     : ((plan.species == 1) ? 0.84 : (is_baobab ? 0.92 : 1.0));
+            const double len_scale = sp_len_mult * (tk == 0 ? 1.0 : 0.84) * (plan.dead ? 0.72 : 1.0);
+            const double crown_lo_f = (is_jungle || is_baobab) ? 0.62 : (is_willow ? 0.30 : 0.36);
+            const double crown_span_f = (is_jungle || is_baobab) ? 0.34 : (is_willow ? 0.62 : 0.54);
+
+            auto hang_vine = [&](Vec3 anchor, int max_drop) {
+                if (plan.dead) return;
+                const int drop = std::max(2, max_drop);
+                for (int dy = 1; dy <= drop; ++dy) {
+                    const Vec3 vp{anchor.x, anchor.y - dy, anchor.z};
+                    if (vp.y <= std::int64_t(terrain_ground_height(version, vp.x, vp.z, wseed) + 3)) break;
+                    put_leaf(vp);
+                }
+            };
 
             for (int i = 0; i < branches; ++i) {
-                const double fraction = 0.36 + 0.54 * ((double(i) + rnd() * 0.85) / double(branches));
+                const double fraction = crown_lo_f + crown_span_f * ((double(i) + rnd() * 0.85) / double(branches));
                 const int yy = std::clamp(int(std::llround(hk * fraction)), 2, hk - 1);
                 const Vec3 start = bt.spine[std::size_t(yy)];
                 const double angle = tau * (double(i) * 0.61803398875 + rnd() * 0.14);
                 const double env = std::sin(pi * std::clamp((fraction - 0.25) / 0.78, 0.15, 0.95));
-                const double len = std::clamp((2.2 + hk * 0.175) * len_scale * (0.72 + 0.42 * env), 2.2, 21.0);
-                const int rise = (plan.species == 1)
-                    ? int(1 + len * (0.28 + 0.25 * rnd()))
-                    : int(1 + len * (0.22 + 0.34 * rnd()));
+                const double len = std::clamp((2.2 + hk * 0.175) * len_scale * (0.72 + 0.42 * env), 2.2, 22.0);
+                const int rise = is_willow
+                    ? int(len * (0.12 + 0.16 * rnd()))
+                    : ((plan.species == 1)
+                        ? int(1 + len * (0.28 + 0.25 * rnd()))
+                        : int(1 + len * (0.22 + 0.34 * rnd())));
                 const Vec3 end = clamp_goal({
                     start.x + std::int64_t(std::llround(std::cos(angle) * len)),
                     start.y + rise,
                     start.z + std::int64_t(std::llround(std::sin(angle) * len))
                 });
-                const int bthick = (len >= 14 && hk >= 85) ? 3 : (len >= 6 ? 2 : 1);
+                const int bthick = ((len >= 14 && hk >= 85) || (is_baobab && len >= 8)) ? 3 : (len >= 6 ? 2 : 1);
                 const Vec3 btip = step_branch_line(start, end, bthick);
                 tree.branch_levels = std::max(tree.branch_levels, 1);
 
+                if (is_jungle && len >= 8 && rnd() < 0.65) {
+                    hang_vine({(start.x + btip.x) / 2, (start.y + btip.y) / 2 - 1, (start.z + btip.z) / 2}, 4 + int(rnd() * 8));
+                }
+
                 if (hk < 26) {
-                    // Delicate young sapling crown
                     const Vec3 fwd = (std::abs(std::cos(angle)) > std::abs(std::sin(angle)))
                         ? Vec3{std::cos(angle) > 0 ? 1 : -1, 0, 0}
                         : Vec3{0, 0, std::sin(angle) > 0 ? 1 : -1};
                     const Vec3 lat = fwd.x ? Vec3{0, 0, 1} : Vec3{1, 0, 0};
                     leaf_blade(btip, fwd, lat, blade_len);
                     leaf_blade(btip, Vec3{0, 1, 0}, lat, blade_len);
-                    if (plan.species == 1) leaf_blade(btip, Vec3{0, -1, 0}, lat, 2);
+                    if (plan.species == 1 || is_willow) leaf_blade(btip, Vec3{0, -1, 0}, lat, 2);
+                    if (is_willow) hang_vine(btip, 4 + int(rnd() * 4));
                     continue;
                 }
 
@@ -1966,7 +2237,7 @@ OrganicTree generate_biome_tree(std::int64_t gx, std::int64_t gz, std::uint64_t 
                     });
                     const double a = angle + (j % 2 ? 1 : -1) * (0.42 + rnd() * 0.68);
                     const double sub_len = std::clamp(len * (0.42 + 0.22 * rnd()), 2.5, 9.5);
-                    const int sub_dy = (plan.species == 1 && rnd() < 0.45) ? 0 : (1 + int(rnd() * 4));
+                    const int sub_dy = is_willow ? -1 : ((plan.species == 1 && rnd() < 0.45) ? 0 : (1 + int(rnd() * 4)));
                     const Vec3 sub = clamp_goal({
                         join.x + std::int64_t(std::llround(std::cos(a) * sub_len)),
                         join.y + sub_dy,
@@ -1976,14 +2247,14 @@ OrganicTree generate_biome_tree(std::int64_t gx, std::int64_t gz, std::uint64_t 
                     step_branch_line(join, sub, 1);
                     tree.branch_levels = std::max(tree.branch_levels, 2);
 
-                    const int twigs = (hk >= 95) ? 2 : 2;
+                    const int twigs = 2;
                     for (int k = 0; k < twigs; ++k) {
                         const Vec3 twig_start = (k == 0)
                             ? sub
                             : Vec3{(join.x + sub.x) / 2, (join.y + sub.y) / 2, (join.z + sub.z) / 2};
                         const double a2 = a + (k == 0 ? 1 : -1) * (0.48 + rnd() * 0.52);
                         const double tlen = (hk < 45) ? 2.2 : 3.2;
-                        const int twig_dy = (plan.species == 1 && k == 0) ? -1 : (1 + int(rnd() * 2));
+                        const int twig_dy = is_willow ? -2 : ((plan.species == 1 && k == 0) ? -1 : (1 + int(rnd() * 2)));
                         const Vec3 tip = clamp_goal({
                             twig_start.x + std::int64_t(std::llround(std::cos(a2) * tlen)),
                             twig_start.y + twig_dy,
@@ -2000,12 +2271,20 @@ OrganicTree generate_biome_tree(std::int64_t gx, std::int64_t gz, std::uint64_t 
                         leaf_blade(actual_tip, forward, lateral, blade_len);
                         leaf_blade(actual_tip, lateral, Vec3{0, 1, 0}, blade_len);
                         leaf_blade(actual_tip, Vec3{-lateral.x, 0, -lateral.z}, Vec3{0, 1, 0}, blade_len);
-                        if (plan.species == 1) {
-                            // Weeping / pendant birch catkins & foliage
+                        if (is_willow) {
+                            leaf_blade(actual_tip, Vec3{0, -1, 0}, forward, blade_len);
+                            hang_vine(actual_tip, 5 + int(rnd() * 7));
+                            hang_vine({actual_tip.x + lateral.x, actual_tip.y, actual_tip.z + lateral.z}, 3 + int(rnd() * 5));
+                        } else if (plan.species == 1) {
                             leaf_blade(actual_tip, Vec3{0, -1, 0}, forward, std::min(4, blade_len));
                         } else {
                             leaf_blade(actual_tip, Vec3{0, 1, 0}, forward, blade_len);
                             leaf_blade(twig_start, Vec3{-forward.x, 0, -forward.z}, lateral, std::max(3, blade_len - 1));
+                            if (is_cherry && rnd() < 0.55) {
+                                hang_vine(actual_tip, 2 + int(rnd() * 2));
+                            } else if (is_jungle && rnd() < 0.45) {
+                                hang_vine(actual_tip, 4 + int(rnd() * 7));
+                            }
                         }
                     }
                 }
@@ -2014,7 +2293,7 @@ OrganicTree generate_biome_tree(std::int64_t gx, std::int64_t gz, std::uint64_t 
             // Crown apex radial leader shoots
             const Vec3 top = bt.spine[std::size_t(std::max(0, hk - 1))];
             const int top_shoots = (hk < 27) ? 3 : 6;
-            const double shoot_len = (hk < 27) ? 2.0 : 4.2;
+            const double shoot_len = ((hk < 27) ? 2.0 : 4.2) * (plan.dead ? 0.65 : 1.0);
             for (int i = 0; i < top_shoots; ++i) {
                 const double a = tau * (double(i) / double(top_shoots) + 0.05 * rnd());
                 const Vec3 tip = step_branch_line(top, {
@@ -2038,6 +2317,350 @@ OrganicTree generate_biome_tree(std::int64_t gx, std::int64_t gz, std::uint64_t 
     }
     tree.finalize_index();
     return tree;
+}
+
+namespace {
+struct BushPlan {
+    bool valid = false, dead = false;
+    std::int64_t x = 0, z = 0;
+    int ground_y = 0, base_y = 0, height = 0, radius = 0, stems = 3;
+    Voxel bark = oak_bark, leaves = bush_leaves;
+    std::uint64_t detail_seed = 0;
+};
+
+BushPlan plan_world_bush(std::int64_t bx, std::int64_t bz, std::uint64_t wseed, TerrainVersion version) noexcept {
+    BushPlan out{};
+    if (version != TerrainVersion::realistic) return out;
+    const std::uint64_t sm = mix(wseed ^ 0xB05477EED9E3779BULL);
+    std::uint64_t s = mix(static_cast<std::uint64_t>(bx) ^ mix(static_cast<std::uint64_t>(bz) + (0x4B1DULL ^ sm)));
+    auto rnd = [&] { s = mix(s); return double(s % 1000000) / 1000000.0; };
+
+    const double xx = double(bx * bush_grid_step) + 8.0 + rnd() * double(bush_grid_step - 16);
+    const double zz = double(bz * bush_grid_step) + 8.0 + rnd() * double(bush_grid_step - 16);
+    if ((std::abs(xx) < 88.0 && std::abs(zz) < 88.0) ||
+        xx < -coordinate_limit + 48 || xx >= coordinate_limit - 48 ||
+        zz < -coordinate_limit + 48 || zz >= coordinate_limit - 48) {
+        return out;
+    }
+    const auto x = std::int64_t(std::floor(xx));
+    const auto z = std::int64_t(std::floor(zz));
+    EarthColumn col{};
+    if (!probe_cached_realistic_column(x, z, wseed, col)) {
+        int rgy = 0, rwy = 0;
+        sample_realistic_heights_only(x, z, wseed, rgy, rwy);
+        if (rwy > rgy || rgy < -48 || rgy > 13400) return out;
+        col = sample_realistic_column(x, z, wseed);
+    }
+    if (col.water_y > col.ground_y || col.ground_y < -48 || col.ground_y > 13400 || col.slope >= 9) return out;
+    if (col.biome == Biome::glacier) return out;
+
+    const unsigned roll = unsigned((mix(s ^ 0x99117733ULL) >> 16) % 100u);
+    unsigned spawn_pct = 38u;
+    switch (col.biome) {
+        case Biome::shrubland:           spawn_pct = 72u; break;
+        case Biome::tropical_rainforest: spawn_pct = 64u; break;
+        case Biome::willow_fen:
+        case Biome::oasis:               spawn_pct = 58u; break;
+        case Biome::cherry_blossom_grove:
+        case Biome::redwood_forest:
+        case Biome::forest:
+        case Biome::autumn_woodland:     spawn_pct = 48u; break;
+        case Biome::savanna:
+        case Biome::birch_grove:
+        case Biome::taiga:
+        case Biome::larch_taiga:
+        case Biome::karst:
+        case Biome::temperate:
+        case Biome::wetland:             spawn_pct = 40u; break;
+        case Biome::steppe:
+        case Biome::tundra:
+        case Biome::dead_forest:         spawn_pct = 26u; break;
+        case Biome::alpine:              spawn_pct = (col.ground_y < 12600) ? 22u : 0u; break;
+        case Biome::badlands:            spawn_pct = 18u; break;
+        case Biome::desert:
+        case Biome::red_desert:
+        case Biome::volcanic_wastes:     spawn_pct = 10u; break;
+        default:                         spawn_pct = 32u; break;
+    }
+    if (roll >= spawn_pct) return out;
+
+    // Avoid growing directly inside a nearby tree's trunk collar:
+    const std::int64_t tgx = floor_div(x, 80), tgz = floor_div(z, 80);
+    const auto td = describe_world_tree(version, tgx, tgz, wseed);
+    if (td.valid) {
+        const double dx = double(x - td.x), dz = double(z - td.z);
+        const double min_sep = td.trunk_radius + 4.5;
+        if (dx * dx + dz * dz < min_sep * min_sep) return out;
+    }
+
+    int ny_m = 0, wy_m = 0, ny_p = 0, wy_p = 0;
+    sample_realistic_heights_only(x - 2, z, wseed, ny_m, wy_m);
+    if (wy_m > ny_m) return out;
+    sample_realistic_heights_only(x + 2, z, wseed, ny_p, wy_p);
+    if (wy_p > ny_p || std::abs(ny_p - ny_m) > 8) return out;
+
+    const unsigned kind_roll = unsigned((mix(s ^ 0x55AA33CCULL) >> 12) % 100u);
+    bool dead = false;
+    Voxel bark = oak_bark;
+    Voxel leaves = bush_leaves;
+    switch (col.biome) {
+        case Biome::desert:
+        case Biome::red_desert:
+        case Biome::volcanic_wastes:
+            dead = true; bark = dead_bark; leaves = air;
+            break;
+        case Biome::dead_forest:
+            dead = (kind_roll < 85); bark = dead ? dead_bark : spruce_bark; leaves = dead ? Voxel(air) : Voxel(berry_bush_leaves);
+            break;
+        case Biome::badlands:
+            dead = (kind_roll < 65); bark = dead ? dead_bark : acacia_bark; leaves = dead ? Voxel(air) : Voxel(bush_leaves);
+            break;
+        case Biome::savanna:
+        case Biome::shrubland:
+            dead = (kind_roll < 22);
+            bark = dead ? dead_bark : acacia_bark;
+            leaves = dead ? Voxel(air) : Voxel((kind_roll < 46) ? acacia_leaves : ((kind_roll < 82) ? bush_leaves : flowering_bush_leaves));
+            break;
+        case Biome::cherry_blossom_grove:
+            bark = cherry_bark;
+            leaves = (kind_roll < 62) ? flowering_bush_leaves : ((kind_roll < 82) ? cherry_leaves : bush_leaves);
+            break;
+        case Biome::tropical_rainforest:
+        case Biome::oasis:
+            bark = jungle_bark;
+            leaves = (kind_roll < 42) ? flowering_bush_leaves : ((kind_roll < 74) ? bush_leaves : berry_bush_leaves);
+            break;
+        case Biome::taiga:
+        case Biome::larch_taiga:
+        case Biome::tundra:
+        case Biome::redwood_forest:
+            bark = (col.biome == Biome::redwood_forest) ? redwood_bark : spruce_bark;
+            leaves = (kind_roll < 56) ? berry_bush_leaves : bush_leaves;
+            break;
+        case Biome::willow_fen:
+        case Biome::wetland:
+            bark = willow_bark;
+            leaves = (kind_roll < 45) ? willow_leaves : ((kind_roll < 78) ? bush_leaves : berry_bush_leaves);
+            break;
+        case Biome::autumn_woodland:
+            bark = maple_bark;
+            leaves = (kind_roll < 48) ? berry_bush_leaves : ((kind_roll < 76) ? bush_leaves : flowering_bush_leaves);
+            break;
+        default:
+            bark = oak_bark;
+            leaves = (kind_roll < 52) ? bush_leaves : ((kind_roll < 80) ? flowering_bush_leaves : berry_bush_leaves);
+            break;
+    }
+
+    const int h = 7 + int(rnd() * (col.biome == Biome::tundra || col.biome == Biome::alpine ? 6.0 : 11.0)); // 7..17 voxels (0.7..1.7 m)
+    const int rad = std::clamp(3 + h / 2 + int(rnd() * 2.5), 4, 12);
+    out.valid = true;
+    out.dead = dead;
+    out.x = x;
+    out.z = z;
+    out.ground_y = col.ground_y;
+    out.base_y = col.ground_y + 1;
+    out.height = h;
+    out.radius = rad;
+    out.stems = 2 + int(rnd() * 3.8); // 2..5 woody stems
+    out.bark = bark;
+    out.leaves = leaves;
+    out.detail_seed = mix(s ^ 0xA3C59AC3ULL);
+    return out;
+}
+} // namespace
+
+DistantBushSummary describe_world_bush(TerrainVersion version, std::int64_t bx, std::int64_t bz, std::uint64_t wseed) noexcept {
+    if (version != TerrainVersion::realistic) return {};
+    struct BushSummaryEntry {
+        std::int64_t bx = 0x7fffffffffffffffLL, bz = 0x7fffffffffffffffLL;
+        std::uint64_t seed = 0;
+        DistantBushSummary summary{};
+    };
+    thread_local std::array<BushSummaryEntry, 32> tls_bushes{};
+    thread_local unsigned tls_hand = 0;
+    for (const auto& e : tls_bushes) {
+        if (e.bx == bx && e.bz == bz && e.seed == wseed) return e.summary;
+    }
+    const auto plan = plan_world_bush(bx, bz, wseed, version);
+    DistantBushSummary s{};
+    if (plan.valid) {
+        s.valid = true;
+        s.dead = plan.dead;
+        s.x = plan.x;
+        s.base_y = plan.base_y;
+        s.z = plan.z;
+        s.height = plan.height;
+        s.radius = plan.radius;
+        s.bark = plan.bark;
+        s.leaves = plan.leaves;
+    }
+    tls_bushes[tls_hand++ & 31u] = {bx, bz, wseed, s};
+    return s;
+}
+
+OrganicTree generate_world_bush(std::int64_t bx, std::int64_t bz, std::uint64_t wseed, TerrainVersion version) {
+    OrganicTree bush;
+    const auto plan = plan_world_bush(bx, bz, wseed, version);
+    if (!plan.valid) return bush;
+
+    std::uint64_t rseed = plan.detail_seed;
+    auto rnd = [&] { rseed = mix(rseed); return double(rseed % 1000000) / 1000000.0; };
+    constexpr double tau = 6.283185307179586;
+
+    const std::int64_t cell_min_x = bx * bush_grid_step + 1;
+    const std::int64_t cell_max_x = bx * bush_grid_step + bush_grid_step - 2;
+    const std::int64_t cell_min_z = bz * bush_grid_step + 1;
+    const std::int64_t cell_max_z = bz * bush_grid_step + bush_grid_step - 2;
+
+    bush.ground_y = plan.ground_y;
+    bush.collar_y = plan.base_y;
+    bush.height = plan.height;
+    bush.trunks = plan.stems;
+    bush.roots = 1;
+
+    auto put_wood = [&](Vec3 p) {
+        if (!valid_voxel_position(p) || p.x < cell_min_x || p.x > cell_max_x || p.z < cell_min_z || p.z > cell_max_z) return;
+        bush.blocks[p] = plan.bark;
+    };
+    auto put_leaf = [&](Vec3 p) {
+        if (plan.dead || plan.leaves == air) return;
+        if (!valid_voxel_position(p) || p.x < cell_min_x || p.x > cell_max_x || p.z < cell_min_z || p.z > cell_max_z) return;
+        int gy = 0, wy = 0;
+        sample_realistic_heights_only(p.x, p.z, wseed, gy, wy);
+        if (wy > gy || p.y <= gy) return;
+        bush.blocks.try_emplace(p, plan.leaves);
+    };
+    auto step_stem = [&](Vec3 a, Vec3 b) -> Vec3 {
+        Vec3 cur = a;
+        put_wood(cur);
+        const auto dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+        const int steps = int(std::max({std::abs(dx), std::abs(dy), std::abs(dz)}));
+        for (int i = 1; i <= steps; ++i) {
+            const double f = double(i) / double(steps);
+            const Vec3 goal{
+                std::clamp(a.x + std::int64_t(std::llround(double(dx) * f)), cell_min_x + 2, cell_max_x - 2),
+                a.y + std::int64_t(std::llround(double(dy) * f)),
+                std::clamp(a.z + std::int64_t(std::llround(double(dz) * f)), cell_min_z + 2, cell_max_z - 2)
+            };
+            while (cur.x != goal.x) { cur.x += (cur.x < goal.x ? 1 : -1); put_wood(cur); }
+            while (cur.y != goal.y) { cur.y += (cur.y < goal.y ? 1 : -1); put_wood(cur); }
+            while (cur.z != goal.z) { cur.z += (cur.z < goal.z ? 1 : -1); put_wood(cur); }
+        }
+        return cur;
+    };
+    auto leaf_tuft = [&](Vec3 c, int rxz, int ry) {
+        if (plan.dead || plan.leaves == air) return;
+        for (int dy = -ry; dy <= ry; ++dy) {
+            for (int dz = -rxz; dz <= rxz; ++dz) {
+                for (int dx = -rxz; dx <= rxz; ++dx) {
+                    const double nx = double(dx) / double(std::max(1, rxz)) + 0.01;
+                    const double ny = double(dy) / double(std::max(1, ry));
+                    const double nz = double(dz) / double(std::max(1, rxz)) - 0.01;
+                    if (nx * nx + ny * ny * 1.15 + nz * nz <= 1.12) {
+                        put_leaf({c.x + dx, c.y + dy, c.z + dz});
+                    }
+                }
+            }
+        }
+    };
+
+    // Underground root anchor (3 voxels deep into soil) + root crown collar:
+    for (int ry = -3; ry <= 1; ++ry) {
+        put_wood({plan.x, std::int64_t(plan.ground_y) + ry, plan.z});
+    }
+
+    const double a0 = rnd() * tau;
+    const Vec3 collar{plan.x, plan.base_y, plan.z};
+    for (int st = 0; st < plan.stems; ++st) {
+        const double ang = a0 + tau * (double(st) / double(plan.stems)) + (rnd() - 0.5) * 0.45;
+        const double reach = double(plan.radius) * (0.55 + 0.35 * rnd());
+        const int sh = std::max(4, int(std::llround(double(plan.height) * (0.65 + 0.35 * rnd()))));
+        const Vec3 mid{
+            plan.x + std::int64_t(std::llround(std::cos(ang) * reach * 0.55)),
+            plan.base_y + std::max(2, sh / 2),
+            plan.z + std::int64_t(std::llround(std::sin(ang) * reach * 0.55))
+        };
+        const Vec3 tip{
+            plan.x + std::int64_t(std::llround(std::cos(ang) * reach)),
+            plan.base_y + sh - (plan.dead ? 0 : 1),
+            plan.z + std::int64_t(std::llround(std::sin(ang) * reach))
+        };
+        const Vec3 mcur = step_stem(collar, mid);
+        const Vec3 tcur = step_stem(mcur, tip);
+        leaf_tuft(mcur, 2, 2);
+        leaf_tuft(tcur, std::clamp(plan.radius / 3 + 1, 2, 3), 2);
+
+        // Forked lateral woody twigs (visible on thorny dead bushes and anchoring outer foliage on live shrubs!)
+        const int forks = 1 + int(rnd() * 2.0);
+        for (int fk = 0; fk < forks; ++fk) {
+            const double fa = ang + (fk == 0 ? 0.75 : -0.75) + (rnd() - 0.5) * 0.25;
+            const double flen = std::max(2.0, reach * 0.52);
+            const Vec3 ftip = step_stem(mcur, {
+                mcur.x + std::int64_t(std::llround(std::cos(fa) * flen)),
+                mcur.y + 1 + int(rnd() * 2.0),
+                mcur.z + std::int64_t(std::llround(std::sin(fa) * flen))
+            });
+            leaf_tuft(ftip, 2, 2);
+            bush.branch_levels = 2;
+        }
+    }
+    // Central crown dome bridging the multi-stem canopy smoothly:
+    leaf_tuft({plan.x, plan.base_y + std::max(2, plan.height / 2), plan.z},
+              std::clamp(plan.radius / 2, 2, 4), std::max(2, plan.height / 3));
+
+    for (const auto& [p, v] : bush.blocks) {
+        const auto a = address_of(p);
+        bush.by_chunk[a.chunk].push_back({index(a.x, a.y, a.z), v});
+    }
+    bush.finalize_index();
+    return bush;
+}
+
+std::shared_ptr<const OrganicTree> cached_world_bush(TerrainVersion version, std::int64_t bx, std::int64_t bz, std::uint64_t wseed) {
+    if (version != TerrainVersion::realistic || !describe_world_bush(version, bx, bz, wseed).valid) return {};
+    struct BushCacheEntry {
+        std::int64_t bx = 0x7fffffffffffffffLL, bz = 0x7fffffffffffffffLL;
+        std::uint64_t seed = 0;
+        std::shared_ptr<const OrganicTree> bush;
+    };
+    thread_local std::array<BushCacheEntry, 16> tls_cache{};
+    thread_local unsigned tls_hand = 0;
+    for (const auto& e : tls_cache) {
+        if (e.bush && e.bx == bx && e.bz == bz && e.seed == wseed) return e.bush;
+    }
+    struct Shard {
+        std::mutex m;
+        std::array<BushCacheEntry, 64> slots{};
+        std::array<std::uint8_t, 16> hands{};
+    };
+    static std::array<Shard, 32> shards;
+    const std::uint64_t h = mix(static_cast<std::uint64_t>(bx) ^ mix(static_cast<std::uint64_t>(bz) + 0x7F4A7C15ULL) ^ wseed);
+    auto& shard = shards[h & 31u];
+    const std::size_t set_idx = static_cast<std::size_t>((h >> 5) & 15u);
+    const std::size_t base_slot = set_idx * 4u;
+    {
+        std::lock_guard lock(shard.m);
+        for (std::size_t w = 0; w < 4u; ++w) {
+            const auto& s = shard.slots[base_slot + w];
+            if (s.bush && s.bx == bx && s.bz == bz && s.seed == wseed) {
+                tls_cache[tls_hand++ & 15u] = s;
+                return s.bush;
+            }
+        }
+    }
+    auto built = std::make_shared<const OrganicTree>(generate_world_bush(bx, bz, wseed, version));
+    if (built->blocks.empty()) built.reset();
+    if (built) {
+        const BushCacheEntry entry{bx, bz, wseed, built};
+        {
+            std::lock_guard lock(shard.m);
+            const std::size_t way = shard.hands[set_idx]++ & 3u;
+            shard.slots[base_slot + way] = entry;
+        }
+        tls_cache[tls_hand++ & 15u] = entry;
+    }
+    return built;
 }
 std::size_t Vec3Hash::operator()(const Vec3& p) const noexcept {
     return static_cast<std::size_t>(mix(static_cast<std::uint64_t>(p.x)) ^ mix(static_cast<std::uint64_t>(p.y) + 1) ^ mix(static_cast<std::uint64_t>(p.z) + 2));
@@ -2210,8 +2833,7 @@ bool World::is_ground_anchor(Vec3 p,Voxel current) const noexcept {
 bool World::is_intact_ground_anchor(Vec3 p,Voxel current) const noexcept {
     if(!valid_voxel_position(p) || current==air || current==water || is_grain(current) || is_water(current))return false;
     const Voxel mv=material_of(current);
-    if(is_foliage(mv) || mv==oak_bark || mv==oak_wood || mv==spruce_bark || mv==spruce_wood ||
-       mv==pine_bark || mv==pine_wood || mv==birch_bark || mv==birch_wood || mv==maple_bark || mv==maple_wood) {
+    if(is_foliage(mv) || is_wood_or_bark_material(mv)) {
         return false;
     }
     if(terrain_==TerrainVersion::flat) {
@@ -2347,6 +2969,39 @@ SkyOccluders World::compute_procedural_sky_layers(std::int64_t x,std::int64_t z)
                             const auto n = std::size_t(lx + 16 * lz);
                             result.all[n] = std::max(result.all[n], wy);
                             if(!is_sky_translucent(tv)) result.solid[n] = std::max(result.solid[n], wy);
+                        }
+                    }
+                }
+            }
+        }
+        if(min_gy < 13800) {
+            const std::int64_t bx0 = floor_div(wx0 + 8, bush_grid_step);
+            const std::int64_t bz0 = floor_div(wz0 + 8, bush_grid_step);
+            for(std::int64_t dz = -1; dz <= 1; ++dz) {
+                for(std::int64_t dx = -1; dx <= 1; ++dx) {
+                    const auto bdesc = describe_world_bush(TerrainVersion::realistic, bx0 + dx, bz0 + dz, seed_);
+                    if(!bdesc.valid) continue;
+                    const std::int64_t reach = bdesc.radius + 10;
+                    if(wx0 + 16 < bdesc.x - reach || wx0 > bdesc.x + reach ||
+                       wz0 + 16 < bdesc.z - reach || wz0 > bdesc.z + reach) {
+                        continue;
+                    }
+                    const auto bush = cached_world_bush(TerrainVersion::realistic, bx0 + dx, bz0 + dz, seed_);
+                    if(!bush || !bush->contains_column_xz(x, z)) continue;
+                    auto col_it = bush->by_column.find({x, 0, z});
+                    if(col_it == bush->by_column.end()) continue;
+                    for(const std::int64_t cy : col_it->second) {
+                        const std::int64_t base_y = cy * chunk_edge;
+                        auto ch_it = bush->by_chunk.find({x, cy, z});
+                        if(ch_it == bush->by_chunk.end()) continue;
+                        for(const auto& [idx, bv] : ch_it->second) {
+                            const int lx = int(idx & 15u);
+                            const int lz = int((idx >> 4) & 15u);
+                            const int ly = int((idx >> 8) & 15u);
+                            const std::int64_t wy = base_y + ly;
+                            const auto n = std::size_t(lx + 16 * lz);
+                            result.all[n] = std::max(result.all[n], wy);
+                            if(!is_sky_translucent(bv)) result.solid[n] = std::max(result.solid[n], wy);
                         }
                     }
                 }

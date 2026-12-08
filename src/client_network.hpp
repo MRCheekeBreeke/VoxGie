@@ -299,7 +299,7 @@ class Network {
                         return false;
                     }
                     pending.append(buf,static_cast<std::size_t>(n));
-                    if(pending.size()>131072) return false;
+                    if(pending.size()>4194304) return false;
                 }
                 auto end=pending.find('\n');
                 responses[i]=pending.substr(0,end);
@@ -1372,3 +1372,4 @@ public:
     bool connected() const { return connected_; }
     std::uint64_t optimistic_edit_epoch() const noexcept { return optimistic_edit_epoch_.load(std::memory_order_acquire); }
 };
+

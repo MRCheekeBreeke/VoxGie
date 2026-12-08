@@ -398,7 +398,8 @@ AudioClip synthesize_material_variation(AcousticMaterial fam,
     dsp::Rng rng(seed);
     const bool right_foot = ((seed >> 7) & 1ULL) != 0ULL;
 
-    // Pure hydrodynamic wading & liquid interaction for water_liquid (sweeping water slosh & spray, zero synth bubbles!)
+    // Hydrodynamic wading & liquid interaction for water_liquid:
+    // Combines warm sweeping fluid slosh with diffused Van den Doel bubble ensembles (zero dry sine ringing!)
     if (fam == AcousticMaterial::water_liquid) {
         const bool big = (action == MaterialSoundAction::block_break ||
                           action == MaterialSoundAction::land_heavy ||
@@ -412,30 +413,52 @@ AudioClip synthesize_material_variation(AcousticMaterial fam,
         dsp::Biquad swell_lp, slosh_bp, sheet_bp;
         swell_lp.set_lowpass(225.0f, 0.82f);
         const float f_base = rng.range(320.0f, 580.0f);
-        slosh_bp.set_bandpass(f_base, 1.28f);
+        slosh_bp.set_bandpass(f_base, 1.24f);
         sheet_bp.set_bandpass(rng.range(1350.0f, 2500.0f), 0.75f);
 
         for (std::size_t i = 0; i < buf.size(); ++i) {
             const float t = static_cast<float>(i) * dsp::kInvSampleRate;
             if ((i & 31u) == 0u) {
-                slosh_bp.set_bandpass(f_base + 240.0f * std::exp(-7.5f * t), 1.28f);
+                slosh_bp.set_bandpass(f_base + 240.0f * std::exp(-7.5f * t), 1.24f);
             }
-            const float slap  = std::sin(dsp::kPi * std::min(1.0f, t * 24.0f)) * std::exp(-7.2f * t);
-            const float wake  = std::sin(dsp::kPi * std::min(1.0f, t * 7.8f)) * std::exp(-3.2f * t);
+            const float slap  = std::sin(dsp::kPi * std::min(1.0f, t * 25.0f)) * std::exp(-7.5f * t);
+            const float wake  = std::sin(dsp::kPi * std::min(1.0f, t * 8.0f)) * std::exp(-3.4f * t);
             const float p = pink.tick(rng);
             const float b = brown.tick(rng);
-            buf[i] += swell_lp.tick(b) * (slap * (big ? 0.48f : 0.34f) + wake * 0.22f)
-                    + slosh_bp.tick(p * 0.70f + b * 0.30f) * (slap * 0.58f + wake * 0.40f)
-                    + sheet_bp.tick(p) * (slap * (gentle ? 0.16f : 0.32f) + wake * 0.22f);
+            buf[i] += swell_lp.tick(b) * (slap * (big ? 0.40f : 0.28f) + wake * 0.18f)
+                    + slosh_bp.tick(p * 0.70f + b * 0.30f) * (slap * 0.48f + wake * 0.32f)
+                    + sheet_bp.tick(p) * (slap * (gentle ? 0.14f : 0.28f) + wake * 0.18f);
         }
 
+        // Underlying turbulent water sheet coupling
         dsp::render_turbulent_water_churn(
-            buf, 0.008f, dur * 0.85f,
-            gentle ? 8 : (big ? 20 : 13),
-            gentle ? 10 : (big ? 28 : 18),
-            gentle ? 240.0f : 210.0f, big ? 1320.0f : 1080.0f,
-            gentle ? 0.18f : (big ? 0.30f : 0.24f),
-            gentle ? 0.18f : 0.32f, rng);
+            buf, 0.008f, dur * 0.80f,
+            gentle ? 5 : (big ? 12 : 8),
+            gentle ? 6 : (big ? 16 : 10),
+            gentle ? 240.0f : 210.0f, big ? 1240.0f : 1020.0f,
+            gentle ? 0.11f : (big ? 0.18f : 0.14f),
+            gentle ? 0.14f : 0.24f, rng);
+
+        // 1) Deep entrained air pockets ("glug / blub") — diffused hydrodynamic bubble cavities
+        dsp::render_liquid_bubble_stream(
+            buf, 0.008f, big ? 0.26f : 0.15f,
+            gentle ? 6 : (big ? 18 : 11),
+            4.5f, big ? 13.0f : 9.5f, 1.45f,
+            big ? 0.16f : 0.12f, 0.14f, 0.36f, rng, 0.56f);
+
+        // 2) Dense mid-band sloshing & splashing bubble foam ("plish-plosh")
+        dsp::render_liquid_bubble_stream(
+            buf, 0.012f, dur * 0.68f,
+            gentle ? 28 : (big ? 82 : 50),
+            1.4f, 5.0f, 1.75f,
+            big ? 0.11f : 0.095f, 0.20f, 0.50f, rng, 0.60f);
+
+        // 3) Trailing droplets falling back onto the water surface
+        dsp::render_liquid_bubble_stream(
+            buf, 0.060f, dur * 0.82f,
+            gentle ? 14 : (big ? 40 : 25),
+            0.78f, 2.3f, 1.85f,
+            0.075f, 0.22f, 0.52f, rng, 0.72f);
 
         dsp::finalize_mono_clip(buf, gentle ? 0.56f : (big ? 0.88f : 0.78f), 0.80f, 10.0f, 14500.0f);
         AudioClip clip;

@@ -94,7 +94,7 @@ int main(int argc, char** argv) {
             char buf[4096]; auto n = tls?secure_io([&]{return tls->read(buf,sizeof(buf));}):static_cast<int>(recv(fd,buf,sizeof(buf),0));
             if (n <= 0) { std::cerr << "Connection lost\n"; net_close(fd); return 1; }
             pending.append(buf, static_cast<std::size_t>(n));
-            if (pending.size() > 65536) { std::cerr << "Response too long\n"; net_close(fd); return 1; }
+            if (pending.size() > 4194304) { std::cerr << "Response too long\n"; net_close(fd); return 1; }
         }
         auto end = pending.find('\n');
         log.request("client",host,std::string_view(line).substr(0,line.size()-1),std::string_view(pending).substr(0,end));

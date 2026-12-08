@@ -11,24 +11,22 @@
 namespace voxgie {
 namespace {
 constexpr std::array<Vec3,6> dirs={Vec3{1,0,0},Vec3{-1,0,0},Vec3{0,1,0},Vec3{0,-1,0},Vec3{0,0,1},Vec3{0,0,-1}};
-constexpr std::size_t body_limit=64;
+constexpr std::size_t body_limit=max_stored_bodies;
 constexpr bool is_wood_or_bark(Voxel v) noexcept {
-    return v==oak_bark || v==oak_wood || v==spruce_bark || v==spruce_wood ||
-           v==pine_bark || v==pine_wood || v==birch_bark || v==birch_wood ||
-           v==maple_bark || v==maple_wood;
+    return is_wood_or_bark_material(v);
 }
 constexpr bool is_loose_granular(Voxel v) noexcept {
-    return v==sand || v==gravel;
+    return v==sand || v==red_sand || v==gravel;
 }
 constexpr bool is_soft_loose(Voxel v) noexcept {
-    return v==sand || v==gravel || v==snow || v==silt;
+    return v==sand || v==red_sand || v==gravel || v==snow || v==silt;
 }
 constexpr bool is_cohesive_soil(Voxel v) noexcept {
-    return v==dirt || v==grass || v==podzol || v==peat || v==moss || v==clay;
+    return v==dirt || v==loam || v==grass || v==dry_grass || v==podzol || v==peat || v==moss || v==clay;
 }
 constexpr Voxel soil_grain_material(Voxel v) noexcept {
     const Voxel m=material_of(v);
-    return (m==grass || m==moss) ? Voxel(dirt) : m;
+    return (m==grass || m==dry_grass || m==moss) ? Voxel(dirt) : m;
 }
 // Minimum horizontal solid neighbors required to hold an undermined soil overhang (`below == air`)
 constexpr unsigned soil_overhang_min_neighbors(Voxel v) noexcept {
@@ -61,7 +59,7 @@ struct GrainMaterialPhysics {
 constexpr GrainMaterialPhysics grain_material_physics(Voxel raw) noexcept {
     const Voxel m = material_of(raw);
     if (is_foliage(m)) {
-        if (m == spruce_leaves || m == pine_leaves) {
+        if (m == spruce_leaves || m == pine_leaves || m == redwood_leaves || m == larch_leaves) {
             return {68.0f, 92.0f, 14.0f, 20.0f, 3u, 1, true};
         }
         return {58.0f, 78.0f, 11.0f, 18.0f, 3u, 1, true};
@@ -72,7 +70,7 @@ constexpr GrainMaterialPhysics grain_material_physics(Voxel raw) noexcept {
     if (is_wood_or_bark(m)) {
         return {88.0f, 175.0f, 22.0f, 26.0f, 3u, 1, false};
     }
-    if (m == sand || m == silt) {
+    if (m == sand || m == red_sand || m == silt) {
         return {94.0f, 195.0f, 46.0f, 28.0f, 3u, 2, false};
     }
     if (m == gravel) {
@@ -845,7 +843,8 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
     };
 
     // Helper in 6-DOF mode: attach adjacent canopy foliage belonging to a detached wood/solid skeleton
-    // (bounded to 7 hops from solid cells so touching neighbor tree crowns tear cleanly along the seam!)
+    // (24 hops covers tall spruce spires, palm fronds, weeping willow cascades & giant crowns completely,
+    // while still refusing foliage directly bonded to a neighbor's standing wood!)
     auto attach_bound_foliage=[&](std::vector<Vec3>& core_cells,const std::unordered_set<Vec3,Vec3Hash>& already_extracted) {
         std::unordered_set<Vec3,Vec3Hash> in_comp(core_cells.begin(),core_cells.end());
         std::vector<std::pair<Vec3,int>> q;
@@ -853,17 +852,17 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
         for(auto p:core_cells)q.push_back({p,0});
         for(std::size_t qi=0;qi<q.size() && core_cells.size()<VoxelBody::max_voxels;++qi) {
             const auto [cur,depth]=q[qi];
-            if(depth>=7)continue;
+            if(depth>=24)continue;
             for(auto d:dirs) {
                 const Vec3 nb{cur.x+d.x,cur.y+d.y,cur.z+d.z};
                 if(!valid_voxel_position(nb) || in_comp.contains(nb) || already_extracted.contains(nb))continue;
                 const Voxel nv=read(nb);
                 if(!is_foliage(material_of(nv)) || is_grain(nv))continue;
-                // Do not steal foliage directly bonded to an external anchored trunk!
+                // Do not steal foliage directly bonded to an external anchored trunk/branch!
                 bool touches_external_wood=false;
                 for(auto d2:dirs) {
                     const Vec3 wnb{nb.x+d2.x,nb.y+d2.y,nb.z+d2.z};
-                    if(valid_voxel_position(wnb) && !in_comp.contains(wnb) && is_wood_or_bark(material_of(read(wnb)))) {
+                    if(valid_voxel_position(wnb) && !in_comp.contains(wnb) && !already_extracted.contains(wnb) && is_wood_or_bark(material_of(read(wnb)))) {
                         touches_external_wood=true;
                         break;
                     }
@@ -918,16 +917,33 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
         if(is_grain(seed_raw) || !structural_material(seed_raw))continue;
         if(is_anchor(seed,seed_raw))continue;
 
-        const bool seed_is_foliage=is_foliage(material_of(seed_raw));
+        const Voxel seed_mat=material_of(seed_raw);
+        const bool seed_is_foliage=is_foliage(seed_mat);
+        const bool seed_is_wood=is_wood_or_bark(seed_mat);
+        const bool seed_is_tree=seed_is_foliage || seed_is_wood;
         examined.clear();
-        const std::size_t detach_cap=rigid6d_mode_?std::size_t(4096):VoxelBody::max_voxels;
+        const std::size_t detach_cap=seed_is_tree ? VoxelBody::max_voxels : (rigid6d_mode_?std::size_t(16384):VoxelBody::max_voxels);
         auto component=find_structure(seed,[&](Vec3 p) {
             auto v=read(p);
-            if(v==sand || v==gravel || is_grain(v))return rigid6d_mode_ ? StructureCell::empty : StructureCell::anchor;
+            if(is_loose_granular(v) || is_grain(v))return rigid6d_mode_ ? StructureCell::empty : StructureCell::anchor;
             if(!structural_material(v))return StructureCell::empty;
+            const Voxel mv=material_of(v);
             // In 6-DOF mode, fragile foliage cannot anchor heavy wood/stone/soil across touching tree crowns!
-            if(rigid6d_mode_ && !seed_is_foliage && is_foliage(material_of(v)))return StructureCell::empty;
+            if(rigid6d_mode_ && !seed_is_foliage && is_foliage(mv))return StructureCell::empty;
             if(is_anchor(p,v))return StructureCell::anchor;
+            // Standing tree roots embedded into solid terrain (>=4 solid neighbors) act as true ground anchors
+            // without leaking BFS into the entire surrounding hillside soil!
+            if(rigid6d_mode_ && seed_is_tree && !is_wood_or_bark(mv) && !is_foliage(mv)) {
+                unsigned solid_n=0;
+                for(auto d2:dirs) {
+                    const Vec3 q2{p.x+d2.x,p.y+d2.y,p.z+d2.z};
+                    if(valid_voxel_position(q2)) {
+                        const Voxel qv=read(q2);
+                        if(qv!=air && qv!=water && !is_water(qv) && !is_grain(qv))++solid_n;
+                    }
+                }
+                if(solid_n>=4)return StructureCell::anchor;
+            }
             examined.push_back(p);return StructureCell::rigid;
         },detach_cap);
 
@@ -942,34 +958,42 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
         // Universal bond-overload fracture in 6-DOF mode when a load-bearing voxel was cut:
         // gather the local superstructure at/above the cut (`p.y >= broken_min_y`) so underlying floors
         // act as the true root anchor plane without shattering healthy tree crowns from breaking 1 leaf!
-        if(rigid6d_mode_ && removed_load_bearing && !seed_is_foliage && seed.y>=broken_min_y && anchored_load_solves<6) {
+        if(rigid6d_mode_ && removed_load_bearing && !seed_is_foliage && seed.y>=broken_min_y && anchored_load_solves<8) {
             ++anchored_load_solves;
+            const std::size_t sub_core_cap = seed_is_wood ? std::size_t(16384) : std::size_t(3072);
+            const std::size_t sub_tot_cap  = seed_is_wood ? std::size_t(28672) : std::size_t(4608);
+            const std::int64_t xz_span     = seed_is_wood ? 48 : 36;
             std::unordered_set<Vec3,Vec3Hash> in_sub;
             in_sub.reserve(512);
             std::vector<Vec3> sub_q{seed};
             in_sub.insert(seed);
-            for(std::size_t qi=0;qi<sub_q.size() && in_sub.size()<3072;++qi) {
+            for(std::size_t qi=0;qi<sub_q.size() && in_sub.size()<sub_core_cap;++qi) {
                 const Vec3 cur=sub_q[qi];
                 for(auto nd:dirs) {
                     const Vec3 nb{cur.x+nd.x,cur.y+nd.y,cur.z+nd.z};
                     if(nb.y<broken_min_y || !valid_voxel_position(nb) || in_sub.contains(nb) || extracted.contains(nb))continue;
-                    if(std::abs(nb.x-seed.x)>36 || std::abs(nb.z-seed.z)>36)continue;
+                    if(std::abs(nb.x-seed.x)>xz_span || std::abs(nb.z-seed.z)>xz_span)continue;
                     const Voxel nv=read(nb);
                     if(nv==air || nv==water || is_water(nv) || is_grain(nv) || is_loose_granular(nv))continue;
                     if(!structural_material(nv) || is_anchor(nb,nv))continue;
-                    if(!seed_is_foliage && is_foliage(material_of(nv)))continue;
+                    const Voxel nm=material_of(nv);
+                    if(!seed_is_foliage && is_foliage(nm))continue;
+                    if(seed_is_wood && !is_wood_or_bark(nm))continue;
                     in_sub.insert(nb);
                     sub_q.push_back(nb);
-                    if(in_sub.size()>=3072)break;
+                    if(in_sub.size()>=sub_core_cap)break;
                 }
             }
             std::vector<Vec3> core_vec(in_sub.begin(),in_sub.end());
-            if(!seed_is_foliage && in_sub.size()<3072) {
+            if(!seed_is_foliage && in_sub.size()<sub_core_cap) {
                 std::vector<Vec3> with_fol=core_vec;
                 attach_bound_foliage(with_fol,extracted);
-                for(auto fp:with_fol)in_sub.insert(fp);
+                for(auto fp:with_fol) {
+                    if(in_sub.size()>=sub_tot_cap)break;
+                    in_sub.insert(fp);
+                }
             }
-            if(!in_sub.empty() && in_sub.size()<=4608) {
+            if(!in_sub.empty() && in_sub.size()<=sub_tot_cap) {
                 const Vec3 lorig=seed;
                 std::vector<BodyCell> local_cells;
                 local_cells.reserve(in_sub.size());
@@ -988,7 +1012,7 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
                     },
                     [](Vec3,Voxel mv){return default_voxel_mass_grams(mv);},
                     realistic_bond_strength,
-                    4608
+                    sub_tot_cap
                 );
                 if(load_res.fractured) {
                     // Only fracture when the overloaded neck is actually near the player's cut (`<= radius + 5`),
@@ -1036,6 +1060,106 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
             examined_supported.insert(examined.begin(),examined.end());
         }
     }
+
+    // Post-extraction cascade in 6-DOF mode: guarantee 100% of severed upper tree tops, branches,
+    // and orphaned crown foliage clusters collapse cleanly with ZERO floating remnants in the sky!
+    if(physics_enabled_ && rigid6d_mode_ && !extracted.empty()) {
+        std::vector<Vec3> orphan_q;
+        orphan_q.reserve(extracted.size()*2);
+        auto enqueue_neighbors_of=[&](const Vec3 p) {
+            for(auto d:dirs) {
+                const Vec3 nb{p.x+d.x,p.y+d.y,p.z+d.z};
+                if(!valid_voxel_position(nb) || extracted.contains(nb))continue;
+                const Voxel nv=read(nb);
+                const Voxel nm=material_of(nv);
+                if(!is_grain(nv) && (is_wood_or_bark(nm) || is_foliage(nm))) {
+                    orphan_q.push_back(nb);
+                }
+            }
+        };
+        for(const Vec3 ep:extracted)enqueue_neighbors_of(ep);
+
+        std::unordered_set<Vec3,Vec3Hash> verified_wood, verified_leaf;
+        for(std::size_t oqi=0;oqi<orphan_q.size();++oqi) {
+            const Vec3 oseed=orphan_q[oqi];
+            if(extracted.contains(oseed))continue;
+            const Voxel sraw=read(oseed);
+            if(sraw==air || is_grain(sraw))continue;
+            const Voxel smat=material_of(sraw);
+
+            if(is_wood_or_bark(smat)) {
+                if(verified_wood.contains(oseed) || is_anchor(oseed,sraw))continue;
+                std::vector<Vec3> w_exam;
+                auto wcomp=find_structure(oseed,[&](Vec3 p) {
+                    const Voxel v=read(p);
+                    if(is_loose_granular(v) || is_grain(v) || !structural_material(v))return StructureCell::empty;
+                    const Voxel mv=material_of(v);
+                    if(is_foliage(mv))return StructureCell::empty;
+                    if(is_anchor(p,v))return StructureCell::anchor;
+                    if(!is_wood_or_bark(mv)) {
+                        unsigned solid_n=0;
+                        for(auto d2:dirs) {
+                            const Vec3 q2{p.x+d2.x,p.y+d2.y,p.z+d2.z};
+                            if(valid_voxel_position(q2)) {
+                                const Voxel qv=read(q2);
+                                if(qv!=air && qv!=water && !is_water(qv) && !is_grain(qv))++solid_n;
+                            }
+                        }
+                        if(solid_n>=4)return StructureCell::anchor;
+                    }
+                    w_exam.push_back(p);return StructureCell::rigid;
+                },VoxelBody::max_voxels);
+
+                if(wcomp.status==StructureStatus::detached && !wcomp.cells.empty()) {
+                    std::vector<Vec3> full_top=wcomp.cells;
+                    attach_bound_foliage(full_top,extracted);
+                    for(const Vec3 fp:full_top)extracted.insert(fp);
+                    if(!emit_detached_cells(full_top))return "ERR capacity\n";
+                    for(const Vec3 fp:full_top)enqueue_neighbors_of(fp);
+                } else {
+                    verified_wood.insert(w_exam.begin(),w_exam.end());
+                }
+            } else if(is_foliage(smat)) {
+                if(verified_leaf.contains(oseed))continue;
+                // Foliage cluster is supported ONLY if connected within <= 24 leaf hops to anchored wood or ground!
+                std::vector<std::pair<Vec3,int>> lq{{oseed,0}};
+                std::unordered_set<Vec3,Vec3Hash> lvis{oseed};
+                bool leaf_supported=false;
+                for(std::size_t li=0;li<lq.size() && lvis.size()<8192;++li) {
+                    const auto [lp,ldep]=lq[li];
+                    for(auto d:dirs) {
+                        const Vec3 nb{lp.x+d.x,lp.y+d.y,lp.z+d.z};
+                        if(!valid_voxel_position(nb) || lvis.contains(nb) || extracted.contains(nb))continue;
+                        const Voxel nv=read(nb);
+                        if(nv==air || nv==water || is_water(nv) || is_grain(nv))continue;
+                        const Voxel nm=material_of(nv);
+                        if(is_wood_or_bark(nm) || (!is_foliage(nm) && structural_material(nv))) {
+                            leaf_supported=true;
+                            break;
+                        }
+                        if(is_foliage(nm) && ldep<24) {
+                            lvis.insert(nb);
+                            lq.push_back({nb,ldep+1});
+                        }
+                    }
+                    if(leaf_supported)break;
+                }
+                if(!leaf_supported) {
+                    for(const Vec3 lp:lvis) {
+                        const Voxel lv=read(lp);
+                        if(lv!=air && !is_grain(lv)) {
+                            write(lp,make_grain(material_of(lv)));
+                            spawned_grains.push_back(lp);
+                            extracted.insert(lp);
+                        }
+                    }
+                    for(const Vec3 lp:lvis)enqueue_neighbors_of(lp);
+                } else {
+                    verified_leaf.insert(lvis.begin(),lvis.end());
+                }
+            }
+        }
+    }
     // Disturbed loose granular blocks become active chunk grains, soil pit walls
     // enter soil_slump_frontier_, and breached lake/river banks wake into water frontier.
     std::vector<Vec3> wake_static_water;
@@ -1048,7 +1172,7 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
                 auto v=read(p);
                 if(is_grain(v)) {
                     spawned_grains.push_back(p);
-                } else if(v==sand || v==gravel || (rigid6d_mode_ && (v==snow || v==silt)) || (d.y>0 && (v==snow || v==silt))) {
+                } else if(is_loose_granular(v) || (rigid6d_mode_ && (v==snow || v==silt)) || (d.y>0 && (v==snow || v==silt))) {
                     write(p,make_grain(v));
                     spawned_grains.push_back(p);
                 } else if(v==water) {
@@ -1316,7 +1440,7 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                     const Voxel mv=material_of(raw_v);
                     if(is_foliage(mv) || mv==snow || mv==moss)return 110.0;
                     if(mv==red_lamp || mv==green_lamp || mv==blue_lamp)return 550.0;
-                    if(mv==peat || mv==sand || mv==gravel || mv==silt)return 1800.0;
+                    if(mv==peat || is_loose_granular(mv) || mv==silt)return 1800.0;
                     if(mv==ice)return 3200.0;
                     if(is_wood_or_bark(mv)) {
                         unsigned wood_adj=0;
@@ -1336,8 +1460,9 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                         if(valid_voxel_position(above) && w_read(above)==air && avail_energy>=90000.0)return 24000.0;
                         return 1e18;
                     }
+                    if(mv==tuff)return 160000.0;
                     if(mv==limestone || mv==sandstone || mv==terracotta)return 220000.0;
-                    return 380000.0; // stone / granite / basalt
+                    return 380000.0; // stone / granite / basalt / obsidian
                 };
 
                 struct WorldHitCand { Vec3 pos; Voxel mat; double cost; double dist2; };
@@ -1391,7 +1516,7 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                             std::vector<std::pair<Vec3,int>> q;q.reserve(core_cells.size());
                             for(auto p:core_cells)q.push_back({p,0});
                             for(std::size_t qi=0;qi<q.size() && core_cells.size()<VoxelBody::max_voxels;++qi) {
-                                const auto [cur,dep]=q[qi];if(dep>=7)continue;
+                                const auto [cur,dep]=q[qi];if(dep>=24)continue;
                                 for(auto d:dirs) {
                                     const Vec3 nb{cur.x+d.x,cur.y+d.y,cur.z+d.z};
                                     if(!valid_voxel_position(nb) || in_c.contains(nb) || taken.contains(nb))continue;
@@ -1400,7 +1525,7 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                                     bool ext_wood=false;
                                     for(auto d2:dirs) {
                                         const Vec3 wnb{nb.x+d2.x,nb.y+d2.y,nb.z+d2.z};
-                                        if(valid_voxel_position(wnb) && !in_c.contains(wnb) && is_wood_or_bark(material_of(w_read(wnb)))) {
+                                        if(valid_voxel_position(wnb) && !in_c.contains(wnb) && !taken.contains(wnb) && is_wood_or_bark(material_of(w_read(wnb)))) {
                                             ext_wood=true;break;
                                         }
                                     }
@@ -1470,7 +1595,7 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                                 bool hit_intact_continent=false;
                                 auto comp=find_structure(seed,[&](Vec3 p){
                                     auto v=w_read(p);
-                                    if(v==sand || v==gravel || is_grain(v))return StructureCell::empty;
+                                    if(is_loose_granular(v) || is_grain(v))return StructureCell::empty;
                                     if(!structural_material(v))return StructureCell::empty;
                                     const Voxel mv=material_of(v);
                                     if(!s_fol && is_foliage(mv))return StructureCell::empty;
@@ -1564,6 +1689,97 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                                 }
                                 for(auto ep:exam) {
                                     if(is_foliage(material_of(w_read(ep)))==s_fol)examined_sup_w.insert(ep);
+                                }
+                            }
+                        }
+                        if(!extracted_w.empty() || !smashed_positions.empty()) {
+                            std::vector<Vec3> oq_w;
+                            auto push_nb_w=[&](const Vec3 p) {
+                                for(auto d:dirs) {
+                                    const Vec3 nb{p.x+d.x,p.y+d.y,p.z+d.z};
+                                    if(!valid_voxel_position(nb) || extracted_w.contains(nb))continue;
+                                    const Voxel nv=w_read(nb);
+                                    const Voxel nm=material_of(nv);
+                                    if(!is_grain(nv) && (is_wood_or_bark(nm) || is_foliage(nm)))oq_w.push_back(nb);
+                                }
+                            };
+                            for(const Vec3 ep:extracted_w)push_nb_w(ep);
+                            for(const Vec3 sp:smashed_positions)push_nb_w(sp);
+                            std::unordered_set<Vec3,Vec3Hash> ver_wood_w,ver_leaf_w;
+                            for(std::size_t oi=0;oi<oq_w.size();++oi) {
+                                const Vec3 oseed=oq_w[oi];
+                                if(extracted_w.contains(oseed))continue;
+                                const Voxel sraw=w_read(oseed);
+                                if(sraw==air || is_grain(sraw))continue;
+                                const Voxel smat=material_of(sraw);
+                                if(is_wood_or_bark(smat)) {
+                                    if(ver_wood_w.contains(oseed) || world_.is_ground_anchor(oseed,sraw) || w_intact_surface_anchor(oseed,sraw))continue;
+                                    std::vector<Vec3> wex;
+                                    bool seen_anc=false;
+                                    auto wcomp=find_structure(oseed,[&](Vec3 p){
+                                        const Voxel v=w_read(p);
+                                        if(is_loose_granular(v) || is_grain(v) || !structural_material(v))return StructureCell::empty;
+                                        const Voxel mv=material_of(v);
+                                        if(is_foliage(mv))return StructureCell::empty;
+                                        if(world_.is_ground_anchor(p,v) || w_intact_surface_anchor(p,v)){seen_anc=true;return StructureCell::anchor;}
+                                        if(!is_wood_or_bark(mv)) {
+                                            unsigned solid_n=0;
+                                            for(auto d2:dirs) {
+                                                const Vec3 q2{p.x+d2.x,p.y+d2.y,p.z+d2.z};
+                                                if(valid_voxel_position(q2)) {
+                                                    const Voxel qv=w_read(q2);
+                                                    if(qv!=air && qv!=water && !is_water(qv) && !is_grain(qv))++solid_n;
+                                                }
+                                            }
+                                            if(solid_n>=4){seen_anc=true;return StructureCell::anchor;}
+                                        }
+                                        if(seen_anc && wex.size()>4096)return StructureCell::anchor;
+                                        wex.push_back(p);return StructureCell::rigid;
+                                    },VoxelBody::max_voxels);
+                                    if(wcomp.status==StructureStatus::detached && !wcomp.cells.empty()) {
+                                        std::vector<Vec3> full=wcomp.cells;
+                                        attach_foliage_w(full,extracted_w);
+                                        for(const Vec3 fp:full)extracted_w.insert(fp);
+                                        spawn_struck_component(full);
+                                        for(const Vec3 fp:full)push_nb_w(fp);
+                                    } else {
+                                        ver_wood_w.insert(wex.begin(),wex.end());
+                                    }
+                                } else if(is_foliage(smat)) {
+                                    if(ver_leaf_w.contains(oseed))continue;
+                                    std::vector<std::pair<Vec3,int>> lq{{oseed,0}};
+                                    std::unordered_set<Vec3,Vec3Hash> lvis{oseed};
+                                    bool leaf_sup=false;
+                                    for(std::size_t li=0;li<lq.size() && lvis.size()<8192;++li) {
+                                        const auto [lp,ldep]=lq[li];
+                                        for(auto d:dirs) {
+                                            const Vec3 nb{lp.x+d.x,lp.y+d.y,lp.z+d.z};
+                                            if(!valid_voxel_position(nb) || lvis.contains(nb) || extracted_w.contains(nb))continue;
+                                            const Voxel nv=w_read(nb);
+                                            if(nv==air || nv==water || is_water(nv) || is_grain(nv))continue;
+                                            const Voxel nm=material_of(nv);
+                                            if(is_wood_or_bark(nm) || (!is_foliage(nm) && structural_material(nv))) {
+                                                leaf_sup=true;break;
+                                            }
+                                            if(is_foliage(nm) && ldep<24) {
+                                                lvis.insert(nb);lq.push_back({nb,ldep+1});
+                                            }
+                                        }
+                                        if(leaf_sup)break;
+                                    }
+                                    if(!leaf_sup) {
+                                        for(const Vec3 lp:lvis) {
+                                            const Voxel lv=w_read(lp);
+                                            if(lv!=air && !is_grain(lv)) {
+                                                w_write(lp,make_grain(material_of(lv)));
+                                                new_grains.push_back(lp);
+                                                extracted_w.insert(lp);
+                                            }
+                                        }
+                                        for(const Vec3 lp:lvis)push_nb_w(lp);
+                                    } else {
+                                        ver_leaf_w.insert(lvis.begin(),lvis.end());
+                                    }
                                 }
                             }
                         }
@@ -2824,23 +3040,61 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
             if(!structural_material(sr) || st_is_anchor(seed,sr))continue;
             ++checks_done;
 
-            const bool s_fol=is_foliage(material_of(sr));
+            const Voxel seed_m=material_of(sr);
+            const bool s_fol=is_foliage(seed_m);
+            const bool s_tree=s_fol || is_wood_or_bark(seed_m);
             std::vector<Vec3> exam;
             exam.reserve(256);
             bool seen_anchor=false;
             auto comp=find_structure(seed,[&](Vec3 p){
                 auto v=st_read(p);
-                if(v==sand || v==gravel || is_grain(v))return StructureCell::empty;
+                if(is_loose_granular(v) || is_grain(v))return StructureCell::empty;
                 if(!structural_material(v))return StructureCell::empty;
-                if(!s_fol && is_foliage(material_of(v)))return StructureCell::empty;
+                const Voxel mv=material_of(v);
+                if(!s_fol && is_foliage(mv))return StructureCell::empty;
                 if(st_is_anchor(p,v)){seen_anchor=true;return StructureCell::anchor;}
-                if(seen_anchor && exam.size()>=1536)return StructureCell::anchor;
+                if(s_tree && !is_wood_or_bark(mv) && !is_foliage(mv)) {
+                    unsigned solid_n=0;
+                    for(auto d2:dirs) {
+                        const Vec3 q2{p.x+d2.x,p.y+d2.y,p.z+d2.z};
+                        if(valid_voxel_position(q2)) {
+                            const Voxel qv=st_read(q2);
+                            if(qv!=air && qv!=water && !is_water(qv) && !is_grain(qv))++solid_n;
+                        }
+                    }
+                    if(solid_n>=4){seen_anchor=true;return StructureCell::anchor;}
+                }
+                if(seen_anchor && exam.size()>=(s_tree?std::size_t(8192):std::size_t(1536)))return StructureCell::anchor;
                 exam.push_back(p);return StructureCell::rigid;
-            },4096);
+            },s_tree?VoxelBody::max_voxels:std::size_t(16384));
 
             if(comp.status==StructureStatus::detached && !comp.cells.empty()) {
-                for(auto p:comp.cells)st_extracted.insert(p);
-                emit_st_comp(comp.cells,seed);
+                std::vector<Vec3> full_st=comp.cells;
+                if(!s_fol) {
+                    std::unordered_set<Vec3,Vec3Hash> in_c(full_st.begin(),full_st.end());
+                    std::vector<std::pair<Vec3,int>> fq;fq.reserve(full_st.size());
+                    for(auto p:full_st)fq.push_back({p,0});
+                    for(std::size_t qi=0;qi<fq.size() && full_st.size()<VoxelBody::max_voxels;++qi) {
+                        const auto [cur,dep]=fq[qi];if(dep>=24)continue;
+                        for(auto d:dirs) {
+                            const Vec3 nb{cur.x+d.x,cur.y+d.y,cur.z+d.z};
+                            if(!valid_voxel_position(nb) || in_c.contains(nb) || st_extracted.contains(nb))continue;
+                            const Voxel nv=st_read(nb);
+                            if(!is_foliage(material_of(nv)) || is_grain(nv))continue;
+                            bool ext_wood=false;
+                            for(auto d2:dirs) {
+                                const Vec3 wnb{nb.x+d2.x,nb.y+d2.y,nb.z+d2.z};
+                                if(valid_voxel_position(wnb) && !in_c.contains(wnb) && !st_extracted.contains(wnb) && is_wood_or_bark(material_of(st_read(wnb)))) {
+                                    ext_wood=true;break;
+                                }
+                            }
+                            if(ext_wood)continue;
+                            in_c.insert(nb);full_st.push_back(nb);fq.push_back({nb,dep+1});
+                        }
+                    }
+                }
+                for(auto p:full_st)st_extracted.insert(p);
+                emit_st_comp(full_st,seed);
                 continue;
             }
             // Local cantilever/overhang window around `seed`: massive walls/floors outside the window

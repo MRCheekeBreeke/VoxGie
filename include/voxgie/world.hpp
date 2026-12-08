@@ -35,10 +35,35 @@ enum : Voxel { air = 0, grass = 1, dirt = 2, stone = 3, sand = 4, gravel = 5, oa
     maple_bark = 18, maple_wood = 19, maple_leaves = 20, snow = 21,
     red_lamp = 22, green_lamp = 23, blue_lamp = 24, water = 25,
     clay = 26, silt = 27, peat = 28, moss = 29, podzol = 30,
-    limestone = 31, sandstone = 32, terracotta = 33, slate = 34, granite = 35, basalt = 36, ice = 37 };
-inline constexpr Voxel max_material = ice;
+    limestone = 31, sandstone = 32, terracotta = 33, slate = 34, granite = 35, basalt = 36, ice = 37,
+    willow_bark = 38, willow_wood = 39, willow_leaves = 40,
+    acacia_bark = 41, acacia_wood = 42, acacia_leaves = 43,
+    redwood_bark = 44, redwood_wood = 45, redwood_leaves = 46,
+    cherry_bark = 47, cherry_wood = 48, cherry_leaves = 49,
+    jungle_bark = 50, jungle_wood = 51, jungle_leaves = 52,
+    larch_leaves = 53,
+    dead_bark = 54, dead_wood = 55,
+    bush_leaves = 56, flowering_bush_leaves = 57, berry_bush_leaves = 58,
+    dry_grass = 59, red_sand = 60, loam = 61, tuff = 62, obsidian = 63 };
+inline constexpr Voxel max_material = obsidian;
+static_assert(max_material < 0x40, "Solid/surface materials must stay strictly below water_base (0x40)");
 constexpr bool is_foliage(Voxel v) noexcept {
-    return v==oak_leaves || v==spruce_leaves || v==pine_leaves || v==birch_leaves || v==maple_leaves;
+    return v==oak_leaves || v==spruce_leaves || v==pine_leaves || v==birch_leaves || v==maple_leaves ||
+           v==willow_leaves || v==acacia_leaves || v==redwood_leaves || v==cherry_leaves || v==jungle_leaves ||
+           v==larch_leaves || v==bush_leaves || v==flowering_bush_leaves || v==berry_bush_leaves;
+}
+constexpr bool is_bark_material(Voxel v) noexcept {
+    return v==oak_bark || v==spruce_bark || v==pine_bark || v==birch_bark || v==maple_bark ||
+           v==willow_bark || v==acacia_bark || v==redwood_bark || v==cherry_bark || v==jungle_bark ||
+           v==dead_bark;
+}
+constexpr bool is_wood_material(Voxel v) noexcept {
+    return v==oak_wood || v==spruce_wood || v==pine_wood || v==birch_wood || v==maple_wood ||
+           v==willow_wood || v==acacia_wood || v==redwood_wood || v==cherry_wood || v==jungle_wood ||
+           v==dead_wood;
+}
+constexpr bool is_wood_or_bark_material(Voxel v) noexcept {
+    return is_bark_material(v) || is_wood_material(v);
 }
 constexpr bool is_sky_translucent(Voxel v) noexcept {
     return is_foliage(v) || v==water;
@@ -100,10 +125,27 @@ enum class Biome {
     limestone_caverns = 12,
     lush_caverns = 13,
     ice_caverns = 14,
-    basalt_depths = 15
+    basalt_depths = 15,
+    // Expanded planetary surface biomes (TerrainVersion::realistic = 10):
+    savanna = 16,
+    tropical_rainforest = 17,
+    redwood_forest = 18,
+    cherry_blossom_grove = 19,
+    larch_taiga = 20,
+    willow_fen = 21,
+    volcanic_wastes = 22,
+    red_desert = 23,
+    shrubland = 24,
+    autumn_woodland = 25,
+    oasis = 26,
+    dead_forest = 27
 };
-inline constexpr int surface_biome_count = 12;
-inline constexpr int biome_count = 16;
+inline constexpr int classic_surface_biome_count = 12;
+inline constexpr int surface_biome_count = 24;
+inline constexpr int biome_count = 28;
+constexpr bool is_subterranean_biome(Biome b) noexcept {
+    return b >= Biome::limestone_caverns && b <= Biome::basalt_depths;
+}
 struct EarthColumn {
     int ground_y = 0;         // solid ground top Y (inclusive; supports >88,480 Everest scale)
     int water_y = -1000;      // static water surface Y (inclusive) when > ground_y
@@ -170,7 +212,8 @@ int terrain_ground_height(TerrainVersion version, std::int64_t x, std::int64_t z
 Voxel terrain_ground_voxel(TerrainVersion version, Biome biome, int ground_y, std::int64_t y, bool surface_cell) noexcept;
 std::shared_ptr<const OrganicTree> cached_world_tree(TerrainVersion version, std::int64_t grid_x, std::int64_t grid_z, std::uint64_t seed = 0);
 struct DistantTreeSummary {
-    bool valid = false, conical = false;
+    bool valid = false, conical = false, dead = false;
+    std::uint8_t crown_shape = 0; // 0=dome, 1=conical, 2=flat_umbrella, 3=weeping, 4=palm_tuft, 5=columnar
     std::int64_t x = 0, base_y = 0, z = 0;
     int height = 0, crown_start = 0;
     double crown_radius = 0, trunk_radius = 1.5;
@@ -178,6 +221,17 @@ struct DistantTreeSummary {
     Voxel bark = oak_bark, leaves = oak_leaves;
 };
 DistantTreeSummary describe_world_tree(TerrainVersion version, std::int64_t grid_x, std::int64_t grid_z, std::uint64_t seed = 0) noexcept;
+
+inline constexpr int bush_grid_step = 40;
+struct DistantBushSummary {
+    bool valid = false, dead = false;
+    std::int64_t x = 0, base_y = 0, z = 0;
+    int height = 0, radius = 0;
+    Voxel bark = oak_bark, leaves = bush_leaves;
+};
+DistantBushSummary describe_world_bush(TerrainVersion version, std::int64_t grid_x, std::int64_t grid_z, std::uint64_t seed = 0) noexcept;
+OrganicTree generate_world_bush(std::int64_t grid_x, std::int64_t grid_z, std::uint64_t seed = 0, TerrainVersion version = TerrainVersion::realistic);
+std::shared_ptr<const OrganicTree> cached_world_bush(TerrainVersion version, std::int64_t grid_x, std::int64_t grid_z, std::uint64_t seed = 0);
 struct SkyOccluders {
     std::array<std::int64_t,256> all{},solid{};
 };
@@ -192,7 +246,7 @@ struct BodySpatial6D {
 };
 class World {
 public:
-    explicit World(std::size_t max_modified_chunks = 4096) : max_modified_chunks_(max_modified_chunks) {}
+    explicit World(std::size_t max_modified_chunks = 65536) : max_modified_chunks_(max_modified_chunks) {}
     // get/chunk require valid_voxel_position/valid_chunk_position respectively.
     Voxel get(Vec3 p) const;
     // Conservative fixed support for intact deep generated terrain. This is

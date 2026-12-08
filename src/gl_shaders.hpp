@@ -62,6 +62,8 @@ uniform float lod_scale;
 uniform vec3 sky_fog_color;
 uniform vec3 sun_light_color;
 uniform float ambient_floor;
+uniform float fullbright_mode;
+uniform float cave_enclosure;
 uniform vec3 sun_world_dir;
 uniform float water_time;
 varying vec4 v_pos_mat;
@@ -76,7 +78,7 @@ vec3 sample_atlas_mip_scale(float u, float v, float layer, float scale) {
     float tx=mod(floor(u*scale),tile);
     float ty=mod(floor(v*scale),tile);
     float x_off=128.0-128.0*scale;
-    vec2 uv=vec2((x_off+tx+0.5)/128.0,(layer*64.0+ty+0.5)/2368.0);
+    vec2 uv=vec2((x_off+tx+0.5)/128.0,(layer*64.0+ty+0.5)/4032.0);
     return texture2D(atlas,uv).rgb;
 }
 float shadow_ign_angle(vec2 pix) {
@@ -136,10 +138,10 @@ void main() {
     vec3 world_rel_eye=v_wrel_seam.xyz;
     float seam_blend=v_wrel_seam.w;
     int id=int(floor(material+0.5));
-    float layer=(id>=1 && id<=37)?float(id-1):7.0;
+    float layer=(id>=1 && id<=63)?float(id-1):7.0;
     vec3 cell=floor(position-normal*0.015625);
-    float u=(seam_blend>0.5)?floor(position.x):(abs(normal.x)>0.5?cell.z:cell.x);
-    float v=(seam_blend>0.5)?floor(position.z):(abs(normal.y)>0.5?cell.z:cell.y);
+    float u=abs(normal.x)>0.5?cell.z:cell.x;
+    float v=abs(normal.y)>0.5?cell.z:cell.y;
     float lod=clamp(log2(max(distance_to_eye*pixel_world_scale,1.0)),0.0,6.0);
     float m0=floor(lod);
     float scale0=exp2(-m0);
@@ -153,16 +155,34 @@ void main() {
         vec3 btint=texture2D(biome_map,clamp(biome_uv,0.002,0.998)).rgb*2.0;
         color*=mix(vec3(1.0),btint,biome_tint_strength);
     }
+    if(fullbright_mode>0.5) {
+        float fb_face=normal.y>0.5?1.0:(normal.y<-0.5?0.88:(abs(normal.x)>0.5?0.93:0.96));
+        if(seam_blend>0.5) fb_face=0.98;
+        vec3 fb_col=color*fb_face;
+        float fb_alpha=(id==25)?0.78:1.0;
+        if(unified_fog>0.5) {
+            float d_norm=clamp(distance_to_eye/max(max_distance,1.0),0.0,1.0);
+            float fb_fog=smoothstep(0.88,0.994,d_norm);
+            if(id==25) fb_alpha=mix(fb_alpha,1.0,fb_fog);
+            gl_FragColor=vec4(mix(fb_col,sky_fog_color,fb_fog),fb_alpha);
+        } else {
+            gl_FragColor=vec4(fb_col,fb_alpha);
+        }
+        return;
+    }
     float sh_vis=1.0;
     if(unified_fog>0.5) {
         vec3 wn=normalize(world_normal);
-        bool is_soft_turf=(id==1 || id==4 || id==21 || id==28 || id==29 || id==30);
+        bool is_soft_turf=(id==1 || id==2 || id==4 || id==21 || id==28 || id==29 || id==30 || id==31 || id==32 || id==59 || id==60 || id==61);
         if(seam_blend>0.5) {
-            // Ring-transition skirts bridge adjacent LOD quantization steps of the same continuous surface:
-            // shade them with surface-top normal & full AO/sunlight so clipmap ring boundaries are invisible!
-            wn=normalize(mix(wn,vec3(0.0,1.0,0.0),0.94));
-            ambient=1.0;
-            sunlight=max(sunlight,0.97);
+            if(is_soft_turf) {
+                float sk_t=(lod_scale>=1.5)?clamp((lod_scale-1.0)/9.0,0.62,0.88):0.76;
+                wn=normalize(mix(wn,vec3(0.0,1.0,0.0),sk_t));
+                ambient=mix(ambient,1.0,0.82);
+            } else {
+                // Steep rock cliffs & mountains: preserve true rock slope normal & skylight so ring seams never glow!
+                ambient=mix(ambient,0.94,0.45);
+            }
         } else if(lod_scale>=1.5 && is_soft_turf && abs(wn.y)<0.5) {
             // Smooth quantization risers on distant plains, steppes, snowfields, and dunes (preserves sharp rock cliffs!)
             float smooth_t=clamp((lod_scale-1.0)/9.0,0.48,0.88);
@@ -170,13 +190,12 @@ void main() {
             ambient=mix(ambient,1.0,smooth_t*0.78);
         }
         float hemi_shade=0.70+0.30*clamp(wn.y*0.5+0.5,0.0,1.0);
-        if(abs(wn.x)>0.5 && seam_blend<=0.5) hemi_shade*=0.94;
-        if(seam_blend>0.5) hemi_shade=1.0;
+        if(abs(wn.x)>0.5 && !(seam_blend>0.5 && is_soft_turf)) hemi_shade*=0.94;
         color*=hemi_shade*ambient;
 
         float sun_above=smoothstep(-0.04,0.14,sun_world_dir.y);
         float ndotl=max(dot(wn,sun_world_dir),0.0);
-        float is_foliage_mat=(id==8 || id==11 || id==14 || id==17 || id==20)?1.0:0.0;
+        float is_foliage_mat=(id==8 || id==11 || id==14 || id==17 || id==20 || id==40 || id==43 || id==46 || id==49 || id==52 || id==53 || (id>=56 && id<=58))?1.0:0.0;
         float eff_ndotl=mix(ndotl,max(ndotl,0.42),is_foliage_mat);
         sh_vis=(sun_above>0.01 && eff_ndotl>0.005)?sample_sun_shadow(shadow_coord.xyz,eff_ndotl):0.0;
         // Sky dome fill (cool ambient daylight even in shadow) + crisp moving directional sun beam (calibrated to ~1.04 peak, zero blowout)!
@@ -190,14 +209,16 @@ void main() {
 
         float lamp_gain=0.85+max(0.0,0.92-sun_light_color.g)*0.18;
         vec3 sky_tint=mix(sun_light_color,mix(sun_light_color,sky_fog_color*1.18,0.35),1.0-sh_vis*sun_above);
-        color*=vec3(ambient_floor)+sky_tint*sky_dome+sun_light_color*sun_beam+leaf_trans+block_light*lamp_gain;
+        // Attenuate surface ambient floor inside zero-sunlight cave interiors while preserving subtle dark eye adaptation!
+        float local_amb_floor=ambient_floor*mix(0.32,1.0,clamp(sunlight*3.0+max(block_light.r,max(block_light.g,block_light.b))*1.5,0.0,1.0));
+        color*=vec3(local_amb_floor)+sky_tint*sky_dome+sun_light_color*sun_beam+leaf_trans+block_light*lamp_gain;
     } else {
         float dir_shade=normal.y>0.5?1.0:(abs(normal.x)>0.5?0.72:0.84);
         if(lod_scale>=1.5) {
             if(normal.y<-0.5) dir_shade=0.62;
             else if(normal.y>-0.1) dir_shade=mix(dir_shade,0.93,clamp((lod_scale-1.5)/12.0,0.0,0.55));
         }
-        if(seam_blend>0.5) dir_shade=0.97;
+        if(seam_blend>0.5) dir_shade=mix(dir_shade,0.94,0.5);
         color*=dir_shade*ambient;
         float lamp_gain=0.85+max(0.0,0.92-sun_light_color.g)*0.18;
         color*=vec3(ambient_floor)+sun_light_color*sunlight+block_light*lamp_gain;
@@ -230,12 +251,16 @@ void main() {
 
         float eff_d=distance_to_eye;
         float d_norm=clamp(eff_d/max(max_distance,1.0),0.0,1.0);
-        float aerial=smoothstep(0.18,0.90,d_norm)*0.24;
+        // Never tint zero-sunlight subterranean rock walls with blue surface aerial haze!
+        float sky_exposure=clamp(sunlight*2.2*(1.0-cave_enclosure*0.92),0.0,1.0);
+        float aerial=smoothstep(0.18,0.90,d_norm)*0.24*sky_exposure;
         float horizon=smoothstep(0.84,0.992,d_norm);
         fog=clamp(aerial+horizon*(1.0-aerial),0.0,1.0);
-        if(fog>0.002 && sun_world_dir.y>-0.04) {
+        vec3 deep_cave_fog=vec3(0.007,0.008,0.011);
+        final_fog_color=mix(deep_cave_fog,sky_fog_color,clamp(max(sunlight*1.8,1.0-cave_enclosure),0.0,1.0));
+        if(fog>0.002 && sun_world_dir.y>-0.04 && sky_exposure>0.05) {
             float mie_align=pow(max(dot(normalize(world_rel_eye),sun_world_dir),0.0),6.0)*smoothstep(-0.04,0.16,sun_world_dir.y);
-            final_fog_color=mix(sky_fog_color,mix(sky_fog_color,sun_light_color,0.38),mie_align*0.26);
+            final_fog_color=mix(final_fog_color,mix(final_fog_color,sun_light_color,0.38),mie_align*0.26*sky_exposure);
         }
     } else {
         fog=clamp((distance_to_eye-max_distance*0.5)/(max_distance*0.5),0.0,1.0)*0.8;
