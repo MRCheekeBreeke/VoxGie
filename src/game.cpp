@@ -2125,6 +2125,7 @@ int main(int argc, char** argv) {
                 constexpr int bar_y = 486;
                 rect(renderer, bar_x, bar_y, bar_w, 46, {10, 20, 26, 212});
                 rect_outline(renderer, bar_x, bar_y, bar_w, 46, {74, 134, 116, 175});
+                static const std::array<std::string, 9> kSlotDigits = {"1","2","3","4","5","6","7","8","9"};
                 for (int si = 0; si < 9; ++si) {
                     const int sx = bar_x + 4 + si * slot_step;
                     const int sy = bar_y + 3;
@@ -2137,7 +2138,7 @@ int main(int argc, char** argv) {
                     if (sel) rect_outline(renderer, sx - 1, sy - 1, slot_w + 2, 42, {158, 242, 198, 210});
                     draw_voxel_iso_icon(renderer, float(sx + 20), float(sy + 23), sel ? 11.2f : 9.8f,
                                         material_atlas, hotbar_slots[std::size_t(si)]);
-                    text_shadowed(renderer, sx + 3, sy + 3, std::to_string(si + 1), 1,
+                    text_shadowed(renderer, sx + 3, sy + 3, kSlotDigits[std::size_t(si)], 1,
                                   sel ? SDL_Color{255, 238, 132, 255} : SDL_Color{146, 182, 172, 195});
                 }
 

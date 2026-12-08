@@ -205,17 +205,6 @@ LodColumnSample sample_lod_column_full(TerrainVersion version, int level,
     return out;
 }
 
-// Deterministic top world Y (exclusive, i.e. air begins at top_world) for a column
-// at LOD level >= 0 (level 0 = native 1x1 voxel, level >= 1 = 2^level x 2^level cell).
-std::int64_t sample_lod_column_top(TerrainVersion version, int level,
-                                   std::int64_t wx0, std::int64_t wz0,
-                                   std::uint64_t world_seed = 0,
-                                   int* raw_h_out = nullptr) noexcept {
-    const auto s = sample_lod_column_full(version, level, wx0, wz0, world_seed);
-    if (raw_h_out) *raw_h_out = s.raw_h;
-    return s.top_world;
-}
-
 struct CachedLodColumnGrid {
     std::array<LodColumnSample, 18 * 18> col_grid{};
     std::array<bool, 18 * 18> col_valid{};
@@ -226,8 +215,66 @@ struct CachedLodColumnGrid {
     std::vector<std::tuple<std::int64_t, std::int64_t, DistantTreeSummary>> nearby_trees;
 };
 
-std::shared_ptr<const CachedLodColumnGrid> get_cached_lod_column_grid(
-    TerrainVersion version, int level, std::int64_t lx, std::int64_t lz, std::uint64_t world_seed) {
+std::shared_ptr<const CachedLodColumnGrid> lookup_cached_lod_column_grid(
+    TerrainVersion version, int level, std::int64_t lx, std::int64_t lz,
+    std::uint64_t world_seed, bool populate_on_miss);
+
+// Deterministic top world Y (exclusive, i.e. air begins at top_world) for a column
+// at LOD level >= 0 (level 0 = native 1x1 voxel, level >= 1 = 2^level x 2^level cell).
+std::int64_t sample_lod_column_top(TerrainVersion version, int level,
+                                   std::int64_t wx0, std::int64_t wz0,
+                                   std::uint64_t world_seed = 0,
+                                   int* raw_h_out = nullptr) noexcept {
+    if (level >= 1 && version != TerrainVersion::islands &&
+        wx0 >= -coordinate_limit && wx0 < coordinate_limit &&
+        wz0 >= -coordinate_limit && wz0 < coordinate_limit) {
+        const std::int64_t s = std::int64_t{1} << level;
+        if ((wx0 & (s - 1)) == 0 && (wz0 & (s - 1)) == 0) {
+            const std::int64_t cell_x = wx0 >> level;
+            const std::int64_t cell_z = wz0 >> level;
+            const std::int64_t lx = floor_div_i64(cell_x, 16);
+            const std::int64_t lz = floor_div_i64(cell_z, 16);
+            if (const auto grid = lookup_cached_lod_column_grid(version, level, lx, lz, world_seed, false)) {
+                const int gx = int(cell_x - lx * 16);
+                const int gz = int(cell_z - lz * 16);
+                if (grid->col_valid[cidx(gx, gz)]) {
+                    const auto& cs = grid->col_grid[cidx(gx, gz)];
+                    if (raw_h_out) *raw_h_out = cs.raw_h;
+                    return cs.top_world;
+                }
+            }
+        }
+    }
+    if (version == TerrainVersion::realistic && !raw_h_out) {
+        if (level <= 0) {
+            const auto cx = std::clamp(wx0, -coordinate_limit, coordinate_limit - 1);
+            const auto cz = std::clamp(wz0, -coordinate_limit, coordinate_limit - 1);
+            int gy = 0, wy = 0;
+            EarthColumn ec{};
+            if (probe_cached_realistic_column(cx, cz, world_seed, ec)) {
+                return std::int64_t(ec.ground_y) + 1;
+            }
+            sample_realistic_lod_heights(cx, cz, 1, world_seed, gy, wy);
+            return std::int64_t(gy) + 1;
+        }
+        const std::int64_t s = std::int64_t{1} << level;
+        int gy = 0, wy = 0;
+        sample_realistic_lod_heights(wx0, wz0, s, world_seed, gy, wy);
+        std::int64_t top_w = floor_div_i64(std::int64_t(gy) + 1 + s / 2, s) * s;
+        if (wy > gy) {
+            const std::int64_t water_top = floor_div_i64(std::int64_t(wy) + 1 + (s - 1) / 2, s) * s;
+            top_w = std::min(top_w, water_top - s);
+        }
+        return top_w;
+    }
+    const auto s = sample_lod_column_full(version, level, wx0, wz0, world_seed);
+    if (raw_h_out) *raw_h_out = s.raw_h;
+    return s.top_world;
+}
+
+std::shared_ptr<const CachedLodColumnGrid> lookup_cached_lod_column_grid(
+    TerrainVersion version, int level, std::int64_t lx, std::int64_t lz,
+    std::uint64_t world_seed, bool populate_on_miss) {
     struct Entry {
         std::int64_t lx = 0x7fffffffffffffffLL;
         std::int64_t lz = 0x7fffffffffffffffLL;
@@ -247,15 +294,15 @@ std::shared_ptr<const CachedLodColumnGrid> get_cached_lod_column_grid(
 
     struct Shard {
         std::mutex m;
-        std::array<Entry, 128> slots{};
-        std::array<std::uint8_t, 32> hands{};
+        std::array<Entry, 256> slots{};
+        std::array<std::uint8_t, 64> hands{};
     };
     static std::array<Shard, 64> shards;
     const std::uint64_t h = mix64(static_cast<std::uint64_t>(lx) ^
                                   mix64(static_cast<std::uint64_t>(lz) + static_cast<std::uint64_t>(key_vl) * 0x9E3779B1u) ^
                                   world_seed);
     auto& shard = shards[h & 63u];
-    const std::size_t set_idx = static_cast<std::size_t>((h >> 6) & 31u);
+    const std::size_t set_idx = static_cast<std::size_t>((h >> 6) & 63u);
     const std::size_t base = set_idx * 4u;
     {
         std::lock_guard lock(shard.m);
@@ -267,6 +314,7 @@ std::shared_ptr<const CachedLodColumnGrid> get_cached_lod_column_grid(
             }
         }
     }
+    if (!populate_on_miss) return nullptr;
 
     const std::int64_t s = std::int64_t{1} << level;
     const std::int64_t origin_x = lx * 16 * s;
@@ -346,6 +394,11 @@ std::shared_ptr<const CachedLodColumnGrid> get_cached_lod_column_grid(
     }
     tls_entries[tls_hand++ & 15u] = entry;
     return built;
+}
+
+std::shared_ptr<const CachedLodColumnGrid> get_cached_lod_column_grid(
+    TerrainVersion version, int level, std::int64_t lx, std::int64_t lz, std::uint64_t world_seed) {
+    return lookup_cached_lod_column_grid(version, level, lx, lz, world_seed, true);
 }
 
 } // namespace
@@ -553,25 +606,37 @@ void lod_column_vertical_bounds(TerrainVersion version, int level,
         if (!found_bb) {
             struct BiomesBoundsShard {
                 std::mutex m;
-                std::array<BiomesBoundsEntry, 128> slots{};
+                std::array<BiomesBoundsEntry, 256> slots{};
+                std::array<std::uint8_t, 64> hands{};
             };
-            static std::array<BiomesBoundsShard, 32> bb_shards;
+            static std::array<BiomesBoundsShard, 64> bb_shards;
             const std::uint64_t bh = mix64(static_cast<std::uint64_t>(lx) ^
                                            mix64(static_cast<std::uint64_t>(lz) + static_cast<std::uint64_t>(level) * 0x9E3779B1u) ^
                                            world_seed);
-            auto& b_shard = bb_shards[bh & 31u];
-            const std::size_t b_idx = static_cast<std::size_t>((bh >> 5) & 127u);
+            auto& b_shard = bb_shards[bh & 63u];
+            const std::size_t b_set = static_cast<std::size_t>((bh >> 6) & 63u);
+            const std::size_t b_base = b_set * 4u;
             {
                 std::lock_guard lock(b_shard.m);
-                const auto& cur = b_shard.slots[b_idx];
-                if (cur.level == level && cur.lx == lx && cur.lz == lz && cur.seed == world_seed) {
-                    b_min = cur.min_y;
-                    b_max = cur.max_y;
-                    found_bb = true;
-                    tls_bb[tls_bb_hand++ & 15u] = cur;
+                for (std::size_t w = 0; w < 4u; ++w) {
+                    const auto& cur = b_shard.slots[b_base + w];
+                    if (cur.level == level && cur.lx == lx && cur.lz == lz && cur.seed == world_seed) {
+                        b_min = cur.min_y;
+                        b_max = cur.max_y;
+                        found_bb = true;
+                        tls_bb[tls_bb_hand++ & 15u] = cur;
+                        break;
+                    }
                 }
             }
             if (!found_bb) {
+                struct BiomesPtMemo {
+                    std::int64_t sx = 0x7fffffffffffffffLL, sz = 0x7fffffffffffffffLL;
+                    std::uint64_t seed = 0;
+                    std::int16_t gy = 0, wy = 0;
+                    std::uint8_t valid = 0;
+                };
+                thread_local std::array<BiomesPtMemo, 4096> tls_bpt{};
                 const std::int64_t wx0 = lx * cell_world;
                 const std::int64_t wz0 = lz * cell_world;
                 const int gn = (cell_world >= 128) ? 2 : 1;
@@ -580,9 +645,20 @@ void lod_column_vertical_bounds(TerrainVersion version, int level,
                     const auto sz = std::clamp(wz0 + (cell_world * iz) / gn, -coordinate_limit, coordinate_limit - 1);
                     for (int ix = 0; ix <= gn; ++ix) {
                         const auto sx = std::clamp(wx0 + (cell_world * ix) / gn, -coordinate_limit, coordinate_limit - 1);
-                        const auto c = sample_earth_column_fast(version, sx, sz, world_seed);
-                        lo = std::min(lo, int(c.ground_y));
-                        hi = std::max({hi, int(c.ground_y), int(c.water_y)});
+                        const std::uint64_t ph = mix64(static_cast<std::uint64_t>(sx) ^ mix64(static_cast<std::uint64_t>(sz) + 0x517CC1B7ULL) ^ world_seed);
+                        auto& pm = tls_bpt[ph & 4095u];
+                        int gy = 0, wy = 0;
+                        if (pm.valid && pm.sx == sx && pm.sz == sz && pm.seed == world_seed) {
+                            gy = pm.gy;
+                            wy = pm.wy;
+                        } else {
+                            const auto c = sample_earth_column_fast(version, sx, sz, world_seed);
+                            gy = int(c.ground_y);
+                            wy = int(c.water_y);
+                            pm = {sx, sz, world_seed, static_cast<std::int16_t>(gy), static_cast<std::int16_t>(wy), 1u};
+                        }
+                        lo = std::min(lo, gy);
+                        hi = std::max({hi, gy, wy});
                     }
                 }
                 const int pad = int(std::min<std::int64_t>(112, 24 + cell_world / 4));
@@ -591,7 +667,8 @@ void lod_column_vertical_bounds(TerrainVersion version, int level,
                 const BiomesBoundsEntry built{lx, lz, level, static_cast<std::int16_t>(b_min), static_cast<std::int16_t>(b_max), world_seed};
                 {
                     std::lock_guard lock(b_shard.m);
-                    b_shard.slots[b_idx] = built;
+                    const std::size_t way = b_shard.hands[b_set]++ & 3u;
+                    b_shard.slots[b_base + way] = built;
                 }
                 tls_bb[tls_bb_hand++ & 15u] = built;
             }

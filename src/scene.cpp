@@ -3478,9 +3478,15 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
     }
     if(!world_.waters().empty() && !finite_water_settled_ && grain_tick_%2==0) {
         WaterField water_field(grain_tick_/2);
+        Vec3 w_mru_coord{std::numeric_limits<std::int64_t>::max(),0,0};
+        const Chunk* w_mru_chunk=nullptr;
         auto read_water=[&](Vec3 p) {
             auto a=address_of(p);
-            return world_.chunk_ref(a.chunk)[index(a.x,a.y,a.z)];
+            if(!w_mru_chunk || !(a.chunk==w_mru_coord)) {
+                w_mru_coord=a.chunk;
+                w_mru_chunk=&world_.chunk_ref(a.chunk);
+            }
+            return (*w_mru_chunk)[index(a.x,a.y,a.z)];
         };
         for(auto p:world_.waters())water_field.set(p,water_amount(read_water(p)));
         auto units=water_field.units();

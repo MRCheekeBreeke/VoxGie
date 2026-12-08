@@ -55,6 +55,12 @@ inline constexpr int realistic_sky_top = 89600;
 
 EarthColumn sample_realistic_column(std::int64_t x, std::int64_t z, std::uint64_t seed = 0) noexcept;
 EarthColumn cached_realistic_column(std::int64_t x, std::int64_t z, std::uint64_t seed = 0) noexcept;
+bool probe_cached_realistic_column(std::int64_t x, std::int64_t z, std::uint64_t seed, EarthColumn& out) noexcept;
+void sample_realistic_heights_only(std::int64_t x, std::int64_t z, std::uint64_t seed, int& out_ground_y, int& out_water_y) noexcept;
+void sample_realistic_lod_heights(std::int64_t wx0, std::int64_t wz0, std::int64_t s, std::uint64_t seed,
+                                  int& out_ground_y, int& out_water_y) noexcept;
+const std::array<EarthColumn, chunk_edge * chunk_edge>& cached_realistic_chunk_cols(
+    std::int64_t cx, std::int64_t cz, std::uint64_t seed = 0) noexcept;
 EarthColumn sample_realistic_column_fast(std::int64_t x, std::int64_t z, std::uint64_t seed = 0) noexcept;
 EarthColumn sample_realistic_lod_cell(std::int64_t wx0, std::int64_t wz0, std::int64_t s, std::uint64_t seed = 0) noexcept;
 Biome sample_realistic_biome_3d(Vec3 pos, std::uint64_t seed = 0) noexcept;

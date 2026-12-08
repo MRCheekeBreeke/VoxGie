@@ -124,8 +124,45 @@ std::array<float,3> biome_grass_tint(TerrainVersion version, std::int64_t x, std
 struct OrganicTree {
     std::unordered_map<Vec3,Voxel,Vec3Hash> blocks;
     std::unordered_map<Vec3,std::vector<std::pair<std::size_t,Voxel>>,Vec3Hash> by_chunk;
+    std::unordered_map<Vec3,std::vector<std::int64_t>,Vec3Hash> by_column;
+    Vec3 min_chunk{1,1,1}, max_chunk{-1,-1,-1};
     int trunks=0, hollows=0, branch_levels=0;
     int ground_y=0, collar_y=0, height=0, roots=0;
+
+    bool contains_chunk_box(Vec3 c) const noexcept {
+        return c.x >= min_chunk.x && c.x <= max_chunk.x &&
+               c.y >= min_chunk.y && c.y <= max_chunk.y &&
+               c.z >= min_chunk.z && c.z <= max_chunk.z;
+    }
+    bool contains_column_xz(std::int64_t cx, std::int64_t cz) const noexcept {
+        return cx >= min_chunk.x && cx <= max_chunk.x &&
+               cz >= min_chunk.z && cz <= max_chunk.z;
+    }
+    void finalize_index() {
+        by_column.clear();
+        if (by_chunk.empty()) {
+            min_chunk = {1, 1, 1};
+            max_chunk = {-1, -1, -1};
+            return;
+        }
+        bool first = true;
+        by_column.reserve(16);
+        for (const auto& [tc, vec] : by_chunk) {
+            if (vec.empty()) continue;
+            if (first) {
+                min_chunk = max_chunk = tc;
+                first = false;
+            } else {
+                if (tc.x < min_chunk.x) min_chunk.x = tc.x;
+                if (tc.y < min_chunk.y) min_chunk.y = tc.y;
+                if (tc.z < min_chunk.z) min_chunk.z = tc.z;
+                if (tc.x > max_chunk.x) max_chunk.x = tc.x;
+                if (tc.y > max_chunk.y) max_chunk.y = tc.y;
+                if (tc.z > max_chunk.z) max_chunk.z = tc.z;
+            }
+            by_column[{tc.x, 0, tc.z}].push_back(tc.y);
+        }
+    }
 };
 OrganicTree generate_organic_tree(std::int64_t grid_x, std::int64_t grid_z, bool expanded = false, bool fuller = false, std::uint64_t seed = 0);
 OrganicTree generate_biome_tree(std::int64_t grid_x, std::int64_t grid_z, std::uint64_t seed = 0, TerrainVersion version = TerrainVersion::biomes);

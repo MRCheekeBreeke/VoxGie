@@ -150,27 +150,52 @@ std::shared_ptr<const OrganicTree> cached_organic(std::int64_t x, std::int64_t z
                                             mix(k.seed + 0x9e3779b9ULL));
         }
     };
+    const int mode = biome ? (version == TerrainVersion::realistic ? 4 : 3) : (fuller ? 2 : (expanded ? 1 : 0));
+    const CacheKey key{x, z, mode, wseed};
+
+    struct TlsEntry {
+        CacheKey key{-0x7fffffffffffffffLL, 0, -1, 0};
+        std::shared_ptr<const OrganicTree> val;
+    };
+    thread_local std::array<TlsEntry, 16> tls_org{};
+    thread_local unsigned tls_org_hand = 0;
+    for (const auto& e : tls_org) {
+        if (e.val && e.key == key) return e.val;
+    }
+
     struct Shard {
         std::mutex mutex;
         std::unordered_map<CacheKey, std::shared_ptr<const OrganicTree>, CacheKeyHash> cache;
         std::deque<CacheKey> insertion_order;
     };
-    static constexpr std::size_t shard_count = 16, shard_limit = 64;
+    static constexpr std::size_t shard_count = 32, shard_limit = 256;
     static std::array<Shard, shard_count> shards;
-    const int mode = biome ? (version == TerrainVersion::realistic ? 4 : 3) : (fuller ? 2 : (expanded ? 1 : 0));
-    const CacheKey key{x, z, mode, wseed};
     auto& s = shards[CacheKeyHash{}(key) % shard_count];
-    std::lock_guard lock(s.mutex);
-    auto it = s.cache.find(key);
-    if (it != s.cache.end()) return it->second;
+    {
+        std::lock_guard lock(s.mutex);
+        auto it = s.cache.find(key);
+        if (it != s.cache.end()) {
+            tls_org[tls_org_hand++ & 15u] = {key, it->second};
+            return it->second;
+        }
+    }
     auto result = std::make_shared<const OrganicTree>(
         biome ? generate_biome_tree(x, z, wseed, version) : generate_organic_tree(x, z, expanded, fuller, wseed));
-    if (s.cache.size() >= shard_limit) {
-        s.cache.erase(s.insertion_order.front());
-        s.insertion_order.pop_front();
+    {
+        std::lock_guard lock(s.mutex);
+        auto it = s.cache.find(key);
+        if (it != s.cache.end()) {
+            tls_org[tls_org_hand++ & 15u] = {key, it->second};
+            return it->second;
+        }
+        if (s.cache.size() >= shard_limit) {
+            s.cache.erase(s.insertion_order.front());
+            s.insertion_order.pop_front();
+        }
+        s.cache.emplace(key, result);
+        s.insertion_order.push_back(key);
     }
-    s.cache.emplace(key, result);
-    s.insertion_order.push_back(key);
+    tls_org[tls_org_hand++ & 15u] = {key, result};
     return result;
 }
 std::vector<std::shared_ptr<const OrganicTree>> organic_near(std::int64_t x, std::int64_t z, bool expanded, bool fuller, bool biome,
@@ -233,11 +258,28 @@ double ffield(double x, double z, double scale, std::uint64_t seed) noexcept {
     double tx = sx - fx0, tz = sz - fz0;
     tx = tx * tx * (3.0 - 2.0 * tx);
     tz = tz * tz * (3.0 - 2.0 * tz);
-    auto sample = [&](std::int64_t a, std::int64_t b) noexcept -> double {
-        return double(mix(static_cast<std::uint64_t>(a) ^ mix(static_cast<std::uint64_t>(b) + seed)) % 20001u) / 10000.0 - 1.0;
+
+    struct FfieldSlot {
+        std::int64_t gx = 0x7fffffffffffffffLL, gz = 0x7fffffffffffffffLL;
+        std::uint64_t seed = 0xFFFFFFFFFFFFFFFFULL;
+        double s00 = 0.0, s10 = 0.0, s01 = 0.0, s11 = 0.0;
     };
-    const double a = sample(gx, gz) * (1.0 - tx) + sample(gx + 1, gz) * tx;
-    const double b = sample(gx, gz + 1) * (1.0 - tx) + sample(gx + 1, gz + 1) * tx;
+    thread_local std::array<FfieldSlot, 256> tls_ff{};
+    auto& slot = tls_ff[static_cast<std::size_t>(((seed * 0x9E3779B97F4A7C15ULL) >> 56) & 255u)];
+    if (slot.seed != seed || slot.gx != gx || slot.gz != gz) {
+        auto sample = [&](std::int64_t a, std::int64_t b) noexcept -> double {
+            return double(mix(static_cast<std::uint64_t>(a) ^ mix(static_cast<std::uint64_t>(b) + seed)) % 20001u) / 10000.0 - 1.0;
+        };
+        slot.gx = gx;
+        slot.gz = gz;
+        slot.seed = seed;
+        slot.s00 = sample(gx, gz);
+        slot.s10 = sample(gx + 1, gz);
+        slot.s01 = sample(gx, gz + 1);
+        slot.s11 = sample(gx + 1, gz + 1);
+    }
+    const double a = slot.s00 * (1.0 - tx) + slot.s10 * tx;
+    const double b = slot.s01 * (1.0 - tx) + slot.s11 * tx;
     return a * (1.0 - tz) + b * tz;
 }
 
@@ -334,51 +376,58 @@ ElevationCore eval_earth_core(std::int64_t x, std::int64_t z, const ClimateField
     }
 
     // 5. Meandering River Network (continuous channels carving valleys & river bluffs down to water_y = 0)
-    const double r_warp_x = dx + ffield(dx, dz, 540.0, 7001) * 145.0 + ffield(dx, dz, 170.0, 7013) * 34.0;
-    const double r_warp_z = dz + ffield(dx, dz, 540.0, 7027) * 145.0 + ffield(dx, dz, 170.0, 7039) * 34.0;
-    const double r_band = std::abs(ffield(r_warp_x, r_warp_z, 1680.0, 7103));
-    // River corridor carves through lowlands, foothills, and gorges right down to base water level y = 0
-    const double valley_mask = 1.0 - smooth_range(0.0, 0.095, r_band);
-    if (valley_mask > 0.001 && spawn_open > 0.25) {
-        const double ch_width = 0.017 + 0.010 * (0.5 + 0.5 * ffield(dx, dz, 620.0, 7121));
-        const double channel_t = 1.0 - smooth_range(0.0, ch_width, r_band);
-        const double gorge_cut = smooth_range(0.0, 0.055, ch_width * 2.4 - r_band);
-        // Carve valley down toward river grade, creating dramatic cut-bank bluffs where hills meet the river!
-        const double river_bed = -10.0 - 14.0 * channel_t - 5.0 * (0.5 + 0.5 * ffield(dx, dz, 95.0, 7151)) * channel_t;
-        const double blend = std::clamp((valley_mask * 0.72 + gorge_cut * 0.28) * smooth_range(160.0, 310.0, r_origin), 0.0, 1.0);
-        base_h = base_h * (1.0 - blend) + river_bed * blend;
-        if (channel_t > 0.15 && blend > 0.65) flags |= 1u;
+    if (spawn_open > 0.25) {
+        const double r_warp_x = dx + ffield(dx, dz, 540.0, 7001) * 145.0 + ffield(dx, dz, 170.0, 7013) * 34.0;
+        const double r_warp_z = dz + ffield(dx, dz, 540.0, 7027) * 145.0 + ffield(dx, dz, 170.0, 7039) * 34.0;
+        const double r_band = std::abs(ffield(r_warp_x, r_warp_z, 1680.0, 7103));
+        const double valley_mask = 1.0 - smooth_range(0.0, 0.095, r_band);
+        if (valley_mask > 0.001) {
+            const double ch_width = 0.017 + 0.010 * (0.5 + 0.5 * ffield(dx, dz, 620.0, 7121));
+            const double channel_t = 1.0 - smooth_range(0.0, ch_width, r_band);
+            const double gorge_cut = smooth_range(0.0, 0.055, ch_width * 2.4 - r_band);
+            const double river_bed = -10.0 - 14.0 * channel_t - 5.0 * (0.5 + 0.5 * ffield(dx, dz, 95.0, 7151)) * channel_t;
+            const double blend = std::clamp((valley_mask * 0.72 + gorge_cut * 0.28) * smooth_range(160.0, 310.0, r_origin), 0.0, 1.0);
+            base_h = base_h * (1.0 - blend) + river_bed * blend;
+            if (channel_t > 0.15 && blend > 0.65) flags |= 1u;
+        }
     }
 
     // 6. Incised Ravines & Gullies (Овраги и балки — sharp erosional cuts -12..-44 voxels)
-    const double gx_w = dx + ffield(dx, dz, 190.0, 7307) * 38.0;
-    const double gz_w = dz + ffield(dx, dz, 190.0, 7321) * 38.0;
-    const double gully_f = std::abs(ffield(gx_w, gz_w, 410.0, 7333));
-    const double gully_gate = smooth_range(0.18, 0.52, ffield(dx, dz, 760.0, 7349)) * smooth_range(165.0, 300.0, r_origin);
-    if (gully_f < 0.055 && gully_gate > 0.02 && !(flags & 1u)) {
-        const double gt = 1.0 - smooth_range(0.0, 0.055, gully_f);
-        // Steep V/U ravine wall profile
-        const double ravine_cut = (gt * gt * (34.0 + 16.0 * macro_orogeny)) * gully_gate;
-        base_h -= ravine_cut;
-        if (ravine_cut > 6.5) flags |= 4u;
+    if (!(flags & 1u) && r_origin > 165.0) {
+        const double gully_gate = smooth_range(0.18, 0.52, ffield(dx, dz, 760.0, 7349)) * smooth_range(165.0, 300.0, r_origin);
+        if (gully_gate > 0.02) {
+            const double gx_w = dx + ffield(dx, dz, 190.0, 7307) * 38.0;
+            const double gz_w = dz + ffield(dx, dz, 190.0, 7321) * 38.0;
+            const double gully_f = std::abs(ffield(gx_w, gz_w, 410.0, 7333));
+            if (gully_f < 0.055) {
+                const double gt = 1.0 - smooth_range(0.0, 0.055, gully_f);
+                const double ravine_cut = (gt * gt * (34.0 + 16.0 * macro_orogeny)) * gully_gate;
+                base_h -= ravine_cut;
+                if (ravine_cut > 6.5) flags |= 4u;
+            }
+        }
     }
 
     // 7. Micro-relief: Hummocks/Tussocks (Кочки +2..+7) & Pits/Hollows/Sinkholes (Ямы -6..-24)
-    const double hum_cell = ffield(dx, dz, 17.0, 7507);
     const double hum_patch = smooth_range(0.05, 0.45, cf.moist) + 0.45 * smooth_range(-0.28, -0.45, cf.temp);
-    if (hum_cell > 0.32 && hum_patch > 0.12 && !(flags & 1u)) {
-        const double kh = smooth_range(0.32, 0.88, hum_cell) * (3.2 + 3.8 * std::min(1.0, hum_patch)) * spawn_open;
-        base_h += kh;
-        if (kh >= 2.0) flags |= 16u;
+    if (hum_patch > 0.12 && !(flags & 1u) && spawn_open > 0.0) {
+        const double hum_cell = ffield(dx, dz, 17.0, 7507);
+        if (hum_cell > 0.32) {
+            const double kh = smooth_range(0.32, 0.88, hum_cell) * (3.2 + 3.8 * std::min(1.0, hum_patch)) * spawn_open;
+            base_h += kh;
+            if (kh >= 2.0) flags |= 16u;
+        }
     }
 
-    const double pit_cell = ffield(dx, dz, 64.0, 7603);
-    const double pit_fine = ffield(dx, dz, 29.0, 7621);
-    if (pit_cell < -0.56 && spawn_open > 0.45 && !(flags & 1u)) {
-        const double karst_boost = (cf.lith < -0.30) ? 1.65 : 1.0;
-        const double pit_depth = smooth_range(-0.56, -0.90, pit_cell) * (11.0 + 7.0 * std::abs(pit_fine)) * karst_boost;
-        base_h -= pit_depth;
-        if (pit_depth >= 4.5) flags |= 32u;
+    if (spawn_open > 0.45 && !(flags & 1u)) {
+        const double pit_cell = ffield(dx, dz, 64.0, 7603);
+        if (pit_cell < -0.56) {
+            const double pit_fine = ffield(dx, dz, 29.0, 7621);
+            const double karst_boost = (cf.lith < -0.30) ? 1.65 : 1.0;
+            const double pit_depth = smooth_range(-0.56, -0.90, pit_cell) * (11.0 + 7.0 * std::abs(pit_fine)) * karst_boost;
+            base_h -= pit_depth;
+            if (pit_depth >= 4.5) flags |= 32u;
+        }
     }
 
     // Gentle natural micro-undulation everywhere
@@ -397,18 +446,30 @@ ElevationCore eval_earth_core(std::int64_t x, std::int64_t z, const ClimateField
             const double d_tarn = std::hypot(dx - cx, dz - cz);
             const double r_tarn = 26.0 + double((cseed >> 24) % 24u); // 26..49 voxels, well inside 72-voxel cell margin!
             if (d_tarn < r_tarn + 16.0) {
-                const auto c_cf = sample_climate(static_cast<std::int64_t>(cx), static_cast<std::int64_t>(cz));
-                if (c_cf.moist > -0.12 && c_cf.uplift > -0.10) {
-                    // Deterministic flat water mirror anchored strictly to cell center elevation
-                    double center_ref = 11.0 + c_cf.uplift * 34.0 + ffield(c_cf.wx, c_cf.wz, 480.0, 5003) * 14.0;
-                    const double c_r_orig = std::hypot(cx, cz);
-                    const double c_orog = smooth_range(1080.0, 1560.0, c_r_orig);
-                    const double c_mtn = smooth_range(0.10, 0.58, c_cf.uplift) * c_orog;
-                    if (c_mtn > 0.001) {
-                        const double cr1 = ridge_noise(c_cf.wx, c_cf.wz, 1280.0, 6007);
-                        center_ref += cr1 * 165.0 * c_mtn;
+                struct TarnMemo {
+                    std::int64_t cgx = 0x7fffffffffffffffLL, cgz = 0x7fffffffffffffffLL;
+                    int tarn_surface = -9999; // -1 if dry/rejected
+                };
+                thread_local std::array<TarnMemo, 32> tls_tarn{};
+                auto& tm = tls_tarn[static_cast<std::size_t>((cseed >> 40) & 31u)];
+                int tarn_surface = tm.tarn_surface;
+                if (tm.cgx != cgx || tm.cgz != cgz) {
+                    tarn_surface = -1;
+                    const auto c_cf = sample_climate(static_cast<std::int64_t>(cx), static_cast<std::int64_t>(cz));
+                    if (c_cf.moist > -0.12 && c_cf.uplift > -0.10) {
+                        double center_ref = 11.0 + c_cf.uplift * 34.0 + ffield(c_cf.wx, c_cf.wz, 480.0, 5003) * 14.0;
+                        const double c_r_orig = std::hypot(cx, cz);
+                        const double c_orog = smooth_range(1080.0, 1560.0, c_r_orig);
+                        const double c_mtn = smooth_range(0.10, 0.58, c_cf.uplift) * c_orog;
+                        if (c_mtn > 0.001) {
+                            const double cr1 = ridge_noise(c_cf.wx, c_cf.wz, 1280.0, 6007);
+                            center_ref += cr1 * 165.0 * c_mtn;
+                        }
+                        tarn_surface = std::clamp(static_cast<int>(std::floor(center_ref)) - 2, 4, 240);
                     }
-                    const int tarn_surface = std::clamp(static_cast<int>(std::floor(center_ref)) - 2, 4, 240);
+                    tm = {cgx, cgz, tarn_surface};
+                }
+                if (tarn_surface >= 0) {
                     const double rim_blend = 1.0 - smooth_range(r_tarn * 0.55, r_tarn + 14.0, d_tarn);
                     const double bowl = 1.0 - smooth_range(0.0, r_tarn, d_tarn);
                     const double target_bed = double(tarn_surface) + 3.5 - bowl * (13.0 + double((cseed >> 32) % 9u));
@@ -423,8 +484,10 @@ ElevationCore eval_earth_core(std::int64_t x, std::int64_t z, const ClimateField
     }
 
     // Blend spawn meadow smoothly inside r < 285 and enforce sky-rig safety cap inside r < 1080
-    const double spawn_meadow = 9.0 + ffield(dx, dz, 72.0, 7901) * 4.5 + ffield(dx, dz, 28.0, 7919) * 1.5;
-    base_h = spawn_meadow * (1.0 - spawn_open) + base_h * spawn_open;
+    if (spawn_open < 1.0) {
+        const double spawn_meadow = 9.0 + ffield(dx, dz, 72.0, 7901) * 4.5 + ffield(dx, dz, 28.0, 7919) * 1.5;
+        base_h = spawn_meadow * (1.0 - spawn_open) + base_h * spawn_open;
+    }
     if (r_origin < 1120.0) {
         const double near_cap = 110.0 + 315.0 * smooth_range(1040.0, 1120.0, r_origin);
         if (base_h > near_cap) base_h = near_cap;
@@ -911,27 +974,23 @@ BiomeTreePlan plan_biome_tree(std::int64_t gx, std::int64_t gz,
         return out;
     }
     const auto x = std::int64_t(std::floor(xx)), z = std::int64_t(std::floor(zz));
-    const auto col = sample_earth_column(version, x, z, wseed);
+    EarthColumn col{};
+    if (is_real) {
+        if (!probe_cached_realistic_column(x, z, wseed, col)) {
+            int rgy = 0, rwy = 0;
+            sample_realistic_heights_only(x, z, wseed, rgy, rwy);
+            if (rwy > rgy || rgy < -48 || rgy > 11800) return out;
+            col = sample_realistic_column(x, z, wseed);
+        }
+    } else {
+        col = sample_earth_column(version, x, z, wseed);
+    }
     const int ground_y = col.ground_y;
     const int max_tree_elev = is_real ? 11800 : 240;
     const int max_tree_slope = is_real ? 8 : 5;
     // Never spawn underwater, above alpine treeline, or on sheer cliffs / water edges.
     if (col.water_y > ground_y || ground_y < -48 || ground_y > max_tree_elev || int(col.slope) >= max_tree_slope) return out;
-    {
-        const auto c_nx = sample_earth_column(version, x - 4, z, wseed);
-        const auto c_px = sample_earth_column(version, x + 4, z, wseed);
-        const auto c_nz = sample_earth_column(version, x, z - 4, wseed);
-        const auto c_pz = sample_earth_column(version, x, z + 4, wseed);
-        if (c_nx.water_y > c_nx.ground_y || c_px.water_y > c_px.ground_y ||
-            c_nz.water_y > c_nz.ground_y || c_pz.water_y > c_pz.ground_y) {
-            return out;
-        }
-        const int max_foot_diff = is_real ? 14 : 9;
-        if (std::abs(c_px.ground_y - c_nx.ground_y) > max_foot_diff ||
-            std::abs(c_pz.ground_y - c_nz.ground_y) > max_foot_diff) {
-            return out;
-        }
-    }
+
     const auto biome = col.biome;
     const auto choice = mix(std::uint64_t(gx) ^ mix(std::uint64_t(gz) + (11233ULL ^ sm)));
     if (biome == Biome::desert || biome == Biome::glacier) return out;
@@ -940,6 +999,30 @@ BiomeTreePlan plan_biome_tree(std::int64_t gx, std::int64_t gz,
     if (biome == Biome::alpine && (ground_y > (is_real ? 11200 : 220) || choice % 3 != 0)) return out;
     if (biome == Biome::steppe && choice % 6 != 0) return out;
     if (biome == Biome::wetland && choice % 3 == 0) return out;
+
+    {
+        auto sample_foot_heights = [&](std::int64_t sx, std::int64_t sz, int& gy, int& wy) noexcept {
+            if (is_real) {
+                sample_realistic_heights_only(sx, sz, wseed, gy, wy);
+            } else {
+                const auto c = sample_earth_column(version, sx, sz, wseed);
+                gy = c.ground_y;
+                wy = c.water_y;
+            }
+        };
+        int nx_gy = 0, nx_wy = 0, px_gy = 0, px_wy = 0;
+        sample_foot_heights(x - 4, z, nx_gy, nx_wy);
+        if (nx_wy > nx_gy) return out;
+        sample_foot_heights(x + 4, z, px_gy, px_wy);
+        if (px_wy > px_gy) return out;
+        const int max_foot_diff = is_real ? 14 : 9;
+        if (std::abs(px_gy - nx_gy) > max_foot_diff) return out;
+        int nz_gy = 0, nz_wy = 0, pz_gy = 0, pz_wy = 0;
+        sample_foot_heights(x, z - 4, nz_gy, nz_wy);
+        if (nz_wy > nz_gy) return out;
+        sample_foot_heights(x, z + 4, pz_gy, pz_wy);
+        if (pz_wy > pz_gy || std::abs(pz_gy - nz_gy) > max_foot_diff) return out;
+    }
 
     int species = 0;
     if (biome == Biome::taiga) species = (choice % 5 == 0 ? 1 : choice % 2 ? 3 : 4);
@@ -1105,7 +1188,7 @@ std::shared_ptr<const OrganicTree> cached_world_tree(TerrainVersion version, std
         return (t && !t->blocks.empty()) ? t : std::shared_ptr<const OrganicTree>{};
     }
     if(version==TerrainVersion::biomes || version==TerrainVersion::realistic) {
-        if(!plan_biome_tree(gx,gz,wseed,version).valid) return {};
+        if(!describe_world_tree(version,gx,gz,wseed).valid) return {};
         return cached_organic(gx,gz,true,false,true,wseed,version);
     }
     const std::uint64_t sm = wseed == 0 ? 0ULL : mix(wseed ^ 0xA5A5F0F012345678ULL);
@@ -1128,27 +1211,31 @@ DistantTreeSummary describe_world_tree(TerrainVersion version, std::int64_t gx, 
         DistantTreeSummary summary{};
     };
     const int ver_id = static_cast<int>(version);
-    thread_local std::array<TreeSummaryEntry, 8> tls_trees{};
+    thread_local std::array<TreeSummaryEntry, 16> tls_trees{};
     thread_local unsigned tls_hand = 0;
     for(const auto& e : tls_trees) {
         if(e.ver == ver_id && e.gx == gx && e.gz == gz && e.seed == wseed) return e.summary;
     }
     struct Shard {
         std::mutex m;
-        std::array<TreeSummaryEntry, 128> slots{};
+        std::array<TreeSummaryEntry, 256> slots{};
+        std::array<std::uint8_t, 64> hands{};
     };
     static std::array<Shard, 64> shards;
     const std::uint64_t h = mix(static_cast<std::uint64_t>(gx) ^
                                 mix(static_cast<std::uint64_t>(gz) + static_cast<std::uint64_t>(ver_id) * 0x9E3779B1u) ^
                                 wseed);
     auto& shard = shards[h & 63u];
-    const std::size_t idx = static_cast<std::size_t>((h >> 6) & 127u);
+    const std::size_t set_idx = static_cast<std::size_t>((h >> 6) & 63u);
+    const std::size_t base_slot = set_idx * 4u;
     {
         std::lock_guard lock(shard.m);
-        const auto& s = shard.slots[idx];
-        if(s.ver == ver_id && s.gx == gx && s.gz == gz && s.seed == wseed) {
-            tls_trees[tls_hand++ & 7u] = s;
-            return s.summary;
+        for(std::size_t w = 0; w < 4u; ++w) {
+            const auto& s = shard.slots[base_slot + w];
+            if(s.ver == ver_id && s.gx == gx && s.gz == gz && s.seed == wseed) {
+                tls_trees[tls_hand++ & 15u] = s;
+                return s.summary;
+            }
         }
     }
 
@@ -1207,9 +1294,10 @@ DistantTreeSummary describe_world_tree(TerrainVersion version, std::int64_t gx, 
     const TreeSummaryEntry built{gx, gz, ver_id, wseed, computed};
     {
         std::lock_guard lock(shard.m);
-        shard.slots[idx] = built;
+        const std::size_t way = shard.hands[set_idx]++ & 3u;
+        shard.slots[base_slot + way] = built;
     }
-    tls_trees[tls_hand++ & 7u] = built;
+    tls_trees[tls_hand++ & 15u] = built;
     return computed;
 }
 OrganicTree generate_organic_tree(std::int64_t gx, std::int64_t gz, bool expanded, bool fuller, std::uint64_t wseed) {
@@ -1335,6 +1423,7 @@ OrganicTree generate_organic_tree(std::int64_t gx, std::int64_t gz, bool expande
     for(const auto& [position,material]:tree.blocks) {
         auto a=address_of(position);tree.by_chunk[a.chunk].push_back({index(a.x,a.y,a.z),material});
     }
+    tree.finalize_index();
     return tree;
 }
 OrganicTree generate_biome_tree(std::int64_t gx, std::int64_t gz, std::uint64_t wseed, TerrainVersion version) {
@@ -1947,6 +2036,7 @@ OrganicTree generate_biome_tree(std::int64_t gx, std::int64_t gz, std::uint64_t 
         const auto a = address_of(p);
         tree.by_chunk[a.chunk].push_back({index(a.x, a.y, a.z), v});
     }
+    tree.finalize_index();
     return tree;
 }
 std::size_t Vec3Hash::operator()(const Vec3& p) const noexcept {
@@ -2224,6 +2314,7 @@ SkyOccluders World::compute_procedural_sky_layers(std::int64_t x,std::int64_t z)
     if(terrain_ == TerrainVersion::realistic) {
         const std::int64_t wx0 = x * chunk_edge;
         const std::int64_t wz0 = z * chunk_edge;
+        const auto& rcols = cached_realistic_chunk_cols(x, z, seed_);
         const int min_gy = realistic_chunk_min_ground_y(x, z, seed_);
         const int max_sy = realistic_chunk_max_surf_y(x, z, seed_);
         if(min_gy < 13500) {
@@ -2231,16 +2322,24 @@ SkyOccluders World::compute_procedural_sky_layers(std::int64_t x,std::int64_t z)
             const std::int64_t gz0 = floor_div(wz0 + 8, 80);
             for(std::int64_t dz = -1; dz <= 1; ++dz) {
                 for(std::int64_t dx = -1; dx <= 1; ++dx) {
+                    const auto desc = describe_world_tree(TerrainVersion::realistic, gx0 + dx, gz0 + dz, seed_);
+                    if(!desc.valid) continue;
+                    const double reach = desc.crown_radius + std::abs(desc.lean_x) + std::abs(desc.lean_z) + 32.0;
+                    if(double(wx0 + 16) < double(desc.x) - reach || double(wx0) > double(desc.x) + reach ||
+                       double(wz0 + 16) < double(desc.z) - reach || double(wz0) > double(desc.z) + reach) {
+                        continue;
+                    }
                     const auto tree = cached_world_tree(TerrainVersion::realistic, gx0 + dx, gz0 + dz, seed_);
-                    if(!tree || tree->blocks.empty()) continue;
-                    auto it = tree->by_chunk.find({x, 0, z});
-                    (void)it;
-                    for(const auto& [tc, vec] : tree->by_chunk) {
-                        if(tc.x != x || tc.z != z || vec.empty()) continue;
-                        const std::int64_t base_y = tc.y * chunk_edge;
+                    if(!tree || !tree->contains_column_xz(x, z)) continue;
+                    auto col_it = tree->by_column.find({x, 0, z});
+                    if(col_it == tree->by_column.end()) continue;
+                    for(const std::int64_t cy : col_it->second) {
+                        const std::int64_t base_y = cy * chunk_edge;
                         if(base_y + chunk_edge - 1 < std::int64_t(min_gy) - 6 ||
                            base_y > std::int64_t(max_sy) + 224) continue;
-                        for(const auto& [idx, tv] : vec) {
+                        auto ch_it = tree->by_chunk.find({x, cy, z});
+                        if(ch_it == tree->by_chunk.end()) continue;
+                        for(const auto& [idx, tv] : ch_it->second) {
                             const int lx = int(idx & 15u);
                             const int lz = int((idx >> 4) & 15u);
                             const int ly = int((idx >> 8) & 15u);
@@ -2256,7 +2355,7 @@ SkyOccluders World::compute_procedural_sky_layers(std::int64_t x,std::int64_t z)
         for(int lz = 0; lz < chunk_edge; ++lz) {
             for(int lx = 0; lx < chunk_edge; ++lx) {
                 const auto n = std::size_t(lx + 16 * lz);
-                const EarthColumn col = cached_realistic_column(wx0 + lx, wz0 + lz, seed_);
+                const EarthColumn& col = rcols[n];
                 std::int64_t all_y = result.all[n];
                 std::int64_t sol_y = result.solid[n];
                 if(col.water_y > col.ground_y) {
@@ -2309,12 +2408,16 @@ SkyOccluders World::compute_procedural_sky_layers(std::int64_t x,std::int64_t z)
             }
         }
         for(const auto& tree : organic_near(x * chunk_edge + 8, z * chunk_edge + 8, true, false, true)) {
-            for(const auto& [tc, vec] : tree->by_chunk) {
-                if(tc.x != x || tc.z != z || vec.empty()) continue;
-                const std::int64_t base_y = tc.y * chunk_edge;
+            if(!tree->contains_column_xz(x, z)) continue;
+            auto col_it = tree->by_column.find({x, 0, z});
+            if(col_it == tree->by_column.end()) continue;
+            for(const std::int64_t cy : col_it->second) {
+                const std::int64_t base_y = cy * chunk_edge;
                 if(base_y > std::int64_t(cec->max_surf_y) + 224 ||
                    base_y + chunk_edge - 1 < std::int64_t(cec->min_ground_y) - 16) continue;
-                for(const auto& [idx, tv] : vec) {
+                auto ch_it = tree->by_chunk.find({x, cy, z});
+                if(ch_it == tree->by_chunk.end()) continue;
+                for(const auto& [idx, tv] : ch_it->second) {
                     const int lx = int(idx & 15u);
                     const int lz = int((idx >> 4) & 15u);
                     const int ly = int((idx >> 8) & 15u);
@@ -2409,14 +2512,24 @@ std::optional<SkyOccluders> World::sky_layers(std::int64_t x,std::int64_t z) con
         bottom_cy = floor_div(min_gy, chunk_edge) - 2;
         max_unmod_cy = floor_div(max_sy, chunk_edge);
         if(min_gy < 13500) {
-            const std::int64_t gx0 = floor_div(x * chunk_edge + 8, 80);
-            const std::int64_t gz0 = floor_div(z * chunk_edge + 8, 80);
+            const std::int64_t wx0 = x * chunk_edge;
+            const std::int64_t wz0 = z * chunk_edge;
+            const std::int64_t gx0 = floor_div(wx0 + 8, 80);
+            const std::int64_t gz0 = floor_div(wz0 + 8, 80);
             for(std::int64_t dz = -1; dz <= 1; ++dz) {
                 for(std::int64_t dx = -1; dx <= 1; ++dx) {
+                    const auto desc = describe_world_tree(TerrainVersion::realistic, gx0 + dx, gz0 + dz, seed_);
+                    if(!desc.valid) continue;
+                    const double reach = desc.crown_radius + std::abs(desc.lean_x) + std::abs(desc.lean_z) + 32.0;
+                    if(double(wx0 + 16) < double(desc.x) - reach || double(wx0) > double(desc.x) + reach ||
+                       double(wz0 + 16) < double(desc.z) - reach || double(wz0) > double(desc.z) + reach) {
+                        continue;
+                    }
                     const auto tree = cached_world_tree(TerrainVersion::realistic, gx0 + dx, gz0 + dz, seed_);
-                    if(!tree || tree->blocks.empty()) continue;
-                    for(const auto& [tc, vec] : tree->by_chunk) {
-                        if(tc.x == x && tc.z == z && !vec.empty()) max_unmod_cy = std::max(max_unmod_cy, tc.y);
+                    if(!tree || !tree->contains_column_xz(x, z)) continue;
+                    auto col_it = tree->by_column.find({x, 0, z});
+                    if(col_it != tree->by_column.end()) {
+                        for(const std::int64_t cy : col_it->second) max_unmod_cy = std::max(max_unmod_cy, cy);
                     }
                 }
             }
@@ -2427,8 +2540,10 @@ std::optional<SkyOccluders> World::sky_layers(std::int64_t x,std::int64_t z) con
         bottom_cy = std::max<std::int64_t>(-11, floor_div(cec->min_ground_y, chunk_edge) - 2);
         max_unmod_cy = floor_div(cec->max_surf_y, chunk_edge);
         for(const auto& tree : organic_near(x * chunk_edge + 8, z * chunk_edge + 8, true, false, true)) {
-            for(const auto& [tc, vec] : tree->by_chunk) {
-                if(tc.x == x && tc.z == z && !vec.empty()) max_unmod_cy = std::max(max_unmod_cy, tc.y);
+            if(!tree->contains_column_xz(x, z)) continue;
+            auto col_it = tree->by_column.find({x, 0, z});
+            if(col_it != tree->by_column.end()) {
+                for(const std::int64_t cy : col_it->second) max_unmod_cy = std::max(max_unmod_cy, cy);
             }
         }
         top_cy = max_unmod_cy;

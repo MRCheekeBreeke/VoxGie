@@ -413,18 +413,60 @@ class Network {
         std::deque<Vec3> sky_refresh;
         std::unordered_set<Vec3,Vec3Hash> sky_queued;
         auto queue_sky=[&](Vec3 c) {c.y=0;if(sky_queued.insert(c).second)sky_refresh.push_back(c);};
-        auto parse_sky=[&](const std::string& data,bool filtered) -> std::shared_ptr<const SkyColumn> {
-            std::istringstream in(data);std::string tag,extra;auto column=std::make_shared<SkyColumn>();
-            if(!(in>>tag) || tag!="OK")return {};
-            auto read_heights=[&](auto& values) {for(auto& h:values)if(!(in>>h) || h < -vertical_coordinate_limit-1 || h>=vertical_coordinate_limit)return false;return true;};
+        auto parse_sky=[&](std::string_view data,bool filtered) -> std::shared_ptr<const SkyColumn> {
+            const char* p=data.data();
+            const char* const end=p+data.size();
+            auto skip_ws=[&]() noexcept {
+                while(p<end && (*p==' ' || *p=='\t' || *p=='\r' || *p=='\n'))++p;
+            };
+            skip_ws();
+            if(end-p<2 || p[0]!='O' || p[1]!='K' || (end-p>2 && p[2]!=' ' && p[2]!='\t' && p[2]!='\r' && p[2]!='\n'))return {};
+            p+=2;
+            auto column=std::make_shared<SkyColumn>();
+            auto read_heights=[&](auto& values) noexcept -> bool {
+                for(auto& h:values) {
+                    skip_ws();
+                    if(p>=end)return false;
+                    auto [next,ec]=std::from_chars(p,end,h);
+                    if(ec!=std::errc{} || next==p || h < -vertical_coordinate_limit-1 || h>=vertical_coordinate_limit)return false;
+                    p=next;
+                }
+                return true;
+            };
             if(!read_heights(column->heights))return {};
             if(filtered) {
                 if(!read_heights(column->solid))return {};
                 for(std::size_t i=0;i<256;++i)if(column->solid[i]>column->heights[i])return {};
                 column->filtered=true;
             }
-            if(in>>extra)return {};
+            skip_ws();
+            if(p!=end)return {};
             return column;
+        };
+        static constexpr auto kHexLut = []() constexpr {
+            std::array<std::int8_t,256> lut{};
+            for(auto& v:lut)v=-1;
+            for(int c='0';c<='9';++c)lut[static_cast<std::size_t>(c)]=static_cast<std::int8_t>(c-'0');
+            for(int c='a';c<='f';++c)lut[static_cast<std::size_t>(c)]=static_cast<std::int8_t>(c-'a'+10);
+            return lut;
+        }();
+        auto decode_dense_hex_chunk=[&](std::string_view payload) -> std::shared_ptr<CachedChunk> {
+            if(payload.size()!=chunk_volume*2)return {};
+            auto dense=std::make_shared<CachedChunk>();
+            const auto* raw=reinterpret_cast<const unsigned char*>(payload.data());
+            Voxel* dst=dense->blocks.data();
+            unsigned char non_zero=0;
+            for(std::size_t i=0;i<chunk_volume;++i) {
+                const int hi=kHexLut[raw[i*2]];
+                const int lo=kHexLut[raw[i*2+1]];
+                const int val=(hi<<4)|lo;
+                if((hi|lo)<0 || val>max_material)return {};
+                dst[i]=static_cast<Voxel>(val);
+                non_zero|=static_cast<unsigned char>(val);
+            }
+            dense->empty=(non_zero==0);
+            if(!dense->empty)dense->index_lamps();
+            return dense;
         };
         auto refresh_sky=[&](Vec3 c) {
             if(!sky_supported)return true;
@@ -888,28 +930,36 @@ class Network {
                         batch_req.items.push_back({ec,-1,need_sky});
                     }
                 } else {
-                    auto push_batch_item=[&](Vec3 t) {
-                        const Vec3 skey{t.x,0,t.z};
-                        const bool need_sky=sky_supported && !has_cached_sky(t) &&
-                                            !pending_sky.contains(skey) && batch_sky_cols.insert(skey).second;
-                        std::int64_t kn=-1;
-                        if(auto it=chunks.find(t); it!=chunks.end()) kn=it->second.revision;
-                        batch_req.items.push_back({t,kn,need_sky});
-                    };
-                    push_batch_item(target);
-                    while(batch_req.items.size()<128) {
-                        bool urgent_interrupt=false;
-                        {
-                            std::lock_guard lock(mutex_);
-                            const auto jump = std::abs(centre_.x-scan_centre.x) +
-                                              std::abs(centre_.y-scan_centre.y) +
-                                              std::abs(centre_.z-scan_centre.z);
-                            urgent_interrupt=!edits_.empty() || radius_!=scan_radius || jump>4;
+                    std::vector<Vec3> batch_coords;
+                    batch_coords.reserve(128);
+                    batch_coords.push_back(target);
+                    while(batch_coords.size()<128) {
+                        if((batch_coords.size()&31u)==0u) {
+                            bool urgent_interrupt=false;
+                            {
+                                std::lock_guard lock(mutex_);
+                                const auto jump = std::abs(centre_.x-scan_centre.x) +
+                                                  std::abs(centre_.y-scan_centre.y) +
+                                                  std::abs(centre_.z-scan_centre.z);
+                                urgent_interrupt=!edits_.empty() || radius_!=scan_radius || jump>4;
+                            }
+                            if(urgent_interrupt) break;
                         }
-                        if(urgent_interrupt) break;
                         Vec3 next_t{};
                         if(!pull_next_missing(next_t)) break;
-                        push_batch_item(next_t);
+                        batch_coords.push_back(next_t);
+                    }
+                    {
+                        // Single cache_mutex_ lock for all 128 chunks instead of 128 separate lock/unlock cycles!
+                        std::lock_guard clock_guard(cache_mutex_);
+                        for(Vec3 t:batch_coords) {
+                            const Vec3 skey{t.x,0,t.z};
+                            const bool need_sky=sky_supported && live_cache_.sky_column(t)==nullptr &&
+                                                !pending_sky.contains(skey) && batch_sky_cols.insert(skey).second;
+                            std::int64_t kn=-1;
+                            if(auto it=chunks.find(t); it!=chunks.end()) kn=it->second.revision;
+                            batch_req.items.push_back({t,kn,need_sky});
+                        }
                     }
                 }
 
@@ -992,35 +1042,47 @@ class Network {
             }
             const bool missing_sky=sky_supported && (editing || !has_cached_sky(target));
 
-            // Fast 4-way TCP pipelining for non-TLS remote CHUNK_ENTITY once protocol support is confirmed:
+            // Fast 8-way TCP pipelining for non-TLS remote streaming:
+            // Commands 0..N-2 use compact CHUNK_PACK and the final command N-1 uses CHUNK_ENTITY
+            // so ENTITY_LIST is serialized & transmitted once per burst AFTER all chunk reads!
             if (!editing && !local_ && !tls && entity_mode && chunk_entity_confirmed && !missing_sky) {
                 struct PipeItem { Vec3 coord; std::int64_t known; };
                 std::vector<PipeItem> pipe_items;
-                std::vector<std::string> pipe_cmds;
-                pipe_items.reserve(4);
-                pipe_cmds.reserve(4);
+                pipe_items.reserve(8);
                 auto add_pipe=[&](Vec3 t) {
                     std::int64_t kn=-1;
                     if(auto it=chunks.find(t); it!=chunks.end()) kn=it->second.revision;
                     pipe_items.push_back({t,kn});
-                    pipe_cmds.push_back("CHUNK_ENTITY "+std::to_string(t.x)+" "+std::to_string(t.y)+" "+std::to_string(t.z)+" "+std::to_string(kn));
                 };
                 add_pipe(target);
-                while(pipe_items.size()<4) {
+                {
                     bool edits_waiting=false;
                     {
                         std::lock_guard lock(mutex_);
                         edits_waiting=!edits_.empty() || !(centre_==scan_centre) || radius_!=scan_radius;
                     }
-                    if(edits_waiting || !refresh.empty() || cursor>=order->size() || Clock::now()-last_state>=state_period) break;
-                    const Vec3 cand=(*order)[cursor];
-                    if(sky_supported && !has_cached_sky(cand)) break;
-                    ++cursor;
-                    auto it=chunks.find(cand);
-                    if(it!=chunks.end() && it->second.updated!=Clock::time_point{}) continue;
-                    add_pipe(cand);
+                    if(!edits_waiting && refresh.empty() && Clock::now()-last_state<state_period) {
+                        std::lock_guard clock_guard(cache_mutex_);
+                        while(pipe_items.size()<8 && cursor<order->size()) {
+                            const Vec3 cand=(*order)[cursor];
+                            if(sky_supported && live_cache_.sky_column(cand)==nullptr) break;
+                            ++cursor;
+                            auto it=chunks.find(cand);
+                            if(it!=chunks.end() && it->second.updated!=Clock::time_point{}) continue;
+                            add_pipe(cand);
+                        }
+                    }
                 }
                 if(pipe_items.size()>=2) {
+                    std::vector<std::string> pipe_cmds;
+                    pipe_cmds.reserve(pipe_items.size());
+                    for(std::size_t pi=0; pi<pipe_items.size(); ++pi) {
+                        const auto& it=pipe_items[pi];
+                        const bool with_ent=(pi+1==pipe_items.size());
+                        pipe_cmds.push_back(std::string(with_ent?"CHUNK_ENTITY ":"CHUNK_PACK ")+
+                            std::to_string(it.coord.x)+" "+std::to_string(it.coord.y)+" "+
+                            std::to_string(it.coord.z)+" "+std::to_string(it.known));
+                    }
                     std::vector<std::string> pipe_reps;
                     if(!request_pipeline(pipe_cmds,pipe_reps)) {fail("CHUNK ERROR");break;}
                     const auto pipe_now=Clock::now();
@@ -1029,13 +1091,17 @@ class Network {
                     for(std::size_t pi=0; pi<pipe_items.size(); ++pi) {
                         const auto& pitem=pipe_items[pi];
                         const std::string& rep_line=pipe_reps[pi];
-                        auto separator=rep_line.find(" | ");
-                        if(!rep_line.starts_with("C ") || separator==std::string::npos ||
-                           !entity_stream.apply_list(rep_line.substr(separator+3))) {
-                            pipe_bad=true; break;
+                        const bool with_ent=(pi+1==pipe_items.size());
+                        std::string_view body=rep_line;
+                        if(with_ent) {
+                            auto separator=rep_line.find(" | ");
+                            if(!rep_line.starts_with("C ") || separator==std::string::npos ||
+                               !entity_stream.apply_list(rep_line.substr(separator+3))) {
+                                pipe_bad=true; break;
+                            }
+                            last_entities=pipe_now;
+                            body=std::string_view(rep_line).substr(2,separator-2);
                         }
-                        last_entities=pipe_now;
-                        std::string body=rep_line.substr(2,separator-2);
                         if(body=="SAME") {
                             if(pitem.known<0) {pipe_bad=true;break;}
                             if(auto it=chunks.find(pitem.coord); it!=chunks.end()) it->second.updated=pipe_now;
@@ -1044,10 +1110,10 @@ class Network {
                         }
                         auto sep=body.find(' ',3);
                         std::int64_t rev=-1;
-                        if(body.substr(0,3)!="OK " || sep==std::string::npos) {pipe_bad=true;break;}
+                        if(body.substr(0,3)!="OK " || sep==std::string_view::npos) {pipe_bad=true;break;}
                         auto [end,ec]=std::from_chars(body.data()+3,body.data()+sep,rev);
                         if(ec!=std::errc{} || end!=body.data()+sep || rev<0) {pipe_bad=true;break;}
-                        auto payload=body.substr(sep+1);
+                        std::string_view payload=body.substr(sep+1);
                         std::shared_ptr<const CachedChunk> cptr;
                         if(payload.starts_with("U ")) {
                             int mat=-1;
@@ -1055,17 +1121,9 @@ class Network {
                             if(err!=std::errc{} || em!=payload.data()+payload.size() || mat<0 || mat>max_material) {pipe_bad=true;break;}
                             cptr=uniform[static_cast<std::size_t>(mat)];
                         } else {
-                            if(payload.size()!=chunk_volume*2) {pipe_bad=true;break;}
-                            auto dense=std::make_shared<CachedChunk>(); bool valid=true;
-                            auto hex=[](char ch)->int {if(ch>='0'&&ch<='9')return ch-'0';if(ch>='a'&&ch<='f')return ch-'a'+10;return -1;};
-                            for(std::size_t i=0;i<chunk_volume;++i) {
-                                int hi=hex(payload[i*2]),lo=hex(payload[i*2+1]),val=hi*16+lo;
-                                if(hi<0||lo<0||val>max_material) {valid=false;break;}
-                                dense->blocks[i]=static_cast<Voxel>(val);
-                                if(val!=0) dense->empty=false;
-                            }
-                            if(!valid) {pipe_bad=true;break;}
-                            dense->index_lamps(); cptr=std::move(dense);
+                            auto dense=decode_dense_hex_chunk(payload);
+                            if(!dense) {pipe_bad=true;break;}
+                            cptr=std::move(dense);
                         }
                         if(rev>0) {
                             auto& slot=edited_chunks[pitem.coord];
@@ -1114,7 +1172,7 @@ class Network {
                 else {
                     auto first=response.find(" | ");auto second=first==std::string::npos?std::string::npos:response.find(" | ",first+3);
                     if(!response.starts_with("B ") || first==std::string::npos || second==std::string::npos || response.find(" | ",second+3)!=std::string::npos) {fail("CHUNK BUNDLE ERROR");break;}
-                    bundled_sky=parse_sky(response.substr(first+3,second-first-3),true);
+                    bundled_sky=parse_sky(std::string_view(response).substr(first+3,second-first-3),true);
                     if(!bundled_sky || !entity_stream.apply_list(response.substr(second+3))) {fail("CHUNK BUNDLE ERROR");break;}
                     response=response.substr(2,first-2);last_entities=Clock::now();bundled=true;
                 }
@@ -1160,16 +1218,9 @@ class Network {
                     chunk=uniform[static_cast<std::size_t>(material)];
                 } else {
                     if(payload.size()!=chunk_volume*2) { fail("CHUNK ERROR"); break; }
-                    auto dense=std::make_shared<CachedChunk>(); bool valid=true;
-                    auto hex=[](char c)->int {if(c>='0' && c<='9')return c-'0';if(c>='a' && c<='f')return c-'a'+10;return -1;};
-                    for (std::size_t i=0;i<chunk_volume;++i) {
-                        int hi=hex(payload[i*2]),lo=hex(payload[i*2+1]);int value=hi*16+lo;
-                        if(hi<0 || lo<0 || value>max_material) {valid=false;break;}
-                        dense->blocks[i]=static_cast<Voxel>(value);
-                        if(value!=0) dense->empty=false;
-                    }
-                    if (!valid) { fail("INVALID CHUNK"); break; }
-                    dense->index_lamps();chunk=dense;
+                    auto dense=decode_dense_hex_chunk(payload);
+                    if(!dense) { fail("INVALID CHUNK"); break; }
+                    chunk=std::move(dense);
                 }
             }
             if(revision>0) {

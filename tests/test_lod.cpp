@@ -1,8 +1,21 @@
 #include "voxgie/lod.hpp"
+#include "voxgie/ambient.hpp"
 #include "voxgie/chunk_order.hpp"
+#include "voxgie/entity_mesh.hpp"
+#include "voxgie/entity_replica.hpp"
 #include "voxgie/frustum.hpp"
 #include "voxgie/generators.hpp"
+#include "voxgie/light.hpp"
+#include "voxgie/mesh.hpp"
+#include "voxgie/protocol.hpp"
 #include "voxgie/settings.hpp"
+using namespace voxgie;
+#include "client_world_cache.hpp"
+namespace {
+struct Vector { double x = 0, y = 0, z = 0; };
+using EntitySnapshot = std::vector<std::shared_ptr<const EntityReplica>>;
+}
+#include "client_workers.hpp"
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -51,6 +64,157 @@ int main(int argc, char** argv) {
             const double elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - b0).count();
             std::cout << "LOD " << level << " (S=" << s << "): " << (elapsed_ms * 1000.0 / built)
                       << " us/cell, avg quads=" << (double(quads) / built) << '\n';
+        }
+        return 0;
+    }
+
+    if (argc == 2 && std::strcmp(argv[1], "--perf-suite") == 0) {
+        using Clock = std::chrono::steady_clock;
+        constexpr std::uint64_t bench_seed = 0x9E3779B97F4A7C15ULL;
+
+        // 1. Realistic chunk generation (surface + caves + mountains) + exact voxel hash
+        {
+            std::uint64_t vhash = 1469598103934665603ULL;
+            Chunk ch{};
+            auto t0 = Clock::now();
+            int n_chunks = 0;
+            for (int cz = -4; cz < 4; ++cz) {
+                for (int cx = -4; cx < 4; ++cx) {
+                    const int gy = realistic_chunk_max_surf_y(cx * 9, cz * 9, bench_seed);
+                    const int cy_surf = int(fdiv_i64(gy, 16));
+                    for (int dy : {-4, -2, -1, 0, 1}) {
+                        generate_realistic_chunk({cx * 9, cy_surf + dy, cz * 9}, bench_seed, ch);
+                        for (std::size_t i = 0; i < chunk_volume; i += 7) {
+                            vhash = (vhash ^ std::uint64_t(ch[i])) * 1099511628211ULL;
+                        }
+                        ++n_chunks;
+                    }
+                }
+            }
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            std::cout << "[TPS] generate_realistic_chunk (" << n_chunks << " chunks): "
+                      << ms << " ms (" << (ms * 1000.0 / n_chunks) << " us/chunk, hash=" << vhash << ")\n";
+        }
+
+        // 2. Server World sky_layers + CHUNK_PACK/SKY2 serialization
+        {
+            World w(1024);
+            w.set_terrain_version(TerrainVersion::realistic);
+            w.set_seed(bench_seed + 1);
+            auto t0 = Clock::now();
+            std::uint64_t shash = 1469598103934665603ULL;
+            int n_sky = 0;
+            for (int cz = -8; cz < 8; ++cz) {
+                for (int cx = -8; cx < 8; ++cx) {
+                    const auto sk = w.compute_procedural_sky_layers(cx * 5, cz * 5);
+                    shash = (shash ^ std::uint64_t(sk.all[0] + sk.solid[137])) * 1099511628211ULL;
+                    ++n_sky;
+                }
+            }
+            const double sky_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            std::cout << "[TPS] compute_procedural_sky_layers (" << n_sky << " cols): "
+                      << sky_ms << " ms (" << (sky_ms * 1000.0 / n_sky) << " us/col, hash=" << shash << ")\n";
+
+            auto t1 = Clock::now();
+            std::size_t bytes = 0;
+            int n_pack = 0;
+            for (int cz = -4; cz < 4; ++cz) {
+                for (int cx = -4; cx < 4; ++cx) {
+                    const int gy = realistic_chunk_max_surf_y(cx, cz, bench_seed + 1);
+                    const int cy = int(fdiv_i64(gy, 16));
+                    const std::string cmd = "CHUNK_PACK " + std::to_string(cx) + " " + std::to_string(cy) + " " + std::to_string(cz) + " -1";
+                    bytes += handle_request(w, cmd, nullptr, false).size();
+                    bytes += handle_request(w, "SKY2 " + std::to_string(cx) + " " + std::to_string(cz), nullptr, false).size();
+                    ++n_pack;
+                }
+            }
+            const double pack_ms = std::chrono::duration<double, std::milli>(Clock::now() - t1).count();
+            std::cout << "[TPS] handle_request CHUNK_PACK+SKY2 (" << n_pack << " pairs): "
+                      << pack_ms << " ms (" << (pack_ms * 1000.0 / n_pack) << " us/pair, bytes=" << bytes << ")\n";
+        }
+
+        // 3. Cold + Warm LOD target building & seam-heavy LOD 1..6 meshing (Realistic & Biomes)
+        {
+            const auto layout = LodLayout::compute({12, 3, -7}, 16, 2048);
+            auto tb0 = Clock::now();
+            const auto tgt_b = build_lod_targets(layout, TerrainVersion::biomes, nullptr, bench_seed + 2);
+            const double tb_cold_ms = std::chrono::duration<double, std::milli>(Clock::now() - tb0).count();
+            auto tr0 = Clock::now();
+            const auto tgt_r = build_lod_targets(layout, TerrainVersion::realistic, nullptr, bench_seed + 2);
+            const double tr_cold_ms = std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
+            std::cout << "[LOD] cold build_lod_targets(R=2048): biomes=" << tb_cold_ms
+                      << " ms (" << tgt_b.size() << "), realistic=" << tr_cold_ms
+                      << " ms (" << tgt_r.size() << ")\n";
+
+            auto ml0 = Clock::now();
+            std::size_t total_q = 0;
+            int total_cells = 0;
+            for (int lvl = 1; lvl <= 6; ++lvl) {
+                const std::int64_t s = std::int64_t{1} << lvl;
+                for (int z = -3; z < 3; ++z) {
+                    for (int x = -3; x < 3; ++x) {
+                        const auto col = sample_earth_column_fast(TerrainVersion::realistic, x * 16 * s + 8 * s, z * 16 * s + 8 * s, bench_seed + 3);
+                        const std::int64_t ly = fdiv_i64(col.ground_y, 16 * s);
+                        const std::uint16_t bmask = ((x == -3) ? 1u : 0u) | ((z == -3) ? (1u << 4) : 0u) | (1u << 2);
+                        total_q += build_lod_mesh(TerrainVersion::realistic, lvl, {x, ly, z}, bmask, nullptr, bench_seed + 3).size();
+                        ++total_cells;
+                    }
+                }
+            }
+            const double ml_ms = std::chrono::duration<double, std::milli>(Clock::now() - ml0).count();
+            std::cout << "[LOD] build_lod_mesh realistic L1..L6 seam-heavy (" << total_cells << " cells): "
+                      << ml_ms << " ms (" << (ml_ms * 1000.0 / total_cells) << " us/cell, quads=" << total_q << ")\n";
+        }
+
+        // 4. Client native chunk meshing + sky BFS + block light + AO
+        {
+            World w(1024);
+            w.set_terrain_version(TerrainVersion::realistic);
+            w.set_seed(bench_seed + 4);
+            // Place a few lamps to exercise block-light propagation too:
+            w.set({4, 34, 4}, red_lamp);
+            w.set({-12, 20, 8}, blue_lamp);
+            Cache cache;
+            for (int cz = -4; cz <= 4; ++cz) {
+                for (int cx = -4; cx <= 4; ++cx) {
+                    auto sk = std::make_shared<SkyColumn>();
+                    const auto sl = w.sky_layers(cx, cz);
+                    sk->heights = sl->all;
+                    sk->solid = sl->solid;
+                    sk->filtered = true;
+                    cache.set_sky({cx, 0, cz}, sk);
+                    for (int cy = -3; cy <= 4; ++cy) {
+                        auto cc = std::make_shared<CachedChunk>();
+                        cc->blocks = w.view_chunk({cx, cy, cz});
+                        cc->empty = std::all_of(cc->blocks.begin(), cc->blocks.end(), [](Voxel v) { return v == air; });
+                        cc->index_lamps();
+                        cache.set({cx, cy, cz}, cc);
+                    }
+                }
+            }
+            // Benchmark cold-memo full world-view meshing of all 294 chunks:
+            auto tm0 = Clock::now();
+            Cache mesh_cache = cache;
+            std::uint64_t mhash = 1469598103934665603ULL;
+            std::size_t n_quads = 0;
+            int meshed = 0;
+            for (int cy = -2; cy <= 3; ++cy) {
+                for (int cz = -3; cz <= 3; ++cz) {
+                    for (int cx = -3; cx <= 3; ++cx) {
+                        const auto quads = build_terrain_mesh(mesh_cache, {cx, cy, cz});
+                        n_quads += quads.size();
+                        for (const auto& q : quads) {
+                            mhash = (mhash ^ std::uint64_t(q.material) ^ (std::uint64_t(q.light_key) << 8) ^
+                                     (std::uint64_t(q.ambient[0] + q.ambient[2] * 4) << 24)) * 1099511628211ULL;
+                        }
+                        ++meshed;
+                    }
+                }
+            }
+            const double tm_ms = std::chrono::duration<double, std::milli>(Clock::now() - tm0).count();
+            std::cout << "[FPS] build_terrain_mesh+SkyBFS+Light+AO (" << meshed << " chunks): "
+                      << tm_ms << " ms (" << (tm_ms * 1000.0 / meshed) << " us/chunk, quads=" << n_quads
+                      << ", hash=" << mhash << ")\n";
         }
         return 0;
     }

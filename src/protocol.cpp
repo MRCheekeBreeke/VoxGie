@@ -33,6 +33,17 @@ inline void append_int(std::string& dst, Int val) {
     auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), val);
     if (ec == std::errc{}) dst.append(buf, static_cast<std::size_t>(ptr - buf));
 }
+struct HexLut {
+    std::array<char, 512> pairs{};
+    constexpr HexLut() noexcept {
+        constexpr char hex[] = "0123456789abcdef";
+        for (int i = 0; i < 256; ++i) {
+            pairs[std::size_t(i * 2)]     = hex[(i >> 4) & 15];
+            pairs[std::size_t(i * 2 + 1)] = hex[i & 15];
+        }
+    }
+};
+inline constexpr HexLut kHexLut{};
 }
 std::string handle_request(World& w, std::string_view line, Storage* storage, bool include_body_view,
                            const std::vector<PlayerBlockBox>* player_boxes) {
@@ -132,7 +143,6 @@ std::string handle_request(World& w, std::string_view line, Storage* storage, bo
             out.push_back('\n');
             return out;
         }
-        constexpr char hex[] = "0123456789abcdef";
         if (!include_body_view) {
             const Chunk& raw = w.chunk_ref(p);
             const Voxel v0 = material_of(raw[0]);
@@ -148,12 +158,16 @@ std::string handle_request(World& w, std::string_view line, Storage* storage, bo
             out.reserve(chunk_volume * 2 + 32);
             out.append("OK ");
             if (t[0] != "CHUNK") { append_int(out, revision); out.push_back(' '); }
-            for (Voxel rv : raw) {
-                const Voxel v = material_of(rv);
-                out.push_back(hex[v >> 4]);
-                out.push_back(hex[v & 15]);
+            const std::size_t prefix_len = out.size();
+            out.resize(prefix_len + chunk_volume * 2 + 1);
+            char* dst = out.data() + prefix_len;
+            const char* lut = kHexLut.pairs.data();
+            for (std::size_t i = 0; i < chunk_volume; ++i) {
+                const unsigned v = unsigned(material_of(raw[i]));
+                dst[i * 2]     = lut[v * 2];
+                dst[i * 2 + 1] = lut[v * 2 + 1];
             }
-            out.push_back('\n');
+            dst[chunk_volume * 2] = '\n';
             return out;
         }
         auto chunk = w.view_chunk(p);
@@ -169,8 +183,16 @@ std::string handle_request(World& w, std::string_view line, Storage* storage, bo
         out.reserve(chunk_volume * 2 + 32);
         out.append("OK ");
         if (t[0] != "CHUNK") { append_int(out, revision); out.push_back(' '); }
-        for (auto v : chunk) { out.push_back(hex[v >> 4]); out.push_back(hex[v & 15]); }
-        out.push_back('\n');
+        const std::size_t prefix_len = out.size();
+        out.resize(prefix_len + chunk_volume * 2 + 1);
+        char* dst = out.data() + prefix_len;
+        const char* lut = kHexLut.pairs.data();
+        for (std::size_t i = 0; i < chunk_volume; ++i) {
+            const unsigned v = unsigned(chunk[i]);
+            dst[i * 2]     = lut[v * 2];
+            dst[i * 2 + 1] = lut[v * 2 + 1];
+        }
+        dst[chunk_volume * 2] = '\n';
         return out;
     }
     if (!valid_voxel_position(p)) return "ERR range\n";

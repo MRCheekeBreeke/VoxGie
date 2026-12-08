@@ -28,10 +28,11 @@ class GLScene {
     // Positions stay full precision for large/rotated entity geometry. Colour,
     // axis normals, and packed 4+4+4-bit RGB block light compress VBOs to 24 B/vertex!
     struct Vertex {
-        float x,y,z;
-        std::uint8_t r,g,b,a;
-        std::int8_t nx,ny,nz,pad=0;
+        float x=0,y=0,z=0;
+        std::uint8_t r=0,g=0,b=0,a=0;
+        std::int8_t nx=0,ny=0,nz=0,pad=0;
         std::int16_t lx=0,ly=0;
+        Vertex() noexcept = default;
         static std::uint8_t color(float v) noexcept {return static_cast<std::uint8_t>(std::lround(std::clamp(v,0.f,1.f)*255.f));}
         static std::int8_t normal(float v) noexcept {return static_cast<std::int8_t>(std::lround(std::clamp(v,-1.f,1.f)*127.f));}
         static std::int16_t nibble(float v) noexcept {return static_cast<std::int16_t>(std::lround(std::clamp(v,0.f,1.f)*15.f));}
@@ -43,26 +44,49 @@ class GLScene {
              ly(nibble(lb_)) {}
     };
     static_assert(sizeof(Vertex)==24);
-    struct Mesh { GLuint buffer=0; int count=0; std::array<std::uint64_t,36> signature{}; std::uint64_t checked_epoch=0; bool rejected=false; std::uint64_t memory_generation=0,priority_generation=0; std::size_t required_bytes=0,draw_index=no_drawable_mesh; };
+    static constexpr std::int64_t arena_sector_span=16384; // 2^14 voxels (divisible by 64): <2e-3 float ULP across 16.4 km sector!
+    struct ArenaPage {
+        GLuint buffer=0;
+        Vec3 sector{};
+        double anchor_x=0,anchor_y=0,anchor_z=0;
+        MeshArena arena{};
+        std::size_t live_allocs=0;
+    };
+    struct ArenaSlice {
+        std::uint32_t page_id=0; // 1-based index into native_pages_ / lod_pages_ (0 = unallocated)
+        int first=0;
+        int count=0;
+        explicit operator bool() const noexcept {return page_id!=0;}
+    };
+    struct NativeDrawMeta {
+        int first=0;
+        int water_count=0;
+    };
+    struct PageDrawBatch {
+        std::vector<GLint> firsts;
+        std::vector<GLsizei> counts;
+        void clear() noexcept {firsts.clear();counts.clear();}
+        void push(GLint f,GLsizei c) {firsts.push_back(f);counts.push_back(c);}
+        bool empty() const noexcept {return firsts.empty();}
+    };
+    struct Mesh { std::uint32_t page_id=0; int first=0; int count=0; std::array<std::uint64_t,36> signature{}; std::uint64_t checked_epoch=0; bool rejected=false; std::uint64_t memory_generation=0,priority_generation=0; std::size_t required_bytes=0,draw_index=no_drawable_mesh; };
     using LodSignature = typename LodMeshWorker<Vertex>::Signature;
     struct LodDrawable {
         LodCell cell{};
-        GLuint buffer=0;
+        std::uint32_t page_id=0;
+        int first=0;
         int count=0;
         int water_count=0;
         double wx0=0,wy0=0,wz0=0;
         double scale=2.0;
         float lod_scale_f=2.0f;
-        float phase_x=0,phase_y=0,phase_z=0;
     };
     struct WaterDrawCmd {
-        GLuint buffer=0;
+        std::uint32_t page_id=0;
         int first=0,count=0;
-        float px=0,py=0,pz=0;
-        float ox=0,oy=0,oz=0;
-        float lod_scale_f=0.0f;
+        int lod_level=0; // 0 = native, 1..7 = LOD level
     };
-    struct LodMesh { GLuint buffer=0; int count=0; LodSignature signature{}; bool ready=false; bool rejected=false; std::uint64_t memory_generation=0; std::size_t required_bytes=0,draw_index=no_drawable_mesh; };
+    struct LodMesh { std::uint32_t page_id=0; int first=0; int count=0; LodSignature signature{}; bool ready=false; bool rejected=false; std::uint64_t memory_generation=0; std::size_t required_bytes=0,draw_index=no_drawable_mesh; };
 #define GL_BASE_LIST(X) \
     X(glGetIntegerv) X(glGetString) X(glGetError) X(glPushAttrib) X(glPopAttrib) X(glPushClientAttrib) X(glPopClientAttrib) \
     X(glMatrixMode) X(glPushMatrix) X(glPopMatrix) X(glLoadIdentity) X(glLoadMatrixd) X(glTranslated) X(glRotated) X(glFrustum) X(glOrtho) X(glViewport) \
@@ -75,7 +99,10 @@ class GLScene {
     PFNGLGENBUFFERSPROC gen_=nullptr;
     PFNGLBINDBUFFERPROC bind_=nullptr;
     PFNGLBUFFERDATAPROC data_=nullptr;
+    PFNGLBUFFERSUBDATAPROC sub_data_=nullptr;
     PFNGLDELETEBUFFERSPROC del_=nullptr;
+    using MultiDrawArraysProc = void (APIENTRYP)(GLenum, const GLint*, const GLsizei*, GLsizei);
+    MultiDrawArraysProc multi_draw_=nullptr;
     PFNGLUSEPROGRAMPROC use_=nullptr;
     PFNGLCREATESHADERPROC create_shader_=nullptr;
     PFNGLSHADERSOURCEPROC shader_source_=nullptr;
@@ -139,8 +166,13 @@ class GLScene {
     std::unique_ptr<EntityMeshWorker<Vertex>> entity_worker_;
     std::unique_ptr<LodMeshWorker<Vertex>> lod_worker_;
     std::unordered_map<Vec3,Mesh,Vec3Hash> meshes_;
-    DrawableMeshList<GLuint> draw_meshes_;
-    std::vector<int> native_water_counts_;
+    DrawableMeshList<std::uint32_t> draw_meshes_;
+    std::vector<NativeDrawMeta> native_draw_meta_;
+    std::vector<ArenaPage> native_pages_;
+    std::vector<ArenaPage> lod_pages_;
+    std::vector<Vertex> upload_scratch_;
+    std::vector<PageDrawBatch> native_page_batches_;
+    std::array<std::vector<PageDrawBatch>,max_lod_level+1> lod_page_batches_{};
     std::vector<WaterDrawCmd> frame_water_draws_;
     std::unordered_map<LodCell,LodMesh,LodCellHash> lod_meshes_;
     std::vector<LodDrawable> lod_draw_meshes_;
@@ -329,14 +361,153 @@ class GLScene {
             doomed_buffers_.clear();
         }
     }
+    ArenaSlice alloc_in_pool(std::vector<ArenaPage>& pages,std::size_t pool_budget,std::int64_t wx0,std::int64_t wy0,std::int64_t wz0,const std::vector<Vertex>& vertices) {
+        if(vertices.empty() || !gen_ || !bind_ || !data_ || !sub_data_)return {};
+        const std::size_t vcount=vertices.size();
+        const Vec3 sec{
+            floor_div_lod(wx0,arena_sector_span),
+            floor_div_lod(wy0,arena_sector_span),
+            floor_div_lod(wz0,arena_sector_span)
+        };
+        const std::int64_t ax=sec.x*arena_sector_span;
+        const std::int64_t ay=sec.y*arena_sector_span;
+        const std::int64_t az=sec.z*arena_sector_span;
+
+        std::size_t chosen=pages.size();
+        std::size_t vfirst=0;
+        std::size_t free_slot=pages.size();
+        for(std::size_t i=0;i<pages.size();++i) {
+            auto& p=pages[i];
+            if(!p.buffer) {
+                if(free_slot==pages.size())free_slot=i;
+                continue;
+            }
+            if(p.sector==sec) {
+                if(auto off=p.arena.allocate(vcount)) {
+                    chosen=i;
+                    vfirst=*off;
+                    break;
+                }
+            }
+        }
+        if(chosen==pages.size()) {
+            // Re-purpose an existing empty warm page of the same capacity before calling glGenBuffers:
+            for(std::size_t i=0;i<pages.size();++i) {
+                auto& p=pages[i];
+                if(p.buffer && p.live_allocs==0 && p.arena.capacity()>=vcount) {
+                    p.sector=sec;
+                    p.anchor_x=double(ax);
+                    p.anchor_y=double(ay);
+                    p.anchor_z=double(az);
+                    p.arena.clear();
+                    auto off=p.arena.allocate(vcount);
+                    chosen=i;
+                    vfirst=*off;
+                    break;
+                }
+            }
+        }
+        if(chosen==pages.size()) {
+            constexpr std::size_t max_page_verts=393216u; // 9 MB per arena page (~1800 chunks in 1 VBO!)
+            const std::size_t budget_verts=(pool_budget+sizeof(Vertex)-1u)/sizeof(Vertex)+256u;
+            std::size_t cap_verts=std::max<std::size_t>(vcount,std::min<std::size_t>(max_page_verts,budget_verts));
+            auto create_page_vbo=[&](std::size_t cap)->GLuint {
+                clear_gl_errors();
+                GLuint buf=0;
+                gen_(1,&buf);
+                if(!buf)return 0;
+                bind_(GL_ARRAY_BUFFER,buf);
+                data_(GL_ARRAY_BUFFER,static_cast<GLsizeiptr>(cap*sizeof(Vertex)),nullptr,GL_DYNAMIC_DRAW);
+                if(glGetError_ && glGetError_()==GL_OUT_OF_MEMORY) {
+                    bind_(GL_ARRAY_BUFFER,0);
+                    if(del_)del_(1,&buf);
+                    clear_gl_errors();
+                    return 0;
+                }
+                return buf;
+            };
+            GLuint buf=create_page_vbo(cap_verts);
+            if(!buf && cap_verts>vcount) {
+                cap_verts=vcount;
+                buf=create_page_vbo(cap_verts);
+            }
+            if(!buf)return {};
+            if(free_slot==pages.size()) {
+                chosen=pages.size();
+                pages.push_back(ArenaPage{});
+            } else {
+                chosen=free_slot;
+            }
+            auto& p=pages[chosen];
+            p.buffer=buf;
+            p.sector=sec;
+            p.anchor_x=double(ax);
+            p.anchor_y=double(ay);
+            p.anchor_z=double(az);
+            p.arena.reset(cap_verts);
+            p.live_allocs=0;
+            vfirst=*p.arena.allocate(vcount);
+        }
+
+        const float dx=float(wx0-ax);
+        const float dy=float(wy0-ay);
+        const float dz=float(wz0-az);
+        const Vertex* src_ptr=vertices.data();
+        if(dx!=0.0f || dy!=0.0f || dz!=0.0f) {
+            upload_scratch_.resize(vcount);
+            Vertex* dst=upload_scratch_.data();
+            for(std::size_t i=0;i<vcount;++i) {
+                Vertex v=src_ptr[i];
+                v.x+=dx;
+                v.y+=dy;
+                v.z+=dz;
+                dst[i]=v;
+            }
+            src_ptr=dst;
+        }
+        auto& page=pages[chosen];
+        bind_(GL_ARRAY_BUFFER,page.buffer);
+        sub_data_(GL_ARRAY_BUFFER,static_cast<GLintptr>(vfirst*sizeof(Vertex)),static_cast<GLsizeiptr>(vcount*sizeof(Vertex)),src_ptr);
+        ++page.live_allocs;
+        return ArenaSlice{static_cast<std::uint32_t>(chosen+1u),static_cast<int>(vfirst),static_cast<int>(vcount)};
+    }
+    void release_from_pool(std::vector<ArenaPage>& pages,std::uint32_t page_id,int first,int count) {
+        if(!page_id || page_id>pages.size() || count<=0)return;
+        const std::size_t idx=std::size_t(page_id-1u);
+        auto& p=pages[idx];
+        p.arena.release(static_cast<std::size_t>(first),static_cast<std::size_t>(count));
+        if(p.live_allocs>0)--p.live_allocs;
+        if(p.live_allocs==0 && p.buffer) {
+            p.arena.clear();
+            // Keep one warm page in the pool to avoid VBO churn; release extra empty pages!
+            std::size_t live_pages=0;
+            for(const auto& q:pages)if(q.buffer)++live_pages;
+            if(live_pages>1) {
+                doomed_buffers_.push_back(p.buffer);
+                p.buffer=0;
+                p.arena.reset(0);
+            }
+        }
+    }
+    void release_all_pool_pages(std::vector<ArenaPage>& pages) {
+        for(auto& p:pages) {
+            if(p.buffer) {
+                doomed_buffers_.push_back(p.buffer);
+                p.buffer=0;
+            }
+            p.live_allocs=0;
+            p.arena.reset(0);
+        }
+        pages.clear();
+    }
     void erase_defer_delete(typename std::unordered_map<Vec3,Mesh,Vec3Hash>::iterator it) {
-        if(it->second.buffer) {
-            doomed_buffers_.push_back(it->second.buffer);
+        if(it->second.page_id) {
+            release_from_pool(native_pages_,it->second.page_id,it->second.first,it->second.count);
             gpu_bytes_-=std::size_t(it->second.count)*sizeof(Vertex);++memory_generation_;
             const std::size_t di=it->second.draw_index;
-            if(di<native_water_counts_.size()) {
-                native_water_counts_[di]=native_water_counts_.back();
-                native_water_counts_.pop_back();
+            if(di<native_draw_meta_.size()) {
+                native_draw_meta_[di]=native_draw_meta_.back();
+                native_draw_meta_.pop_back();
             }
             draw_meshes_.erase(di,meshes_);
         }
@@ -350,8 +521,8 @@ class GLScene {
         flush_doomed_buffers();
     }
     void erase_lod_defer_delete(typename std::unordered_map<LodCell,LodMesh,LodCellHash>::iterator it) {
-        if(it->second.buffer) {
-            doomed_buffers_.push_back(it->second.buffer);
+        if(it->second.page_id) {
+            release_from_pool(lod_pages_,it->second.page_id,it->second.first,it->second.count);
             lod_gpu_bytes_-=std::size_t(it->second.count)*sizeof(Vertex);
             ++lod_memory_generation_;
             const std::size_t idx=it->second.draw_index;
@@ -369,9 +540,9 @@ class GLScene {
         lod_meshes_.erase(it);
     }
     void clear_all_lod() {
-        if(!lod_meshes_.empty()) {
-            doomed_buffers_.reserve(doomed_buffers_.size()+lod_draw_meshes_.size());
-            for(const auto& d:lod_draw_meshes_)if(d.buffer)doomed_buffers_.push_back(d.buffer);
+        if(!lod_meshes_.empty() || !lod_pages_.empty()) {
+            doomed_buffers_.reserve(doomed_buffers_.size()+lod_pages_.size());
+            release_all_pool_pages(lod_pages_);
             flush_doomed_buffers();
             lod_draw_meshes_.clear();
             lod_meshes_.clear();
@@ -435,7 +606,7 @@ class GLScene {
             if(it==lod_meshes_.end())continue;
             const auto sig=it->second.signature;
             erase_lod_defer_delete(it);
-            lod_meshes_.emplace(c.cell,LodMesh{0,0,sig,false,true,lod_memory_generation_,c.bytes,no_drawable_mesh});
+            lod_meshes_.emplace(c.cell,LodMesh{0,0,0,sig,false,true,lod_memory_generation_,c.bytes,no_drawable_mesh});
             ++lod_rejected_count_;
             lod_scan_complete_=false;
             freed+=c.bytes;
@@ -450,18 +621,15 @@ class GLScene {
         }
         return w;
     }
-    static LodDrawable make_lod_drawable(const LodCell& cell,GLuint buffer,int count,int water_count) noexcept {
+    static LodDrawable make_lod_drawable(const LodCell& cell,std::uint32_t page_id,int first,int count,int water_count) noexcept {
         const std::int64_t s=std::int64_t{1}<<cell.level;
         const std::int64_t wx0=cell.coord.x*16*s;
         const std::int64_t wy0=cell.coord.y*16*s;
         const std::int64_t wz0=cell.coord.z*16*s;
         return LodDrawable{
-            cell,buffer,count,water_count,
+            cell,page_id,first,count,water_count,
             double(wx0),double(wy0),double(wz0),
-            double(s),float(s),
-            float(static_cast<std::uint64_t>(wx0)&63u),
-            float(static_cast<std::uint64_t>(wy0)&63u),
-            float(static_cast<std::uint64_t>(wz0)&63u)
+            double(s),float(s)
         };
     }
     void install_lod_mesh(const LodCell& cell,const LodSignature& sig,const std::vector<Vertex>& vertices) {
@@ -472,36 +640,37 @@ class GLScene {
             flush_doomed_buffers();
         }
         if(vertices.empty()) {
-            lod_meshes_.emplace(cell,LodMesh{0,0,sig,true,false,0,0,no_drawable_mesh});
+            lod_meshes_.emplace(cell,LodMesh{0,0,0,sig,true,false,0,0,no_drawable_mesh});
             return;
         }
         const std::size_t bytes=vertices.size()*sizeof(Vertex);
         if(bytes>lod_budget_) {
-            lod_meshes_.emplace(cell,LodMesh{0,0,sig,false,true,lod_memory_generation_,bytes,no_drawable_mesh});
+            lod_meshes_.emplace(cell,LodMesh{0,0,0,sig,false,true,lod_memory_generation_,bytes,no_drawable_mesh});
             ++lod_rejected_count_;
             return;
         }
         evict_lod_farther(cell,bytes);
         if(bytes>lod_budget_-lod_gpu_bytes_) {
-            lod_meshes_.emplace(cell,LodMesh{0,0,sig,false,true,lod_memory_generation_,bytes,no_drawable_mesh});
+            lod_meshes_.emplace(cell,LodMesh{0,0,0,sig,false,true,lod_memory_generation_,bytes,no_drawable_mesh});
             ++lod_rejected_count_;
             return;
         }
-        GLuint buffer=upload_static_vbo(bytes,vertices.data());
-        if(!buffer) {
-            lod_meshes_.emplace(cell,LodMesh{0,0,sig,false,true,lod_memory_generation_,bytes,no_drawable_mesh});
+        const std::int64_t s=std::int64_t{1}<<cell.level;
+        const auto slice=alloc_in_pool(lod_pages_,lod_budget_,cell.coord.x*16*s,cell.coord.y*16*s,cell.coord.z*16*s,vertices);
+        if(!slice) {
+            lod_meshes_.emplace(cell,LodMesh{0,0,0,sig,false,true,lod_memory_generation_,bytes,no_drawable_mesh});
             ++lod_rejected_count_;
             return;
         }
-        const int count=static_cast<int>(vertices.size());
         const int wcount=count_trailing_water_vertices(vertices);
         const std::size_t draw_idx=lod_draw_meshes_.size();
-        lod_draw_meshes_.push_back(make_lod_drawable(cell,buffer,count,wcount));
+        lod_draw_meshes_.push_back(make_lod_drawable(cell,slice.page_id,slice.first,slice.count,wcount));
         try {
-            lod_meshes_.emplace(cell,LodMesh{buffer,count,sig,true,false,0,0,draw_idx});
+            lod_meshes_.emplace(cell,LodMesh{slice.page_id,slice.first,slice.count,sig,true,false,0,0,draw_idx});
         } catch(...) {
             lod_draw_meshes_.pop_back();
-            del_(1,&buffer);
+            release_from_pool(lod_pages_,slice.page_id,slice.first,slice.count);
+            flush_doomed_buffers();
             throw;
         }
         lod_gpu_bytes_+=bytes;
@@ -577,7 +746,7 @@ class GLScene {
             auto it=meshes_.find(coord);if(it==meshes_.end())continue;
             auto sig=it->second.signature;auto req=std::size_t(it->second.count)*sizeof(Vertex);
             erase_defer_delete(it);
-            meshes_.emplace(coord,Mesh{0,0,sig,0,true,memory_generation_,priority_generation_,req});++rejected_meshes_;
+            meshes_.emplace(coord,Mesh{0,0,0,sig,0,true,memory_generation_,priority_generation_,req});++rejected_meshes_;
         }
         flush_doomed_buffers();
     }
@@ -628,18 +797,17 @@ class GLScene {
     }
     void install_mesh(Vec3 c,const std::array<std::uint64_t,36>& sig,const std::vector<Vertex>& vertices) {
         auto it=meshes_.find(c);if(it!=meshes_.end())erase(it);
-        if(vertices.empty()) { meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_}); return; }
+        if(vertices.empty()) { meshes_.emplace(c,Mesh{0,0,0,sig,cache_epoch_}); return; }
         std::size_t bytes=vertices.size()*sizeof(Vertex);
         evict_farther(c,bytes);
-        if(bytes>budget_-gpu_bytes_) {meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_,true,memory_generation_,priority_generation_,bytes});++rejected_meshes_;return;}
-        GLuint buffer=upload_static_vbo(bytes,vertices.data());
-        if(!buffer) {meshes_.emplace(c,Mesh{0,0,sig,cache_epoch_,true,memory_generation_,priority_generation_,bytes});++rejected_meshes_;return;}
-        const int count=static_cast<int>(vertices.size());
+        if(bytes>budget_-gpu_bytes_) {meshes_.emplace(c,Mesh{0,0,0,sig,cache_epoch_,true,memory_generation_,priority_generation_,bytes});++rejected_meshes_;return;}
+        const auto slice=alloc_in_pool(native_pages_,budget_,c.x*16,c.y*16,c.z*16,vertices);
+        if(!slice) {meshes_.emplace(c,Mesh{0,0,0,sig,cache_epoch_,true,memory_generation_,priority_generation_,bytes});++rejected_meshes_;return;}
         const int count_w=count_trailing_water_vertices(vertices);
-        const auto draw_index=draw_meshes_.insert(c,buffer,count);
-        native_water_counts_.push_back(count_w);
-        try {meshes_.emplace(c,Mesh{buffer,count,sig,cache_epoch_,false,0,0,0,draw_index});}
-        catch(...) {native_water_counts_.pop_back();draw_meshes_.pop_back();del_(1,&buffer);throw;}
+        const auto draw_index=draw_meshes_.insert(c,slice.page_id,slice.count);
+        native_draw_meta_.push_back({slice.first,count_w});
+        try {meshes_.emplace(c,Mesh{slice.page_id,slice.first,slice.count,sig,cache_epoch_,false,0,0,0,draw_index});}
+        catch(...) {native_draw_meta_.pop_back();draw_meshes_.pop_back();release_from_pool(native_pages_,slice.page_id,slice.first,slice.count);flush_doomed_buffers();throw;}
         gpu_bytes_+=bytes;farthest_valid_=false;
     }
     bool update_one(const Cache& cache,Vec3 c) {
@@ -649,13 +817,29 @@ class GLScene {
         if(it!=meshes_.end() && it->second.signature==sig && (!it->second.rejected || (it->second.memory_generation==memory_generation_ && it->second.priority_generation==priority_generation_))) {it->second.checked_epoch=cache_epoch_;return false;}
         ++mesh_builds_;auto faces=build_terrain_mesh(cache,c);install_mesh(c,sig,encode_mesh(faces));return true;
     }
-    void draw_vertices_range(GLuint buffer,int first,int count) {
-        if(!buffer || count<=0)return;
+    void bind_scene_vertex_layout(GLuint buffer) {
         bind_(GL_ARRAY_BUFFER,buffer);
         glVertexPointer_(3,GL_FLOAT,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,x)));
         glColorPointer_(4,GL_UNSIGNED_BYTE,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,r)));
         glNormalPointer_(GL_BYTE,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,nx)));
         glTexCoordPointer_(2,GL_SHORT,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,lx)));
+    }
+    void submit_batch_draws(const PageDrawBatch& batch) {
+        const std::size_t n=batch.firsts.size();
+        if(!n)return;
+        if(n==1) {
+            glDrawArrays_(GL_TRIANGLES,batch.firsts[0],batch.counts[0]);
+        } else if(multi_draw_) {
+            multi_draw_(GL_TRIANGLES,batch.firsts.data(),batch.counts.data(),static_cast<GLsizei>(n));
+        } else {
+            for(std::size_t i=0;i<n;++i) {
+                glDrawArrays_(GL_TRIANGLES,batch.firsts[i],batch.counts[i]);
+            }
+        }
+    }
+    void draw_vertices_range(GLuint buffer,int first,int count) {
+        if(!buffer || count<=0)return;
+        bind_scene_vertex_layout(buffer);
         glDrawArrays_(GL_TRIANGLES,first,count);
     }
     void draw_vertices(GLuint buffer,int count) {
@@ -683,9 +867,13 @@ public:
         gen_=reinterpret_cast<PFNGLGENBUFFERSPROC>(SDL_GL_GetProcAddress("glGenBuffers"));
         bind_=reinterpret_cast<PFNGLBINDBUFFERPROC>(SDL_GL_GetProcAddress("glBindBuffer"));
         data_=reinterpret_cast<PFNGLBUFFERDATAPROC>(SDL_GL_GetProcAddress("glBufferData"));
+        sub_data_=reinterpret_cast<PFNGLBUFFERSUBDATAPROC>(SDL_GL_GetProcAddress("glBufferSubData"));
         del_=reinterpret_cast<PFNGLDELETEBUFFERSPROC>(SDL_GL_GetProcAddress("glDeleteBuffers"));
         use_=reinterpret_cast<PFNGLUSEPROGRAMPROC>(SDL_GL_GetProcAddress("glUseProgram"));
-        if(!gen_ || !bind_ || !data_ || !del_ || !use_) return false;
+        void* md=SDL_GL_GetProcAddress("glMultiDrawArrays");
+        if(!md)md=SDL_GL_GetProcAddress("glMultiDrawArraysEXT");
+        multi_draw_=reinterpret_cast<MultiDrawArraysProc>(md);
+        if(!gen_ || !bind_ || !data_ || !sub_data_ || !del_ || !use_) return false;
 #define GL_PROC(field,type,name) field=reinterpret_cast<type>(SDL_GL_GetProcAddress(name));if(!field) return false;
         GL_PROC(create_shader_,PFNGLCREATESHADERPROC,"glCreateShader") GL_PROC(shader_source_,PFNGLSHADERSOURCEPROC,"glShaderSource")
         GL_PROC(compile_shader_,PFNGLCOMPILESHADERPROC,"glCompileShader") GL_PROC(get_shader_,PFNGLGETSHADERIVPROC,"glGetShaderiv")
@@ -907,9 +1095,9 @@ public:
     ~GLScene() {
         worker_.reset();entity_worker_.reset();lod_worker_.reset();
         if(del_) {
-            doomed_buffers_.reserve(doomed_buffers_.size()+draw_meshes_.size()+lod_draw_meshes_.size()+entity_meshes_.size()+1);
-            for(const auto& mesh:draw_meshes_.items()) doomed_buffers_.push_back(mesh.buffer);
-            for(const auto& mesh:lod_draw_meshes_) if(mesh.buffer) doomed_buffers_.push_back(mesh.buffer);
+            doomed_buffers_.reserve(doomed_buffers_.size()+native_pages_.size()+lod_pages_.size()+entity_meshes_.size()+1);
+            release_all_pool_pages(native_pages_);
+            release_all_pool_pages(lod_pages_);
             for(auto& [_,mesh]:entity_meshes_) if(mesh.buffer) doomed_buffers_.push_back(mesh.buffer);
             if(stream_buffer_)doomed_buffers_.push_back(stream_buffer_);
             flush_doomed_buffers();
@@ -947,7 +1135,7 @@ public:
     int active_lod_levels() const { return lod_layout_.enabled ? lod_layout_.max_level : 0; }
     std::uint64_t lod_mesh_builds() const { return lod_mesh_builds_; }
     double current_fog_distance() const noexcept { return smooth_fog_dist_; }
-    bool has_chunk_geometry(Vec3 c) const {auto it=meshes_.find(c);return it!=meshes_.end() && it->second.buffer!=0;}
+    bool has_chunk_geometry(Vec3 c) const {auto it=meshes_.find(c);return it!=meshes_.end() && it->second.page_id!=0;}
     std::uint64_t signature_checks() const {return signature_checks_;}
     bool budget_hit() const { return rejected_meshes_>0 || rejected_entities_>0; }
     std::uint64_t mesh_builds() const {return mesh_builds_;}
@@ -1178,7 +1366,7 @@ public:
                     try { std::rethrow_exception(result.error); }
                     catch(const std::bad_alloc&) {
                         auto it=meshes_.find(result.coord);if(it!=meshes_.end())erase(it);
-                        meshes_.emplace(result.coord,Mesh{0,0,result.signature,cache_epoch_,true,memory_generation_,priority_generation_,64u*1024u});
+                        meshes_.emplace(result.coord,Mesh{0,0,0,result.signature,cache_epoch_,true,memory_generation_,priority_generation_,64u*1024u});
                         ++rejected_meshes_;
                         continue;
                     }
@@ -1405,7 +1593,7 @@ public:
                             if(lod_layout_.contains_lod_cell(result.cell)) {
                                 auto it=lod_meshes_.find(result.cell);
                                 if(it!=lod_meshes_.end()) { erase_lod_defer_delete(it); flush_doomed_buffers(); }
-                                lod_meshes_.emplace(result.cell,LodMesh{0,0,result.signature,false,true,lod_memory_generation_,64u*1024u,no_drawable_mesh});
+                                lod_meshes_.emplace(result.cell,LodMesh{0,0,0,result.signature,false,true,lod_memory_generation_,64u*1024u,no_drawable_mesh});
                                 ++lod_rejected_count_;
                             }
                             continue;
@@ -1441,7 +1629,7 @@ public:
                     const LodCell cell=retiring_lod_cells_[i];
                     auto it=lod_meshes_.find(cell);
                     if(it==lod_meshes_.end() || lod_layout_.contains_lod_cell(cell))continue;
-                    if(!it->second.buffer) {erase_lod_defer_delete(it);continue;}
+                    if(!it->second.page_id) {erase_lod_defer_delete(it);continue;}
                     const std::int64_t g=std::int64_t{1}<<cell.level;
                     const Vec3 probe{cell.coord.x*g,cell.coord.y*g,cell.coord.z*g};
                     const int new_level=lod_layout_.level_for_chunk(probe);
@@ -1821,23 +2009,31 @@ public:
             const auto& sh_items=draw_meshes_.items();
             const double cull_xy=shadow_half_xy+16.0;
             const double cull_z =shadow_half_z +16.0;
+            native_page_batches_.resize(native_pages_.size());
+            for(auto& b:native_page_batches_)b.clear();
             for(std::size_t di=0;di<sh_items.size();++di) {
                 const auto& m=sh_items[di];
-                if(!m.buffer) continue;
-                const int wcount=(di<native_water_counts_.size())?native_water_counts_[di]:0;
-                const int ocount=m.count-wcount;
+                if(!m.buffer || m.buffer>native_pages_.size()) continue;
+                const auto meta=(di<native_draw_meta_.size())?native_draw_meta_[di]:NativeDrawMeta{};
+                const int ocount=m.count-meta.water_count;
                 if(ocount<=0) continue;
                 const Vec3 c=m.coord;
                 const Vector p_rel{double(c.x*16)+8.0-x_origin,double(c.y*16)+8.0-y_origin,double(c.z*16)+8.0-z_origin};
                 if(std::abs(dot(sun_r,p_rel)+tx)>cull_xy) continue;
                 if(std::abs(dot(sun_u,p_rel)+ty)>cull_xy) continue;
                 if(std::abs(dot(sun_dir,p_rel)+tz)>cull_z) continue;
+                native_page_batches_[m.buffer-1u].push(meta.first,ocount);
+            }
+            for(std::size_t pi=0;pi<native_pages_.size();++pi) {
+                const auto& batch=native_page_batches_[pi];
+                const auto& page=native_pages_[pi];
+                if(batch.empty() || !page.buffer) continue;
                 if(shadow_chunk_offset_>=0) {
-                    uniform3f_(shadow_chunk_offset_,float(double(c.x*16)-x_origin),float(double(c.y*16)-y_origin),float(double(c.z*16)-z_origin));
+                    uniform3f_(shadow_chunk_offset_,float(page.anchor_x-x_origin),float(page.anchor_y-y_origin),float(page.anchor_z-z_origin));
                 }
-                bind_(GL_ARRAY_BUFFER,m.buffer);
+                bind_(GL_ARRAY_BUFFER,page.buffer);
                 glVertexPointer_(3,GL_FLOAT,sizeof(Vertex),reinterpret_cast<const void*>(offsetof(Vertex,x)));
-                glDrawArrays_(GL_TRIANGLES,0,ocount);
+                submit_batch_draws(batch);
             }
             if(shadow_chunk_offset_>=0) uniform3f_(shadow_chunk_offset_,0.0f,0.0f,0.0f);
 
@@ -1979,8 +2175,11 @@ public:
             }
         };
         const auto& native_items=draw_meshes_.items();
+        native_page_batches_.resize(native_pages_.size());
+        for(auto& b:native_page_batches_)b.clear();
         for(std::size_t di=0;di<native_items.size();++di) {
             const auto& m=native_items[di];
+            if(!m.buffer || m.buffer>native_pages_.size())continue;
             const Vec3 c=m.coord;
             Vector offset{c.x*16.0+8-eye.x,c.y*16.0+8-eye.y,c.z*16.0+8-eye.z};
             if(can_fog_cull && (offset.x*offset.x+offset.y*offset.y+offset.z*offset.z)>native_fog_r2 && (c.y*16+16)<7500)continue;
@@ -1998,23 +2197,24 @@ public:
                     if(is_lod_cell_ready(cov_cell,terrain_version,lod_edits.get(),world_seed))continue;
                 }
             }
-            const float px=float(static_cast<std::uint64_t>(c.x*16)&63u);
-            const float py=float(static_cast<std::uint64_t>(c.y*16)&63u);
-            const float pz=float(static_cast<std::uint64_t>(c.z*16)&63u);
-            const float ox=float(double(c.x*16)-x_origin);
-            const float oy=float(double(c.y*16)-y_origin);
-            const float oz=float(double(c.z*16)-z_origin);
-            const int wcount=(di<native_water_counts_.size())?native_water_counts_[di]:0;
-            const int ocount=m.count-wcount;
+            const auto meta=(di<native_draw_meta_.size())?native_draw_meta_[di]:NativeDrawMeta{};
+            const int ocount=m.count-meta.water_count;
             if(ocount>0) {
-                set_phase(px,py,pz);
-                uniform3f_(chunk_offset_,ox,oy,oz);
-                draw_vertices_range(m.buffer,0,ocount);
+                native_page_batches_[m.buffer-1u].push(meta.first,ocount);
                 if(timing)++timing->terrain_draws;
             }
-            if(wcount>0) {
-                frame_water_draws_.push_back({m.buffer,ocount,wcount,px,py,pz,ox,oy,oz,0.0f});
+            if(meta.water_count>0) {
+                frame_water_draws_.push_back({m.buffer,meta.first+ocount,meta.water_count,0});
             }
+        }
+        set_phase(0.0f,0.0f,0.0f);
+        for(std::size_t pi=0;pi<native_pages_.size();++pi) {
+            const auto& batch=native_page_batches_[pi];
+            const auto& page=native_pages_[pi];
+            if(batch.empty() || !page.buffer)continue;
+            uniform3f_(chunk_offset_,float(page.anchor_x-x_origin),float(page.anchor_y-y_origin),float(page.anchor_z-z_origin));
+            bind_scene_vertex_layout(page.buffer);
+            submit_batch_draws(batch);
         }
         if(timing) {
             auto now=Clock::now();
@@ -2022,9 +2222,15 @@ public:
             phase_start=now;
         }
         if(!lod_draw_meshes_.empty()) {
-            float last_lod_scale=0.0f;
+            for(int lvl=1;lvl<=max_lod_level;++lvl) {
+                lod_page_batches_[lvl].resize(lod_pages_.size());
+                for(auto& b:lod_page_batches_[lvl])b.clear();
+            }
             const bool check_suppressed=!suppressed_lod_cells_.empty();
             for(const auto& m:lod_draw_meshes_) {
+                if(!m.page_id || m.page_id>lod_pages_.size())continue;
+                const int lvl=m.cell.level;
+                if(lvl<1 || lvl>max_lod_level)continue;
                 Vector offset{m.wx0+8.0*m.scale-eye.x,m.wy0+8.0*m.scale-eye.y,m.wz0+8.0*m.scale-eye.z};
                 if(can_fog_cull && (m.wy0+16.0*m.scale)<7500.0) {
                     const double r_lim=fog_cull_base+14.0*m.scale;
@@ -2034,22 +2240,30 @@ public:
                 if(!frustum.visible_scaled(x,y,z,m.scale))continue;
                 if(check_suppressed && suppressed_lod_cells_.contains(m.cell))continue;
                 if(lod_layout_.contains_b0_fallback_cell(m.cell) && !held_lod1_cells_.contains(m.cell.coord))continue;
-                const float ox=float(m.wx0-x_origin);
-                const float oy=float(m.wy0-y_origin);
-                const float oz=float(m.wz0-z_origin);
                 const int ocount=m.count-m.water_count;
                 if(ocount>0) {
-                    if(lod_scale_>=0 && m.lod_scale_f!=last_lod_scale) {
-                        uniform1f_(lod_scale_,m.lod_scale_f);
-                        last_lod_scale=m.lod_scale_f;
-                    }
-                    set_phase(m.phase_x,m.phase_y,m.phase_z);
-                    uniform3f_(chunk_offset_,ox,oy,oz);
-                    draw_vertices_range(m.buffer,0,ocount);
+                    lod_page_batches_[lvl][m.page_id-1u].push(m.first,ocount);
                     if(timing)++timing->lod_draws;
                 }
                 if(m.water_count>0) {
-                    frame_water_draws_.push_back({m.buffer,ocount,m.water_count,m.phase_x,m.phase_y,m.phase_z,ox,oy,oz,m.lod_scale_f});
+                    frame_water_draws_.push_back({m.page_id,m.first+ocount,m.water_count,lvl});
+                }
+            }
+            set_phase(0.0f,0.0f,0.0f);
+            float last_lod_scale=0.0f;
+            for(int lvl=1;lvl<=max_lod_level;++lvl) {
+                const float ls=float(1<<lvl);
+                for(std::size_t pi=0;pi<lod_pages_.size();++pi) {
+                    const auto& batch=lod_page_batches_[lvl][pi];
+                    const auto& page=lod_pages_[pi];
+                    if(batch.empty() || !page.buffer)continue;
+                    if(lod_scale_>=0 && ls!=last_lod_scale) {
+                        uniform1f_(lod_scale_,ls);
+                        last_lod_scale=ls;
+                    }
+                    uniform3f_(chunk_offset_,float(page.anchor_x-x_origin),float(page.anchor_y-y_origin),float(page.anchor_z-z_origin));
+                    bind_scene_vertex_layout(page.buffer);
+                    submit_batch_draws(batch);
                 }
             }
             if(lod_scale_>=0 && last_lod_scale!=0.0f)uniform1f_(lod_scale_,0.0f);
@@ -2323,16 +2537,52 @@ public:
             glBlendFunc_(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
             glDisable_(GL_CULL_FACE);
             glDepthMask_(eye_underwater ? GL_FALSE : GL_TRUE);
-            float w_last_lod=-1.0f;
-            last_px=last_py=last_pz=-1.0f;
+            native_page_batches_.resize(native_pages_.size());
+            for(auto& b:native_page_batches_)b.clear();
+            for(int lvl=1;lvl<=max_lod_level;++lvl) {
+                lod_page_batches_[lvl].resize(lod_pages_.size());
+                for(auto& b:lod_page_batches_[lvl])b.clear();
+            }
             for(const auto& wd:frame_water_draws_) {
-                if(lod_scale_>=0 && wd.lod_scale_f!=w_last_lod) {
-                    uniform1f_(lod_scale_,wd.lod_scale_f);
-                    w_last_lod=wd.lod_scale_f;
+                if(wd.lod_level==0) {
+                    if(wd.page_id && wd.page_id<=native_pages_.size()) {
+                        native_page_batches_[wd.page_id-1u].push(wd.first,wd.count);
+                    }
+                } else if(wd.lod_level>=1 && wd.lod_level<=max_lod_level) {
+                    if(wd.page_id && wd.page_id<=lod_pages_.size()) {
+                        lod_page_batches_[wd.lod_level][wd.page_id-1u].push(wd.first,wd.count);
+                    }
                 }
-                set_phase(wd.px,wd.py,wd.pz);
-                uniform3f_(chunk_offset_,wd.ox,wd.oy,wd.oz);
-                draw_vertices_range(wd.buffer,wd.first,wd.count);
+            }
+            last_px=last_py=last_pz=-1.0f;
+            set_phase(0.0f,0.0f,0.0f);
+            float w_last_lod=-1.0f;
+            for(std::size_t pi=0;pi<native_pages_.size();++pi) {
+                const auto& batch=native_page_batches_[pi];
+                const auto& page=native_pages_[pi];
+                if(batch.empty() || !page.buffer)continue;
+                if(lod_scale_>=0 && w_last_lod!=0.0f) {
+                    uniform1f_(lod_scale_,0.0f);
+                    w_last_lod=0.0f;
+                }
+                uniform3f_(chunk_offset_,float(page.anchor_x-x_origin),float(page.anchor_y-y_origin),float(page.anchor_z-z_origin));
+                bind_scene_vertex_layout(page.buffer);
+                submit_batch_draws(batch);
+            }
+            for(int lvl=1;lvl<=max_lod_level;++lvl) {
+                const float ls=float(1<<lvl);
+                for(std::size_t pi=0;pi<lod_pages_.size();++pi) {
+                    const auto& batch=lod_page_batches_[lvl][pi];
+                    const auto& page=lod_pages_[pi];
+                    if(batch.empty() || !page.buffer)continue;
+                    if(lod_scale_>=0 && w_last_lod!=ls) {
+                        uniform1f_(lod_scale_,ls);
+                        w_last_lod=ls;
+                    }
+                    uniform3f_(chunk_offset_,float(page.anchor_x-x_origin),float(page.anchor_y-y_origin),float(page.anchor_z-z_origin));
+                    bind_scene_vertex_layout(page.buffer);
+                    submit_batch_draws(batch);
+                }
             }
             if(lod_scale_>=0 && w_last_lod!=0.0f)uniform1f_(lod_scale_,0.0f);
             uniform3f_(chunk_offset_,0,0,0);
@@ -2465,12 +2715,24 @@ public:
                     for(int i:{0,1,2,0,2,3})extra.push_back({cp[i][0],cp[i][1],cp[i][2],1,1,1,1,0,0,0});
                 } else {
                     const float r=float(std::max(2.4,n*3.0));
+                    const bool below_slab=(eye.y<d.y_bot-6.0);
+                    const bool above_slab=(eye.y>d.y_top+6.0);
+                    const float y0=below_slab?ey:(ey-r);
+                    const float y1=above_slab?ey:(ey+r);
                     const float p[8][3]={
-                        {ex-r,ey-r,ez-r},{ex+r,ey-r,ez-r},{ex+r,ey+r,ez-r},{ex-r,ey+r,ez-r},
-                        {ex-r,ey-r,ez+r},{ex+r,ey-r,ez+r},{ex+r,ey+r,ez+r},{ex-r,ey+r,ez+r}
+                        {ex-r,y0,ez-r},{ex+r,y0,ez-r},{ex+r,y1,ez-r},{ex-r,y1,ez-r},
+                        {ex-r,y0,ez+r},{ex+r,y0,ez+r},{ex+r,y1,ez+r},{ex-r,y1,ez+r}
                     };
-                    for(int i:{0,1,2,0,2,3,4,6,5,4,7,6,0,4,5,0,5,1,3,2,6,3,6,7,0,3,7,0,7,4,1,5,6,1,6,2})
+                    for(int i:{0,1,2,0,2,3, 4,6,5,4,7,6, 0,3,7,0,7,4, 1,5,6,1,6,2})
                         extra.push_back({p[i][0],p[i][1],p[i][2],1,1,1,1,0,0,0});
+                    if(!below_slab) {
+                        for(int i:{0,4,5,0,5,1})
+                            extra.push_back({p[i][0],p[i][1],p[i][2],1,1,1,1,0,0,0});
+                    }
+                    if(!above_slab) {
+                        for(int i:{3,2,6,3,6,7})
+                            extra.push_back({p[i][0],p[i][1],p[i][2],1,1,1,1,0,0,0});
+                    }
                 }
 
                 if(cloud_layer_loc_>=0)uniform1i_(cloud_layer_loc_,d.layer_id);

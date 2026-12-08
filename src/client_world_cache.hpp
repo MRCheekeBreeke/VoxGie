@@ -5,8 +5,18 @@ struct SkyColumn {
     const std::uint64_t identity=++serial;
     std::array<std::int64_t,256> heights{},solid{};
     bool filtered=false; // false for a legacy SKY-only server
+    mutable std::atomic<std::int64_t> cached_min_eff_solid_{0x7fffffffffffffffLL};
     SkyColumn()=default;
     SkyColumn(const SkyColumn& other):heights(other.heights),solid(other.solid),filtered(other.filtered) {}
+    std::int64_t min_effective_solid() const noexcept {
+        const auto cur=cached_min_eff_solid_.load(std::memory_order_relaxed);
+        if(cur!=0x7fffffffffffffffLL)return cur;
+        const auto& arr=filtered?solid:heights;
+        std::int64_t mn=arr[0];
+        for(std::size_t i=1;i<256;++i)if(arr[i]<mn)mn=arr[i];
+        cached_min_eff_solid_.store(mn,std::memory_order_relaxed);
+        return mn;
+    }
 };
 using EntitySnapshot = std::vector<std::shared_ptr<const EntityReplica>>;
 struct NetworkStats { std::uint64_t revision_checks=0, full_chunks=0, unchanged_chunks=0; };
@@ -368,35 +378,57 @@ public:
         Vec3 lo{std::max(-coordinate_limit,base.x-15),std::max(-vertical_coordinate_limit,base.y-15),std::max(-coordinate_limit,base.z-15)};
         Vec3 hi{std::min(coordinate_limit-1,base.x+30),std::min(vertical_coordinate_limit-1,base.y+30),std::min(coordinate_limit-1,base.z+30)};
         const int width=int(hi.x-lo.x+1),height=int(hi.y-lo.y+1),depth=int(hi.z-lo.z+1);
-        struct Column {std::int64_t top{},solid{},rim{};bool known=false,filtered=false,rim_known=false;};
-        std::vector<Column> columns(std::size_t(width)*depth);
-        // All queried X/Z positions lie within [base-16, base+31], so every
-        // column resolves directly inside the 3x3 preloaded sky neighborhood.
-        auto lookup=[&](std::int64_t x,std::int64_t z)->std::optional<std::pair<std::int64_t,std::int64_t>> {
-            if(x<-coordinate_limit || x>=coordinate_limit || z<-coordinate_limit || z>=coordinate_limit)return std::nullopt;
-            const int dx=int(x-base.x)+16,dz=int(z-base.z)+16;
-            auto col=local.sky[(dz>>4)*3+(dx>>4)];if(!col)return std::nullopt;
-            auto i=std::size_t((dx&15)+16*(dz&15));return std::pair{col->heights[i],col->filtered?col->solid[i]:col->heights[i]};
-        };
-        for(int z=0;z<depth;++z)for(int x=0;x<width;++x) {
-            auto wx=lo.x+x,wz=lo.z+z;auto& col=columns[std::size_t(x)+std::size_t(width)*z];
-            auto centre=lookup(wx,wz);if(!centre)continue;
-            col.known=true;col.top=centre->first;col.solid=centre->second;col.filtered=col.top>col.solid;
-            auto left=lookup(wx-1,wz),right=lookup(wx+1,wz),back=lookup(wx,wz-1),front=lookup(wx,wz+1);
-            if(left && right && back && front) {col.rim_known=true;col.rim=std::min({left->second,right->second,back->second,front->second});}
+
+        // Fast underground early-out: if every loaded sky column in the 3x3 neighborhood has
+        // min_effective_solid >= hi.y, zero direct skylight can enter the 46^3 volume!
+        bool any_possible_sky=false;
+        for(const SkyColumn* sc : local.sky) {
+            if(sc && hi.y > sc->min_effective_solid()) { any_possible_sky=true; break; }
         }
-        auto field=propagate_sky_levels_fast(lo,width,height,depth,
-            [&](Vec3 p) {
-                const int dx=int(p.x-base.x)+16,dy=int(p.y-base.y)+16,dz=int(p.z-base.z)+16;
-                auto chunk=local.chunks[(dx>>4)+3*((dz>>4)+3*(dy>>4))];if(!chunk)return true;
-                auto v=chunk->blocks[index(dx&15,dy&15,dz&15)];return v!=air && !is_sky_translucent(v);
-            },
-            [&](Vec3 p) {
-                const auto& col=columns[std::size_t(p.x-lo.x)+std::size_t(width)*std::size_t(p.z-lo.z)];
-                if(!col.known || p.y<=col.solid)return std::uint8_t(0);
-                auto d=col.rim_known?std::clamp<std::int64_t>(col.rim-p.y,0,26):0;
-                return std::min<std::uint8_t>(col.filtered && p.y<=col.top?9:15,std::uint8_t(15-d/2));
-            });
+        std::optional<SkyField> field;
+        if(!any_possible_sky) {
+            if(width>0 && height>0 && depth>0 && valid_voxel_position(lo) && valid_voxel_position(hi)) {
+                const std::size_t total=std::size_t(width)*std::size_t(height)*std::size_t(depth);
+                field.emplace(SkyField{lo,width,height,depth,std::vector<std::uint8_t>(total,0)});
+            }
+        } else {
+            struct Column {std::int64_t top{},solid{},rim{};bool known=false,filtered=false,rim_known=false;};
+            std::array<Column,48*48> columns{};
+            auto lookup=[&](std::int64_t x,std::int64_t z)->std::optional<std::pair<std::int64_t,std::int64_t>> {
+                if(x<-coordinate_limit || x>=coordinate_limit || z<-coordinate_limit || z>=coordinate_limit)return std::nullopt;
+                const int dx=int(x-base.x)+16,dz=int(z-base.z)+16;
+                auto col=local.sky[(dz>>4)*3+(dx>>4)];if(!col)return std::nullopt;
+                auto i=std::size_t((dx&15)+16*(dz&15));return std::pair{col->heights[i],col->filtered?col->solid[i]:col->heights[i]};
+            };
+            bool any_col_open=false;
+            for(int z=0;z<depth;++z)for(int x=0;x<width;++x) {
+                auto wx=lo.x+x,wz=lo.z+z;auto& col=columns[std::size_t(x)+std::size_t(width)*z];
+                auto centre=lookup(wx,wz);if(!centre)continue;
+                col.known=true;col.top=centre->first;col.solid=centre->second;col.filtered=col.top>col.solid;
+                if(hi.y > col.solid) any_col_open=true;
+                auto left=lookup(wx-1,wz),right=lookup(wx+1,wz),back=lookup(wx,wz-1),front=lookup(wx,wz+1);
+                if(left && right && back && front) {col.rim_known=true;col.rim=std::min({left->second,right->second,back->second,front->second});}
+            }
+            if(!any_col_open) {
+                const std::size_t total=std::size_t(width)*std::size_t(height)*std::size_t(depth);
+                field.emplace(SkyField{lo,width,height,depth,std::vector<std::uint8_t>(total,0)});
+            } else {
+                field=propagate_sky_levels_fast(lo,width,height,depth,
+                    [&](Vec3 p) {
+                        const int dx=int(p.x-base.x)+16,dy=int(p.y-base.y)+16,dz=int(p.z-base.z)+16;
+                        auto chunk=local.chunks[(dx>>4)+3*((dz>>4)+3*(dy>>4))];if(!chunk)return true;
+                        if(chunk->empty)return false;
+                        if(chunk->is_fully_opaque_solid())return true;
+                        auto v=chunk->blocks[index(dx&15,dy&15,dz&15)];return v!=air && !is_sky_translucent(v);
+                    },
+                    [&](Vec3 p) {
+                        const auto& col=columns[std::size_t(p.x-lo.x)+std::size_t(width)*std::size_t(p.z-lo.z)];
+                        if(!col.known || p.y<=col.solid)return std::uint8_t(0);
+                        auto d=col.rim_known?std::clamp<std::int64_t>(col.rim-p.y,0,26):0;
+                        return std::min<std::uint8_t>(col.filtered && p.y<=col.top?9:15,std::uint8_t(15-d/2));
+                    });
+            }
+        }
         if(!field)return {};
         auto result=std::make_shared<const SkyField>(std::move(*field));
         {
@@ -489,14 +521,24 @@ std::uint32_t mesh_light_key(const LightCells& cells,const SkyField* sky,Vec3 ch
 class MeshLighting {
     const Cache& cache_;Vec3 chunk_;const LightCells& rgb_;
     Cache::MeshNeighborhood neighborhood_;
-    std::shared_ptr<const SkyField> sky_;bool attempted_=false,has_column_;
+    std::shared_ptr<const SkyField> sky_;bool attempted_=false,has_column_,underground_zero_=false;
 public:
     MeshLighting(const Cache& cache,Vec3 chunk,const LightCells& rgb,const Cache::MeshNeighborhood& neighborhood)
-        :cache_(cache),chunk_(chunk),rgb_(rgb),neighborhood_(neighborhood),has_column_(neighborhood_.sky[4]!=nullptr) {}
+        :cache_(cache),chunk_(chunk),rgb_(rgb),neighborhood_(neighborhood),has_column_(neighborhood_.sky[4]!=nullptr) {
+        if(has_column_) {
+            const std::int64_t hi_y=std::min(vertical_coordinate_limit-1,chunk_.y*16+30);
+            bool any_sky=false;
+            for(const SkyColumn* sc : neighborhood_.sky) {
+                if(sc && hi_y > sc->min_effective_solid()) { any_sky=true; break; }
+            }
+            underground_zero_=!any_sky;
+        }
+    }
     MeshLighting(const Cache& cache,Vec3 chunk,const LightCells& rgb)
         :MeshLighting(cache,chunk,rgb,cache.neighborhood(chunk)) {}
     std::uint8_t sun(Vec3 p) {
         if(!has_column_)return 15; // same bright fallback as a missing SkyField
+        if(underground_zero_)return 0;
         Vec3 world{chunk_.x*16+p.x,chunk_.y*16+p.y,chunk_.z*16+p.z};
         if(attempted_)return sky_?sky_->at(world):std::uint8_t(15);
         if(valid_voxel_position(world)) {

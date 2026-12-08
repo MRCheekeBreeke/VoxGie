@@ -65,9 +65,31 @@ std::optional<SkyField> propagate_sky_levels_fast(Vec3 origin,int width,int heig
                 const bool blk=opaque(p);
                 blk_ptr[i]=blk;
                 if(!blk) {
-                    const auto lv=std::min<std::uint8_t>(15,direct_level(p));
-                    lvl_ptr[i]=lv;
-                    if(lv>1)tls.queue.push_back({static_cast<std::uint32_t>(i),static_cast<std::uint8_t>(x),static_cast<std::uint8_t>(y),static_cast<std::uint8_t>(z)});
+                    lvl_ptr[i]=std::min<std::uint8_t>(15,direct_level(p));
+                }
+            }
+        }
+    }
+    // Only enqueue boundary sky cells that can actually raise at least one non-opaque neighbor:
+    // eliminates ~50,000 redundant open-sky level-15 queue pushes & pops per surface chunk!
+    for(int y=0;y<height;++y) {
+        const std::size_t base_y=std::size_t(y)*stride_y;
+        for(int z=0;z<depth;++z) {
+            const std::size_t base_yz=base_y+std::size_t(z)*stride_z;
+            for(int x=0;x<width;++x) {
+                const std::size_t i=base_yz+std::size_t(x);
+                const std::uint8_t lv=lvl_ptr[i];
+                if(lv<=1)continue;
+                const std::uint8_t next=static_cast<std::uint8_t>(lv-1);
+                const bool can_spread =
+                    (x+1<width  && !blk_ptr[i+1]        && lvl_ptr[i+1]<next) ||
+                    (x>0        && !blk_ptr[i-1]        && lvl_ptr[i-1]<next) ||
+                    (y+1<height && !blk_ptr[i+stride_y] && lvl_ptr[i+stride_y]<next) ||
+                    (y>0        && !blk_ptr[i-stride_y] && lvl_ptr[i-stride_y]<next) ||
+                    (z+1<depth  && !blk_ptr[i+stride_z] && lvl_ptr[i+stride_z]<next) ||
+                    (z>0        && !blk_ptr[i-stride_z] && lvl_ptr[i-stride_z]<next);
+                if(can_spread) {
+                    tls.queue.push_back({static_cast<std::uint32_t>(i),static_cast<std::uint8_t>(x),static_cast<std::uint8_t>(y),static_cast<std::uint8_t>(z)});
                 }
             }
         }

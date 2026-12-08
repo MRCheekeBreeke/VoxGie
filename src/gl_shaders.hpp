@@ -137,7 +137,7 @@ void main() {
     float seam_blend=v_wrel_seam.w;
     int id=int(floor(material+0.5));
     float layer=(id>=1 && id<=37)?float(id-1):7.0;
-    vec3 cell=floor(position-normal*0.001);
+    vec3 cell=floor(position-normal*0.015625);
     float u=(seam_blend>0.5)?floor(position.x):(abs(normal.x)>0.5?cell.z:cell.x);
     float v=(seam_blend>0.5)?floor(position.z):(abs(normal.y)>0.5?cell.z:cell.y);
     float lod=clamp(log2(max(distance_to_eye*pixel_world_scale,1.0)),0.0,6.0);
@@ -145,7 +145,7 @@ void main() {
     float scale0=exp2(-m0);
     vec3 color=sample_atlas_mip_scale(u,v,layer,scale0);
     float blend=lod-m0;
-    if(blend>0.001) {
+    if(blend>0.012) {
         float scale1=(m0<5.5)?(scale0*0.5):scale0;
         color=mix(color,sample_atlas_mip_scale(u,v,layer,scale1),blend);
     }
@@ -295,10 +295,16 @@ float vnoise3(vec3 p) {
     return mix(rg.x,rg.y,f.z);
 }
 
+float eval_cumulus_cov_above(vec2 qxz, float min_val) {
+    float syn54=(vnoise2(qxz*0.25+vec2(17.0,41.0))*0.56+vnoise2(qxz*0.50+vec2(103.0,67.0))*0.44)*0.54;
+    if(syn54+0.46<=min_val) return syn54;
+    float s3=syn54+vnoise2(qxz*1.0+vec2(53.0,19.0))*0.2668;
+    if(s3+0.1932<=min_val) return s3;
+    return s3+vnoise2(qxz*2.0+cloud_morph.xy*0.5)*0.1932;
+}
+
 float eval_cumulus_cov_raw(vec2 qxz) {
-    float syn=vnoise2(qxz*0.25+vec2(17.0,41.0))*0.56+vnoise2(qxz*0.50+vec2(103.0,67.0))*0.44;
-    float macro=vnoise2(qxz*1.0+vec2(53.0,19.0))*0.58+vnoise2(qxz*2.0+cloud_morph.xy*0.5)*0.42;
-    return syn*0.54+macro*0.46;
+    return eval_cumulus_cov_above(qxz,-1.0);
 }
 
 // Layer 0 (960-1,340 m): True 3D Volumetric Cumulus (broad 1.5-4 km cumulus clusters with 3D cauliflower domes)
@@ -315,21 +321,24 @@ float eval_cumulus_3d_from_raw(vec3 p3, float h_frac, float raw_cov, bool detail
     float env=cov*base_cut*top_cut;
     if(env<=0.002) return 0.0;
 
-    // 4-octave isotropic 3D FBM (240 m -> 120 m -> 60 m -> 30 m fluffy cauliflower puffs):
+    // 4-octave isotropic 3D FBM (240 m -> 120 m -> 60 m -> 30 m fluffy cauliflower puffs)
+    // with exact analytical upper-bound skip of 8x & 16x octaves when peripheral erode >= env - 0.01:
+    float k_erode=mix(0.16,0.44,h_frac);
     float puff=vnoise3(p3*2.0+vec3(11.0,7.0,29.0))*0.44+vnoise3(p3*4.0+cloud_morph)*0.28;
     if(detail_octaves) {
+        if(env-k_erode*(0.72-puff)<=0.01) return 0.0;
         puff+=vnoise3(p3*8.0-cloud_morph*0.5+vec3(71.0,37.0,83.0))*0.18+
               vnoise3(p3*16.0+vec3(19.0,113.0,59.0))*0.10;
     } else {
         puff+=0.14;
     }
 
-    float erode=mix(0.16,0.44,h_frac)*(1.0-puff);
+    float erode=k_erode*(1.0-puff);
     return smoothstep(0.01,0.36,env-erode);
 }
 
 float eval_cumulus_3d(vec3 p3, float h_frac, bool detail_octaves) {
-    float raw_cov=eval_cumulus_cov_raw(p3.xz);
+    float raw_cov=eval_cumulus_cov_above(p3.xz,0.42);
     if(raw_cov<=0.42) return 0.0;
     return eval_cumulus_3d_from_raw(p3,h_frac,raw_cov,detail_octaves);
 }
@@ -346,8 +355,9 @@ float eval_high_deck_3d(vec3 p3, float h_frac, out float out_syn) {
 
     vec2 shear_xz=qxz+vec2(h_frac*0.32,-h_frac*0.12);
     float flocks=vnoise2(shear_xz*1.0+vec2(31.0,157.0))*0.48+
-                 vnoise2(shear_xz*2.0+cloud_morph.xy*0.5)*0.32+
-                 vnoise2(shear_xz*4.0+vec2(89.0,43.0))*0.20;
+                 vnoise2(shear_xz*2.0+cloud_morph.xy*0.5)*0.32;
+    if(flocks<=0.26) return 0.0;
+    flocks+=vnoise2(shear_xz*4.0+vec2(89.0,43.0))*0.20;
     float wisps=smoothstep(0.46,0.76,flocks);
     return clamp(patch_mask*wisps*v_env*0.62,0.0,0.48);
 }
@@ -427,8 +437,11 @@ void main() {
     vec2 q_b=cloud_anchor.xz+rd.xz*((t0+0.50*span)*inv_scale);
     vec2 q_c=cloud_anchor.xz+rd.xz*((t0+0.80*span)*inv_scale);
     if(cloud_layer==0) {
-        float max_c=max(eval_cumulus_cov_raw(q_a),max(eval_cumulus_cov_raw(q_b),eval_cumulus_cov_raw(q_c)));
-        if(max_c<0.40-0.65*total_qxz) discard;
+        float c_thr=0.40-0.65*total_qxz;
+        float max_c=eval_cumulus_cov_above(q_a,c_thr);
+        if(max_c<c_thr) max_c=max(max_c,eval_cumulus_cov_above(q_b,c_thr));
+        if(max_c<c_thr) max_c=max(max_c,eval_cumulus_cov_above(q_c,c_thr));
+        if(max_c<c_thr) discard;
     } else {
         float max_h=max(vnoise2(q_a*0.25+vec2(149.0,97.0)),
                     max(vnoise2(q_b*0.25+vec2(149.0,97.0)),vnoise2(q_c*0.25+vec2(149.0,97.0))));
@@ -477,7 +490,7 @@ void main() {
 
         float dens=0.0;
         if(cloud_layer==0) {
-            float raw_cov=eval_cumulus_cov_raw(p3.xz);
+            float raw_cov=eval_cumulus_cov_above(p3.xz,0.42);
             if(raw_cov>0.42) {
                 dens=eval_cumulus_3d_from_raw(p3,h_frac,raw_cov,true);
             }

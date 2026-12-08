@@ -53,12 +53,25 @@ double vnoise2(double x, double z, double scale, std::uint64_t salt) noexcept {
     const auto iz = static_cast<std::int64_t>(std::floor(sz));
     const double fx = smooth5(sx - double(ix));
     const double fz = smooth5(sz - double(iz));
-    const double v00 = hash2d(ix, iz, salt);
-    const double v10 = hash2d(ix + 1, iz, salt);
-    const double v01 = hash2d(ix, iz + 1, salt);
-    const double v11 = hash2d(ix + 1, iz + 1, salt);
-    const double vx0 = v00 + (v10 - v00) * fx;
-    const double vx1 = v01 + (v11 - v01) * fx;
+
+    struct V2Slot {
+        std::int64_t ix = 0x7fffffffffffffffLL, iz = 0x7fffffffffffffffLL;
+        std::uint64_t salt = 0xFFFFFFFFFFFFFFFFULL;
+        double v00 = 0.0, v10 = 0.0, v01 = 0.0, v11 = 0.0;
+    };
+    thread_local std::array<V2Slot, 256> tls_v2{};
+    auto& slot = tls_v2[static_cast<std::size_t>((((salt ^ (salt >> 32)) * 0x9E3779B97F4A7C15ULL) >> 56) & 255u)];
+    if (slot.salt != salt || slot.ix != ix || slot.iz != iz) {
+        slot.ix = ix;
+        slot.iz = iz;
+        slot.salt = salt;
+        slot.v00 = hash2d(ix, iz, salt);
+        slot.v10 = hash2d(ix + 1, iz, salt);
+        slot.v01 = hash2d(ix, iz + 1, salt);
+        slot.v11 = hash2d(ix + 1, iz + 1, salt);
+    }
+    const double vx0 = slot.v00 + (slot.v10 - slot.v00) * fx;
+    const double vx1 = slot.v01 + (slot.v11 - slot.v01) * fx;
     return vx0 + (vx1 - vx0) * fz;
 }
 
@@ -73,19 +86,33 @@ double vnoise3(double x, double y, double z, double scale, std::uint64_t salt) n
     const double fy = smooth5(sy - double(iy));
     const double fz = smooth5(sz - double(iz));
 
-    const double c000 = hash3d(ix, iy, iz, salt);
-    const double c100 = hash3d(ix + 1, iy, iz, salt);
-    const double c010 = hash3d(ix, iy + 1, iz, salt);
-    const double c110 = hash3d(ix + 1, iy + 1, iz, salt);
-    const double c001 = hash3d(ix, iy, iz + 1, salt);
-    const double c101 = hash3d(ix + 1, iy, iz + 1, salt);
-    const double c011 = hash3d(ix, iy + 1, iz + 1, salt);
-    const double c111 = hash3d(ix + 1, iy + 1, iz + 1, salt);
+    struct V3Slot {
+        std::int64_t ix = 0x7fffffffffffffffLL, iy = 0x7fffffffffffffffLL, iz = 0x7fffffffffffffffLL;
+        std::uint64_t salt = 0xFFFFFFFFFFFFFFFFULL;
+        double c000 = 0.0, c100 = 0.0, c010 = 0.0, c110 = 0.0;
+        double c001 = 0.0, c101 = 0.0, c011 = 0.0, c111 = 0.0;
+    };
+    thread_local std::array<V3Slot, 256> tls_v3{};
+    auto& slot = tls_v3[static_cast<std::size_t>((((salt ^ (salt >> 32)) * 0x9E3779B97F4A7C15ULL) >> 56) & 255u)];
+    if (slot.salt != salt || slot.ix != ix || slot.iy != iy || slot.iz != iz) {
+        slot.ix = ix;
+        slot.iy = iy;
+        slot.iz = iz;
+        slot.salt = salt;
+        slot.c000 = hash3d(ix, iy, iz, salt);
+        slot.c100 = hash3d(ix + 1, iy, iz, salt);
+        slot.c010 = hash3d(ix, iy + 1, iz, salt);
+        slot.c110 = hash3d(ix + 1, iy + 1, iz, salt);
+        slot.c001 = hash3d(ix, iy, iz + 1, salt);
+        slot.c101 = hash3d(ix + 1, iy, iz + 1, salt);
+        slot.c011 = hash3d(ix, iy + 1, iz + 1, salt);
+        slot.c111 = hash3d(ix + 1, iy + 1, iz + 1, salt);
+    }
 
-    const double x00 = c000 + (c100 - c000) * fx;
-    const double x10 = c010 + (c110 - c010) * fx;
-    const double x01 = c001 + (c101 - c001) * fx;
-    const double x11 = c011 + (c111 - c011) * fx;
+    const double x00 = slot.c000 + (slot.c100 - slot.c000) * fx;
+    const double x10 = slot.c010 + (slot.c110 - slot.c010) * fx;
+    const double x01 = slot.c001 + (slot.c101 - slot.c001) * fx;
+    const double x11 = slot.c011 + (slot.c111 - slot.c011) * fx;
     const double y0 = x00 + (x10 - x00) * fy;
     const double y1 = x01 + (x11 - x01) * fy;
     return y0 + (y1 - y0) * fz;
@@ -649,13 +676,175 @@ struct ChunkRealisticColumns {
     bool has_non_stone_deep_bedrock = false;
 };
 
-std::shared_ptr<const ChunkRealisticColumns> cached_chunk_realistic_columns(std::int64_t cx, std::int64_t cz, std::uint64_t seed) {
+struct VNoise2CellMemo {
+    double scale = 1.0;
+    std::uint64_t salt = 0;
+    std::int64_t last_ix = 0x7fffffffffffffffLL;
+    std::int64_t last_iz = 0x7fffffffffffffffLL;
+    double v00 = 0.0, v10 = 0.0, v01 = 0.0, v11 = 0.0;
+
+    VNoise2CellMemo(double sc, std::uint64_t sl) noexcept : scale(sc), salt(sl) {}
+
+    double eval(double x, double z) noexcept {
+        const double sx = x / scale;
+        const double sz = z / scale;
+        const auto ix = static_cast<std::int64_t>(std::floor(sx));
+        const auto iz = static_cast<std::int64_t>(std::floor(sz));
+        if (ix != last_ix || iz != last_iz) {
+            last_ix = ix;
+            last_iz = iz;
+            v00 = hash2d(ix, iz, salt);
+            v10 = hash2d(ix + 1, iz, salt);
+            v01 = hash2d(ix, iz + 1, salt);
+            v11 = hash2d(ix + 1, iz + 1, salt);
+        }
+        const double fx = smooth5(sx - double(ix));
+        const double fz = smooth5(sz - double(iz));
+        const double vx0 = v00 + (v10 - v00) * fx;
+        const double vx1 = v01 + (v11 - v01) * fx;
+        return vx0 + (vx1 - vx0) * fz;
+    }
+};
+
+template <int W, int H>
+void eval_vnoise2_grid(std::int64_t wx0, std::int64_t wz0,
+                       double off_x, double off_z,
+                       double scale, std::uint64_t salt,
+                       std::array<double, std::size_t(W * H)>& out,
+                       bool skip_corner_16 = false) noexcept {
+    std::array<std::int64_t, W> ix_arr{};
+    std::array<double, W> fx_arr{};
+    for (int lx = 0; lx < W; ++lx) {
+        const double sx = (double(wx0 + lx) + off_x) / scale;
+        const auto ix = static_cast<std::int64_t>(std::floor(sx));
+        ix_arr[std::size_t(lx)] = ix;
+        fx_arr[std::size_t(lx)] = smooth5(sx - double(ix));
+    }
+    std::array<std::int64_t, H> iz_arr{};
+    std::array<double, H> fz_arr{};
+    for (int lz = 0; lz < H; ++lz) {
+        const double sz = (double(wz0 + lz) + off_z) / scale;
+        const auto iz = static_cast<std::int64_t>(std::floor(sz));
+        iz_arr[std::size_t(lz)] = iz;
+        fz_arr[std::size_t(lz)] = smooth5(sz - double(iz));
+    }
+
+    const std::int64_t gx0 = ix_arr[0];
+    const std::int64_t gz0 = iz_arr[0];
+    const std::int64_t nx = (ix_arr[W - 1] - gx0) + 2;
+    const std::int64_t nz = (iz_arr[H - 1] - gz0) + 2;
+    if (nx <= 4 && nz <= 4) {
+        double nodes[4][4];
+        for (std::int64_t dz = 0; dz < nz; ++dz) {
+            for (std::int64_t dx = 0; dx < nx; ++dx) {
+                nodes[dz][dx] = hash2d(gx0 + dx, gz0 + dz, salt);
+            }
+        }
+        for (int lz = 0; lz < H; ++lz) {
+            const int x_end = (skip_corner_16 && lz >= 16) ? 16 : W;
+            const int dz = static_cast<int>(iz_arr[std::size_t(lz)] - gz0);
+            const double fz = fz_arr[std::size_t(lz)];
+            const double* r0 = nodes[dz];
+            const double* r1 = nodes[dz + 1];
+            for (int lx = 0; lx < x_end; ++lx) {
+                const int dx = static_cast<int>(ix_arr[std::size_t(lx)] - gx0);
+                const double fx = fx_arr[std::size_t(lx)];
+                const double v00 = r0[dx], v10 = r0[dx + 1];
+                const double v01 = r1[dx], v11 = r1[dx + 1];
+                const double vx0 = v00 + (v10 - v00) * fx;
+                const double vx1 = v01 + (v11 - v01) * fx;
+                out[std::size_t(lz * W + lx)] = vx0 + (vx1 - vx0) * fz;
+            }
+        }
+        return;
+    }
+
+    for (int lz = 0; lz < H; ++lz) {
+        const int x_end = (skip_corner_16 && lz >= 16) ? 16 : W;
+        for (int lx = 0; lx < x_end; ++lx) {
+            out[std::size_t(lz * W + lx)] =
+                vnoise2(double(wx0 + lx) + off_x, double(wz0 + lz) + off_z, scale, salt);
+        }
+    }
+}
+
+template <int W, int H>
+void eval_fbm2_grid(std::int64_t wx0, std::int64_t wz0,
+                    double off_x, double off_z,
+                    double base_scale, int octaves, std::uint64_t salt,
+                    std::array<double, std::size_t(W * H)>& out,
+                    bool skip_corner_16 = false) noexcept {
+    out.fill(0.0);
+    std::array<double, std::size_t(W * H)> oct{};
+    double amp = 1.0, norm = 0.0, sc = base_scale;
+    for (int i = 0; i < octaves; ++i) {
+        eval_vnoise2_grid<W, H>(wx0, wz0, off_x, off_z, sc,
+                                salt + std::uint64_t(i) * 0x27d4eb2f165667c5ULL,
+                                oct, skip_corner_16);
+        for (int lz = 0; lz < H; ++lz) {
+            const int x_end = (skip_corner_16 && lz >= 16) ? 16 : W;
+            for (int lx = 0; lx < x_end; ++lx) {
+                out[std::size_t(lz * W + lx)] += amp * oct[std::size_t(lz * W + lx)];
+            }
+        }
+        norm += amp;
+        amp *= 0.5;
+        sc *= 0.5;
+    }
+    const double inv_norm = 1.0 / norm;
+    for (int lz = 0; lz < H; ++lz) {
+        const int x_end = (skip_corner_16 && lz >= 16) ? 16 : W;
+        for (int lx = 0; lx < x_end; ++lx) {
+            out[std::size_t(lz * W + lx)] /= norm;
+        }
+    }
+    (void)inv_norm;
+}
+
+template <int W, int H>
+void eval_ridged2_grid(std::int64_t wx0, std::int64_t wz0,
+                       double base_scale, int octaves, std::uint64_t salt,
+                       std::array<double, std::size_t(W * H)>& out,
+                       bool skip_corner_16 = false) noexcept {
+    out.fill(0.0);
+    std::array<double, std::size_t(W * H)> weight{};
+    weight.fill(1.0);
+    std::array<double, std::size_t(W * H)> oct{};
+    double amp = 1.0, norm = 0.0, sc = base_scale;
+    for (int i = 0; i < octaves; ++i) {
+        eval_vnoise2_grid<W, H>(wx0, wz0, 0.0, 0.0, sc,
+                                salt + std::uint64_t(i) * 0x94d049bb133111ebULL,
+                                oct, skip_corner_16);
+        for (int lz = 0; lz < H; ++lz) {
+            const int x_end = (skip_corner_16 && lz >= 16) ? 16 : W;
+            for (int lx = 0; lx < x_end; ++lx) {
+                const std::size_t idx = std::size_t(lz * W + lx);
+                double n = 1.0 - std::abs(oct[idx]);
+                n = n * n * weight[idx];
+                weight[idx] = std::clamp(n * 1.65, 0.15, 1.0);
+                out[idx] += n * amp;
+            }
+        }
+        norm += amp;
+        amp *= 0.5;
+        sc *= 0.48;
+    }
+    for (int lz = 0; lz < H; ++lz) {
+        const int x_end = (skip_corner_16 && lz >= 16) ? 16 : W;
+        for (int lx = 0; lx < x_end; ++lx) {
+            out[std::size_t(lz * W + lx)] /= norm;
+        }
+    }
+}
+
+std::shared_ptr<const ChunkRealisticColumns> lookup_chunk_realistic_columns(std::int64_t cx, std::int64_t cz, std::uint64_t seed,
+                                                                            bool populate_on_miss) {
     struct TlsCol {
         std::int64_t cx = 0x7fffffffffffffffLL, cz = 0x7fffffffffffffffLL;
         std::uint64_t seed = 0;
         std::shared_ptr<const ChunkRealisticColumns> value;
     };
-    thread_local std::array<TlsCol, 4> tls_cols{};
+    thread_local std::array<TlsCol, 16> tls_cols{};
     thread_local unsigned tls_hand = 0;
     for (const auto& e : tls_cols) {
         if (e.value && e.cx == cx && e.cz == cz && e.seed == seed) return e.value;
@@ -669,30 +858,347 @@ std::shared_ptr<const ChunkRealisticColumns> cached_chunk_realistic_columns(std:
     struct Shard {
         std::mutex m;
         std::array<Slot, 256> slots{};
+        std::array<std::uint8_t, 64> hands{};
     };
     static std::array<Shard, 64> shards;
     const std::uint64_t h = mix64(static_cast<std::uint64_t>(cx) ^
                                   mix64(static_cast<std::uint64_t>(cz) + (0x71E2A3B5ULL ^ seed)));
     auto& shard = shards[h & 63u];
-    const std::size_t idx = static_cast<std::size_t>((h >> 6) & 255u);
+    const std::size_t set_idx = static_cast<std::size_t>((h >> 6) & 63u);
+    const std::size_t base_slot = set_idx * 4u;
     {
         std::lock_guard lock(shard.m);
-        const auto& s = shard.slots[idx];
-        if (s.value && s.cx == cx && s.cz == cz && s.seed == seed) {
-            tls_cols[tls_hand++ & 3u] = {cx, cz, seed, s.value};
-            return s.value;
+        for (std::size_t w = 0; w < 4u; ++w) {
+            const auto& s = shard.slots[base_slot + w];
+            if (s.value && s.cx == cx && s.cz == cz && s.seed == seed) {
+                tls_cols[tls_hand++ & 15u] = {cx, cz, seed, s.value};
+                return s.value;
+            }
+        }
+    }
+    if (!populate_on_miss) return nullptr;
+
+    const std::uint64_t sm = world_seed_mix(seed);
+    const std::int64_t wx0 = cx * chunk_edge;
+    const std::int64_t wz0 = cz * chunk_edge;
+
+    // 1. Batch-interpolate 18x18 MacroNode fields (1 MacroTile lookup in 93.4% of chunks instead of 320!):
+    std::array<MacroNode, 18 * 18> mgrid;
+    double max_hill_prov = 0.0;
+    double max_karst = -2.0, max_moist = -2.0, min_moist = 2.0, max_mesa = -2.0, max_temp = -2.0;
+    double max_belt = 0.0, max_super_belt = 0.0;
+    const std::int64_t tx0 = fdiv(fdiv(wx0, 64), 8);
+    const std::int64_t tx1 = fdiv(fdiv(wx0 + 17, 64), 8);
+    const std::int64_t tz0 = fdiv(fdiv(wz0, 64), 8);
+    const std::int64_t tz1 = fdiv(fdiv(wz0 + 17, 64), 8);
+    const auto single_tile = (tx0 == tx1 && tz0 == tz1) ? get_macro_tile(tx0, tz0, sm, true) : nullptr;
+
+    for (int iz = 0; iz < 18; ++iz) {
+        const int x_end = (iz >= 16) ? 16 : 18;
+        const std::int64_t wiz = wz0 + iz;
+        const std::int64_t gz = fdiv(wiz, 64);
+        const int lz_m = int(gz - tz0 * 8);
+        const float fz_m = float(wiz - gz * 64) * (1.0f / 64.0f);
+        for (int ix = 0; ix < x_end; ++ix) {
+            MacroNode mf;
+            if (single_tile) {
+                const std::int64_t wix = wx0 + ix;
+                const std::int64_t gx = fdiv(wix, 64);
+                const int lx_m = int(gx - tx0 * 8);
+                const float fx_m = float(wix - gx * 64) * (1.0f / 64.0f);
+                const MacroNode& n00 = single_tile->nodes[std::size_t(lz_m * 9 + lx_m)];
+                const MacroNode& n10 = single_tile->nodes[std::size_t(lz_m * 9 + (lx_m + 1))];
+                const MacroNode& n01 = single_tile->nodes[std::size_t((lz_m + 1) * 9 + lx_m)];
+                const MacroNode& n11 = single_tile->nodes[std::size_t((lz_m + 1) * 9 + (lx_m + 1))];
+                auto bilerp = [&](float a00, float a10, float a01, float a11) noexcept -> float {
+                    const float x0 = a00 + (a10 - a00) * fx_m;
+                    const float x1 = a01 + (a11 - a01) * fx_m;
+                    return x0 + (x1 - x0) * fz_m;
+                };
+                mf.temp             = bilerp(n00.temp,             n10.temp,             n01.temp,             n11.temp);
+                mf.moisture         = bilerp(n00.moisture,         n10.moisture,         n01.moisture,         n11.moisture);
+                mf.karst_prov       = bilerp(n00.karst_prov,       n10.karst_prov,       n01.karst_prov,       n11.karst_prov);
+                mf.mesa_prov        = bilerp(n00.mesa_prov,        n10.mesa_prov,        n01.mesa_prov,        n11.mesa_prov);
+                mf.birch_prov       = bilerp(n00.birch_prov,       n10.birch_prov,       n01.birch_prov,       n11.birch_prov);
+                mf.cont             = bilerp(n00.cont,             n10.cont,             n01.cont,             n11.cont);
+                mf.plain_calm       = bilerp(n00.plain_calm,       n10.plain_calm,       n01.plain_calm,       n11.plain_calm);
+                mf.hill_prov        = bilerp(n00.hill_prov,        n10.hill_prov,        n01.hill_prov,        n11.hill_prov);
+                mf.belt             = bilerp(n00.belt,             n10.belt,             n01.belt,             n11.belt);
+                if (mf.belt > 0.0f) {
+                    mf.belt_p128    = bilerp(n00.belt_p128,        n10.belt_p128,        n01.belt_p128,        n11.belt_p128);
+                    mf.belt_p175    = bilerp(n00.belt_p175,        n10.belt_p175,        n01.belt_p175,        n11.belt_p175);
+                    mf.belt_p180    = bilerp(n00.belt_p180,        n10.belt_p180,        n01.belt_p180,        n11.belt_p180);
+                    mf.belt_p235    = bilerp(n00.belt_p235,        n10.belt_p235,        n01.belt_p235,        n11.belt_p235);
+                } else {
+                    mf.belt_p128 = mf.belt_p175 = mf.belt_p180 = mf.belt_p235 = 0.0f;
+                }
+                mf.super_belt       = bilerp(n00.super_belt,       n10.super_belt,       n01.super_belt,       n11.super_belt);
+                if (mf.super_belt > 0.0f) {
+                    mf.sb_p130      = bilerp(n00.sb_p130,          n10.sb_p130,          n01.sb_p130,          n11.sb_p130);
+                    mf.sb_p190      = bilerp(n00.sb_p190,          n10.sb_p190,          n01.sb_p190,          n11.sb_p190);
+                } else {
+                    mf.sb_p130 = mf.sb_p190 = 0.0f;
+                }
+                mf.super_node_noise = bilerp(n00.super_node_noise, n10.super_node_noise, n01.super_node_noise, n11.super_node_noise);
+                mf.lithology_f      = bilerp(n00.lithology_f,      n10.lithology_f,      n01.lithology_f,      n11.lithology_f);
+            } else {
+                mf = sample_macro_fields(wx0 + ix, wiz, sm, true);
+            }
+            mgrid[std::size_t(iz * 18 + ix)] = mf;
+            const double hp = double(mf.hill_prov) * (1.0 - 0.74 * double(mf.plain_calm));
+            max_hill_prov = std::max(max_hill_prov, hp);
+            max_karst = std::max(max_karst, double(mf.karst_prov));
+            max_moist = std::max(max_moist, double(mf.moisture));
+            min_moist = std::min(min_moist, double(mf.moisture));
+            max_mesa = std::max(max_mesa, double(mf.mesa_prov));
+            max_temp = std::max(max_temp, double(mf.temp));
+            max_belt = std::max(max_belt, double(mf.belt));
+            max_super_belt = std::max(max_super_belt, double(mf.super_belt));
         }
     }
 
+    // 2. Separable 18x18 noise grids (zero stack memset on inactive tectonic provinces!):
+    std::array<double, 18 * 18> g_broad_swell, g_gentle_und, g_micro;
+    eval_fbm2_grid<18, 18>(wx0, wz0, 0.0, 0.0, 2800.0, 2, sm ^ 0xE109ULL, g_broad_swell, true);
+    eval_fbm2_grid<18, 18>(wx0, wz0, 0.0, 0.0, 960.0, 2, sm ^ 0xE103ULL, g_gentle_und, true);
+    eval_vnoise2_grid<18, 18>(wx0, wz0, 0.0, 0.0, 88.0, sm ^ 0xE104ULL, g_micro, true);
+
+    std::array<double, 18 * 18> g_hbroad, g_hswell;
+    if (max_hill_prov > 0.002) {
+        eval_fbm2_grid<18, 18>(wx0, wz0, 0.0, 0.0, 5400.0, 2, sm ^ 0xE106ULL, g_hbroad, true);
+        eval_fbm2_grid<18, 18>(wx0, wz0, 670.0, -510.0, 2800.0, 2, sm ^ 0xE110ULL, g_hswell, true);
+    }
+
+    std::array<double, 18 * 18> g_kdome, g_kbluff;
+    if (max_karst > 0.28 && max_moist > 0.02) {
+        eval_fbm2_grid<18, 18>(wx0, wz0, 0.0, 0.0, 4800.0, 2, sm ^ 0xE107ULL, g_kdome, true);
+        eval_ridged2_grid<18, 18>(wx0, wz0, 4400.0, 2, sm ^ 0xE402ULL, g_kbluff, true);
+    }
+
+    std::array<double, 18 * 18> g_mesa;
+    if (max_mesa > 0.22 && max_temp > 0.30 && min_moist < 0.08) {
+        eval_fbm2_grid<18, 18>(wx0, wz0, 0.0, 0.0, 5200.0, 2, sm ^ 0xE108ULL, g_mesa, true);
+    }
+
+    std::array<double, 18 * 18> g_rwx_mtn, g_rwz_mtn, g_crag0, g_crag1;
+    const bool any_mtn = (max_belt > 0.0005 || max_super_belt > 0.0005);
+    if (any_mtn) {
+        eval_fbm2_grid<18, 18>(wx0, wz0, 0.0, 0.0, 11000.0, 2, sm ^ 0xE301ULL, g_rwx_mtn, true);
+        eval_fbm2_grid<18, 18>(wx0, wz0, 930.0, -710.0, 11000.0, 2, sm ^ 0xE302ULL, g_rwz_mtn, true);
+        eval_vnoise2_grid<18, 18>(wx0, wz0, 0.0, 0.0, 2400.0, sm ^ 0xE305ULL, g_crag0, true);
+        eval_vnoise2_grid<18, 18>(wx0, wz0, 0.0, 0.0, 2400.0 * 0.48, (sm ^ 0xE305ULL) + 0x94d049bb133111ebULL, g_crag1, true);
+    }
+
+    VNoise2CellMemo memo_mridge0(26000.0, sm ^ 0xE303ULL);
+    VNoise2CellMemo memo_mridge1(26000.0 * 0.48, (sm ^ 0xE303ULL) + 0x94d049bb133111ebULL);
+    VNoise2CellMemo memo_sridge0(10800.0, sm ^ 0xE304ULL);
+    VNoise2CellMemo memo_sridge1(10800.0 * 0.48, (sm ^ 0xE304ULL) + 0x94d049bb133111ebULL);
+    VNoise2CellMemo memo_valley(28000.0, sm ^ 0xE306ULL);
+    VNoise2CellMemo memo_broad0(38000.0, sm ^ 0xE308ULL);
+    VNoise2CellMemo memo_broad1(38000.0 * 0.48, (sm ^ 0xE308ULL) + 0x94d049bb133111ebULL);
+
+    VNoise2CellMemo memo_riv_wx0(1300.0, sm ^ 0xF101ULL);
+    VNoise2CellMemo memo_riv_wx1(650.0, (sm ^ 0xF101ULL) + 0x27d4eb2f165667c5ULL);
+    VNoise2CellMemo memo_riv_wz0(1300.0, sm ^ 0xF102ULL);
+    VNoise2CellMemo memo_riv_wz1(650.0, (sm ^ 0xF102ULL) + 0x27d4eb2f165667c5ULL);
+    VNoise2CellMemo memo_riv_f0(4000.0, sm ^ 0xF103ULL);
+    VNoise2CellMemo memo_riv_f1(2000.0, (sm ^ 0xF103ULL) + 0x27d4eb2f165667c5ULL);
+    VNoise2CellMemo memo_lake(1350.0, sm ^ 0xF104ULL);
+
+    auto eval_ridge_pair = [](double v0, double v1) noexcept -> double {
+        const double r0 = 1.0 - std::sqrt(v0 * v0 + 0.014);
+        const double r1 = 1.0 - std::sqrt(v1 * v1 + 0.018);
+        const double n0 = std::clamp(r0, 0.0, 1.0);
+        const double n1 = std::clamp(r1, 0.0, 1.0) * (0.35 + 0.65 * n0);
+        return std::clamp((n0 * n0 * 0.76 + n1 * n1 * 0.24) * 1.18, 0.0, 1.0);
+    };
+
+    const auto& pow_tbl = unit_pow_tables();
     std::array<RawRealisticHeight, 18 * 18> raw{};
-    const std::int64_t wx0 = cx * chunk_edge;
-    const std::int64_t wz0 = cz * chunk_edge;
     for (int iz = 0; iz < 18; ++iz) {
-        for (int ix = 0; ix < 18; ++ix) {
-            if (ix >= 16 && iz >= 16) continue;
-            raw[std::size_t(iz * 18 + ix)] = eval_realistic_height(wx0 + ix, wz0 + iz, false, seed);
+        const int x_end = (iz >= 16) ? 16 : 18;
+        const double z = double(wz0 + iz);
+        for (int ix = 0; ix < x_end; ++ix) {
+            const std::size_t gidx = std::size_t(iz * 18 + ix);
+            const double x = double(wx0 + ix);
+            const MacroNode& mf = mgrid[gidx];
+            const RealisticClimate clim{
+                double(mf.temp), double(mf.moisture),
+                double(mf.karst_prov), double(mf.mesa_prov), double(mf.birch_prov)
+            };
+
+            const double dist_origin = std::hypot(x, z);
+            const double hill_open = 0.40 + 0.60 * smoothstep(140.0, 1800.0, dist_origin);
+            const double canyon_open = smoothstep(1400.0, 5200.0, dist_origin);
+
+            const double cont = double(mf.cont);
+            const double plain_calm = double(mf.plain_calm);
+            const double broad_swell = g_broad_swell[gidx] * (88.0 - 52.0 * plain_calm);
+            const double gentle_undulation = g_gentle_und[gidx] * (26.0 - 16.0 * plain_calm);
+            const double micro_relief = g_micro[gidx] * (2.6 - 1.9 * plain_calm);
+
+            const double sea_guard = 1.0 - smoothstep(160.0, 1200.0, dist_origin);
+            const double base_cont = (cont < 0.0) ? (cont * (1.0 - 0.88 * sea_guard) + 0.06 * sea_guard) : cont;
+            double h_val = 24.0 + base_cont * 185.0 + broad_swell * (0.45 + 0.55 * hill_open) + gentle_undulation + micro_relief;
+
+            const double hill_prov = double(mf.hill_prov) * (1.0 - 0.74 * plain_calm);
+            if (hill_prov > 0.002) {
+                const double h_broad = std::clamp(g_hbroad[gidx] * 0.55 + 0.45, 0.0, 1.0);
+                const double h_swell = std::clamp(g_hswell[gidx] * 0.50 + 0.36, 0.0, 1.0);
+                const double rounded_hill = sample_unit_pow(pow_tbl.p115, hill_prov) * (h_broad * h_broad * 540.0 + h_swell * h_swell * 240.0);
+                h_val += rounded_hill * hill_open;
+            }
+
+            if (clim.karst_prov > 0.28 && clim.moisture > 0.02) {
+                const double kw = smoothstep(0.28, 0.62, clim.karst_prov) * canyon_open;
+                const double dome = std::clamp(g_kdome[gidx] * 0.58 + 0.42, 0.0, 1.0);
+                const double bluff = std::clamp(g_kbluff[gidx], 0.0, 1.0);
+                const double stepped = dome * 0.92 + std::sin(dome * 9.4248) * 0.02;
+                h_val += kw * (stepped * stepped * 540.0 + sample_unit_pow(pow_tbl.p180, bluff) * 210.0);
+            }
+
+            if (clim.mesa_prov > 0.22 && clim.temp > 0.30 && clim.moisture < 0.08) {
+                const double mw = smoothstep(0.22, 0.58, clim.mesa_prov) * canyon_open;
+                const double raw_mesa = std::clamp(g_mesa[gidx] * 1.25, -0.3, 1.0);
+                if (raw_mesa > 0.02) {
+                    const double stepped = smoothstep(0.02, 0.48, raw_mesa) * 0.58 +
+                                           smoothstep(0.50, 0.90, raw_mesa) * 0.42;
+                    h_val += mw * stepped * 780.0;
+                }
+            }
+
+            const double belt = double(mf.belt);
+            const double super_belt = double(mf.super_belt);
+            if (belt > 0.0005 || super_belt > 0.0005) {
+                const double rw_x = x + g_rwx_mtn[gidx] * 950.0;
+                const double rw_z = z + g_rwz_mtn[gidx] * 950.0;
+                const double macro_ridge = eval_ridge_pair(memo_mridge0.eval(rw_x, rw_z), memo_mridge1.eval(rw_x, rw_z));
+                const double meso_ridge  = eval_ridge_pair(memo_sridge0.eval(rw_x, rw_z), memo_sridge1.eval(rw_x, rw_z));
+                const double crag_spur   = eval_ridge_pair(g_crag0[gidx], g_crag1[gidx]);
+
+                const double valley_raw = memo_valley.eval(rw_x, rw_z);
+                const double valley_pass = std::sqrt(valley_raw * valley_raw + 0.01);
+                const double valley_keep = 0.62 + 0.38 * smoothstep(0.10, 0.72, valley_pass);
+
+                const double piedmont = double(mf.belt_p128) * (2800.0 + 1500.0 * meso_ridge);
+                const double montane_core = double(mf.belt_p180) * (6200.0 + 5000.0 * macro_ridge) * valley_keep;
+                const double alpine_crest = double(mf.belt_p235) * valley_keep *
+                                            (4400.0 + 6000.0 * sample_unit_pow(pow_tbl.p120, macro_ridge) * (0.78 + 0.22 * meso_ridge));
+                const double crag_detail = (crag_spur - 0.45) * 240.0 * double(mf.belt_p175);
+                const double regional_mtn = piedmont + montane_core + alpine_crest + crag_detail;
+
+                double super_mtn = 0.0;
+                if (super_belt > 0.0005) {
+                    const double broad_crest = eval_ridge_pair(memo_broad0.eval(rw_x, rw_z), memo_broad1.eval(rw_x, rw_z));
+                    const double sb_apron = double(mf.sb_p130) * (19500.0 + 11500.0 * broad_crest);
+                    const double sb_massif = double(mf.sb_p190) * (0.70 + 0.30 * valley_keep) *
+                                             (19000.0 + 20000.0 * (0.76 * broad_crest + 0.24 * macro_ridge));
+                    super_mtn = sb_apron + sb_massif;
+                }
+                h_val += std::max(regional_mtn, super_mtn);
+            }
+
+            std::uint8_t flags = 0;
+            constexpr int base_water_y = -4;
+            int water_y = -1000;
+
+            const double river_open = smoothstep(140.0, 290.0, dist_origin);
+            if (river_open > 0.001 && belt < 0.24 && super_belt < 0.14 && clim.temp > -0.55 && clim.moisture > -0.30 && h_val > -8.0 && h_val < 260.0) {
+                const double fwx = (memo_riv_wx0.eval(x, z) + 0.5 * memo_riv_wx1.eval(x, z)) / 1.5;
+                const double fwz = (memo_riv_wz0.eval(x + 710.0, z - 530.0) + 0.5 * memo_riv_wz1.eval(x + 710.0, z - 530.0)) / 1.5;
+                const double rwx = x + fwx * 460.0;
+                const double rwz = z + fwz * 460.0;
+                const double river_field = std::abs((memo_riv_f0.eval(rwx, rwz) + 0.5 * memo_riv_f1.eval(rwx, rwz)) / 1.5);
+                const double river_width = 0.015 + 0.010 * std::max(0.0, clim.moisture);
+                const double valley_half = river_width * 3.4;
+                if (river_field < valley_half) {
+                    const double bank_t = smoothstep(0.0, 1.0, 1.0 - river_field / valley_half) * river_open;
+                    const double elev_fade = 1.0 - smoothstep(95.0, 250.0, h_val);
+                    const double eff_t = bank_t * elev_fade;
+                    if (eff_t > 0.001) {
+                        const double channel_cut = smoothstep(0.48, 1.0, bank_t) * (10.0 + 6.0 * std::max(0.0, clim.moisture));
+                        const double target_valley = double(base_water_y) + 2.5 - channel_cut;
+                        h_val = h_val * (1.0 - eff_t) + target_valley * eff_t;
+                        if (river_field < river_width * 1.35 && h_val < double(base_water_y)) {
+                            flags |= 1u;
+                        }
+                    }
+                }
+            }
+
+            const double lake_open = smoothstep(150.0, 310.0, dist_origin);
+            if (lake_open > 0.001 && belt < 0.14 && clim.moisture > 0.24 && h_val >= -4.0 && h_val < 72.0) {
+                const double lake_n = memo_lake.eval(x, z);
+                if (lake_n > 0.58) {
+                    const double lt = smoothstep(0.58, 0.80, lake_n) * lake_open * (1.0 - smoothstep(38.0, 72.0, h_val));
+                    if (lt > 0.001) {
+                        const double target_bed = double(base_water_y) + 2.0 - 24.0 * lt;
+                        h_val = std::min(h_val, h_val * (1.0 - lt) + target_bed * lt);
+                    }
+                }
+            }
+
+            if (dist_origin < 220.0 && h_val < 10.0) {
+                const double k = 1.0 - smoothstep(80.0, 220.0, dist_origin);
+                h_val = h_val * (1.0 - k) + 10.0 * k;
+            }
+
+            const int ground_y = std::clamp(int(std::lround(h_val)), realistic_stone_floor + 512, realistic_max_summit_y);
+            if (ground_y < base_water_y) {
+                water_y = base_water_y;
+                if ((flags & 1u) == 0u) flags |= 2u;
+            }
+            if (water_y > ground_y && clim.temp < -0.46) {
+                flags |= 64u;
+            }
+
+            RawRealisticHeight rh{};
+            rh.ground_y = ground_y;
+            rh.water_y = (water_y > ground_y) ? water_y : -1000;
+            rh.flags = flags;
+            rh.lithology = static_cast<std::int8_t>(std::clamp(int(std::lround(double(mf.lithology_f))), -4, 4));
+            rh.climate = clim;
+            raw[gidx] = rh;
         }
     }
+
+    // 3. Separable 16x16 altitudinal zone_warp grid for surface biome classification:
+    std::array<double, 16 * 16> g_zw0{}, g_zw1{};
+    eval_fbm2_grid<16, 16>(wx0, wz0, 0.0, 0.0, 720.0, 2, sm ^ 0xB301ULL, g_zw0, false);
+    eval_vnoise2_grid<16, 16>(wx0, wz0, 0.0, 0.0, 180.0, sm ^ 0xB302ULL, g_zw1, false);
+
+    auto classify_with_warp = [&](const RealisticClimate& c, int elev_y, int slope, double zone_warp) noexcept -> Biome {
+        const double eff_y = double(elev_y) + zone_warp - c.temp * 2600.0;
+        if (eff_y >= 16200.0 || (c.temp < -0.58 && c.moisture > -0.10 && eff_y >= 3800.0)) return Biome::glacier;
+        if (eff_y >= 10500.0 || (elev_y >= 7800 && slope >= 12)) return Biome::alpine;
+        if (eff_y >= 6800.0) return (c.moisture < -0.18) ? Biome::tundra : Biome::taiga;
+        if (eff_y >= 3000.0) {
+            if (c.temp > 0.38 && c.mesa_prov > 0.16) return Biome::badlands;
+            if (c.karst_prov > 0.26 && c.moisture > 0.05) return Biome::karst;
+            if (c.temp < -0.14) return Biome::taiga;
+            return (c.birch_prov > 0.24) ? Biome::birch_grove : Biome::forest;
+        }
+        if (c.temp < -0.44) {
+            if (c.temp < -0.72 && c.moisture > 0.12) return Biome::glacier;
+            return (c.moisture > 0.08) ? Biome::taiga : Biome::tundra;
+        }
+        if (c.temp < -0.14) {
+            if (c.moisture > 0.38 && elev_y < 140) return Biome::wetland;
+            return (c.moisture > -0.12) ? Biome::taiga : Biome::tundra;
+        }
+        if (c.temp > 0.40) {
+            if (c.moisture < -0.22) return (c.mesa_prov > 0.18) ? Biome::badlands : Biome::desert;
+            if (c.moisture < 0.18) return (c.mesa_prov > 0.34) ? Biome::badlands : Biome::steppe;
+            if (c.karst_prov > 0.24) return Biome::karst;
+            return (elev_y < 75 && c.moisture > 0.48) ? Biome::wetland : Biome::forest;
+        }
+        if (c.moisture > 0.48 && elev_y < 110) return Biome::wetland;
+        if (c.karst_prov > 0.30 && c.moisture > 0.05) return Biome::karst;
+        if (c.moisture < -0.28) return Biome::steppe;
+        if (c.moisture > 0.16) return (c.birch_prov > 0.22) ? Biome::birch_grove : Biome::forest;
+        if (c.birch_prov > 0.36 && c.moisture > -0.05) return Biome::birch_grove;
+        return Biome::temperate;
+    };
 
     auto built = std::make_shared<ChunkRealisticColumns>();
     for (int lz = 0; lz < chunk_edge; ++lz) {
@@ -700,8 +1206,19 @@ std::shared_ptr<const ChunkRealisticColumns> cached_chunk_realistic_columns(std:
             const auto& c0 = raw[std::size_t(lz * 18 + lx)];
             const auto& px = raw[std::size_t(lz * 18 + (lx + 2))];
             const auto& pz = raw[std::size_t((lz + 2) * 18 + lx)];
-            const EarthColumn col = finalize_realistic_column(wx0 + lx, wz0 + lz, c0, px.ground_y, pz.ground_y, seed);
-            built->cols[std::size_t(lz * chunk_edge + lx)] = col;
+            EarthColumn col{};
+            col.ground_y = c0.ground_y;
+            col.water_y = c0.water_y;
+            col.flags = c0.flags;
+            col.lithology = c0.lithology;
+            const int dx = std::abs(px.ground_y - c0.ground_y);
+            const int dz = std::abs(pz.ground_y - c0.ground_y);
+            col.slope = static_cast<std::uint8_t>(std::clamp((dx + dz) * 2, 0, 255));
+            if (col.slope >= 14) col.flags |= 8u;
+            const std::size_t cidx16 = std::size_t(lz * 16 + lx);
+            const double zone_warp = g_zw0[cidx16] * 1450.0 + g_zw1[cidx16] * 420.0;
+            col.biome = classify_with_warp(c0.climate, std::max(col.ground_y, col.water_y), int(col.slope), zone_warp);
+            built->cols[cidx16] = col;
             built->min_ground_y = std::min(built->min_ground_y, col.ground_y);
             built->max_surf_y = std::max(built->max_surf_y, std::max(col.ground_y, col.water_y));
             if (col.biome == Biome::desert || col.biome == Biome::badlands || col.ground_y > 6000) {
@@ -712,10 +1229,15 @@ std::shared_ptr<const ChunkRealisticColumns> cached_chunk_realistic_columns(std:
 
     {
         std::lock_guard lock(shard.m);
-        shard.slots[idx] = {cx, cz, seed, built};
+        const std::size_t way = shard.hands[set_idx]++ & 3u;
+        shard.slots[base_slot + way] = {cx, cz, seed, built};
     }
-    tls_cols[tls_hand++ & 3u] = {cx, cz, seed, built};
+    tls_cols[tls_hand++ & 15u] = {cx, cz, seed, built};
     return built;
+}
+
+std::shared_ptr<const ChunkRealisticColumns> cached_chunk_realistic_columns(std::int64_t cx, std::int64_t cz, std::uint64_t seed) {
+    return lookup_chunk_realistic_columns(cx, cz, seed, true);
 }
 
 // --- 3D Speleological Cave Field (Evaluated on 4x4x4 World Lattice) ---
@@ -725,17 +1247,11 @@ struct CaveLatticeSample {
     float tunnel_and_hall = -40.0f; // > 0 means cave void
 };
 
-CaveLatticeSample eval_cave_lattice_node(std::int64_t gx, std::int64_t gy, std::int64_t gz, std::uint64_t sm) noexcept {
-    const double wx = double(gx * 4);
-    const double wy = double(gy * 4);
-    const double wz = double(gz * 4);
-
+CaveLatticeSample eval_cave_lattice_node_with_2d(double wx, double wy, double wz, std::uint64_t sm,
+                                                 double region, double bedding_n) noexcept {
     if (wy <= double(realistic_stone_floor + 96) || wy >= double(realistic_max_summit_y - 32)) {
         return {};
     }
-
-    // Smooth regional karst & subterranean activity modulation:
-    const double region = 0.58 + 0.42 * vnoise2(wx, wz, 2600.0, sm ^ 0xCA01ULL);
 
     // Smooth 3D domain warp for natural meandering cave passages:
     const double warp_x = vnoise3(wx, wy * 0.85, wz, 96.0, sm ^ 0xCA02ULL) * 38.0;
@@ -745,41 +1261,82 @@ CaveLatticeSample eval_cave_lattice_node(std::int64_t gx, std::int64_t gy, std::
     const double qy = wy + warp_y;
     const double qz = wz + warp_z;
 
-    // 1. Master Phreatic & Vadose Galleries: zero-crossing intersection F1^2 + F2^2 < R^2!
-    // Vertical compression (qy * 1.12) yields wide, walkable flat-floored limestone galleries & arched vaults!
-    const double f1 = vnoise3(qx, qy * 1.12, qz, 210.0, sm ^ 0xCA11ULL) +
-                      0.34 * vnoise3(qx, qy * 1.05, qz, 84.0, sm ^ 0xCA12ULL);
-    const double f2 = vnoise3(qx + 811.0, qy * 1.12 - 503.0, qz - 617.0, 210.0, sm ^ 0xCA13ULL) +
-                      0.34 * vnoise3(qx - 271.0, qy * 1.05 + 193.0, qz + 439.0, 84.0, sm ^ 0xCA14ULL);
-    const double d_master = std::sqrt(f1 * f1 + f2 * f2);
-    const double bedding = 1.0 + 0.18 * std::sin(wy * 0.045 + vnoise2(wx, wz, 380.0, sm ^ 0xCA15ULL) * 2.0);
+    // 1. Master Phreatic & Vadose Galleries: exact triangle-inequality pruning against clamp floor -48.0!
+    const double bedding = 1.0 + 0.18 * std::sin(wy * 0.045 + bedding_n * 2.0);
     const double r_master = (0.092 + 0.056 * region) * bedding;
-    double best_void = (r_master - d_master) * 150.0;
+    const double thresh_m = r_master + (48.0001 / 150.0); // d_master >= thresh_m => (r_master - d_master)*150 <= -48.0!
+    double best_void = -48.0;
 
-    // 2. Secondary Branching Side Passages (smoothly connected to master galleries):
-    const double g1 = vnoise3(qx - 1200.0, qy * 1.15, qz + 950.0, 118.0, sm ^ 0xCA21ULL);
-    const double g2 = vnoise3(qx + 540.0, qy * 1.15 + 730.0, qz - 880.0, 118.0, sm ^ 0xCA22ULL);
-    const double d_trib = std::sqrt(g1 * g1 + g2 * g2);
-    const double r_trib = 0.064 + 0.038 * region;
-    best_void = std::max(best_void, (r_trib - d_trib) * 120.0);
-
-    // 3. Spacious Underground Cathedral Domes & Caverns with Smooth Natural Rock Columns:
-    const double hall_n = vnoise3(wx + warp_x * 0.5, wy * 1.55, wz + warp_z * 0.5, 380.0, sm ^ 0xCA31ULL) +
-                          0.26 * vnoise3(wx, wy * 1.45, wz, 148.0, sm ^ 0xCA32ULL);
-    const double hall_thresh = 0.57 - 0.07 * region;
-    if (hall_n > hall_thresh - 0.14) {
-        double hall_void = (hall_n - hall_thresh) * 140.0;
-        // Smooth, wide load-bearing pillars only inside large halls:
-        const double p1 = vnoise2(wx + wy * 0.05, wz - wy * 0.05, 58.0, sm ^ 0xCA33ULL);
-        if (p1 > 0.68 && hall_void > 0.0) {
-            hall_void -= (p1 - 0.68) * 190.0;
+    const double f1_0 = vnoise3(qx, qy * 1.12, qz, 210.0, sm ^ 0xCA11ULL);
+    if (std::abs(f1_0) < thresh_m + 0.340001) {
+        const double f1 = f1_0 + 0.34 * vnoise3(qx, qy * 1.05, qz, 84.0, sm ^ 0xCA12ULL);
+        if (std::abs(f1) < thresh_m) {
+            const double f2_0 = vnoise3(qx + 811.0, qy * 1.12 - 503.0, qz - 617.0, 210.0, sm ^ 0xCA13ULL);
+            if (std::abs(f2_0) < thresh_m + 0.340001) {
+                const double f2 = f2_0 + 0.34 * vnoise3(qx - 271.0, qy * 1.05 + 193.0, qz + 439.0, 84.0, sm ^ 0xCA14ULL);
+                const double d_master = std::sqrt(f1 * f1 + f2 * f2);
+                best_void = std::max(best_void, (r_master - d_master) * 150.0);
+            }
         }
-        best_void = std::max(best_void, hall_void);
+    }
+
+    // 2. Secondary Branching Side Passages (exact bound against current best_void >= -48.0):
+    const double r_trib = 0.064 + 0.038 * region;
+    const double thresh_g = r_trib - (best_void / 120.0) + 1e-7;
+    if (thresh_g > 0.0) {
+        const double g1 = vnoise3(qx - 1200.0, qy * 1.15, qz + 950.0, 118.0, sm ^ 0xCA21ULL);
+        if (std::abs(g1) < thresh_g) {
+            const double g2 = vnoise3(qx + 540.0, qy * 1.15 + 730.0, qz - 880.0, 118.0, sm ^ 0xCA22ULL);
+            const double d_trib = std::sqrt(g1 * g1 + g2 * g2);
+            best_void = std::max(best_void, (r_trib - d_trib) * 120.0);
+        }
+    }
+
+    // 3. Spacious Underground Cathedral Domes & Caverns (exact coarse bound on hall_0 + 0.26 * hall_1):
+    const double hall_thresh = 0.57 - 0.07 * region;
+    const double hall_0 = vnoise3(wx + warp_x * 0.5, wy * 1.55, wz + warp_z * 0.5, 380.0, sm ^ 0xCA31ULL);
+    if (hall_0 > hall_thresh - 0.14 - 0.260001) {
+        const double hall_n = hall_0 + 0.26 * vnoise3(wx, wy * 1.45, wz, 148.0, sm ^ 0xCA32ULL);
+        if (hall_n > hall_thresh - 0.14) {
+            double hall_void = (hall_n - hall_thresh) * 140.0;
+            const double p1 = vnoise2(wx + wy * 0.05, wz - wy * 0.05, 58.0, sm ^ 0xCA33ULL);
+            if (p1 > 0.68 && hall_void > 0.0) {
+                hall_void -= (p1 - 0.68) * 190.0;
+            }
+            best_void = std::max(best_void, hall_void);
+        }
     }
 
     CaveLatticeSample out{};
     out.tunnel_and_hall = static_cast<float>(std::clamp(best_void, -48.0, 64.0));
     return out;
+}
+
+CaveLatticeSample eval_cave_lattice_node(std::int64_t gx, std::int64_t gy, std::int64_t gz, std::uint64_t sm) noexcept {
+    const double wy = double(gy * 4);
+    if (wy <= double(realistic_stone_floor + 96) || wy >= double(realistic_max_summit_y - 32)) {
+        return {};
+    }
+    struct CaveMemoSlot {
+        std::int64_t gx = 0x7fffffffffffffffLL, gy = 0x7fffffffffffffffLL, gz = 0x7fffffffffffffffLL;
+        std::uint64_t sm = 0xFFFFFFFFFFFFFFFFULL;
+        float val = -48.0f;
+    };
+    thread_local std::array<CaveMemoSlot, 2048> tls_cave{};
+    const std::uint64_t ch = mix64(static_cast<std::uint64_t>(gx) * 0x9E3779B185EBCA87ULL ^
+                                   static_cast<std::uint64_t>(gy) * 0xC2B2AE3D27D4EB4FULL ^
+                                   static_cast<std::uint64_t>(gz) * 0x165667B19E3779F9ULL ^ sm);
+    auto& slot = tls_cave[ch & 2047u];
+    if (slot.sm == sm && slot.gx == gx && slot.gy == gy && slot.gz == gz) {
+        return CaveLatticeSample{slot.val};
+    }
+    const double wx = double(gx * 4);
+    const double wz = double(gz * 4);
+    const double region = 0.58 + 0.42 * vnoise2(wx, wz, 2600.0, sm ^ 0xCA01ULL);
+    const double bedding_n = vnoise2(wx, wz, 380.0, sm ^ 0xCA15ULL);
+    const auto res = eval_cave_lattice_node_with_2d(wx, wy, wz, sm, region, bedding_n);
+    slot = {gx, gy, gz, sm, res.tunnel_and_hall};
+    return res;
 }
 
 double speleothem_cone(std::int64_t x, std::int64_t z, std::uint64_t salt, std::uint64_t sm) noexcept {
@@ -1042,10 +1599,77 @@ Voxel overlay_tree_voxel(Voxel existing, Voxel add) noexcept {
 } // namespace
 
 EarthColumn sample_realistic_column(std::int64_t x, std::int64_t z, std::uint64_t seed) noexcept {
+    EarthColumn cached{};
+    if (probe_cached_realistic_column(x, z, seed, cached)) return cached;
     const auto c0 = eval_realistic_height(x, z, false, seed);
     const auto px = eval_realistic_height(x + 2, z, false, seed);
     const auto pz = eval_realistic_height(x, z + 2, false, seed);
     return finalize_realistic_column(x, z, c0, px.ground_y, pz.ground_y, seed);
+}
+
+void sample_realistic_heights_only(std::int64_t x, std::int64_t z, std::uint64_t seed,
+                                   int& out_ground_y, int& out_water_y) noexcept {
+    EarthColumn cached{};
+    if (probe_cached_realistic_column(x, z, seed, cached)) {
+        out_ground_y = cached.ground_y;
+        out_water_y = cached.water_y;
+        return;
+    }
+    const auto c0 = eval_realistic_height(x, z, false, seed);
+    out_ground_y = c0.ground_y;
+    out_water_y = c0.water_y;
+}
+
+void sample_realistic_lod_heights(std::int64_t wx0, std::int64_t wz0, std::int64_t s, std::uint64_t seed,
+                                  int& out_ground_y, int& out_water_y) noexcept {
+    const auto cx = std::clamp(wx0 + s / 2, -coordinate_limit, coordinate_limit - 1);
+    const auto cz = std::clamp(wz0 + s / 2, -coordinate_limit, coordinate_limit - 1);
+    if (s <= 16) {
+        const auto c0 = eval_realistic_height(cx, cz, true, seed);
+        out_ground_y = c0.ground_y;
+        out_water_y = c0.water_y;
+        return;
+    }
+    const std::int64_t q1 = s / 4, q3 = (3 * s) / 4;
+    const std::array<std::pair<std::int64_t, std::int64_t>, 3> pts = {{
+        {cx, cz},
+        {std::clamp(wx0 + q1, -coordinate_limit, coordinate_limit - 1),
+         std::clamp(wz0 + q1, -coordinate_limit, coordinate_limit - 1)},
+        {std::clamp(wx0 + q3, -coordinate_limit, coordinate_limit - 1),
+         std::clamp(wz0 + q3, -coordinate_limit, coordinate_limit - 1)}
+    }};
+    std::array<RawRealisticHeight, 3> raws{};
+    std::int64_t h_sum = 0;
+    int h_max = -2000000, h_min = 2000000;
+    int wet_count = 0, best_wet_idx = -1, max_water_y = -2000000;
+    for (int i = 0; i < 3; ++i) {
+        raws[std::size_t(i)] = eval_realistic_height(pts[std::size_t(i)].first, pts[std::size_t(i)].second, true, seed);
+        const int gh = raws[std::size_t(i)].ground_y;
+        h_sum += gh;
+        h_max = std::max(h_max, gh);
+        h_min = std::min(h_min, gh);
+        if (raws[std::size_t(i)].water_y > gh) {
+            ++wet_count;
+            max_water_y = std::max(max_water_y, raws[std::size_t(i)].water_y);
+            if (best_wet_idx < 0 || gh < raws[std::size_t(best_wet_idx)].ground_y) best_wet_idx = i;
+        }
+    }
+    const double h_avg = double(h_sum) * (1.0 / 3.0);
+    const bool is_wet = (wet_count >= 2) || (wet_count == 1 && raws[0].water_y > raws[0].ground_y);
+    if (is_wet && best_wet_idx >= 0) {
+        out_ground_y = std::min(int(std::floor(h_avg)), max_water_y - 2);
+        out_water_y = max_water_y;
+        return;
+    }
+    int h_rep = int(std::llround(h_avg));
+    if (h_max > 30) {
+        const double peak_w = std::clamp((double(h_max) - 26.0) / 135.0, 0.0, 0.58);
+        h_rep = int(std::llround(h_avg * (1.0 - peak_w) + double(h_max) * peak_w));
+    } else if (h_min < -16 && h_max < 24) {
+        h_rep = int(std::llround(h_avg * 0.55 + double(h_min) * 0.45));
+    }
+    out_ground_y = h_rep;
+    out_water_y = -1000;
 }
 
 EarthColumn sample_realistic_column_fast(std::int64_t x, std::int64_t z, std::uint64_t seed) noexcept {
@@ -1324,14 +1948,36 @@ void realistic_region_vertical_bounds(std::int64_t min_x, std::int64_t min_z, in
 
     const bool populate_tile = (span <= 256);
     const int grid_n = (span >= 1024) ? 3 : ((span >= 128) ? 2 : 1);
+    struct ProbeMemo {
+        std::int64_t sx = 0x7fffffffffffffffLL, sz = 0x7fffffffffffffffLL;
+        std::uint64_t seed = 0;
+        int ground_y = 0, water_y = 0;
+        float belt = 0.0f, super_belt = 0.0f;
+        std::uint8_t pop_and_upland = 0; // bit0=valid, bit1=populate_tile, bit2=upland
+    };
+    thread_local std::array<ProbeMemo, 4096> tls_probe_memo{};
     auto probe_pt = [&](std::int64_t sx, std::int64_t sz) noexcept {
+        const std::uint64_t ph = mix64(static_cast<std::uint64_t>(sx) ^
+                                       mix64(static_cast<std::uint64_t>(sz) + (populate_tile ? 0x9E3779B9ULL : 0x517CC1B7ULL)) ^
+                                       seed);
+        auto& pm = tls_probe_memo[ph & 4095u];
+        const std::uint8_t want_pop = populate_tile ? 2u : 0u;
+        if ((pm.pop_and_upland & 3u) == (1u | want_pop) && pm.sx == sx && pm.sz == sz && pm.seed == seed) {
+            lo = std::min(lo, pm.ground_y);
+            hi = std::max(hi, std::max(pm.ground_y, pm.water_y));
+            if (pm.pop_and_upland & 4u) has_upland_feature = true;
+            max_belt = std::max(max_belt, double(pm.belt));
+            max_super_belt = std::max(max_super_belt, double(pm.super_belt));
+            return;
+        }
         MacroNode mf{};
         const auto r = eval_realistic_height(sx, sz, true, seed, populate_tile, &mf);
+        const bool up = (mf.hill_prov > 0.01f || mf.karst_prov > 0.24f || mf.mesa_prov > 0.18f);
+        pm = {sx, sz, seed, r.ground_y, r.water_y, mf.belt, mf.super_belt,
+              static_cast<std::uint8_t>(1u | want_pop | (up ? 4u : 0u))};
         lo = std::min(lo, r.ground_y);
         hi = std::max(hi, std::max(r.ground_y, r.water_y));
-        if (mf.hill_prov > 0.01f || mf.karst_prov > 0.24f || mf.mesa_prov > 0.18f) {
-            has_upland_feature = true;
-        }
+        if (up) has_upland_feature = true;
         max_belt = std::max(max_belt, double(mf.belt));
         max_super_belt = std::max(max_super_belt, double(mf.super_belt));
     };
@@ -1393,16 +2039,22 @@ void generate_realistic_chunk(Vec3 c, std::uint64_t seed, Chunk& out) {
         // Chunk sits strictly above terrain/water, only tree canopies can touch it!
         out.fill(air);
     } else {
-        // Precompute 5x5x5 cave lattice for this 16x16x16 chunk (125 nodes total -> 32x speedup!):
+        // Precompute 5x5x5 cave lattice for this 16x16x16 chunk (shared 2D column fields across ky = 0..4!):
         const std::int64_t gx0 = fdiv(wx0, 4);
         const std::int64_t gy0 = fdiv(base_y, 4);
         const std::int64_t gz0 = fdiv(wz0, 4);
         CaveLatticeSample lat[5][5][5];
         float max_lat = -48.0f;
+        VNoise2CellMemo cave_reg_memo(2600.0, sm ^ 0xCA01ULL);
+        VNoise2CellMemo cave_bed_memo(380.0, sm ^ 0xCA15ULL);
         for (int kz = 0; kz < 5; ++kz) {
-            for (int ky = 0; ky < 5; ++ky) {
-                for (int kx = 0; kx < 5; ++kx) {
-                    const auto s = eval_cave_lattice_node(gx0 + kx, gy0 + ky, gz0 + kz, sm);
+            const double wz = double((gz0 + kz) * 4);
+            for (int kx = 0; kx < 5; ++kx) {
+                const double wx = double((gx0 + kx) * 4);
+                const double region = 0.58 + 0.42 * cave_reg_memo.eval(wx, wz);
+                const double bedding_n = cave_bed_memo.eval(wx, wz);
+                for (int ky = 0; ky < 5; ++ky) {
+                    const auto s = eval_cave_lattice_node_with_2d(wx, double((gy0 + ky) * 4), wz, sm, region, bedding_n);
                     lat[kz][ky][kx] = s;
                     max_lat = std::max(max_lat, s.tunnel_and_hall);
                 }
@@ -1415,10 +2067,13 @@ void generate_realistic_chunk(Vec3 c, std::uint64_t seed, Chunk& out) {
                 out.fill(stone);
                 return;
             }
+            std::array<double, chunk_edge * chunk_edge> col_tilts{};
+            eval_vnoise2_grid<chunk_edge, chunk_edge>(wx0, wz0, 0.0, 0.0, 420.0, sm ^ 0x57A1ULL, col_tilts, false);
             for (int lz = 0; lz < chunk_edge; ++lz) {
                 for (int lx = 0; lx < chunk_edge; ++lx) {
-                    const auto& col = crc->cols[std::size_t(lz * chunk_edge + lx)];
-                    const double col_tilt = vnoise2(double(wx0 + lx), double(wz0 + lz), 420.0, sm ^ 0x57A1ULL) * 38.0;
+                    const std::size_t c_idx = std::size_t(lz * chunk_edge + lx);
+                    const auto& col = crc->cols[c_idx];
+                    const double col_tilt = col_tilts[c_idx] * 38.0;
                     for (int ly = 0; ly < chunk_edge; ++ly) {
                         out[index(lx, ly, lz)] = eval_solid_stratum(col, wx0 + lx, base_y + ly, wz0 + lz, sm, &col_tilt);
                     }
@@ -1426,12 +2081,8 @@ void generate_realistic_chunk(Vec3 c, std::uint64_t seed, Chunk& out) {
             }
         } else {
             std::array<double, chunk_edge * chunk_edge> col_tilts{};
-            for (int lz = 0; lz < chunk_edge; ++lz) {
-                for (int lx = 0; lx < chunk_edge; ++lx) {
-                    col_tilts[std::size_t(lz * chunk_edge + lx)] =
-                        vnoise2(double(wx0 + lx), double(wz0 + lz), 420.0, sm ^ 0x57A1ULL) * 38.0;
-                }
-            }
+            eval_vnoise2_grid<chunk_edge, chunk_edge>(wx0, wz0, 0.0, 0.0, 420.0, sm ^ 0x57A1ULL, col_tilts, false);
+            for (double& tv : col_tilts) tv *= 38.0;
             // Full trilinear cave + analytic vertical gradient dt_dy + surface + water synthesis:
             for (int bz = 0; bz < 4; ++bz) {
                 for (int by = 0; by < 4; ++by) {
@@ -1498,8 +2149,16 @@ void generate_realistic_chunk(Vec3 c, std::uint64_t seed, Chunk& out) {
         const std::int64_t gz0 = fdiv(wz0 + 8, 80);
         for (std::int64_t dz = -1; dz <= 1; ++dz) {
             for (std::int64_t dx = -1; dx <= 1; ++dx) {
+                const auto desc = describe_world_tree(TerrainVersion::realistic, gx0 + dx, gz0 + dz, seed);
+                if (!desc.valid) continue;
+                const double reach = desc.crown_radius + std::abs(desc.lean_x) + std::abs(desc.lean_z) + 32.0;
+                if (double(wx0 + 16) < double(desc.x) - reach || double(wx0) > double(desc.x) + reach ||
+                    double(wz0 + 16) < double(desc.z) - reach || double(wz0) > double(desc.z) + reach ||
+                    top_y < desc.base_y - 12 || base_y > desc.base_y + desc.height + 36) {
+                    continue;
+                }
                 const auto tree = cached_world_tree(TerrainVersion::realistic, gx0 + dx, gz0 + dz, seed);
-                if (!tree || tree->blocks.empty()) continue;
+                if (!tree || !tree->contains_chunk_box(c)) continue;
                 auto it = tree->by_chunk.find(c);
                 if (it == tree->by_chunk.end()) continue;
                 for (auto [idx, v] : it->second) {
@@ -1508,6 +2167,22 @@ void generate_realistic_chunk(Vec3 c, std::uint64_t seed, Chunk& out) {
             }
         }
     }
+}
+
+const std::array<EarthColumn, chunk_edge * chunk_edge>& cached_realistic_chunk_cols(
+    std::int64_t cx, std::int64_t cz, std::uint64_t seed) noexcept {
+    return cached_chunk_realistic_columns(cx, cz, seed)->cols;
+}
+
+bool probe_cached_realistic_column(std::int64_t x, std::int64_t z, std::uint64_t seed, EarthColumn& out) noexcept {
+    const std::int64_t cx = fdiv(x, chunk_edge);
+    const std::int64_t cz = fdiv(z, chunk_edge);
+    const auto crc = lookup_chunk_realistic_columns(cx, cz, seed, false);
+    if (!crc) return false;
+    const int lx = int(x - cx * chunk_edge);
+    const int lz = int(z - cz * chunk_edge);
+    out = crc->cols[std::size_t(lz * chunk_edge + lx)];
+    return true;
 }
 
 EarthColumn cached_realistic_column(std::int64_t x, std::int64_t z, std::uint64_t seed) noexcept {
@@ -1522,9 +2197,11 @@ EarthColumn cached_realistic_column(std::int64_t x, std::int64_t z, std::uint64_
 Voxel sample_realistic_world_voxel(Vec3 p, std::uint64_t seed) {
     if (p.y <= realistic_stone_floor) return stone;
     if (p.y > realistic_sky_top) return air;
-    const auto crc = cached_chunk_realistic_columns(fdiv(p.x, chunk_edge), fdiv(p.z, chunk_edge), seed);
-    const int lx = int(p.x - fdiv(p.x, chunk_edge) * chunk_edge);
-    const int lz = int(p.z - fdiv(p.z, chunk_edge) * chunk_edge);
+    const std::int64_t cx = fdiv(p.x, chunk_edge);
+    const std::int64_t cz = fdiv(p.z, chunk_edge);
+    const auto crc = cached_chunk_realistic_columns(cx, cz, seed);
+    const int lx = int(p.x - cx * chunk_edge);
+    const int lz = int(p.z - cz * chunk_edge);
     const auto& col = crc->cols[std::size_t(lz * chunk_edge + lx)];
 
     Voxel v = sample_realistic_voxel(col, p.x, p.y, p.z, false, seed);
@@ -1535,6 +2212,13 @@ Voxel sample_realistic_world_voxel(Vec3 p, std::uint64_t seed) {
         const std::int64_t gz0 = fdiv(p.z + 8 - lz, 80);
         for (std::int64_t dz = -1; dz <= 1; ++dz) {
             for (std::int64_t dx = -1; dx <= 1; ++dx) {
+                const auto desc = describe_world_tree(TerrainVersion::realistic, gx0 + dx, gz0 + dz, seed);
+                if (!desc.valid) continue;
+                const double reach = desc.crown_radius + std::abs(desc.lean_x) + std::abs(desc.lean_z) + 32.0;
+                if (std::abs(double(p.x - desc.x)) > reach || std::abs(double(p.z - desc.z)) > reach ||
+                    p.y < desc.base_y - 12 || p.y > desc.base_y + desc.height + 36) {
+                    continue;
+                }
                 const auto tree = cached_world_tree(TerrainVersion::realistic, gx0 + dx, gz0 + dz, seed);
                 if (!tree || tree->blocks.empty()) continue;
                 auto it = tree->blocks.find(p);
