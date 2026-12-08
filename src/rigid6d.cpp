@@ -565,6 +565,12 @@ struct ContactConstraint6D {
     Vec3d point{};
     Vec3d normal{}; // points from B (or world) toward A
     Vec3d t1{}, t2{};
+    Vec3d ra_x_n{}, rb_x_n{};
+    Vec3d ra_x_t1{}, rb_x_t1{};
+    Vec3d ra_x_t2{}, rb_x_t2{};
+    Vec3d inv_ia_ra_n{}, inv_ib_rb_n{};
+    Vec3d inv_ia_ra_t1{}, inv_ib_rb_t1{};
+    Vec3d inv_ia_ra_t2{}, inv_ib_rb_t2{};
     double depth = 0.0;
     double friction = 0.6;
     double restitution = 0.15;
@@ -577,9 +583,12 @@ struct ContactConstraint6D {
 
 void select_representative_contacts(std::vector<ContactConstraint6D>& raw, std::size_t max_keep) {
     if (raw.size() <= max_keep) return;
-    std::vector<std::uint8_t> kept(raw.size(), 0);
-    std::vector<ContactConstraint6D> selected;
-    selected.reserve(max_keep);
+    thread_local std::vector<std::uint8_t> kept;
+    thread_local std::vector<ContactConstraint6D> selected;
+    thread_local std::vector<std::size_t> rest;
+    kept.assign(raw.size(), 0);
+    selected.clear();
+    if (selected.capacity() < max_keep) selected.reserve(max_keep);
 
     // 1. Keep deepest contact first.
     std::size_t deepest = 0;
@@ -616,19 +625,21 @@ void select_representative_contacts(std::vector<ContactConstraint6D>& raw, std::
     }
 
     // 3. Fill remaining slots by descending penetration depth.
-    std::vector<std::size_t> rest;
-    rest.reserve(raw.size());
+    rest.clear();
+    if (rest.capacity() < raw.size()) rest.reserve(raw.size());
     for (std::size_t i = 0; i < raw.size(); ++i) {
         if (!kept[i]) rest.push_back(i);
     }
-    std::sort(rest.begin(), rest.end(), [&](std::size_t ia, std::size_t ib) {
-        return raw[ia].depth > raw[ib].depth;
-    });
+    const std::size_t need_more = max_keep - selected.size();
+    if (need_more < rest.size()) {
+        std::nth_element(rest.begin(), rest.begin() + static_cast<std::ptrdiff_t>(need_more), rest.end(),
+            [&](std::size_t ia, std::size_t ib) { return raw[ia].depth > raw[ib].depth; });
+        rest.resize(need_more);
+    }
     for (std::size_t idx : rest) {
-        if (selected.size() >= max_keep) break;
         selected.push_back(raw[idx]);
     }
-    raw = std::move(selected);
+    raw.assign(selected.begin(), selected.end());
 }
 
 } // namespace
@@ -647,7 +658,6 @@ bool step_rigid6d_simulation(
     constexpr double kGravity = 98.0; // voxels / s^2 (9.8 m/s^2 at 10 vox/m)
     constexpr double kProxyRadius = 0.5;
     constexpr double kSlop = 0.012;
-    constexpr double kBaumgarte = 0.20;
 
     const std::size_t nb = bodies.size();
 
@@ -814,12 +824,16 @@ bool step_rigid6d_simulation(
         return false;
     }
 
-    const int num_substeps = std::clamp(static_cast<int>(std::ceil(clamped_dt / 0.00625)), 3, 8);
+    const double max_disp_est = (max_surf_spd + kGravity * clamped_dt) * clamped_dt;
+    const int min_substeps = (clamped_dt > 0.03) ? 3 : 2;
+    const int num_substeps = std::clamp(static_cast<int>(std::ceil(max_disp_est / 0.36)), min_substeps, 8);
     const double sub_dt = clamped_dt / double(num_substeps);
 
     thread_local std::vector<Mat3d> rot_mats;
     thread_local std::vector<Mat3d> world_inv_i;
     thread_local std::vector<Vec3d> aabb_min, aabb_max;
+    thread_local std::vector<std::uint8_t> body_near_water;
+    thread_local std::vector<std::uint8_t> body_hard_contact;
     thread_local std::vector<ContactConstraint6D> contacts;
     thread_local std::vector<ContactConstraint6D> body_world_hard;
     thread_local std::vector<ContactConstraint6D> body_world_soft;
@@ -828,6 +842,8 @@ bool step_rigid6d_simulation(
     world_inv_i.resize(nb);
     aabb_min.resize(nb);
     aabb_max.resize(nb);
+    body_near_water.assign(nb, 1u);
+    body_hard_contact.assign(nb, 0u);
     contacts.clear();
     if (contacts.capacity() < nb * 12) contacts.reserve(nb * 12);
     if (body_world_hard.capacity() < 128) body_world_hard.reserve(128);
@@ -856,8 +872,9 @@ bool step_rigid6d_simulation(
 
             // Archimedes buoyancy & hydrodynamic drag when proxies are submerged in water
             const auto& col = *bodies[i].collider;
-            if (!col.proxies.empty()) {
+            if (!col.proxies.empty() && body_near_water[i] != 0u) {
                 std::size_t submerged = 0;
+                bool saw_nearby_water = false;
                 Vec3d buoy_center{};
                 for (const auto& pr : col.proxies) {
                     const Vec3d wp = st.com_pos + rot0.mul(pr.local_offset);
@@ -868,8 +885,14 @@ bool step_rigid6d_simulation(
                     };
                     if (is_liquid_voxel(get_terrain(wc))) {
                         ++submerged;
+                        saw_nearby_water = true;
                         buoy_center += wp;
+                    } else if (sub == 0 && !saw_nearby_water && is_liquid_voxel(get_terrain({wc.x, wc.y - 2, wc.z}))) {
+                        saw_nearby_water = true;
                     }
+                }
+                if (sub == 0 && !saw_nearby_water) {
+                    body_near_water[i] = 0u;
                 }
                 if (submerged > 0) {
                     const double sub_frac = double(submerged) / double(col.proxies.size());
@@ -888,8 +911,10 @@ bool step_rigid6d_simulation(
 
             const double lv = st.lin_vel.norm();
             if (lv > RigidState6D::max_linear_speed) st.lin_vel *= (RigidState6D::max_linear_speed / lv);
+            // Radius-scaled angular velocity cap prevents tall tree tips from exceeding ~85 vox/s and tunneling!
+            const double max_omega = std::clamp(85.0 / std::max(3.5, col.mass.bounding_radius), 3.2, RigidState6D::max_angular_speed);
             const double av = st.ang_vel.norm();
-            if (av > RigidState6D::max_angular_speed) st.ang_vel *= (RigidState6D::max_angular_speed / av);
+            if (av > max_omega) st.ang_vel *= (max_omega / av);
         }
         if (!any_awake) break;
 
@@ -1197,70 +1222,85 @@ bool step_rigid6d_simulation(
             }
         }
 
-        // 2b. Immediate positional projection for deep hard overlaps (> 0.20 vox) before velocity solve
+        // 2b. Inertia-free split-impulse positional projection (eliminates overlap without injecting velocity jitter!)
         for (int piter = 0; piter < kPositionIters && !contacts.empty(); ++piter) {
-            bool any_deep = false;
+            bool any_corr = false;
             for (auto& c : contacts) {
-                if (c.soft_canopy_contact || c.depth <= 0.20) continue;
-                any_deep = true;
-                const double corr_depth = std::min(0.30, (c.depth - 0.20) * 0.45);
+                if (c.soft_canopy_contact || c.depth <= kSlop) continue;
+                any_corr = true;
+                const double corr_depth = std::min(0.28, (c.depth - kSlop) * 0.52);
                 auto& sa = *bodies[c.a].state;
                 const double inv_ma = bodies[c.a].collider->mass.inv_mass;
-                const Mat3d inv_ia = world_inv_i[c.a];
+                const Mat3d& inv_ia = world_inv_i[c.a];
                 const Vec3d ra = c.point - sa.com_pos;
+                const Vec3d ra_x_n = ra.cross(c.normal);
+                const Vec3d inv_ia_rn = inv_ia.mul(ra_x_n);
 
                 RigidState6D* sb = (c.b >= 0) ? bodies[c.b].state : nullptr;
                 const double inv_mb = sb ? bodies[c.b].collider->mass.inv_mass : 0.0;
-                const Mat3d inv_ib = sb ? world_inv_i[c.b] : Mat3d::zero();
-                const Vec3d rb = sb ? (c.point - sb->com_pos) : Vec3d{};
+                Vec3d rb_x_n{}, inv_ib_rn{};
+                if (sb) {
+                    const Vec3d rb = c.point - sb->com_pos;
+                    rb_x_n = rb.cross(c.normal);
+                    inv_ib_rn = world_inv_i[c.b].mul(rb_x_n);
+                }
 
-                double k = inv_ma + inv_mb + inv_ia.mul(ra.cross(c.normal)).cross(ra).dot(c.normal);
-                if (sb) k += inv_ib.mul(rb.cross(c.normal)).cross(rb).dot(c.normal);
+                double k = inv_ma + inv_mb + inv_ia_rn.dot(ra_x_n);
+                if (sb) k += inv_ib_rn.dot(rb_x_n);
                 if (k <= 1e-12) continue;
 
-                const Vec3d p_imp = c.normal * (corr_depth / k);
+                const double p_mag = corr_depth / k;
                 if (!sa.sleeping) {
-                    sa.com_pos += p_imp * inv_ma;
-                    sa.orient = sa.orient.integrate(inv_ia.mul(ra.cross(p_imp)), 1.0);
+                    sa.com_pos += c.normal * (p_mag * inv_ma);
+                    sa.orient = sa.orient.integrate(inv_ia_rn * p_mag, 1.0);
                 }
                 if (sb && !sb->sleeping) {
-                    sb->com_pos -= p_imp * inv_mb;
-                    sb->orient = sb->orient.integrate(inv_ib.mul(rb.cross(-p_imp)), 1.0);
+                    sb->com_pos -= c.normal * (p_mag * inv_mb);
+                    sb->orient = sb->orient.integrate(inv_ib_rn * (-p_mag), 1.0);
                 }
                 c.depth -= corr_depth;
             }
-            if (!any_deep) break;
+            if (!any_corr) break;
         }
 
-        // 3. Precompute effective normal & tangent masses + restitution/Baumgarte bias
+        // 3. Precompute contact Jacobians, effective masses & velocity restitution bias
         for (auto& c : contacts) {
             const auto& sa = *bodies[c.a].state;
             const double inv_ma = bodies[c.a].collider->mass.inv_mass;
             const Mat3d& inv_ia = world_inv_i[c.a];
             const Vec3d ra = c.point - sa.com_pos;
+            c.ra_x_n = ra.cross(c.normal);
+            c.ra_x_t1 = ra.cross(c.t1);
+            c.ra_x_t2 = ra.cross(c.t2);
+            c.inv_ia_ra_n = inv_ia.mul(c.ra_x_n);
+            c.inv_ia_ra_t1 = inv_ia.mul(c.ra_x_t1);
+            c.inv_ia_ra_t2 = inv_ia.mul(c.ra_x_t2);
 
             double inv_mb = 0.0;
-            Mat3d inv_ib = Mat3d::zero();
-            Vec3d rb{};
             Vec3d vb_at{};
             if (c.b >= 0) {
                 const auto& sb = *bodies[c.b].state;
                 inv_mb = bodies[c.b].collider->mass.inv_mass;
-                inv_ib = world_inv_i[c.b];
-                rb = c.point - sb.com_pos;
+                const Mat3d& inv_ib = world_inv_i[c.b];
+                const Vec3d rb = c.point - sb.com_pos;
+                c.rb_x_n = rb.cross(c.normal);
+                c.rb_x_t1 = rb.cross(c.t1);
+                c.rb_x_t2 = rb.cross(c.t2);
+                c.inv_ib_rb_n = inv_ib.mul(c.rb_x_n);
+                c.inv_ib_rb_t1 = inv_ib.mul(c.rb_x_t1);
+                c.inv_ib_rb_t2 = inv_ib.mul(c.rb_x_t2);
                 vb_at = sb.lin_vel + sb.ang_vel.cross(rb);
+            } else {
+                c.rb_x_n = {}; c.rb_x_t1 = {}; c.rb_x_t2 = {};
+                c.inv_ib_rb_n = {}; c.inv_ib_rb_t1 = {}; c.inv_ib_rb_t2 = {};
             }
 
-            auto eff_mass_along = [&](const Vec3d& axis) -> double {
-                double k = inv_ma + inv_mb;
-                k += inv_ia.mul(ra.cross(axis)).cross(ra).dot(axis);
-                if (c.b >= 0) k += inv_ib.mul(rb.cross(axis)).cross(rb).dot(axis);
-                return (k > 1e-12) ? (1.0 / k) : 0.0;
-            };
-
-            c.eff_n = eff_mass_along(c.normal);
-            c.eff_t1 = eff_mass_along(c.t1);
-            c.eff_t2 = eff_mass_along(c.t2);
+            const double kn = inv_ma + inv_mb + c.inv_ia_ra_n.dot(c.ra_x_n) + ((c.b >= 0) ? c.inv_ib_rb_n.dot(c.rb_x_n) : 0.0);
+            const double kt1 = inv_ma + inv_mb + c.inv_ia_ra_t1.dot(c.ra_x_t1) + ((c.b >= 0) ? c.inv_ib_rb_t1.dot(c.rb_x_t1) : 0.0);
+            const double kt2 = inv_ma + inv_mb + c.inv_ia_ra_t2.dot(c.ra_x_t2) + ((c.b >= 0) ? c.inv_ib_rb_t2.dot(c.rb_x_t2) : 0.0);
+            c.eff_n = (kn > 1e-12) ? (1.0 / kn) : 0.0;
+            c.eff_t1 = (kt1 > 1e-12) ? (1.0 / kt1) : 0.0;
+            c.eff_t2 = (kt2 > 1e-12) ? (1.0 / kt2) : 0.0;
 
             if (c.soft_canopy_contact) {
                 c.bias = 0.0;
@@ -1268,44 +1308,30 @@ bool step_rigid6d_simulation(
                 const Vec3d va_at = sa.lin_vel + sa.ang_vel.cross(ra);
                 const double vn = (va_at - vb_at).dot(c.normal);
                 const double bounce = (vn < -9.0) ? (-c.restitution * vn) : 0.0;
-                // Cap velocity-level Baumgarte bias so voxel step edges and tree stumps
-                // never inject violent upward/lateral velocity spikes into tipping bodies;
-                // deep overlap is resolved inertia-free in the position projection pass below.
-                const double baumgarte = std::min(2.2, (kBaumgarte / sub_dt) * std::max(0.0, c.depth - kSlop));
+                // Keep velocity-level Baumgarte zero for shallow resting contacts (<= 0.045 vox)
+                // so bodies never vibrate or seesaw endlessly on stair-stepped terrain!
+                const double baumgarte = (c.depth > 0.045)
+                    ? std::min(1.5, (0.14 / sub_dt) * (c.depth - 0.045))
+                    : 0.0;
                 c.bias = std::max(bounce, baumgarte);
             }
         }
 
-        // 4. Projected Gauss-Seidel (Sequential Impulse) solver with isotropic 2D Coulomb friction cone
+        // 4. Fast Precomputed-Jacobian Projected Gauss-Seidel solver with isotropic 2D Coulomb friction cone
         for (int iter = 0; iter < kVelocityIters && !contacts.empty(); ++iter) {
             double max_delta = 0.0;
             for (auto& c : contacts) {
                 auto& sa = *bodies[c.a].state;
                 const double inv_ma = bodies[c.a].collider->mass.inv_mass;
-                const Mat3d& inv_ia = world_inv_i[c.a];
-                const Vec3d ra = c.point - sa.com_pos;
-
                 RigidState6D* sb = (c.b >= 0) ? bodies[c.b].state : nullptr;
-                const double inv_mb = (c.b >= 0) ? bodies[c.b].collider->mass.inv_mass : 0.0;
-                const Mat3d inv_ib = (c.b >= 0) ? world_inv_i[c.b] : Mat3d::zero();
-                const Vec3d rb = sb ? (c.point - sb->com_pos) : Vec3d{};
+                const double inv_mb = sb ? bodies[c.b].collider->mass.inv_mass : 0.0;
 
-                auto rel_vel = [&]() -> Vec3d {
-                    const Vec3d va = sa.lin_vel + sa.ang_vel.cross(ra);
-                    const Vec3d vb = sb ? (sb->lin_vel + sb->ang_vel.cross(rb)) : Vec3d{};
-                    return va - vb;
-                };
-                auto apply_impulse = [&](const Vec3d& imp) {
-                    sa.lin_vel += imp * inv_ma;
-                    sa.ang_vel += inv_ia.mul(ra.cross(imp));
-                    if (sb) {
-                        sb->lin_vel -= imp * inv_mb;
-                        sb->ang_vel -= inv_ib.mul(rb.cross(imp));
-                    }
-                };
+                // Normal non-penetration impulse using precomputed Jacobians
+                Vec3d dv_lin = sa.lin_vel;
+                if (sb) dv_lin -= sb->lin_vel;
+                double vn = dv_lin.dot(c.normal) + sa.ang_vel.dot(c.ra_x_n);
+                if (sb) vn -= sb->ang_vel.dot(c.rb_x_n);
 
-                // Normal non-penetration impulse (soft canopy contacts yield smoothly above max_jn)
-                const double vn = rel_vel().dot(c.normal);
                 double djn = (-vn + c.bias) * c.eff_n;
                 const double new_jn = std::clamp(c.jn + djn, 0.0, c.max_jn);
                 djn = new_jn - c.jn;
@@ -1313,13 +1339,24 @@ bool step_rigid6d_simulation(
                 const double adn = std::abs(djn);
                 if (adn > max_delta) max_delta = adn;
                 if (adn > 1e-12) {
-                    apply_impulse(c.normal * djn);
+                    sa.lin_vel += c.normal * (djn * inv_ma);
+                    sa.ang_vel += c.inv_ia_ra_n * djn;
+                    if (sb) {
+                        sb->lin_vel -= c.normal * (djn * inv_mb);
+                        sb->ang_vel -= c.inv_ib_rb_n * djn;
+                    }
                 }
 
                 // 2D Isotropic Coulomb Friction Cone
-                const Vec3d rv_t = rel_vel();
-                const double vt1 = rv_t.dot(c.t1);
-                const double vt2 = rv_t.dot(c.t2);
+                Vec3d dv_t = sa.lin_vel;
+                if (sb) dv_t -= sb->lin_vel;
+                double vt1 = dv_t.dot(c.t1) + sa.ang_vel.dot(c.ra_x_t1);
+                double vt2 = dv_t.dot(c.t2) + sa.ang_vel.dot(c.ra_x_t2);
+                if (sb) {
+                    vt1 -= sb->ang_vel.dot(c.rb_x_t1);
+                    vt2 -= sb->ang_vel.dot(c.rb_x_t2);
+                }
+
                 double next_jt1 = c.jt1 - vt1 * c.eff_t1;
                 double next_jt2 = c.jt2 - vt2 * c.eff_t2;
                 const double max_jf = c.friction * c.jn;
@@ -1336,35 +1373,46 @@ bool step_rigid6d_simulation(
                 const double adt = std::max(std::abs(djt1), std::abs(djt2));
                 if (adt > max_delta) max_delta = adt;
                 if (adt > 1e-12) {
-                    apply_impulse(c.t1 * djt1 + c.t2 * djt2);
+                    const Vec3d imp_t = c.t1 * djt1 + c.t2 * djt2;
+                    sa.lin_vel += imp_t * inv_ma;
+                    sa.ang_vel += c.inv_ia_ra_t1 * djt1 + c.inv_ia_ra_t2 * djt2;
+                    if (sb) {
+                        sb->lin_vel -= imp_t * inv_mb;
+                        sb->ang_vel -= c.inv_ib_rb_t1 * djt1 + c.inv_ib_rb_t2 * djt2;
+                    }
                 }
             }
             if (iter >= 2 && max_delta < 1e-4) break;
         }
 
-        // Accumulate total normal impulse per body for static-weight limb snapping & foliage crush
+        // Accumulate total normal impulse & O(1) hard-contact flag per body
+        std::fill(body_hard_contact.begin(), body_hard_contact.end(), 0u);
         for (const auto& c : contacts) {
             if (c.jn > 0.0) {
                 best_impacts[c.a].normal_impulse += c.jn;
                 if (c.b >= 0) best_impacts[c.b].normal_impulse += c.jn;
+                if (!c.soft_canopy_contact) {
+                    body_hard_contact[static_cast<std::size_t>(c.a)] = 1u;
+                    if (c.b >= 0) body_hard_contact[static_cast<std::size_t>(c.b)] = 1u;
+                }
             }
         }
 
-        // 5. Symplectic pose integration
+        // 5. Symplectic pose integration + resting contact stiction
         for (std::size_t i = 0; i < nb; ++i) {
             auto& st = *bodies[i].state;
             if (st.sleeping) continue;
 
-            bool in_hard_contact = false;
-            for (const auto& c : contacts) {
-                if (!c.soft_canopy_contact && (c.a == int(i) || c.b == int(i)) && c.jn > 0.0) {
-                    in_hard_contact = true;
-                    break;
+            if (body_hard_contact[i] != 0u) {
+                st.ang_vel *= std::max(0.0, 1.0 - 1.35 * sub_dt);
+                st.lin_vel *= std::max(0.0, 1.0 - 0.45 * sub_dt);
+                // Extra stiction damping when creeping slowly on solid ground so bodies settle cleanly
+                const double r_eff = std::max(1.0, bodies[i].collider->mass.bounding_radius * 0.25);
+                if (st.lin_vel.norm_sq() < 3.24 && (st.ang_vel.norm() * r_eff) < 0.55) {
+                    const double stic = std::max(0.0, 1.0 - 4.5 * sub_dt);
+                    st.lin_vel *= stic;
+                    st.ang_vel *= stic;
                 }
-            }
-            if (in_hard_contact) {
-                st.ang_vel *= std::max(0.0, 1.0 - 1.15 * sub_dt);
-                st.lin_vel *= std::max(0.0, 1.0 - 0.35 * sub_dt);
             }
 
             st.com_pos += st.lin_vel * sub_dt;
@@ -1379,31 +1427,37 @@ bool step_rigid6d_simulation(
         }
     }
 
-    // Sleep evaluation & movement detection
+    // Sleep evaluation & movement detection (uses both instantaneous speed & actual tick displacement)
     bool any_moved = false;
     for (std::size_t i = 0; i < nb; ++i) {
         auto& st = *bodies[i].state;
+        const double dp2 = (st.com_pos - start_poses[i].pos).norm_sq();
+        const double qdot = std::abs(st.orient.w * start_poses[i].rot.w +
+                                     st.orient.x * start_poses[i].rot.x +
+                                     st.orient.y * start_poses[i].rot.y +
+                                     st.orient.z * start_poses[i].rot.z);
         if (!st.sleeping) {
+            const double r_eff = std::max(1.0, bodies[i].collider->mass.bounding_radius * 0.25);
             const double lin_spd = st.lin_vel.norm();
-            const double ang_spd = st.ang_vel.norm() * std::max(1.0, bodies[i].collider->mass.bounding_radius * 0.25);
-            if (lin_spd < 0.45 && ang_spd < 0.14) {
+            const double ang_spd = st.ang_vel.norm() * r_eff;
+            const double disp_spd = std::sqrt(dp2) / clamped_dt;
+            const double rot_angle = 2.0 * std::acos(std::clamp(qdot, 0.0, 1.0));
+            const double rot_spd = (rot_angle / clamped_dt) * r_eff;
+            const bool quiet_vel = (lin_spd < 0.65 && ang_spd < 0.22);
+            const bool quiet_grounded = (body_hard_contact[i] != 0u && disp_spd < 0.40 && rot_spd < 0.16 && lin_spd < 1.8);
+            if (quiet_vel || quiet_grounded) {
                 st.sleep_time += clamped_dt;
-                if (st.sleep_time >= 0.55) {
+                if (st.sleep_time >= 0.38) {
                     st.sleeping = true;
                     st.lin_vel = {};
                     st.ang_vel = {};
                 }
             } else {
-                st.sleep_time = 0.0;
+                st.sleep_time = std::max(0.0, st.sleep_time - clamped_dt * 2.0);
             }
         }
 
-        const double dp = (st.com_pos - start_poses[i].pos).norm_sq();
-        const double qdot = std::abs(st.orient.w * start_poses[i].rot.w +
-                                     st.orient.x * start_poses[i].rot.x +
-                                     st.orient.y * start_poses[i].rot.y +
-                                     st.orient.z * start_poses[i].rot.z);
-        if (dp > 1e-10 || qdot < 0.9999995 || st.sleeping != start_poses[i].sleeping) {
+        if (dp2 > 1e-10 || qdot < 0.9999995 || st.sleeping != start_poses[i].sleeping) {
             any_moved = true;
         }
     }

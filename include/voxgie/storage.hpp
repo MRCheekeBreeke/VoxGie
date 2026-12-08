@@ -32,6 +32,7 @@ public:
     // durable commit when fast_io_ is disabled.
     bool stage_fast_chunks(World& world,const std::vector<std::pair<Vec3,Chunk>>& chunks,std::string& error);
     bool stage_fast_scene(World& world,const std::vector<std::pair<Vec3,Chunk>>& chunks,const std::vector<StoredBody>& bodies,std::string& error);
+    bool stage_fast_chunks_and_mark_bodies(World& world,const std::vector<std::pair<Vec3,Chunk>>& chunks,bool has_rotation,bool has_rigid6d,std::string& error);
     bool flush_deferred(World& world,std::string& error);
     bool has_deferred() const noexcept { return !deferred_disk_chunks_.empty() || deferred_body_snapshot_.has_value(); }
     // Call only after load() has recovered a pending transaction.

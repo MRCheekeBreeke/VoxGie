@@ -1101,10 +1101,11 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                 return false;
             },angular_enabled,small_angular_only?4096:voxgie::VoxelBody::max_rotating_voxels);
           } catch(const std::exception& e) {log.write("error",{{"message","scene tick failed"},{"detail",e.what()}});std::cerr<<"Scene tick failed: "<<e.what()<<std::endl;result=1;break;}
-            next_tick=now+tick_period;
-            if(!scene->has_activity() || now-last_checkpoint>=std::chrono::seconds(1)) {
+            const auto after_tick=SimClock::now();
+            next_tick=std::max(now+tick_period,after_tick+std::chrono::milliseconds(2));
+            if(!scene->has_activity() || after_tick-last_checkpoint>=std::chrono::seconds(1)) {
                 std::string error;if(!scene->checkpoint(error)){log.write("error",{{"message","body checkpoint failed"},{"detail",error}});std::cerr<<"Body checkpoint failed: "<<error<<std::endl;result=1;break;}
-                last_checkpoint=now;
+                last_checkpoint=SimClock::now();
             }
         } else if(!scene->has_activity()) {
             last_tick_tp=now;

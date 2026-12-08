@@ -765,6 +765,15 @@ struct ChunkEarthColumns {
     int max_surf_y = -32768;
 };
 std::shared_ptr<const ChunkEarthColumns> cached_chunk_earth_columns(std::int64_t cx, std::int64_t cz) {
+    struct LocalSlot {
+        std::int64_t cx = 0x7fffffffffffffffLL, cz = 0x7fffffffffffffffLL;
+        std::shared_ptr<const ChunkEarthColumns> value;
+    };
+    static thread_local std::array<LocalSlot, 8> tl_cache{};
+    const std::uint64_t h = mix(static_cast<std::uint64_t>(cx) ^ mix(static_cast<std::uint64_t>(cz) + 0x517cc1b727220a95ULL));
+    auto& tls = tl_cache[h & 7u];
+    if (tls.value && tls.cx == cx && tls.cz == cz) return tls.value;
+
     struct Slot {
         std::int64_t cx = 0x7fffffffffffffffLL, cz = 0x7fffffffffffffffLL;
         std::shared_ptr<const ChunkEarthColumns> value;
@@ -774,13 +783,15 @@ std::shared_ptr<const ChunkEarthColumns> cached_chunk_earth_columns(std::int64_t
         std::array<Slot, 64> slots{};
     };
     static std::array<Shard, 16> shards;
-    const std::uint64_t h = mix(static_cast<std::uint64_t>(cx) ^ mix(static_cast<std::uint64_t>(cz) + 0x517cc1b727220a95ULL));
     auto& shard = shards[h & 15u];
     const std::size_t slot_idx = static_cast<std::size_t>((h >> 4) & 63u);
     {
         std::lock_guard<std::mutex> lock(shard.m);
         const auto& s = shard.slots[slot_idx];
-        if (s.value && s.cx == cx && s.cz == cz) return s.value;
+        if (s.value && s.cx == cx && s.cz == cz) {
+            tls = {cx, cz, s.value};
+            return tls.value;
+        }
     }
 
     struct GridNode {
@@ -833,7 +844,16 @@ std::shared_ptr<const ChunkEarthColumns> cached_chunk_earth_columns(std::int64_t
         std::lock_guard<std::mutex> lock(shard.m);
         shard.slots[slot_idx] = {cx, cz, built};
     }
+    tls = {cx, cz, built};
     return built;
+}
+EarthColumn cached_biomes_column(std::int64_t x, std::int64_t z) noexcept {
+    const std::int64_t cx = floor_div(x, chunk_edge);
+    const std::int64_t cz = floor_div(z, chunk_edge);
+    const auto cec = cached_chunk_earth_columns(cx, cz);
+    const int lx = int(x - cx * chunk_edge);
+    const int lz = int(z - cz * chunk_edge);
+    return cec->cols[std::size_t(lz * chunk_edge + lx)];
 }
 } // namespace
 Voxel terrain_ground_voxel(TerrainVersion version, Biome biome, int ground_y, std::int64_t y, bool surface_cell) noexcept {
@@ -2086,7 +2106,7 @@ bool World::is_ground_anchor(Vec3 p,Voxel current) const noexcept {
     const auto sky_top=(terrain_==TerrainVersion::biomes)?std::int64_t{464}:std::int64_t{160};
     if(p.y>sky_top)return false;
     if(terrain_==TerrainVersion::biomes) {
-        const auto col=sample_earth_column(TerrainVersion::biomes,p.x,p.z);
+        const auto col=cached_biomes_column(p.x,p.z);
         if(p.y>std::int64_t(col.ground_y)-4)return false;
         return current==sample_earth_voxel(col,p.x,p.y,p.z,false);
     }
@@ -2123,7 +2143,7 @@ bool World::is_intact_ground_anchor(Vec3 p,Voxel current) const noexcept {
     const auto sky_top=(terrain_==TerrainVersion::biomes)?std::int64_t{464}:std::int64_t{160};
     if(p.y>sky_top)return false;
     if(terrain_==TerrainVersion::biomes) {
-        const auto col=sample_earth_column(TerrainVersion::biomes,p.x,p.z);
+        const auto col=cached_biomes_column(p.x,p.z);
         if(p.y>std::int64_t(col.ground_y))return false;
         return current==sample_earth_voxel(col,p.x,p.y,p.z,p.y==std::int64_t(col.ground_y));
     }
@@ -2145,9 +2165,12 @@ Voxel World::get(Vec3 p) const {
     if(p.y>sky_top) return air;
     if(p.y<stone_floor) return stone;
     if(terrain_==TerrainVersion::biomes) {
-        const auto col=sample_earth_column(TerrainVersion::biomes,p.x,p.z);
+        const std::int64_t cx=floor_div(p.x,chunk_edge), cz=floor_div(p.z,chunk_edge);
+        const auto cec=cached_chunk_earth_columns(cx,cz);
+        const int lx=int(p.x-cx*chunk_edge), lz=int(p.z-cz*chunk_edge);
+        const auto& col=cec->cols[std::size_t(lz*chunk_edge+lx)];
         Voxel v=sample_earth_voxel(col,p.x,p.y,p.z,false);
-        if(p.y >= std::int64_t(col.ground_y) - 16 && p.y <= std::int64_t(col.ground_y) + 190) {
+        if(p.y >= std::int64_t(cec->min_ground_y) - 16 && p.y <= std::int64_t(cec->max_surf_y) + 224) {
             for(const auto& tree:organic_near(p.x,p.z,true,false,true)) {
                 auto tit=tree->blocks.find(p);
                 if(tit!=tree->blocks.end()) v=overlay_tree(v,tit->second);
@@ -2490,6 +2513,7 @@ void World::set_body_overlay(const std::unordered_map<Vec3,Voxel,Vec3Hash>& cell
     set_body_overlay(std::move(cells_copy),std::move(occ_copy));
 }
 void World::set_body_overlay(std::unordered_map<Vec3,Voxel,Vec3Hash>&& cells,std::unordered_set<Vec3,Vec3Hash>&& occupancy) {
+    spatial_6d_.clear();
     if(overlay_.empty() && cells.empty()) {
         body_occupancy_=std::move(occupancy);
         return;
@@ -2501,6 +2525,84 @@ void World::set_body_overlay(std::unordered_map<Vec3,Voxel,Vec3Hash>&& cells,std
     for(auto [p,v]:overlay_) {auto a=address_of(p);overlay_chunks_[a.chunk].emplace_back(index(a.x,a.y,a.z),v);}
     for(const auto& [c,values]:overlay_chunks_) {(void)values;overlay_columns_[{c.x,0,c.z}].push_back(c.y);}
     for(auto c:dirty){++revisions_[c];record_change(c);}
+}
+void World::set_body_spatial_6d(std::vector<BodySpatial6D>&& volumes) {
+    if(!overlay_.empty()) {
+        std::unordered_set<Vec3,Vec3Hash> dirty;
+        for(auto [p,v]:overlay_){(void)v;dirty.insert(address_of(p).chunk);}
+        overlay_.clear();overlay_chunks_.clear();overlay_columns_.clear();
+        for(auto c:dirty){++revisions_[c];record_change(c);}
+    }
+    body_occupancy_.clear();
+    spatial_6d_=std::move(volumes);
+    if(!spatial_6d_.empty()) {
+        spatial_6d_min_=spatial_6d_[0].aabb_min;
+        spatial_6d_max_=spatial_6d_[0].aabb_max;
+        for(std::size_t i=1;i<spatial_6d_.size();++i) {
+            spatial_6d_min_.x=std::min(spatial_6d_min_.x,spatial_6d_[i].aabb_min.x);
+            spatial_6d_min_.y=std::min(spatial_6d_min_.y,spatial_6d_[i].aabb_min.y);
+            spatial_6d_min_.z=std::min(spatial_6d_min_.z,spatial_6d_[i].aabb_min.z);
+            spatial_6d_max_.x=std::max(spatial_6d_max_.x,spatial_6d_[i].aabb_max.x);
+            spatial_6d_max_.y=std::max(spatial_6d_max_.y,spatial_6d_[i].aabb_max.y);
+            spatial_6d_max_.z=std::max(spatial_6d_max_.z,spatial_6d_[i].aabb_max.z);
+        }
+    }
+}
+void World::clear_body_spatial_6d() noexcept {
+    spatial_6d_.clear();
+}
+bool World::has_body_voxel(Vec3 p) const {
+    if(!body_occupancy_.empty() && body_occupancy_.contains(p)) return true;
+    if(spatial_6d_.empty()) return false;
+    if(p.x<spatial_6d_min_.x || p.x>spatial_6d_max_.x ||
+       p.y<spatial_6d_min_.y || p.y>spatial_6d_max_.y ||
+       p.z<spatial_6d_min_.z || p.z>spatial_6d_max_.z) {
+        return false;
+    }
+    const double wx=double(p.x)+0.5, wy=double(p.y)+0.5, wz=double(p.z)+0.5;
+    auto probe_vol=[&](const BodySpatial6D& vol, double lx, double ly, double lz) noexcept -> bool {
+        const std::int64_t ix=static_cast<std::int64_t>(std::floor(lx));
+        const std::int64_t iy=static_cast<std::int64_t>(std::floor(ly));
+        const std::int64_t iz=static_cast<std::int64_t>(std::floor(lz));
+        if(vol.dense_grid) {
+            const std::int64_t dx=ix-vol.grid_min.x, dy=iy-vol.grid_min.y, dz=iz-vol.grid_min.z;
+            if(dx<0 || dy<0 || dz<0 || dx>=vol.grid_dims.x || dy>=vol.grid_dims.y || dz>=vol.grid_dims.z) return false;
+            const std::size_t idx=(static_cast<std::size_t>(dy)*static_cast<std::size_t>(vol.grid_dims.z)+static_cast<std::size_t>(dz))*static_cast<std::size_t>(vol.grid_dims.x)+static_cast<std::size_t>(dx);
+            return vol.dense_grid[idx]!=air;
+        }
+        if(vol.fallback_cells) return vol.fallback_cells->contains({ix,iy,iz});
+        return false;
+    };
+    bool hit_any=false;
+    for(const auto& vol:spatial_6d_) {
+        if(p.x<vol.aabb_min.x || p.x>vol.aabb_max.x ||
+           p.y<vol.aabb_min.y || p.y>vol.aabb_max.y ||
+           p.z<vol.aabb_min.z || p.z>vol.aabb_max.z) {
+            continue;
+        }
+        const double rx=wx-vol.com_x, ry=wy-vol.com_y, rz=wz-vol.com_z;
+        const double lx=vol.lcom_x+vol.r_inv[0]*rx+vol.r_inv[1]*ry+vol.r_inv[2]*rz;
+        const double ly=vol.lcom_y+vol.r_inv[3]*rx+vol.r_inv[4]*ry+vol.r_inv[5]*rz;
+        const double lz=vol.lcom_z+vol.r_inv[6]*rx+vol.r_inv[7]*ry+vol.r_inv[8]*rz;
+        if(probe_vol(vol,lx,ly,lz)) { hit_any=true; break; }
+        const double fx=lx-std::floor(lx), fy=ly-std::floor(ly), fz=lz-std::floor(lz);
+        if((fx<0.36 && probe_vol(vol,lx-0.36,ly,lz)) || (fx>0.64 && probe_vol(vol,lx+0.36,ly,lz)) ||
+           (fy<0.36 && probe_vol(vol,lx,ly-0.36,lz)) || (fy>0.64 && probe_vol(vol,lx,ly+0.36,lz)) ||
+           (fz<0.36 && probe_vol(vol,lx,ly,lz-0.36)) || (fz>0.64 && probe_vol(vol,lx,ly,lz+0.36))) {
+            hit_any=true;
+            break;
+        }
+    }
+    if(!hit_any) return false;
+    if(!valid_voxel_position(p)) return false;
+    const Voxel tv=get(p);
+    return tv==air || tv==water || is_water(tv) || is_grain(tv);
+}
+void World::drain_spawned_grains(std::unordered_set<Vec3,Vec3Hash>& dst) {
+    if(spawned_grains_.empty()) return;
+    dst.reserve(dst.size()+spawned_grains_.size());
+    for(const Vec3 gp:spawned_grains_) dst.insert(gp);
+    spawned_grains_.clear();
 }
 bool World::set(Vec3 p, Voxel value) {
     if (!valid_voxel_position(p) || (value != air && !is_solid_material(value))) return false;
@@ -2528,15 +2630,24 @@ bool World::load_chunk(Vec3 c, const Chunk& data) {
     auto pos=[bx,by,bz](std::size_t i) noexcept {
         return Vec3{bx+std::int64_t(i&15u),by+std::int64_t(i>>8),bz+std::int64_t((i>>4)&15u)};
     };
+    auto sky_class=[](Voxel v) noexcept -> std::uint8_t {
+        const Voxel m=material_of(v);
+        if(m==air || m==water) return 0u;
+        return is_sky_translucent(m)?1u:2u;
+    };
+    bool sky_dirty=true;
     if(old!=chunks_.end()) {
+        sky_dirty=false;
         Chunk& dst=old->second;
         for(std::size_t i=0;i<chunk_volume;++i) {
             const Voxel ov=dst[i], nv=data[i];
             if(ov==nv)continue;
+            if(sky_class(ov)!=sky_class(nv)) sky_dirty=true;
             const Vec3 p=pos(i);
-            if(is_grain(ov))grains_.erase(p);
+            const bool was_gr=is_grain(ov), now_gr=is_grain(nv);
+            if(was_gr && !now_gr)grains_.erase(p);
+            else if(!was_gr && now_gr){grains_.insert(p);spawned_grains_.push_back(p);}
             if(is_water(ov)){waters_.erase(p);water_units_-=water_amount(ov);}
-            if(is_grain(nv))grains_.insert(p);
             if(is_water(nv)){waters_.insert(p);water_units_+=water_amount(nv);}
             dst[i]=nv;
         }
@@ -2546,15 +2657,15 @@ bool World::load_chunk(Vec3 c, const Chunk& data) {
         for(std::size_t i=0;i<chunk_volume;++i) {
             const Voxel nv=data[i];
             if(nv==air)continue;
-            if(is_grain(nv))grains_.insert(pos(i));
+            if(is_grain(nv)){const Vec3 p=pos(i);grains_.insert(p);spawned_grains_.push_back(p);}
             else if(is_water(nv)){waters_.insert(pos(i));water_units_+=water_amount(nv);}
         }
     }
-    ++revisions_[c]; record_change(c);record_terrain_change(c);
+    ++revisions_[c]; record_change(c,sky_dirty);record_terrain_change(c);
     return true;
 }
-void World::record_change(Vec3 c) {
-    sky_cache_.erase({c.x,0,c.z});
+void World::record_change(Vec3 c, bool invalidate_sky) {
+    if(invalidate_sky) sky_cache_.erase({c.x,0,c.z});
     changes_.push_back({++sequence_,c});
     if (changes_.size()>change_history_limit) changes_.pop_front();
 }

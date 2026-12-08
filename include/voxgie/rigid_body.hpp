@@ -50,6 +50,7 @@ public:
     // Rebuild a previously saved state; rejects invalid positions, offsets and velocities.
     static std::optional<VoxelBody> restore(Vec3 origin,const std::vector<BodyCell>& cells,double offset_y,double velocity_y);
     const Cells& cells() const noexcept {return cells_;}
+    std::uint64_t geometry_stamp() const noexcept {return geometry_stamp_;}
     Vec3 origin() const noexcept {return origin_;}
     double offset_y() const noexcept {return offset_y_;}
     double velocity_y() const noexcept {return velocity_y_;}
@@ -84,6 +85,7 @@ public:
 private:
     Vec3 origin_{};
     double offset_y_=0,velocity_y_=0;
+    std::uint64_t geometry_stamp_=0;
     Cells cells_;
 };
 }

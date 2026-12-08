@@ -144,6 +144,15 @@ DistantTreeSummary describe_world_tree(TerrainVersion version, std::int64_t grid
 struct SkyOccluders {
     std::array<std::int64_t,256> all{},solid{};
 };
+struct BodySpatial6D {
+    Vec3 aabb_min{}, aabb_max{};
+    double com_x{}, com_y{}, com_z{};
+    double lcom_x{}, lcom_y{}, lcom_z{};
+    std::array<double,9> r_inv{};
+    const Voxel* dense_grid = nullptr;
+    Vec3 grid_min{}, grid_dims{};
+    const std::unordered_map<Vec3,Voxel,Vec3Hash>* fallback_cells = nullptr;
+};
 class World {
 public:
     explicit World(std::size_t max_modified_chunks = 4096) : max_modified_chunks_(max_modified_chunks) {}
@@ -173,8 +182,13 @@ public:
     void store_sky_layers(std::int64_t chunk_x,std::int64_t chunk_z,const SkyOccluders& sky) const;
     void set_body_overlay(const std::unordered_map<Vec3,Voxel,Vec3Hash>& cells,const std::unordered_set<Vec3,Vec3Hash>& occupancy);
     void set_body_overlay(std::unordered_map<Vec3,Voxel,Vec3Hash>&& cells,std::unordered_set<Vec3,Vec3Hash>&& occupancy);
-    bool has_body_voxel(Vec3 p) const { return body_occupancy_.contains(p); }
+    void set_body_spatial_6d(std::vector<BodySpatial6D>&& volumes);
+    void clear_body_spatial_6d() noexcept;
+    bool has_body_voxel(Vec3 p) const;
     const std::unordered_set<Vec3,Vec3Hash>& grains() const noexcept {return grains_;}
+    bool has_spawned_grains() const noexcept {return !spawned_grains_.empty();}
+    void drain_spawned_grains(std::unordered_set<Vec3,Vec3Hash>& dst);
+    void clear_spawned_grains() noexcept {spawned_grains_.clear();}
     const std::unordered_set<Vec3,Vec3Hash>& waters() const noexcept {return waters_;}
     std::uint64_t water_units() const noexcept {return water_units_;}
     // Set before loading any chunks; saved worlds pin their generator version & seed.
@@ -218,13 +232,16 @@ private:
     };
     mutable std::vector<GenCacheSlot> gen_cache_;
     std::unordered_set<Vec3,Vec3Hash> grains_,waters_;
+    std::vector<Vec3> spawned_grains_;
     std::uint64_t water_units_=0;
     std::unordered_map<Vec3,Voxel,Vec3Hash> overlay_;
     std::unordered_set<Vec3,Vec3Hash> body_occupancy_;
+    std::vector<BodySpatial6D> spatial_6d_;
+    Vec3 spatial_6d_min_{}, spatial_6d_max_{};
     std::unordered_map<Vec3,std::vector<std::pair<std::size_t,Voxel>>,Vec3Hash> overlay_chunks_;
     std::unordered_map<Vec3, std::uint64_t, Vec3Hash> revisions_,terrain_revisions_;
     struct Change { std::uint64_t sequence; Vec3 chunk; };
-    void record_change(Vec3 c);
+    void record_change(Vec3 c, bool invalidate_sky = true);
     void record_terrain_change(Vec3 c);
     std::deque<Change> changes_,terrain_changes_;
     std::uint64_t sequence_ = 0,terrain_sequence_ = 0;

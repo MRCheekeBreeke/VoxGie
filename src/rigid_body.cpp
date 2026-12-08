@@ -1,6 +1,7 @@
 #include "voxgie/rigid_body.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <deque>
 #include <limits>
@@ -8,6 +9,10 @@
 
 namespace voxgie {
 namespace {
+std::atomic<std::uint64_t> g_next_body_geom_stamp{1};
+std::uint64_t alloc_geom_stamp() noexcept {
+    return g_next_body_geom_stamp.fetch_add(1, std::memory_order_relaxed);
+}
 constexpr std::array<Vec3,6> directions={Vec3{0,-1,0},Vec3{1,0,0},Vec3{-1,0,0},Vec3{0,0,1},Vec3{0,0,-1},Vec3{0,1,0}};
 bool less(Vec3 a,Vec3 b) {if(a.y!=b.y)return a.y<b.y;if(a.z!=b.z)return a.z<b.z;return a.x<b.x;}
 bool fits(Vec3 origin,Vec3 p) {
@@ -17,15 +22,113 @@ bool fits(Vec3 origin,Vec3 p) {
         p.y>=-vertical_coordinate_limit-origin.y && p.y<vertical_coordinate_limit-origin.y;
 }
 Vec3 add(Vec3 a,Vec3 b) {return {a.x+b.x,a.y+b.y,a.z+b.z};}
+
+// Generation-stamped flat open-addressing hash table in TLS: zero per-call heap allocations!
+struct FlatVec3StampTable {
+    struct Slot {
+        Vec3 key{};
+        std::uint32_t stamp = 0u;
+        std::uint32_t payload = 0u;
+    };
+    std::vector<Slot> slots;
+    std::size_t mask = 0u;
+    std::uint32_t cur_stamp = 1u;
+
+    void prepare(std::size_t max_entries) {
+        std::size_t need = 64u;
+        const std::size_t target = std::max<std::size_t>(64u, max_entries * 2u + 16u);
+        while (need < target) need <<= 1u;
+        if (slots.size() < need) {
+            slots.assign(need, Slot{});
+            mask = need - 1u;
+            cur_stamp = 1u;
+        } else {
+            mask = slots.size() - 1u;
+            ++cur_stamp;
+            if (cur_stamp == 0u) {
+                for (auto& s : slots) s.stamp = 0u;
+                cur_stamp = 1u;
+            }
+        }
+    }
+
+    static std::size_t hash_pos(Vec3 p) noexcept {
+        std::uint64_t h =
+            static_cast<std::uint64_t>(p.x) * 0x9E3779B97F4A7C15ull ^
+            static_cast<std::uint64_t>(p.y) * 0xBF58476D1CE4E5B9ull ^
+            static_cast<std::uint64_t>(p.z) * 0x94D049BB133111EBull;
+        h ^= (h >> 30);
+        h *= 0xBF58476D1CE4E5B9ull;
+        return static_cast<std::size_t>(h ^ (h >> 27));
+    }
+
+    bool insert(Vec3 p, std::uint32_t payload = 0u) noexcept {
+        std::size_t idx = hash_pos(p) & mask;
+        for (;;) {
+            auto& s = slots[idx];
+            if (s.stamp != cur_stamp) {
+                s.key = p;
+                s.stamp = cur_stamp;
+                s.payload = payload;
+                return true;
+            }
+            if (s.key == p) return false;
+            idx = (idx + 1u) & mask;
+        }
+    }
+
+    Slot* find(Vec3 p) noexcept {
+        std::size_t idx = hash_pos(p) & mask;
+        for (;;) {
+            auto& s = slots[idx];
+            if (s.stamp != cur_stamp) return nullptr;
+            if (s.key == p) return &s;
+            idx = (idx + 1u) & mask;
+        }
+    }
+
+    bool contains(Vec3 p) const noexcept {
+        std::size_t idx = hash_pos(p) & mask;
+        for (;;) {
+            const auto& s = slots[idx];
+            if (s.stamp != cur_stamp) return false;
+            if (s.key == p) return true;
+            idx = (idx + 1u) & mask;
+        }
+    }
+};
+
 std::vector<VoxelBody::Cells> components(const VoxelBody::Cells& cells) {
-    std::vector<Vec3> order;order.reserve(cells.size());for(const auto& [p,v]:cells){(void)v;order.push_back(p);}std::sort(order.begin(),order.end(),less);
-    std::unordered_set<Vec3,Vec3Hash> seen;std::vector<VoxelBody::Cells> result;
+    if(cells.empty()) return {};
+    std::vector<Vec3> order;
+    order.reserve(cells.size());
+    for(const auto& [p,v]:cells){(void)v;order.push_back(p);}
+    std::sort(order.begin(),order.end(),less);
+
+    thread_local FlatVec3StampTable tbl;
+    thread_local std::vector<Vec3> q;
+    tbl.prepare(cells.size());
+    for(const auto& [p,v]:cells) tbl.insert(p, static_cast<std::uint32_t>(v));
+
+    std::vector<VoxelBody::Cells> result;
     for(auto seed:order) {
-        if(!seen.insert(seed).second)continue;
-        result.emplace_back();std::deque<Vec3> pending{seed};
-        while(!pending.empty()) {
-            auto p=pending.front();pending.pop_front();result.back().emplace(p,cells.at(p));
-            for(auto d:directions) {auto q=add(p,d);if(cells.contains(q) && seen.insert(q).second)pending.push_back(q);}
+        auto* seed_slot = tbl.find(seed);
+        if(!seed_slot || (seed_slot->payload & 0x100u)!=0u) continue;
+        seed_slot->payload |= 0x100u;
+        result.emplace_back();
+        q.clear();
+        q.push_back(seed);
+        for(std::size_t qi=0; qi<q.size(); ++qi) {
+            const Vec3 p = q[qi];
+            const auto* ps = tbl.find(p);
+            result.back().emplace(p, static_cast<Voxel>(ps->payload & 0xFFu));
+            for(auto d:directions) {
+                const Vec3 nb = add(p,d);
+                if(auto* ns = tbl.find(nb); ns && (ns->payload & 0x100u)==0u) {
+                    ns->payload |= 0x100u;
+                    q.push_back(nb);
+                }
+            }
         }
     }
     return result;
@@ -38,9 +141,31 @@ StructureComponent find_structure(Vec3 seed,const StructureQuery& query,std::siz
     if(start==StructureCell::empty)return {StructureStatus::detached,{}};
     if(start==StructureCell::unknown)return {StructureStatus::unknown,{}};
     if(max_cells==0)return {StructureStatus::limit,{}};
-    std::unordered_set<Vec3,Vec3Hash> seen{seed};std::deque<Vec3> pending{seed};bool unknown=false;
-    while(!pending.empty()) {
-        Vec3 p=pending.front();pending.pop_front();
+
+    // Note: query() may theoretically not recurse into find_structure, so TLS table + ring deque is safe & zero-alloc!
+    thread_local FlatVec3StampTable seen;
+    thread_local std::vector<Vec3> ring;
+    thread_local std::vector<Vec3> collected;
+    const std::size_t cap_bound = std::min<std::size_t>(max_cells, VoxelBody::max_voxels + 16u);
+    seen.prepare(cap_bound + 8u);
+    seen.insert(seed);
+
+    std::size_t ring_cap = 64u;
+    while(ring_cap < cap_bound + 16u) ring_cap <<= 1u;
+    if(ring.size() < ring_cap) ring.resize(ring_cap);
+    const std::size_t ring_mask = ring.size() - 1u;
+    std::size_t head = 0u, tail = 0u;
+    ring[tail] = seed;
+    tail = (tail + 1u) & ring_mask;
+
+    collected.clear();
+    if(collected.capacity() < std::min<std::size_t>(cap_bound, 512u)) collected.reserve(std::min<std::size_t>(cap_bound, 512u));
+    collected.push_back(seed);
+
+    bool unknown=false;
+    while(head != tail) {
+        const Vec3 p = ring[head];
+        head = (head + 1u) & ring_mask;
         for(auto d:directions) {
             Vec3 q=add(p,d);
             if(!valid_voxel_position(q)){unknown=true;continue;}
@@ -49,21 +174,55 @@ StructureComponent find_structure(Vec3 seed,const StructureQuery& query,std::siz
             if(value==StructureCell::anchor)return {StructureStatus::supported,{}};
             if(value==StructureCell::unknown){unknown=true;continue;}
             if(value!=StructureCell::rigid)continue;
-            if(seen.size()>=max_cells)return {StructureStatus::limit,{}};
+            if(collected.size()>=max_cells)return {StructureStatus::limit,{}};
             seen.insert(q);
-            if(d.y<0)pending.push_front(q);
-            else pending.push_back(q);
+            collected.push_back(q);
+            if(d.y<0) {
+                head = (head - 1u) & ring_mask;
+                ring[head] = q;
+            } else {
+                ring[tail] = q;
+                tail = (tail + 1u) & ring_mask;
+            }
         }
     }
     if(unknown)return {StructureStatus::unknown,{}};
-    std::vector<Vec3> cells(seen.begin(),seen.end());std::sort(cells.begin(),cells.end(),less);
+    std::vector<Vec3> cells(collected.begin(),collected.end());
+    std::sort(cells.begin(),cells.end(),less);
     return {StructureStatus::detached,std::move(cells)};
 }
 std::optional<VoxelBody> VoxelBody::create(Vec3 origin,const std::vector<BodyCell>& cells) {
     if(cells.empty() || cells.size()>max_voxels || !valid_voxel_position(origin))return std::nullopt;
-    VoxelBody body;body.origin_=origin;body.cells_.reserve(cells.size());
-    for(const auto& c:cells) if(!fits(origin,c.position) || !is_solid_material(c.material) || !body.cells_.emplace(c.position,c.material).second)return std::nullopt;
-    if(components(body.cells_).size()!=1)return std::nullopt;
+    thread_local FlatVec3StampTable tbl;
+    thread_local std::vector<Vec3> q;
+    tbl.prepare(cells.size());
+    for(const auto& c:cells) {
+        if(!fits(origin,c.position) || !is_solid_material(c.material) || !tbl.insert(c.position,0u)) {
+            return std::nullopt;
+        }
+    }
+    if(cells.size()>1) {
+        q.clear();
+        if(q.capacity()<cells.size()) q.reserve(cells.size());
+        auto* s0 = tbl.find(cells[0].position);
+        s0->payload = 1u;
+        q.push_back(cells[0].position);
+        for(std::size_t qi=0; qi<q.size(); ++qi) {
+            const Vec3 cur = q[qi];
+            for(auto d:directions) {
+                if(auto* ns = tbl.find(add(cur,d)); ns && ns->payload==0u) {
+                    ns->payload = 1u;
+                    q.push_back(ns->key);
+                }
+            }
+        }
+        if(q.size()!=cells.size()) return std::nullopt;
+    }
+    VoxelBody body;
+    body.origin_=origin;
+    body.geometry_stamp_=alloc_geom_stamp();
+    body.cells_.reserve(cells.size());
+    for(const auto& c:cells) body.cells_.emplace(c.position,c.material);
     return body;
 }
 std::optional<VoxelBody> VoxelBody::restore(Vec3 origin,const std::vector<BodyCell>& cells,double offset_y,double velocity_y) {
@@ -74,14 +233,50 @@ std::optional<VoxelBody> VoxelBody::restore(Vec3 origin,const std::vector<BodyCe
 }
 std::optional<std::vector<VoxelBody>> VoxelBody::edited(const std::vector<BodyCell>& edits) const {
     if(edits.size()>max_voxels)return std::nullopt;
-    auto copy=cells_;std::unordered_set<Vec3,Vec3Hash> changed;
+    auto copy=cells_;
+    thread_local FlatVec3StampTable changed_tbl;
+    changed_tbl.prepare(edits.size()+8u);
     for(const auto& edit:edits) {
-        if(!fits(origin_,edit.position) || (edit.material!=air && offset_y_>0 && !fits(origin_,{edit.position.x,edit.position.y+1,edit.position.z})) || (edit.material!=air && !is_solid_material(edit.material)) || !changed.insert(edit.position).second)return std::nullopt;
+        if(!fits(origin_,edit.position) || (edit.material!=air && offset_y_>0 && !fits(origin_,{edit.position.x,edit.position.y+1,edit.position.z})) || (edit.material!=air && !is_solid_material(edit.material)) || !changed_tbl.insert(edit.position))return std::nullopt;
         if(edit.material==air)copy.erase(edit.position);else copy[edit.position]=edit.material;
     }
     if(copy.size()>max_voxels)return std::nullopt;
+    if(copy.empty()) return std::vector<VoxelBody>{};
+    // Fast path when remaining body stays a single connected component (e.g. shedding outer leaves!)
+    {
+        thread_local FlatVec3StampTable conn_tbl;
+        thread_local std::vector<Vec3> q;
+        conn_tbl.prepare(copy.size());
+        for(const auto& [p,v]:copy){(void)v;conn_tbl.insert(p,0u);}
+        q.clear();
+        if(q.capacity()<copy.size()) q.reserve(copy.size());
+        const Vec3 first_p = copy.begin()->first;
+        conn_tbl.find(first_p)->payload = 1u;
+        q.push_back(first_p);
+        for(std::size_t qi=0; qi<q.size(); ++qi) {
+            const Vec3 cur = q[qi];
+            for(auto d:directions) {
+                if(auto* ns = conn_tbl.find(add(cur,d)); ns && ns->payload==0u) {
+                    ns->payload = 1u;
+                    q.push_back(ns->key);
+                }
+            }
+        }
+        if(q.size()==copy.size()) {
+            std::vector<VoxelBody> result;
+            result.reserve(1);
+            VoxelBody body;
+            body.origin_=origin_;
+            body.offset_y_=offset_y_;
+            body.velocity_y_=velocity_y_;
+            body.geometry_stamp_=alloc_geom_stamp();
+            body.cells_=std::move(copy);
+            result.push_back(std::move(body));
+            return result;
+        }
+    }
     auto parts=components(copy);std::vector<VoxelBody> result;result.reserve(parts.size());
-    for(auto& part:parts) {VoxelBody body;body.origin_=origin_;body.offset_y_=offset_y_;body.velocity_y_=velocity_y_;body.cells_=std::move(part);result.push_back(std::move(body));}
+    for(auto& part:parts) {VoxelBody body;body.origin_=origin_;body.offset_y_=offset_y_;body.velocity_y_=velocity_y_;body.geometry_stamp_=alloc_geom_stamp();body.cells_=std::move(part);result.push_back(std::move(body));}
     return result;
 }
 std::optional<RotationPivot> VoxelBody::tipping_pivot(const Blocked& blocked,const std::function<std::uint64_t(Voxel)>& mass) const {
@@ -196,7 +391,7 @@ bool VoxelBody::topple(const Blocked& blocked,const std::function<std::uint64_t(
         sweep.pivot=axis==0?Vec3{edge,pivot_y,0}:Vec3{0,pivot_y,edge};
         sweep.cells=std::move(checked);*output=std::move(sweep);
     }
-    cells_=std::move(rotated);return true;
+    cells_=std::move(rotated);geometry_stamp_=alloc_geom_stamp();return true;
 }
 bool VoxelBody::fall(double dt,const Blocked& blocked,double* impact_speed) {
     if(impact_speed)*impact_speed=0;

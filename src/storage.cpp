@@ -355,6 +355,18 @@ bool Storage::stage_fast_scene(World& world,const std::vector<std::pair<Vec3,Chu
     try {auto snapshot=encode_bodies(bodies);return stage_fast_impl(world,chunks,&snapshot,error);}
     catch(const std::exception& e){std::cerr<<"Invalid body snapshot: "<<e.what()<<'\n';error="range";return false;}
 }
+bool Storage::stage_fast_chunks_and_mark_bodies(World& world,const std::vector<std::pair<Vec3,Chunk>>& chunks,bool has_rotation,bool has_rigid6d,std::string& error) {
+    if(!fast_io_) { error="not_fast"; return false; }
+    if(!stage_fast_impl(world,chunks,nullptr,error)) return false;
+    try {
+        pin_body_format();
+        if(has_rotation) pin_rotation_format();
+        if(has_rigid6d) pin_rigid6d_format();
+    } catch(const std::exception& e) {
+        std::cerr<<"Metadata pin failed: "<<e.what()<<'\n'; error="storage"; return false;
+    }
+    return true;
+}
 bool Storage::flush_deferred(World& world,std::string& error) {
     if(!has_deferred()) { error.clear(); return true; }
     return commit(world,{},nullptr,error);
@@ -364,15 +376,30 @@ bool Storage::stage_fast_impl(World& world,const std::vector<std::pair<Vec3,Chun
     if(poisoned_){error="storage";return false;}
     if(input.size()>max_transaction_chunks){error="capacity";return false;}
     ChunkUpdates updates;updates.reserve(input.size());std::unordered_set<Vec3,Vec3Hash> seen;
+    seen.reserve(input.size()*2+4);
     std::size_t new_chunks=0,new_deferred=0;bool has_grains=false,has_water=false;std::uint64_t old_water=0,new_water=0;
     for(const auto& [c,chunk]:input) {
-        if(!valid_chunk_position(c) || !seen.insert(c).second || std::any_of(chunk.begin(),chunk.end(),[](Voxel v){return !valid_stored_voxel(v);})) {error="range";return false;}
+        if(!valid_chunk_position(c) || !seen.insert(c).second) {error="range";return false;}
         const Chunk& old=world.chunk_ref(c);
-        if(old==chunk)continue;
-        for(auto v:old)old_water+=water_amount(v);
-        for(auto v:chunk)new_water+=water_amount(v);
-        has_grains |= std::any_of(chunk.begin(),chunk.end(),is_grain);
-        has_water |= std::any_of(chunk.begin(),chunk.end(),is_water);
+        bool same=true;
+        bool invalid=false;
+        std::uint64_t cw_old=0, cw_new=0;
+        bool cg=false, cw=false;
+        for(std::size_t i=0;i<chunk_volume;++i) {
+            const Voxel ov=old[i], nv=chunk[i];
+            invalid |= !valid_stored_voxel(nv);
+            same &= (ov==nv);
+            cw_old += water_amount(ov);
+            cw_new += water_amount(nv);
+            cg |= is_grain(nv);
+            cw |= is_water(nv);
+        }
+        if(invalid) {error="range";return false;}
+        if(same) continue;
+        old_water += cw_old;
+        new_water += cw_new;
+        has_grains |= cg;
+        has_water |= cw;
         if(!world.has_chunk(c))++new_chunks;
         if(!deferred_disk_chunks_.contains(c))++new_deferred;
         updates.emplace_back(c,chunk);
@@ -403,18 +430,33 @@ bool Storage::commit(World& world,const std::vector<std::pair<Vec3,Chunk>>& inpu
     if(input.size()>max_transaction_chunks){error="capacity";return false;}
     ChunkUpdates updates;updates.reserve(input.size()+deferred_disk_chunks_.size());
     std::unordered_set<Vec3,Vec3Hash> seen;
+    seen.reserve(input.size()*2+4);
     std::size_t new_chunks=0,overlap_deferred=0;
     bool has_grains=false,has_water=false;std::uint64_t old_water=0,new_water=0;
     for(const auto& [c,chunk]:input) {
-        if(!valid_chunk_position(c) || !seen.insert(c).second || std::any_of(chunk.begin(),chunk.end(),[](Voxel v){return !valid_stored_voxel(v);})) {error="range";return false;}
+        if(!valid_chunk_position(c) || !seen.insert(c).second) {error="range";return false;}
         const bool was_deferred=deferred_disk_chunks_.contains(c);
         if(was_deferred) ++overlap_deferred;
         const Chunk& old=world.chunk_ref(c);
-        if(old==chunk && !was_deferred)continue;
-        for(auto v:old)old_water+=water_amount(v);
-        for(auto v:chunk)new_water+=water_amount(v);
-        has_grains |= std::any_of(chunk.begin(),chunk.end(),is_grain);
-        has_water |= std::any_of(chunk.begin(),chunk.end(),is_water);
+        bool same=true;
+        bool invalid=false;
+        std::uint64_t cw_old=0, cw_new=0;
+        bool cg=false, cw=false;
+        for(std::size_t i=0;i<chunk_volume;++i) {
+            const Voxel ov=old[i], nv=chunk[i];
+            invalid |= !valid_stored_voxel(nv);
+            same &= (ov==nv);
+            cw_old += water_amount(ov);
+            cw_new += water_amount(nv);
+            cg |= is_grain(nv);
+            cw |= is_water(nv);
+        }
+        if(invalid) {error="range";return false;}
+        if(same && !was_deferred) continue;
+        old_water += cw_old;
+        new_water += cw_new;
+        has_grains |= cg;
+        has_water |= cw;
         if(!world.has_chunk(c))++new_chunks;
         updates.emplace_back(c,chunk);
     }
