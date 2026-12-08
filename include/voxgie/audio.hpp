@@ -98,11 +98,29 @@ enum class WorldSoundEffect : std::uint8_t {
     ui_brush_step,
     ui_chat_message,
     ui_world_enter,
+
+    ambience_bird_call,
+    ambience_woodpecker,
+    ambience_cricket,
+    ambience_cave_drip,
     count
 };
 
 inline constexpr std::size_t world_sound_effect_count =
     static_cast<std::size_t>(WorldSoundEffect::count);
+
+enum class AmbienceLoop : std::uint8_t {
+    wind_valley = 0,
+    wind_ridge,
+    forest_leaves,
+    brook_water,
+    cave_air,
+    underwater,
+    count
+};
+
+inline constexpr std::size_t ambience_loop_count =
+    static_cast<std::size_t>(AmbienceLoop::count);
 
 enum class ReverbPreset : std::uint8_t {
     open_air = 0,
@@ -193,12 +211,12 @@ public:
     AudioEngine(const AudioEngine&) = delete;
     AudioEngine& operator=(const AudioEngine&) = delete;
 
-    // Synthesizes the multi-variation physical modeling sound bank across worker threads
-    // and overlays any optional .wav overrides from assets_dir/sounds and pack_dir/sounds.
+    // Loads the default .wav sound bank from assets_dir/sounds (materials/, effects/, ambience/)
+    // and overlays any custom .wav overrides from pack_dir/sounds.
     void init(const std::filesystem::path& assets_dir = {},
               const std::filesystem::path& pack_dir = {});
 
-    // Reloads external .wav overrides when switching resource packs.
+    // Reloads custom .wav overrides from pack_dir/sounds when switching resource packs.
     void reload_overrides(const std::filesystem::path& assets_dir,
                           const std::filesystem::path& pack_dir);
 
@@ -244,6 +262,7 @@ public:
                                            std::size_t variation = 0) const noexcept;
     const AudioClip* inspect_effect_clip(WorldSoundEffect effect,
                                          std::size_t variation = 0) const noexcept;
+    const AudioClip* inspect_ambience_loop(AmbienceLoop loop) const noexcept;
 
 private:
     struct Impl;

@@ -10,6 +10,20 @@ Place custom resource pack folders inside this `resourcepacks/` directory:
         grass.png            (64x64 8-bit RGB or RGBA PNG block textures)
         stone.png
         ...
+      sounds/
+        materials/
+          turf_walk_1.wav    (override footsteps, dig, break, place — see assets/sounds/README.txt)
+          stone_break.wav    (a single .wav or numbered _1.wav .. _8.wav replaces the default set)
+          ...
+        effects/
+          ui_click.wav
+          water_enter_heavy.wav
+          ambience_bird_call_1.wav
+          ...
+        ambience/
+          forest_leaves.wav  (seamless stereo ambience loops)
+          brook_water.wav
+          ...
       lang/
         ru.lang              (UTF-8 key = value localization overrides)
         en.lang

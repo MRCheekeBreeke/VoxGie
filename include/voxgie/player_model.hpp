@@ -306,6 +306,27 @@ inline double wrap_angle_rad(double a) noexcept {
     return a - pi;
 }
 
+// Unified biomechanical gait cadence (radians of walk_phase per second):
+//   - sneak (~14.5 vox/s): ~3.44 rad/s -> 0.91 s per step (~66 steps/min)
+//   - walk  (~38.0 vox/s): ~5.70 rad/s -> 0.55 s per step (~109 steps/min)
+//   - sprint(~64.0 vox/s): ~8.19 rad/s -> 0.38 s per step (~157 steps/min)
+inline double avatar_walk_cadence(double horiz_speed, bool swimming = false) noexcept {
+    if (swimming) {
+        return std::clamp(3.6 + horiz_speed * 0.11, 3.8, 7.6);
+    }
+    return std::clamp(2.05 + horiz_speed * 0.096, 2.6, 8.6);
+}
+
+// Detects exact foot-strike instants on a [0, 2*pi) walk_phase cycle:
+//   returns +1 when right boot lands (walk_phase crosses pi/2: cos goes + -> -),
+//   returns -1 when left boot lands  (walk_phase crosses 3*pi/2: cos goes - -> +),
+//   returns  0 otherwise (never false-triggers on 2*pi -> 0 wrap or idle phase relaxation).
+inline int detect_avatar_footstrike(double prev_cos, double cur_cos, double cur_sin) noexcept {
+    if (prev_cos >= 0.0 && cur_cos < 0.0 && cur_sin > 0.35) return +1;
+    if (prev_cos <= 0.0 && cur_cos > 0.0 && cur_sin < -0.35) return -1;
+    return 0;
+}
+
 inline AvatarPose evaluate_avatar_kinematics(std::uint64_t id, Point pos, double yaw, double pitch,
                                              double horiz_speed, double vy, bool grounded,
                                              double walk_phase, double swing_progress,

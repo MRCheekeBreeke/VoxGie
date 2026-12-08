@@ -591,8 +591,11 @@ int main(int argc, char** argv) {
 
         text_centered(renderer, 184, 592, 384, i18n.str("audio.hint"), 1, {164, 202, 186, 235});
         if (sdl_audio.active()) {
-            const std::string drv_info = "48 KHZ FLOAT32 STEREO BINAURAL 3D  /  " +
-                std::to_string(audio_engine.total_clips_generated()) + " SYNTH VARIATIONS";
+            std::string drv_info = "48 KHZ FLOAT32 STEREO BINAURAL 3D  /  " +
+                std::to_string(audio_engine.total_clips_generated()) + " WAV SOUNDS";
+            if (audio_engine.external_wav_overrides_loaded() > 0) {
+                drv_info += " (+" + std::to_string(audio_engine.external_wav_overrides_loaded()) + " PACK)";
+            }
             text_centered(renderer, 184, 592, 404, drv_info, 1, {138, 214, 178, 220});
         }
 
@@ -1917,7 +1920,7 @@ int main(int argc, char** argv) {
             if(hotbar_label_timer>0.0) hotbar_label_timer=std::max(0.0,hotbar_label_timer-sim_dt);
             const double lhspeed=std::hypot(local_vx,local_vz);
             if(lhspeed>0.8 || player.swimming) {
-                const double cadence = player.swimming ? std::max(5.5, lhspeed * 0.28) : std::clamp(lhspeed*0.24,2.5,15.5);
+                const double cadence = avatar_walk_cadence(lhspeed, player.swimming);
                 local_walk_phase=std::fmod(local_walk_phase+sim_dt*cadence,6.283185307179586);
             } else {
                 local_walk_phase-=std::sin(local_walk_phase)*std::clamp(sim_dt*9.0,0.0,0.8);

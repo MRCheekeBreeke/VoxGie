@@ -1,0 +1,401 @@
+// Offline developer asset generator for VoxGie's default 48 kHz WAV sound bank (`assets/sounds/`).
+//
+// Runtime builds of VoxGie do NOT run procedural synthesis in-game — `AudioEngine` loads standard
+// `.wav` files directly from `assets/sounds/` and overlays any user resource pack `.wav` files
+// from `resourcepacks/<pack>/sounds/`. Run this standalone tool only when regenerating defaults.
+
+#include "voxgie/audio.hpp"
+#include "../src/audio_dsp.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace voxgie {
+#include "audio_synth_materials.inc"
+#include "audio_synth_world.inc"
+} // namespace voxgie
+
+using namespace voxgie;
+
+namespace {
+
+const char* material_family_slug(AcousticMaterial m) noexcept {
+    switch (m) {
+        case AcousticMaterial::turf:          return "turf";
+        case AcousticMaterial::soil:          return "soil";
+        case AcousticMaterial::sand:          return "sand";
+        case AcousticMaterial::gravel:        return "gravel";
+        case AcousticMaterial::stone:         return "stone";
+        case AcousticMaterial::slate_ceramic: return "slate";
+        case AcousticMaterial::wet_mud:       return "mud";
+        case AcousticMaterial::wood_bark:     return "bark";
+        case AcousticMaterial::wood_timber:   return "wood";
+        case AcousticMaterial::foliage:       return "foliage";
+        case AcousticMaterial::snow:          return "snow";
+        case AcousticMaterial::ice:           return "ice";
+        case AcousticMaterial::glass_lamp:    return "glass";
+        case AcousticMaterial::water_liquid:  return "water";
+        default:                              return "stone";
+    }
+}
+
+const char* material_action_slug(MaterialSoundAction a) noexcept {
+    switch (a) {
+        case MaterialSoundAction::footstep_walk:   return "walk";
+        case MaterialSoundAction::footstep_sprint: return "sprint";
+        case MaterialSoundAction::footstep_sneak:  return "sneak";
+        case MaterialSoundAction::jump_takeoff:    return "jump";
+        case MaterialSoundAction::land_light:      return "land_light";
+        case MaterialSoundAction::land_heavy:      return "land_heavy";
+        case MaterialSoundAction::dig_hit:         return "dig";
+        case MaterialSoundAction::block_break:     return "break";
+        case MaterialSoundAction::block_place:     return "place";
+        case MaterialSoundAction::debris_cascade:  return "debris";
+        default:                                   return "dig";
+    }
+}
+
+const char* world_effect_slug(WorldSoundEffect e) noexcept {
+    switch (e) {
+        case WorldSoundEffect::water_enter_small:       return "water_enter_small";
+        case WorldSoundEffect::water_enter_medium:      return "water_enter_medium";
+        case WorldSoundEffect::water_enter_heavy:       return "water_enter_heavy";
+        case WorldSoundEffect::water_exit:              return "water_exit";
+        case WorldSoundEffect::water_swim_surface:      return "water_swim_surface";
+        case WorldSoundEffect::water_swim_underwater:   return "water_swim_underwater";
+        case WorldSoundEffect::water_submerge:          return "water_submerge";
+        case WorldSoundEffect::water_emerge:            return "water_emerge";
+        case WorldSoundEffect::water_flow_place:        return "water_flow_place";
+        case WorldSoundEffect::physics_tree_crack_fall: return "physics_tree_crack_fall";
+        case WorldSoundEffect::physics_rock_fracture:   return "physics_rock_fracture";
+        case WorldSoundEffect::physics_ice_crack:       return "physics_ice_crack";
+        case WorldSoundEffect::physics_wood_impact:     return "physics_wood_impact";
+        case WorldSoundEffect::physics_rock_impact:     return "physics_rock_impact";
+        case WorldSoundEffect::physics_canopy_crush:    return "physics_canopy_crush";
+        case WorldSoundEffect::physics_water_impact:    return "physics_water_impact";
+        case WorldSoundEffect::physics_scrape_roll:     return "physics_scrape_roll";
+        case WorldSoundEffect::physics_air_whoosh:      return "physics_air_whoosh";
+        case WorldSoundEffect::physics_grain_slide:     return "physics_grain_slide";
+        case WorldSoundEffect::player_cloth_rustle:     return "player_cloth_rustle";
+        case WorldSoundEffect::player_arm_swing:        return "player_arm_swing";
+        case WorldSoundEffect::player_flight_toggle:    return "player_flight_toggle";
+        case WorldSoundEffect::ui_hover:                return "ui_hover";
+        case WorldSoundEffect::ui_click:                return "ui_click";
+        case WorldSoundEffect::ui_back:                 return "ui_back";
+        case WorldSoundEffect::ui_slider_tick:          return "ui_slider_tick";
+        case WorldSoundEffect::ui_hotbar_select:        return "ui_hotbar_select";
+        case WorldSoundEffect::ui_catalog_open:         return "ui_catalog_open";
+        case WorldSoundEffect::ui_catalog_close:        return "ui_catalog_close";
+        case WorldSoundEffect::ui_pick_block:           return "ui_pick_block";
+        case WorldSoundEffect::ui_brush_step:           return "ui_brush_step";
+        case WorldSoundEffect::ui_chat_message:         return "ui_chat_message";
+        case WorldSoundEffect::ui_world_enter:          return "ui_world_enter";
+        case WorldSoundEffect::ambience_bird_call:      return "ambience_bird_call";
+        case WorldSoundEffect::ambience_woodpecker:     return "ambience_woodpecker";
+        case WorldSoundEffect::ambience_cricket:        return "ambience_cricket";
+        case WorldSoundEffect::ambience_cave_drip:      return "ambience_cave_drip";
+        default:                                        return "ui_click";
+    }
+}
+
+const char* ambience_loop_slug(AmbienceLoop l) noexcept {
+    switch (l) {
+        case AmbienceLoop::wind_valley:   return "wind_valley";
+        case AmbienceLoop::wind_ridge:    return "wind_ridge";
+        case AmbienceLoop::forest_leaves: return "forest_leaves";
+        case AmbienceLoop::brook_water:   return "brook_water";
+        case AmbienceLoop::cave_air:      return "cave_air";
+        case AmbienceLoop::underwater:    return "underwater";
+        default:                          return "wind_valley";
+    }
+}
+
+std::size_t default_variations_for_material_action(MaterialSoundAction act) noexcept {
+    switch (act) {
+        case MaterialSoundAction::footstep_walk:   return 4; // 2 left + 2 right parity boots
+        case MaterialSoundAction::footstep_sprint: return 2;
+        case MaterialSoundAction::footstep_sneak:  return 2;
+        case MaterialSoundAction::dig_hit:         return 3;
+        case MaterialSoundAction::block_break:     return 3;
+        case MaterialSoundAction::block_place:     return 2;
+        default:                                   return 2;
+    }
+}
+
+std::size_t default_variations_for_effect(WorldSoundEffect eff) noexcept {
+    switch (eff) {
+        case WorldSoundEffect::ambience_bird_call: return 4;
+        case WorldSoundEffect::ambience_cave_drip: return 4;
+        case WorldSoundEffect::ambience_cricket:   return 3;
+        case WorldSoundEffect::ambience_woodpecker:return 2;
+        case WorldSoundEffect::ui_hover:
+        case WorldSoundEffect::ui_click:
+        case WorldSoundEffect::ui_back:
+        case WorldSoundEffect::ui_slider_tick:
+        case WorldSoundEffect::ui_hotbar_select:
+        case WorldSoundEffect::ui_catalog_open:
+        case WorldSoundEffect::ui_catalog_close:
+        case WorldSoundEffect::ui_pick_block:
+        case WorldSoundEffect::ui_brush_step:
+        case WorldSoundEffect::ui_chat_message:
+        case WorldSoundEffect::ui_world_enter:
+        case WorldSoundEffect::player_flight_toggle:
+            return 1;
+        default:
+            return 2;
+    }
+}
+
+void write_wav_pcm16(const std::filesystem::path& path,
+                     const std::vector<float>& samples,
+                     int channels,
+                     std::uint32_t sample_rate = 48000u) {
+    std::vector<std::int16_t> pcm(samples.size());
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        const float s = std::clamp(samples[i], -1.0f, 1.0f);
+        pcm[i] = static_cast<std::int16_t>(std::lrintf(s * 32767.0f));
+    }
+
+    std::ofstream f(path, std::ios::binary);
+    const std::uint32_t data_bytes = static_cast<std::uint32_t>(pcm.size() * sizeof(std::int16_t));
+    const std::uint32_t riff_size = 36u + data_bytes;
+    const std::uint32_t fmt_size = 16u;
+    const std::uint16_t audio_fmt = 1u;
+    const std::uint16_t ch = static_cast<std::uint16_t>(channels);
+    const std::uint32_t byte_rate = sample_rate * ch * 2u;
+    const std::uint16_t block_align = ch * 2u;
+    const std::uint16_t bits = 16u;
+
+    f.write("RIFF", 4);
+    f.write(reinterpret_cast<const char*>(&riff_size), 4);
+    f.write("WAVE", 4);
+    f.write("fmt ", 4);
+    f.write(reinterpret_cast<const char*>(&fmt_size), 4);
+    f.write(reinterpret_cast<const char*>(&audio_fmt), 2);
+    f.write(reinterpret_cast<const char*>(&ch), 2);
+    f.write(reinterpret_cast<const char*>(&sample_rate), 4);
+    f.write(reinterpret_cast<const char*>(&byte_rate), 4);
+    f.write(reinterpret_cast<const char*>(&block_align), 2);
+    f.write(reinterpret_cast<const char*>(&bits), 2);
+    f.write("data", 4);
+    f.write(reinterpret_cast<const char*>(&data_bytes), 4);
+    f.write(reinterpret_cast<const char*>(pcm.data()), data_bytes);
+}
+
+// Synthesizes a warm, zero-hiss, seamlessly looping 4.5s stereo WAV clip using circular equal-power overlap!
+AudioClip synthesize_seamless_ambience_loop(AmbienceLoop loop, std::uint64_t seed) {
+    dsp::Rng rng(seed);
+    constexpr std::size_t loop_frames = 48000 * 9 / 2; // 4.50 s loop
+    constexpr std::size_t xfade_frames = 48000;        // 1.00 s seamless overlap-add
+    constexpr std::size_t warm_frames = 24000;         // 0.50 s filter settle
+    const std::size_t total_frames = warm_frames + loop_frames + xfade_frames;
+
+    dsp::BrownNoise br_l, br_r;
+    dsp::PinkNoise pn_l, pn_r;
+    dsp::VelvetCrackle cr_l, cr_r;
+    dsp::Biquad f1_l, f1_r, f2_l, f2_r, mic_lp_l, mic_lp_r;
+    dsp::OnePoleLP mod_l, mod_r;
+    mod_l.set_cutoff(1.4f);
+    mod_r.set_cutoff(1.4f);
+
+    float target_peak = 0.42f;
+    switch (loop) {
+        case AmbienceLoop::wind_valley:
+            f1_l.set_lowpass(195.0f, 0.85f); f1_r.set_lowpass(195.0f, 0.85f);
+            mic_lp_l.set_lowpass(950.0f, 0.707f); mic_lp_r.set_lowpass(950.0f, 0.707f);
+            target_peak = 0.45f;
+            break;
+        case AmbienceLoop::wind_ridge:
+            f1_l.set_bandpass(420.0f, 1.35f); f1_r.set_bandpass(435.0f, 1.35f);
+            mic_lp_l.set_lowpass(1650.0f, 0.707f); mic_lp_r.set_lowpass(1650.0f, 0.707f);
+            target_peak = 0.38f;
+            break;
+        case AmbienceLoop::forest_leaves:
+            f1_l.set_bandpass(820.0f, 1.05f);  f1_r.set_bandpass(860.0f, 1.05f);
+            f2_l.set_bandpass(1850.0f, 1.00f); f2_r.set_bandpass(1920.0f, 1.00f);
+            mic_lp_l.set_lowpass(3100.0f, 0.707f); mic_lp_r.set_lowpass(3100.0f, 0.707f);
+            target_peak = 0.36f;
+            break;
+        case AmbienceLoop::brook_water:
+            f1_l.set_bandpass(360.0f, 1.15f);  f1_r.set_bandpass(380.0f, 1.15f);
+            f2_l.set_bandpass(1050.0f, 1.10f); f2_r.set_bandpass(1120.0f, 1.10f);
+            mic_lp_l.set_lowpass(2700.0f, 0.707f); mic_lp_r.set_lowpass(2700.0f, 0.707f);
+            mod_l.set_cutoff(6.5f); mod_r.set_cutoff(6.5f);
+            target_peak = 0.40f;
+            break;
+        case AmbienceLoop::cave_air:
+            f1_l.set_lowpass(115.0f, 0.90f); f1_r.set_lowpass(118.0f, 0.90f);
+            mic_lp_l.set_lowpass(420.0f, 0.707f); mic_lp_r.set_lowpass(420.0f, 0.707f);
+            target_peak = 0.34f;
+            break;
+        case AmbienceLoop::underwater:
+        default:
+            f1_l.set_lowpass(150.0f, 0.95f); f1_r.set_lowpass(155.0f, 0.95f);
+            f2_l.set_bandpass(280.0f, 1.10f); f2_r.set_bandpass(295.0f, 1.10f);
+            mic_lp_l.set_lowpass(620.0f, 0.707f); mic_lp_r.set_lowpass(620.0f, 0.707f);
+            target_peak = 0.42f;
+            break;
+    }
+
+    std::vector<float> raw((loop_frames + xfade_frames) * 2, 0.0f);
+    dsp::DcBlocker dc_l, dc_r;
+
+    for (std::size_t i = 0; i < total_frames; ++i) {
+        const float bl = br_l.tick(rng), br = br_r.tick(rng);
+        const float pl = pn_l.tick(rng), pr = pn_r.tick(rng);
+        const float ml = std::clamp(0.68f + 0.55f * mod_l.tick(rng.bipolar() * 2.0f), 0.22f, 1.45f);
+        const float mr = std::clamp(0.68f + 0.55f * mod_r.tick(rng.bipolar() * 2.0f), 0.22f, 1.45f);
+
+        float sl = 0.0f, sr = 0.0f;
+        switch (loop) {
+            case AmbienceLoop::wind_valley:
+                sl = f1_l.tick(bl) * ml;
+                sr = f1_r.tick(br) * mr;
+                break;
+            case AmbienceLoop::wind_ridge:
+                sl = f1_l.tick(pl * 0.7f + bl * 0.3f) * ml;
+                sr = f1_r.tick(pr * 0.7f + br * 0.3f) * mr;
+                break;
+            case AmbienceLoop::forest_leaves: {
+                const float cl = cr_l.tick(rng, 680.0f + 1100.0f * ml, 1.65f, 0.90f);
+                const float cr = cr_r.tick(rng, 680.0f + 1100.0f * mr, 1.65f, 0.90f);
+                sl = (f1_l.tick(cl * 0.72f + pl * 0.28f) * 0.75f + f2_l.tick(cl) * 0.32f) * ml;
+                sr = (f1_r.tick(cr * 0.72f + pr * 0.28f) * 0.75f + f2_r.tick(cr) * 0.32f) * mr;
+                break;
+            }
+            case AmbienceLoop::brook_water: {
+                if ((i & 63u) == 0u) {
+                    f1_l.set_bandpass(310.0f + 190.0f * ml, 1.15f);
+                    f1_r.set_bandpass(320.0f + 190.0f * mr, 1.15f);
+                    f2_l.set_bandpass(860.0f + 480.0f * ml, 1.10f);
+                    f2_r.set_bandpass(880.0f + 480.0f * mr, 1.10f);
+                }
+                const float cl = cr_l.tick(rng, 320.0f + 540.0f * ml, 1.65f, 0.85f);
+                const float cr = cr_r.tick(rng, 320.0f + 540.0f * mr, 1.65f, 0.85f);
+                sl = f1_l.tick(bl * 0.50f + cl * 0.50f) * 0.78f + f2_l.tick(cl * 0.72f + pl * 0.28f) * 0.38f;
+                sr = f1_r.tick(br * 0.50f + cr * 0.50f) * 0.78f + f2_r.tick(cr * 0.72f + pr * 0.28f) * 0.38f;
+                break;
+            }
+            case AmbienceLoop::cave_air:
+                sl = f1_l.tick(bl) * ml;
+                sr = f1_r.tick(br * 0.85f + bl * 0.15f) * mr;
+                break;
+            case AmbienceLoop::underwater:
+            default:
+                sl = f1_l.tick(bl) * 0.75f + f2_l.tick(pl) * 0.32f * ml;
+                sr = f1_r.tick(br) * 0.75f + f2_r.tick(pr) * 0.32f * mr;
+                break;
+        }
+
+        sl = mic_lp_l.tick(dc_l.tick(sl));
+        sr = mic_lp_r.tick(dc_r.tick(sr));
+        if (i >= warm_frames) {
+            const std::size_t k = i - warm_frames;
+            raw[k * 2]     = sl;
+            raw[k * 2 + 1] = sr;
+        }
+    }
+
+    // Equal-power circular crossfade: fold tail [loop_frames .. loop_frames + xfade_frames)
+    // smoothly into head [0 .. xfade_frames) so frame loop_frames-1 -> frame 0 is C1-continuous!
+    std::vector<float> looped(loop_frames * 2, 0.0f);
+    for (std::size_t i = 0; i < loop_frames; ++i) {
+        if (i < xfade_frames) {
+            const float u = static_cast<float>(i) / static_cast<float>(xfade_frames);
+            const float ga = std::sin(u * dsp::kPi * 0.5f);
+            const float gb = std::cos(u * dsp::kPi * 0.5f);
+            const std::size_t ti = loop_frames + i;
+            looped[i * 2]     = raw[i * 2]     * ga + raw[ti * 2]     * gb;
+            looped[i * 2 + 1] = raw[i * 2 + 1] * ga + raw[ti * 2 + 1] * gb;
+        } else {
+            looped[i * 2]     = raw[i * 2];
+            looped[i * 2 + 1] = raw[i * 2 + 1];
+        }
+    }
+
+    float max_abs = 0.0f;
+    for (float s : looped) max_abs = std::max(max_abs, std::abs(s));
+    if (max_abs > 1e-6f) {
+        const float g = target_peak / max_abs;
+        for (float& s : looped) s = dsp::soft_saturate(s * g);
+    }
+
+    AudioClip clip;
+    clip.samples = std::move(looped);
+    clip.channels = 2;
+    return clip;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const std::filesystem::path out_root = (argc >= 2)
+        ? std::filesystem::path(argv[1])
+        : (std::filesystem::path("assets") / "sounds");
+
+    std::filesystem::create_directories(out_root / "materials");
+    std::filesystem::create_directories(out_root / "effects");
+    std::filesystem::create_directories(out_root / "ambience");
+
+    std::size_t file_count = 0;
+
+    for (std::size_t m = 0; m < acoustic_material_count; ++m) {
+        const auto fam = static_cast<AcousticMaterial>(m);
+        const std::string m_slug = material_family_slug(fam);
+        for (std::size_t a = 0; a < material_sound_action_count; ++a) {
+            const auto act = static_cast<MaterialSoundAction>(a);
+            const std::string a_slug = material_action_slug(act);
+            const std::size_t n_var = default_variations_for_material_action(act);
+            for (std::size_t v = 0; v < n_var; ++v) {
+                const std::uint64_t raw_seed =
+                    0x9E3779B97F4A7C15ULL ^
+                    (std::uint64_t(m + 1) * 0xBF58476D1CE4E5B9ULL) ^
+                    (std::uint64_t(a + 1) * 0x94D049BB133111EBULL) ^
+                    (std::uint64_t(v + 1) * 0xD6E8FEB86659FD93ULL);
+                const std::uint64_t seed = (raw_seed & ~(1ULL << 7)) | ((std::uint64_t(v) & 1ULL) << 7);
+                const auto clip = synthesize_material_variation(fam, act, seed);
+                const auto path = out_root / "materials" /
+                    (m_slug + "_" + a_slug + "_" + std::to_string(v + 1) + ".wav");
+                write_wav_pcm16(path, clip.samples, clip.channels);
+                ++file_count;
+            }
+        }
+    }
+
+    for (std::size_t e = 0; e < world_sound_effect_count; ++e) {
+        const auto eff = static_cast<WorldSoundEffect>(e);
+        const std::string e_slug = world_effect_slug(eff);
+        const std::size_t n_var = default_variations_for_effect(eff);
+        for (std::size_t v = 0; v < n_var; ++v) {
+            const std::uint64_t seed =
+                0x243F6A8885A308D3ULL ^
+                (std::uint64_t(e + 1) * 0xBF58476D1CE4E5B9ULL) ^
+                (std::uint64_t(v + 1) * 0x94D049BB133111EBULL);
+            const auto clip = synthesize_effect_variation(eff, seed);
+            const auto path = out_root / "effects" /
+                (e_slug + "_" + std::to_string(v + 1) + ".wav");
+            write_wav_pcm16(path, clip.samples, clip.channels);
+            ++file_count;
+        }
+    }
+
+    for (std::size_t l = 0; l < ambience_loop_count; ++l) {
+        const auto loop = static_cast<AmbienceLoop>(l);
+        const auto clip = synthesize_seamless_ambience_loop(
+            loop, 0x6A09E667F3BCC908ULL ^ (std::uint64_t(l + 1) * 0xBF58476D1CE4E5B9ULL));
+        const auto path = out_root / "ambience" / (std::string(ambience_loop_slug(loop)) + ".wav");
+        write_wav_pcm16(path, clip.samples, clip.channels);
+        ++file_count;
+    }
+
+    std::printf("Generated %zu default 48 kHz PCM16 .wav files in %s\n",
+                file_count, out_root.string().c_str());
+    return 0;
+}

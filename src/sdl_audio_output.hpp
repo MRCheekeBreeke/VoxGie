@@ -115,7 +115,8 @@ public:
         prev_in_water_ = false;
         prev_underwater_ = false;
         peak_fall_speed_ = 0.0;
-        prev_walk_half_cycle_ = -1;
+        prev_walk_cos_ = 1.0;
+        step_cooldown_ = 0.0;
         swim_stroke_timer_ = 0.0;
         env_scan_timer_ = 99.0;
         grain_sound_cooldown_ = 0.0;
@@ -402,7 +403,9 @@ private:
     };
 
     struct TrackedRemotePlayer {
-        int prev_leg_sign = 0;
+        double prev_leg_diff = 0.0;
+        int prev_leg_vel_sign = 0;
+        double step_cooldown = 0.0;
         bool prev_swimming = false;
         bool prev_swinging = false;
     };
@@ -430,7 +433,8 @@ private:
             prev_flying_ = player.flying;
             prev_in_water_ = in_water;
             prev_underwater_ = underwater;
-            prev_walk_half_cycle_ = static_cast<int>(std::floor(walk_phase / 3.14159265358979323846));
+            prev_walk_cos_ = std::cos(walk_phase);
+            step_cooldown_ = 0.0;
             return;
         }
 
@@ -528,50 +532,53 @@ private:
         }
 
         // 6) Biomechanical phase-locked left/right footsteps on exact ground material!
-        if (grounded && !in_water && hspeed > 1.8) {
-            // Shift walk_phase so triggers align with foot strike extrema (pi/2 and 3*pi/2)
-            const double shifted = walk_phase + 1.5707963267948966;
-            const int half_idx = static_cast<int>(std::floor(shifted / 3.14159265358979323846));
-            if (half_idx != prev_walk_half_cycle_) {
-                prev_walk_half_cycle_ = half_idx;
-                const double side = (half_idx & 1) ? 1.8 : -1.8; // subtle left/right boot offset (~18 cm)
-                const AudioVec3 boot_pos{
-                    player.feet.x + right_vec.x * side,
-                    player.feet.y + 0.2,
-                    player.feet.z + right_vec.z * side
-                };
-                const Voxel mat = find_support_material(cache, nearby_entities, player.feet);
-                const MaterialSoundAction act =
-                    player.sneaking  ? MaterialSoundAction::footstep_sneak :
-                    player.sprinting ? MaterialSoundAction::footstep_sprint :
-                                       MaterialSoundAction::footstep_walk;
+        //    Right leg swings forward as +sin(walk_phase) and plants its boot at walk_phase = pi/2
+        //    (cos crosses + -> -); left boot plants at walk_phase = 3*pi/2 (cos crosses - -> +).
+        if (step_cooldown_ > 0.0) step_cooldown_ = std::max(0.0, step_cooldown_ - dt);
+        const double cur_walk_cos = std::cos(walk_phase);
+        const double cur_walk_sin = std::sin(walk_phase);
+        const int footstrike = detect_avatar_footstrike(prev_walk_cos_, cur_walk_cos, cur_walk_sin);
+        prev_walk_cos_ = cur_walk_cos;
 
-                SoundPlayParams p{};
-                p.position = boot_pos;
-                p.spatial = true;
-                p.gain = player.sneaking  ? 0.38f :
-                         player.sprinting ? 0.82f :
-                         std::clamp(static_cast<float>(0.48 + hspeed / 90.0), 0.48f, 0.74f);
-                engine_->play_voxel_action(mat, act, p);
+        if (grounded && !in_water && hspeed > 2.2 && footstrike != 0 && step_cooldown_ <= 0.0) {
+            step_cooldown_ = 0.24;
+            const double side = (footstrike > 0) ? 1.8 : -1.8; // +1.8 right boot, -1.8 left boot (~18 cm)
+            const AudioVec3 boot_pos{
+                player.feet.x + right_vec.x * side,
+                player.feet.y + 0.2,
+                player.feet.z + right_vec.z * side
+            };
+            const Voxel mat = find_support_material(cache, nearby_entities, player.feet);
+            const MaterialSoundAction act =
+                player.sneaking  ? MaterialSoundAction::footstep_sneak :
+                player.sprinting ? MaterialSoundAction::footstep_sprint :
+                                   MaterialSoundAction::footstep_walk;
 
-                // Shallow puddle splash if walking across a flooded bank (ankle-deep water)
-                const Vec3 ankle{
-                    static_cast<std::int64_t>(std::floor(player.feet.x)),
-                    static_cast<std::int64_t>(std::floor(player.feet.y + 0.4)),
-                    static_cast<std::int64_t>(std::floor(player.feet.z))
-                };
-                if (sample_voxel_safe(cache, ankle) == water) {
-                    SoundPlayParams wp = p;
-                    wp.gain *= 0.55f;
-                    engine_->play_voxel_action(water, act, wp);
-                }
+            SoundPlayParams p{};
+            p.position = boot_pos;
+            p.spatial = true;
+            p.gain = player.sneaking  ? 0.36f :
+                     player.sprinting ? 0.78f :
+                     std::clamp(static_cast<float>(0.46 + hspeed / 95.0), 0.46f, 0.70f);
+            engine_->play_voxel_action(mat, act, p);
 
-                if (player.sprinting) {
-                    SoundPlayParams cloth{};
-                    cloth.spatial = false;
-                    cloth.gain = 0.16f;
-                    engine_->play_effect(WorldSoundEffect::player_cloth_rustle, cloth);
-                }
+            // Shallow puddle splash if walking across a flooded bank (ankle-deep water)
+            const Vec3 ankle{
+                static_cast<std::int64_t>(std::floor(player.feet.x)),
+                static_cast<std::int64_t>(std::floor(player.feet.y + 0.4)),
+                static_cast<std::int64_t>(std::floor(player.feet.z))
+            };
+            if (sample_voxel_safe(cache, ankle) == water) {
+                SoundPlayParams wp = p;
+                wp.gain *= 0.55f;
+                engine_->play_voxel_action(water, act, wp);
+            }
+
+            if (player.sprinting) {
+                SoundPlayParams cloth{};
+                cloth.spatial = false;
+                cloth.gain = 0.14f;
+                engine_->play_effect(WorldSoundEffect::player_cloth_rustle, cloth);
             }
         }
     }
@@ -787,7 +794,7 @@ private:
     }
 
     template <class CacheType>
-    void step_remote_players(double /*dt*/,
+    void step_remote_players(double dt,
                              const CacheType& cache,
                              AudioVec3 ear,
                              const std::vector<AvatarPose>& others) {
@@ -803,14 +810,23 @@ private:
             TrackedRemotePlayer st{};
             const double leg_diff = pl.right_leg_pitch - pl.left_leg_pitch;
             const double leg_amp = std::max(std::abs(pl.right_leg_pitch), std::abs(pl.left_leg_pitch));
-            const int leg_sign = (leg_amp > 0.10) ? ((leg_diff >= 0.0) ? 1 : -1) : 0;
             const bool crouching = (pl.crouch_amount > 0.45);
             const bool swinging = (pl.right_arm_pitch + pl.left_arm_pitch < -1.15);
 
             auto it = remote_states_.find(pl.id);
             if (it != remote_states_.end()) {
                 st = it->second;
+                if (st.step_cooldown > 0.0) st.step_cooldown = std::max(0.0, st.step_cooldown - dt);
                 const float occ = compute_voxel_occlusion(cache, ear, pos);
+
+                const double delta_leg = leg_diff - st.prev_leg_diff;
+                int vel_sign = st.prev_leg_vel_sign;
+                if (delta_leg > 0.004) vel_sign = +1;
+                else if (delta_leg < -0.004) vel_sign = -1;
+
+                // Trigger remote footstep right at peak stride extension (foot plant!)
+                const bool right_plant = (st.prev_leg_vel_sign > 0 && vel_sign < 0 && leg_diff >  0.22);
+                const bool left_plant  = (st.prev_leg_vel_sign < 0 && vel_sign > 0 && leg_diff < -0.22);
 
                 if (pl.swimming && !st.prev_swimming) {
                     SoundPlayParams p{};
@@ -818,17 +834,19 @@ private:
                     p.occlusion = occ;
                     p.gain = 0.75f;
                     engine_->play_effect(WorldSoundEffect::water_enter_medium, p);
-                } else if (!pl.swimming && leg_sign != 0 && leg_sign != st.prev_leg_sign) {
+                } else if (!pl.swimming && (right_plant || left_plant) && st.step_cooldown <= 0.0) {
+                    st.step_cooldown = 0.26;
                     const Voxel mat = find_support_material(cache, {}, pl.position);
                     if (mat != air && mat != water) {
                         SoundPlayParams p{};
                         p.position = pos;
                         p.occlusion = occ;
-                        p.gain = crouching ? 0.34f : std::clamp(static_cast<float>(leg_amp * 0.78), 0.36f, 0.78f);
-                        engine_->play_voxel_action(
-                            mat,
-                            crouching ? MaterialSoundAction::footstep_sneak : MaterialSoundAction::footstep_walk,
-                            p);
+                        p.gain = crouching ? 0.34f : std::clamp(static_cast<float>(leg_amp * 0.74), 0.36f, 0.76f);
+                        const MaterialSoundAction act =
+                            crouching        ? MaterialSoundAction::footstep_sneak :
+                            (leg_amp > 0.62) ? MaterialSoundAction::footstep_sprint :
+                                               MaterialSoundAction::footstep_walk;
+                        engine_->play_voxel_action(mat, act, p);
                     }
                 }
 
@@ -839,9 +857,10 @@ private:
                     p.gain = 0.45f;
                     engine_->play_effect(WorldSoundEffect::player_arm_swing, p);
                 }
+                st.prev_leg_vel_sign = vel_sign;
             }
 
-            if (leg_sign != 0) st.prev_leg_sign = leg_sign;
+            st.prev_leg_diff = leg_diff;
             st.prev_swimming = pl.swimming;
             st.prev_swinging = swinging;
             next_rem.emplace(pl.id, st);
@@ -1000,7 +1019,8 @@ private:
     bool prev_in_water_ = false;
     bool prev_underwater_ = false;
     double peak_fall_speed_ = 0.0;
-    int prev_walk_half_cycle_ = -1;
+    double prev_walk_cos_ = 1.0;
+    double step_cooldown_ = 0.0;
     double swim_stroke_timer_ = 0.0;
     double env_scan_timer_ = 99.0;
     double grain_sound_cooldown_ = 0.0;

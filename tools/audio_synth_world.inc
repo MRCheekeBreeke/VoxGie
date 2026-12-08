@@ -7,8 +7,8 @@ namespace {
 AudioClip synthesize_effect_variation(WorldSoundEffect eff, std::uint64_t seed) {
     dsp::Rng rng(seed);
 
-    auto make_clip = [](std::vector<float>&& s, float peak = 0.85f, float fi_ms = 0.35f, float fo_ms = 4.5f) {
-        dsp::finalize_mono_clip(s, peak, fi_ms, fo_ms);
+    auto make_clip = [](std::vector<float>&& s, float peak = 0.85f, float fi_ms = 0.35f, float fo_ms = 5.0f, float lp_hz = 4200.0f) {
+        dsp::finalize_mono_clip(s, peak, fi_ms, fo_ms, lp_hz);
         AudioClip c;
         c.samples = std::move(s);
         c.channels = 1;
@@ -21,60 +21,58 @@ AudioClip synthesize_effect_variation(WorldSoundEffect eff, std::uint64_t seed) 
         case WorldSoundEffect::water_enter_heavy: {
             const bool heavy = (eff == WorldSoundEffect::water_enter_heavy);
             const bool med   = (eff == WorldSoundEffect::water_enter_medium);
-            const float dur  = heavy ? 1.28f : (med ? 0.84f : 0.52f);
+            const float dur  = heavy ? 1.25f : (med ? 0.82f : 0.50f);
             const std::size_t n = static_cast<std::size_t>(dur * dsp::kSampleRate);
             std::vector<float> out(n, 0.0f);
 
-            // 1) Crisp broadband water-surface slap impact (balanced with full splash body!)
-            dsp::add_friedlander_shocklet(out, 32, heavy ? 0.65f : 0.38f, heavy ? 0.42f : 0.30f, rng, -0.35f);
+            // 1) Warm broadband water-surface slap impact (no high-freq spray hiss!)
+            dsp::add_friedlander_shocklet(out, 32, heavy ? 0.85f : 0.52f, heavy ? 0.38f : 0.26f, rng, -0.35f);
 
             dsp::PinkNoise pink;
             dsp::BrownNoise brown;
             dsp::VelvetCrackle spray_crackle, droplet_shower;
             dsp::Biquad slap_bp, churn_bp, spray_bp, plunge_lp;
-            slap_bp.set_bandpass(heavy ? 680.0f : 980.0f, 0.75f);
-            churn_bp.set_bandpass(heavy ? 320.0f : 440.0f, 0.85f);
-            spray_bp.set_bandpass(rng.range(2400.0f, 3800.0f), 0.78f);
-            plunge_lp.set_lowpass(heavy ? 125.0f : 175.0f, 0.95f);
+            slap_bp.set_bandpass(heavy ? 520.0f : 760.0f, 0.80f);
+            churn_bp.set_bandpass(heavy ? 280.0f : 400.0f, 0.88f);
+            spray_bp.set_bandpass(rng.range(1250.0f, 2050.0f), 0.88f);
+            plunge_lp.set_lowpass(heavy ? 140.0f : 185.0f, 0.95f);
 
-            // 2) Air-cavity collapse plunge ("THOOMP-GLUG") 48..88 ms after surface entry
+            // 2) Air-cavity collapse plunge ("THOOMP-GLUG") 48..82 ms after surface entry
             const float cav_delay = heavy ? rng.range(0.052f, 0.082f) : (med ? rng.range(0.035f, 0.055f) : 0.024f);
             const std::size_t cav_idx = static_cast<std::size_t>(cav_delay * dsp::kSampleRate);
             if (cav_idx < n) {
-                dsp::add_friedlander_shocklet(out, cav_idx, heavy ? 1.85f : 1.05f,
-                                              heavy ? 0.48f : (med ? 0.35f : 0.22f), rng, -0.25f);
+                dsp::add_friedlander_shocklet(out, cav_idx, heavy ? 2.10f : 1.25f,
+                                              heavy ? 0.52f : (med ? 0.38f : 0.24f), rng, -0.25f);
             }
 
             dsp::OnePoleLP slosh_mod;
-            slosh_mod.set_cutoff(16.0f);
+            slosh_mod.set_cutoff(15.0f);
 
             for (std::size_t i = 0; i < n; ++i) {
                 const float t = static_cast<float>(i) * dsp::kInvSampleRate;
-                const float slap_env = std::sin(dsp::kPi * std::min(1.0f, t * 42.0f)) * std::exp(-11.0f * t);
+                const float slap_env = std::sin(dsp::kPi * std::min(1.0f, t * 38.0f)) * std::exp(-10.0f * t);
                 float cav_env = 0.0f;
                 if (t >= cav_delay) {
                     const float tc = t - cav_delay;
-                    cav_env = std::sin(dsp::kPi * std::min(1.0f, tc * 15.0f)) * std::exp(-(heavy ? 3.2f : 6.0f) * tc);
+                    cav_env = std::sin(dsp::kPi * std::min(1.0f, tc * 15.0f)) * std::exp(-(heavy ? 3.0f : 5.6f) * tc);
                 }
-                // Lush aerated foam & falling droplet shower tapering over ~0.95s
                 const float spray_env = std::sin(dsp::kPi * std::min(1.0f, t * 3.8f)) *
-                                        std::exp(-(heavy ? 1.15f : 2.3f) * t);
-                const float slosh = std::clamp(0.65f + 0.75f * slosh_mod.tick(rng.bipolar() * 2.2f), 0.15f, 1.6f);
+                                        std::exp(-(heavy ? 1.20f : 2.3f) * t);
+                const float slosh = std::clamp(0.65f + 0.70f * slosh_mod.tick(rng.bipolar() * 2.0f), 0.18f, 1.55f);
 
                 const float p = pink.tick(rng);
                 const float b = brown.tick(rng);
-                const float sp = spray_crackle.tick(rng, 1600.0f + 5000.0f * spray_env, 1.55f, 0.70f);
+                const float sp = spray_crackle.tick(rng, 650.0f + 1650.0f * spray_env, 1.65f, 0.90f);
                 const float dr = (t > 0.12f)
-                    ? droplet_shower.tick(rng, (heavy ? 950.0f : 380.0f) * std::exp(-1.10f * t), 1.45f, 0.55f)
+                    ? droplet_shower.tick(rng, (heavy ? 480.0f : 220.0f) * std::exp(-1.15f * t), 1.55f, 0.80f)
                     : 0.0f;
 
-                out[i] += slap_bp.tick(p) * slap_env * 0.42f
-                        + plunge_lp.tick(b) * (slap_env * 0.25f + cav_env * (heavy ? 1.45f : (med ? 0.85f : 0.45f)))
-                        + churn_bp.tick(p * 0.65f + b * 0.35f) * (cav_env * 1.25f + spray_env * 0.85f) * slosh
-                        + spray_bp.tick(sp * 0.72f + p * 0.22f + dr * 1.10f) * spray_env * (heavy ? 0.68f : 0.52f);
+                out[i] += slap_bp.tick(p) * slap_env * 0.45f
+                        + plunge_lp.tick(b) * (slap_env * 0.28f + cav_env * (heavy ? 1.55f : (med ? 0.90f : 0.48f)))
+                        + churn_bp.tick(p * 0.62f + b * 0.38f) * (cav_env * 1.35f + spray_env * 0.95f) * slosh
+                        + spray_bp.tick(sp * 0.65f + p * 0.25f + dr * 0.95f) * spray_env * (heavy ? 0.44f : 0.34f);
             }
 
-            // Modest number of heavily damped turbulent water bubbles (Q ~ 4..7, NO cartoon sine sweeps!)
             const int big_b = heavy ? 6 : (med ? 4 : 2);
             for (int b = 0; b < big_b; ++b) {
                 const std::size_t pos = static_cast<std::size_t>(
@@ -82,44 +80,44 @@ AudioClip synthesize_effect_variation(WorldSoundEffect eff, std::uint64_t seed) 
                 dsp::render_minnaert_bubble(out, pos, heavy ? rng.range(6.5f, 16.0f) : rng.range(3.5f, 9.5f),
                                             rng.range(0.08f, 0.16f), 0.07f, rng, 4.5f);
             }
-            const int fine_b = heavy ? 16 : (med ? 10 : 6);
+            const int fine_b = heavy ? 14 : (med ? 9 : 5);
             for (int b = 0; b < fine_b; ++b) {
                 const float u = std::pow(rng.uniform01(), 1.1f);
                 const std::size_t pos = static_cast<std::size_t>((0.08f + u * (dur - 0.18f)) * dsp::kSampleRate);
-                dsp::render_minnaert_bubble(out, pos, rng.range(0.9f, 4.2f),
-                                            rng.range(0.04f, 0.11f) * (1.0f - 0.45f * u), 0.09f, rng, 6.5f);
+                dsp::render_minnaert_bubble(out, pos, rng.range(1.2f, 4.8f),
+                                            rng.range(0.04f, 0.10f) * (1.0f - 0.45f * u), 0.09f, rng, 6.2f);
             }
-            return make_clip(std::move(out), heavy ? 0.94f : (med ? 0.85f : 0.74f));
+            return make_clip(std::move(out), heavy ? 0.92f : (med ? 0.84f : 0.72f), 0.35f, 6.0f, 3600.0f);
         }
 
         case WorldSoundEffect::water_exit: {
-            const float dur = 0.82f;
+            const float dur = 0.80f;
             const std::size_t n = static_cast<std::size_t>(dur * dsp::kSampleRate);
             std::vector<float> out(n, 0.0f);
             dsp::PinkNoise pink;
             dsp::BrownNoise brown;
             dsp::VelvetCrackle trickle_drops;
             dsp::Biquad surge_lp, stream_bp, drops_bp;
-            surge_lp.set_lowpass(260.0f, 0.85f);
-            stream_bp.set_bandpass(rng.range(780.0f, 1280.0f), 0.90f);
-            drops_bp.set_bandpass(rng.range(2400.0f, 4200.0f), 1.15f);
+            surge_lp.set_lowpass(250.0f, 0.85f);
+            stream_bp.set_bandpass(rng.range(560.0f, 980.0f), 0.92f);
+            drops_bp.set_bandpass(rng.range(1350.0f, 2250.0f), 1.15f);
 
             for (std::size_t i = 0; i < n; ++i) {
                 const float t = static_cast<float>(i) * dsp::kInvSampleRate;
-                const float surge = std::sin(dsp::kPi * std::min(1.0f, t * 7.5f)) * std::exp(-3.8f * t);
-                const float drain = std::sin(dsp::kPi * std::min(1.0f, t * 4.2f)) * std::exp(-1.85f * t);
-                const float d_imp = trickle_drops.tick(rng, 320.0f + 1250.0f * drain, 1.45f, 0.55f);
-                out[i] += surge_lp.tick(brown.tick(rng)) * surge * 0.32f
-                        + stream_bp.tick(pink.tick(rng) * 0.55f + d_imp * 0.55f) * (surge * 0.65f + drain * 0.42f)
-                        + drops_bp.tick(d_imp) * drain * 0.95f;
+                const float surge = std::sin(dsp::kPi * std::min(1.0f, t * 7.5f)) * std::exp(-3.6f * t);
+                const float drain = std::sin(dsp::kPi * std::min(1.0f, t * 4.2f)) * std::exp(-1.9f * t);
+                const float d_imp = trickle_drops.tick(rng, 220.0f + 680.0f * drain, 1.55f, 0.80f);
+                out[i] += surge_lp.tick(brown.tick(rng)) * surge * 0.42f
+                        + stream_bp.tick(pink.tick(rng) * 0.60f + d_imp * 0.40f) * (surge * 0.78f + drain * 0.50f)
+                        + drops_bp.tick(d_imp) * drain * 0.58f;
             }
-            for (int d = 0; d < 14; ++d) {
+            for (int d = 0; d < 12; ++d) {
                 const float u = rng.uniform01();
-                const std::size_t pos = static_cast<std::size_t>((0.08f + u * 0.66f) * dsp::kSampleRate);
-                dsp::render_minnaert_bubble(out, pos, rng.range(1.1f, 3.6f),
-                                            rng.range(0.03f, 0.08f) * (1.0f - 0.35f * u), 0.10f, rng, 7.5f);
+                const std::size_t pos = static_cast<std::size_t>((0.08f + u * 0.64f) * dsp::kSampleRate);
+                dsp::render_minnaert_bubble(out, pos, rng.range(1.3f, 3.8f),
+                                            rng.range(0.03f, 0.08f) * (1.0f - 0.35f * u), 0.10f, rng, 7.0f);
             }
-            return make_clip(std::move(out), 0.78f);
+            return make_clip(std::move(out), 0.76f, 0.4f, 6.0f, 3500.0f);
         }
 
         case WorldSoundEffect::water_swim_surface:
@@ -133,37 +131,36 @@ AudioClip synthesize_effect_variation(WorldSoundEffect eff, std::uint64_t seed) 
             dsp::VelvetCrackle foam_drops;
             dsp::Biquad mass_lp, wake_bp, spray_bp;
             mass_lp.set_lowpass(uw ? 145.0f : 220.0f, 0.95f);
-            spray_bp.set_bandpass(2600.0f, 0.95f);
+            spray_bp.set_bandpass(1550.0f, 0.95f);
             dsp::OnePoleLP turb_mod;
-            turb_mod.set_cutoff(18.0f);
+            turb_mod.set_cutoff(16.0f);
 
             for (std::size_t i = 0; i < n; ++i) {
                 const float u = static_cast<float>(i) / static_cast<float>(n);
-                // Asymmetric hand/arm pull through water: firm catch, turbulent push, gentle glide
                 const float pull_env = std::sin(dsp::kPi * std::min(1.0f, std::pow(u, 0.62f))) * std::exp(-2.3f * u);
-                const float turb = std::clamp(0.65f + 0.75f * turb_mod.tick(rng.bipolar() * 2.2f), 0.2f, 1.55f);
+                const float turb = std::clamp(0.65f + 0.72f * turb_mod.tick(rng.bipolar() * 2.0f), 0.2f, 1.50f);
                 if ((i & 31u) == 0u) {
                     const float cf = uw ? (110.0f + 150.0f * pull_env)
-                                        : (280.0f + 460.0f * pull_env);
-                    wake_bp.set_bandpass(cf, uw ? 1.15f : 0.90f);
+                                        : (260.0f + 420.0f * pull_env);
+                    wake_bp.set_bandpass(cf, uw ? 1.15f : 0.92f);
                 }
                 const float b = brown.tick(rng);
                 const float p = pink.tick(rng);
-                float sample = mass_lp.tick(b) * pull_env * turb * (uw ? 0.68f : 0.26f)
-                             + wake_bp.tick(p * 0.8f + b * 0.2f) * pull_env * turb * 0.85f;
+                float sample = mass_lp.tick(b) * pull_env * turb * (uw ? 0.68f : 0.34f)
+                             + wake_bp.tick(p * 0.78f + b * 0.22f) * pull_env * turb * 0.88f;
                 if (!uw) {
-                    const float fd = foam_drops.tick(rng, 450.0f + 2200.0f * pull_env, 1.55f, 0.55f);
-                    sample += spray_bp.tick(fd * 0.85f + p * 0.15f) * pull_env * 0.65f;
+                    const float fd = foam_drops.tick(rng, 280.0f + 950.0f * pull_env, 1.65f, 0.80f);
+                    sample += spray_bp.tick(fd * 0.75f + p * 0.25f) * pull_env * 0.38f;
                 }
                 out[i] += sample;
             }
             const int nb = uw ? 3 : 6;
             for (int b = 0; b < nb; ++b) {
                 const std::size_t pos = static_cast<std::size_t>(rng.range(0.05f, 0.38f) * dsp::kSampleRate);
-                dsp::render_minnaert_bubble(out, pos, uw ? rng.range(4.5f, 11.0f) : rng.range(1.4f, 5.0f),
-                                            rng.range(0.05f, 0.13f), 0.07f, rng, uw ? 4.0f : 6.0f);
+                dsp::render_minnaert_bubble(out, pos, uw ? rng.range(4.5f, 11.0f) : rng.range(1.6f, 5.2f),
+                                            rng.range(0.05f, 0.12f), 0.07f, rng, uw ? 4.0f : 6.0f);
             }
-            return make_clip(std::move(out), uw ? 0.72f : 0.76f, 2.5f, 10.0f);
+            return make_clip(std::move(out), uw ? 0.72f : 0.76f, 2.5f, 10.0f, uw ? 1800.0f : 3400.0f);
         }
 
         case WorldSoundEffect::water_submerge:
@@ -486,21 +483,21 @@ AudioClip synthesize_effect_variation(WorldSoundEffect eff, std::uint64_t seed) 
         }
 
         case WorldSoundEffect::player_cloth_rustle: {
-            const float dur = 0.21f;
+            const float dur = 0.20f;
             const std::size_t n = static_cast<std::size_t>(dur * dsp::kSampleRate);
             std::vector<float> out(n, 0.0f);
             dsp::PinkNoise pink;
             dsp::VelvetCrackle weave;
             dsp::Biquad f1, f2;
-            f1.set_bandpass(rng.range(850.0f, 1350.0f), 1.05f);
-            f2.set_bandpass(rng.range(2600.0f, 4100.0f), 1.15f);
+            f1.set_bandpass(rng.range(520.0f, 880.0f), 1.05f);
+            f2.set_bandpass(rng.range(1250.0f, 1950.0f), 1.15f);
             for (std::size_t i = 0; i < n; ++i) {
                 const float u = static_cast<float>(i) / static_cast<float>(n);
-                const float env = std::sin(dsp::kPi * std::pow(u, 0.70f)) * std::exp(-2.6f * u);
-                const float w = weave.tick(rng, 2200.0f + 3500.0f * env, 1.7f);
-                out[i] += (f1.tick(pink.tick(rng) * 0.7f + w * 0.3f) * 0.68f + f2.tick(w) * 0.28f) * env;
+                const float env = std::sin(dsp::kPi * std::pow(u, 0.70f)) * std::exp(-2.8f * u);
+                const float w = weave.tick(rng, 900.0f + 1600.0f * env, 1.7f, 0.85f);
+                out[i] += (f1.tick(pink.tick(rng) * 0.75f + w * 0.25f) * 0.72f + f2.tick(w) * 0.20f) * env;
             }
-            return make_clip(std::move(out), 0.38f, 2.0f, 6.0f);
+            return make_clip(std::move(out), 0.32f, 2.0f, 6.0f, 2300.0f);
         }
 
         case WorldSoundEffect::player_arm_swing: {
@@ -630,6 +627,98 @@ AudioClip synthesize_effect_variation(WorldSoundEffect eff, std::uint64_t seed) 
             return make_clip(std::move(out), 0.44f, 0.4f, 5.0f);
         }
 
+        case WorldSoundEffect::ambience_bird_call: {
+            // Distant woodland songbird phrase (3..5 soft articulated notes, air-filtered at 25m)
+            const int notes = 3 + static_cast<int>(rng.next_u64() % 3ULL);
+            const float base_f = rng.range(2050.0f, 3250.0f);
+            static constexpr std::array<float, 6> kIntervals = {1.0f, 1.125f, 1.20f, 0.89f, 1.25f, 0.94f};
+            std::vector<float> out(static_cast<std::size_t>(0.78f * dsp::kSampleRate), 0.0f);
+            dsp::OnePoleLP air_lp;
+            air_lp.set_cutoff(3600.0f);
+            std::size_t cursor = 120;
+            float phase = 0.0f;
+            for (int k = 0; k < notes; ++k) {
+                const float ndur = rng.range(0.060f, 0.120f);
+                const float gdur = rng.range(0.032f, 0.072f);
+                const float f_st = base_f * kIntervals[static_cast<std::size_t>(k) % kIntervals.size()] * rng.range(0.97f, 1.03f);
+                const float f_en = f_st * rng.range(0.88f, 1.14f);
+                const std::size_t ns = static_cast<std::size_t>(ndur * dsp::kSampleRate);
+                for (std::size_t i = 0; i < ns && (cursor + i) < out.size(); ++i) {
+                    const float u = static_cast<float>(i) / static_cast<float>(ns);
+                    const float env = std::sin(dsp::kPi * std::pow(u, 0.78f)) * std::exp(-1.1f * u);
+                    const float f = f_st + (f_en - f_st) * (u * u * (3.0f - 2.0f * u));
+                    phase += dsp::kTwoPi * f * dsp::kInvSampleRate;
+                    if (phase > dsp::kTwoPi) phase -= dsp::kTwoPi;
+                    out[cursor + i] += air_lp.tick((std::sin(phase) * 0.92f + rng.bipolar() * 0.03f) * env);
+                }
+                cursor += ns + static_cast<std::size_t>(gdur * dsp::kSampleRate);
+            }
+            return make_clip(std::move(out), 0.58f, 1.0f, 8.0f, 4400.0f);
+        }
+
+        case WorldSoundEffect::ambience_woodpecker: {
+            // Distant woodpecker drumming on a hollow forest trunk
+            const int taps = 8 + static_cast<int>(rng.next_u64() % 5ULL);
+            const float interval = rng.range(0.048f, 0.058f);
+            const float dur = static_cast<float>(taps) * interval + 0.16f;
+            const std::size_t n = static_cast<std::size_t>(dur * dsp::kSampleRate);
+            std::vector<float> out(n, 0.0f), exc(n, 0.0f);
+            dsp::SolidBodyWaveguide trunk_wg;
+            trunk_wg.configure(3.3f, 22.0f, 2200.0f, rng);
+            float t_acc = 0.005f;
+            for (int k = 0; k < taps; ++k) {
+                const std::size_t idx = static_cast<std::size_t>(t_acc * dsp::kSampleRate);
+                const float env = std::sin(dsp::kPi * (static_cast<float>(k + 1) / static_cast<float>(taps + 1)));
+                dsp::add_hertz_contact_pulse(exc, idx, 0.75f, 0.65f + 0.35f * env, 0.18f, rng);
+                t_acc += interval * rng.range(0.95f, 1.05f);
+            }
+            for (std::size_t i = 0; i < n; ++i) out[i] = trunk_wg.tick(exc[i]);
+            return make_clip(std::move(out), 0.62f, 0.5f, 6.0f, 2800.0f);
+        }
+
+        case WorldSoundEffect::ambience_cricket: {
+            // Warm evening/night field cricket chirp (3..5 soft syllables, zero harsh static)
+            const int syls = 3 + static_cast<int>(rng.next_u64() % 3ULL);
+            constexpr float syl_p = 0.036f;
+            const float dur = static_cast<float>(syls) * syl_p + 0.04f;
+            const std::size_t n = static_cast<std::size_t>(dur * dsp::kSampleRate);
+            std::vector<float> out(n, 0.0f);
+            const float carrier = rng.range(4050.0f, 4480.0f);
+            float phase = 0.0f;
+            dsp::OnePoleLP air_lp;
+            air_lp.set_cutoff(4900.0f);
+            for (std::size_t i = 0; i < n; ++i) {
+                const float t = static_cast<float>(i) * dsp::kInvSampleRate;
+                const float total = static_cast<float>(syls) * syl_p;
+                if (t < total) {
+                    const float bout = std::sin(dsp::kPi * (t / total));
+                    const float loc = std::fmod(t, syl_p) / syl_p;
+                    if (loc < 0.54f) {
+                        const float env = std::sin(dsp::kPi * (loc / 0.54f)) * bout;
+                        phase += dsp::kTwoPi * carrier * dsp::kInvSampleRate;
+                        if (phase > dsp::kTwoPi) phase -= dsp::kTwoPi;
+                        out[i] = air_lp.tick(std::sin(phase) * env);
+                    }
+                }
+            }
+            return make_clip(std::move(out), 0.52f, 0.8f, 5.0f, 5200.0f);
+        }
+
+        case WorldSoundEffect::ambience_cave_drip: {
+            // Karst stalactite water droplet (wet limestone tap + short damped pool plink)
+            const bool wet_rock = (rng.uniform01() < 0.35f);
+            const float dur = 0.14f;
+            const std::size_t n = static_cast<std::size_t>(dur * dsp::kSampleRate);
+            std::vector<float> out(n, 0.0f);
+            dsp::add_hertz_contact_pulse(out, 24, wet_rock ? 0.65f : 0.45f, wet_rock ? 0.72f : 0.36f, 0.25f, rng);
+            if (!wet_rock) {
+                dsp::render_minnaert_bubble(out, 36, rng.range(2.0f, 4.2f), 0.68f, 0.10f, rng, 8.5f);
+            } else {
+                dsp::render_minnaert_bubble(out, 36, rng.range(1.6f, 3.0f), 0.25f, 0.06f, rng, 4.5f);
+            }
+            return make_clip(std::move(out), 0.68f, 0.3f, 5.0f, 3600.0f);
+        }
+
         case WorldSoundEffect::ui_world_enter:
         default: {
             // Grounded, tactile leather-and-walnut latch + gentle open-air breeze (zero ringing!)
@@ -649,7 +738,7 @@ AudioClip synthesize_effect_variation(WorldSoundEffect eff, std::uint64_t seed) 
                 const float b_env = std::sin(dsp::kPi * std::min(1.0f, std::pow(u, 0.58f))) * std::exp(-3.0f * u);
                 out[i] = chest_wg.tick(exc[i]) * 0.80f + breeze_bp.tick(air_pink.tick(rng)) * b_env * 0.28f;
             }
-            return make_clip(std::move(out), 0.50f, 1.5f, 18.0f);
+            return make_clip(std::move(out), 0.50f, 1.5f, 18.0f, 3200.0f);
         }
     }
 }

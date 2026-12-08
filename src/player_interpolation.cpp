@@ -249,8 +249,9 @@ std::vector<AvatarPose> PlayerInterpolation::sample_avatars(const std::vector<Re
         const double blend_k=1.0-std::exp(-24.0*std::max(dt,0.001));
         tr.smooth_hspeed += (raw_hspeed - tr.smooth_hspeed) * blend_k;
         const double hspeed=(raw_hspeed>0.8 && tr.smooth_hspeed<0.8) ? raw_hspeed : tr.smooth_hspeed;
-        if(hspeed>0.8) {
-            tr.walk_phase=std::fmod(tr.walk_phase+dt*std::clamp(hspeed*0.24,2.5,14.5),6.283185307179586);
+        const bool swimming=(tr.anim_flags & avatar_flag_swimming)!=0u;
+        if(hspeed>0.8 || swimming) {
+            tr.walk_phase=std::fmod(tr.walk_phase+dt*avatar_walk_cadence(hspeed, swimming),6.283185307179586);
         } else {
             // Smoothly relax walk_phase toward nearest zero-crossing (0 or pi) when stopping!
             const double s=std::sin(tr.walk_phase);
@@ -259,7 +260,6 @@ std::vector<AvatarPose> PlayerInterpolation::sample_avatars(const std::vector<Re
         const double swing_prog=(tr.swing_until>now)?(1.0-(tr.swing_until-now)/0.30):0.0;
         const bool grounded=(tr.anim_flags & avatar_flag_grounded)!=0u;
         const bool crouching=(tr.anim_flags & avatar_flag_crouching)!=0u;
-        const bool swimming=(tr.anim_flags & avatar_flag_swimming)!=0u;
         out.push_back(evaluate_avatar_kinematics(
             player.id,pos_now,cur_yaw(),cur_pitch(),
             hspeed,tr.vy,grounded,tr.walk_phase,swing_prog,tr.body_yaw,dt,true,

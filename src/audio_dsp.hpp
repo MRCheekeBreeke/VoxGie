@@ -85,28 +85,30 @@ struct BrownNoise {
     }
 };
 
-// Sparse stochastic Velvet / Crackle impulse generator + Micro-Friction Burst Stream:
-// Real granular/fibrous materials (grass blades, quartz sand, frost snow, gravel grit, leaves,
-// water spray) emit overlapping 0.2..2.0 ms broadband micro-bursts rather than continuous hiss!
+// Sparse stochastic Velvet / Crackle impulse generator + Soft-Contact Micro-Friction Stream:
+// Real granular/fibrous materials emit rounded 0.3..2.2 ms contact bursts (smoothed at ~3.4 kHz
+// so there is ZERO "hissy/static microphone" harshness above 6 kHz!).
 struct VelvetCrackle {
     int countdown = 0;
     float burst_env = 0.0f;
     float burst_decay = 0.85f;
+    float z1 = 0.0f;
 
-    float tick(Rng& rng, float density_hz, float power_exp = 1.6f, float grain_ms = 0.65f) noexcept {
+    float tick(Rng& rng, float density_hz, float power_exp = 1.6f, float grain_ms = 0.75f) noexcept {
         if (countdown <= 0) {
-            const float safe_d = std::clamp(density_hz, 8.0f, 22000.0f);
+            const float safe_d = std::clamp(density_hz, 8.0f, 8000.0f);
             const float mean_step = kSampleRate / safe_d;
-            countdown = std::max(1, static_cast<int>(mean_step * rng.range(0.18f, 1.82f)));
-            burst_env = std::min(1.8f, burst_env + rng.fracture_amp(power_exp) * 2.6f);
-            const float tau_samps = std::max(2.0f, grain_ms * 0.001f * kSampleRate * rng.range(0.6f, 1.5f));
+            countdown = std::max(1, static_cast<int>(mean_step * rng.range(0.22f, 1.78f)));
+            burst_env = std::min(1.6f, burst_env + rng.fracture_amp(power_exp) * 2.3f);
+            const float tau_samps = std::max(3.0f, grain_ms * 0.001f * kSampleRate * rng.range(0.65f, 1.45f));
             burst_decay = std::exp(-1.0f / tau_samps);
         } else {
             --countdown;
         }
-        const float out = burst_env * rng.bipolar();
+        const float raw = burst_env * rng.bipolar();
         burst_env *= burst_decay;
-        return out;
+        z1 += 0.36f * (raw - z1);
+        return z1;
     }
 };
 
@@ -509,11 +511,32 @@ inline float soft_saturate(float x) noexcept {
 inline void finalize_mono_clip(std::vector<float>& samples,
                                float target_peak,
                                float fade_in_ms = 0.30f,
-                               float fade_out_ms = 3.5f,
+                               float fade_out_ms = 4.5f,
+                               float studio_mic_lp_hz = 5000.0f,
                                float sr = kSampleRate) {
     if (samples.empty()) return;
     DcBlocker dc;
-    for (float& s : samples) s = dc.tick(s);
+    Biquad mic_lp;
+    mic_lp.set_lowpass(std::clamp(studio_mic_lp_hz, 1200.0f, 16000.0f), 0.707f, sr);
+    for (float& s : samples) {
+        s = mic_lp.tick(dc.tick(s));
+    }
+
+    float max_abs = 0.0f;
+    for (float s : samples) max_abs = std::max(max_abs, std::abs(s));
+
+    // Trim trailing near-silence so exported .wav files stay crisp and compact on disk
+    if (max_abs > 1e-6f) {
+        const float thresh = max_abs * 0.0012f; // -58 dB relative to peak
+        std::size_t last_sig = samples.size() - 1;
+        while (last_sig > static_cast<std::size_t>(0.035f * sr) &&
+               std::abs(samples[last_sig]) < thresh) {
+            --last_sig;
+        }
+        const std::size_t keep = std::min(
+            samples.size(), last_sig + static_cast<std::size_t>(0.014f * sr));
+        samples.resize(keep);
+    }
 
     const std::size_t fi = std::min<std::size_t>(
         samples.size() / 4, static_cast<std::size_t>(fade_in_ms * 0.001f * sr));
@@ -528,7 +551,7 @@ inline void finalize_mono_clip(std::vector<float>& samples,
         samples[samples.size() - 1 - i] *= w;
     }
 
-    float max_abs = 0.0f;
+    max_abs = 0.0f;
     for (float s : samples) max_abs = std::max(max_abs, std::abs(s));
     if (max_abs > 1e-6f && target_peak > 0.0f) {
         const float g = target_peak / max_abs;
