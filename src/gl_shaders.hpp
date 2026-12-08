@@ -252,6 +252,11 @@ uniform vec3 cloud_lit_color;
 uniform vec3 cloud_shade_color;
 uniform vec3 cloud_fog_color;
 uniform sampler2D cloud_noise_tex;
+uniform sampler2D cloud_scene_depth_tex;
+uniform int cloud_has_scene_depth;
+uniform vec4 cloud_viewport;
+uniform vec3 cloud_proj_params;
+uniform vec3 cloud_forward;
 varying vec3 cloud_ray;
 
 // Screen-space Bayer/IGN jitter (used only once per pixel):
@@ -283,17 +288,17 @@ float eval_cumulus_cov_raw(vec2 qxz) {
     return syn*0.54+macro*0.46;
 }
 
-// Layer 0 (760-1,100 m): True 3D Volumetric Cumulus (broad 1.5-4 km cumulus clusters with 3D cauliflower domes)
+// Layer 0 (960-1,340 m): True 3D Volumetric Cumulus (broad 1.5-4 km cumulus clusters with 3D cauliflower domes)
 float eval_cumulus_3d_from_raw(vec3 p3, float h_frac, float raw_cov, bool detail_octaves) {
-    float cov=smoothstep(0.43,0.72,raw_cov);
+    float cov=smoothstep(0.42,0.74,raw_cov);
     if(cov<=0.002) return 0.0;
 
     // Crisp flat Lifting Condensation Level (LCL) base + multi-tiered rounded cumulus turrets:
     float turret=vnoise2(p3.xz*4.0+vec2(29.0,83.0));
     float top_h=clamp(mix(0.28,0.96,smoothstep(0.08,0.82,cov))*(0.76+0.34*turret),0.22,1.0);
     if(h_frac>=top_h) return 0.0;
-    float base_cut=smoothstep(0.0,0.14,h_frac);
-    float top_cut=1.0-smoothstep(top_h*0.44,top_h,h_frac);
+    float base_cut=smoothstep(0.0,0.16,h_frac);
+    float top_cut=1.0-smoothstep(top_h*0.42,top_h,h_frac);
     float env=cov*base_cut*top_cut;
     if(env<=0.002) return 0.0;
 
@@ -306,13 +311,13 @@ float eval_cumulus_3d_from_raw(vec3 p3, float h_frac, float raw_cov, bool detail
         puff+=0.14;
     }
 
-    float erode=mix(0.18,0.46,h_frac)*(1.0-puff);
-    return smoothstep(0.03,0.32,env-erode);
+    float erode=mix(0.16,0.44,h_frac)*(1.0-puff);
+    return smoothstep(0.01,0.36,env-erode);
 }
 
 float eval_cumulus_3d(vec3 p3, float h_frac, bool detail_octaves) {
     float raw_cov=eval_cumulus_cov_raw(p3.xz);
-    if(raw_cov<=0.43) return 0.0;
+    if(raw_cov<=0.42) return 0.0;
     return eval_cumulus_3d_from_raw(p3,h_frac,raw_cov,detail_octaves);
 }
 
@@ -353,44 +358,75 @@ void main() {
     float t0=0.0;
     float t1=0.0;
     if(dy_bot>0.0) {
-        if(rd.y<=0.008) discard;
+        if(rd.y<=0.004) discard;
         t0=dy_bot/rd.y;
         t1=dy_top/rd.y;
     } else if(dy_top<0.0) {
-        if(rd.y>=-0.008) discard;
+        if(rd.y>=-0.004) discard;
         t0=dy_top/rd.y;
         t1=dy_bot/rd.y;
     } else {
         t0=0.0;
-        if(rd.y>0.004) t1=dy_top/rd.y;
-        else if(rd.y<-0.004) t1=dy_bot/rd.y;
-        else t1=slab_h*7.0;
+        if(rd.y>0.003) t1=dy_top/rd.y;
+        else if(rd.y<-0.003) t1=dy_bot/rd.y;
+        else t1=slab_h*7.5;
     }
 
     t0=max(t0,0.0);
     if(t0>=max_ext*1.12) discard;
-    float march_cap=slab_h*((cloud_layer==0)?7.5:5.0);
+    float march_cap=slab_h*((cloud_layer==0)?7.8:5.2);
     t1=min(t1,min(t0+march_cap,max_ext*1.18));
+
+    // Exact 3D volumetric terrain depth occlusion:
+    // Mountains in front of the cloud slab cleanly block it; peaks piercing into the slab
+    // clamp the raymarch interval [t0, t_scene] with soft mist contact along the rock slope!
+    bool has_terrain_hit=false;
+    float t_scene=1.0e12;
+    float terrain_fog_tail=0.0;
+    if(cloud_has_scene_depth!=0) {
+        vec2 depth_uv=clamp((gl_FragCoord.xy-cloud_viewport.xy)*cloud_viewport.zw,vec2(0.0),vec2(1.0));
+        float hw_z=texture2D(cloud_scene_depth_tex,depth_uv).r;
+        if(hw_z<0.999992) {
+            float z_near=cloud_proj_params.x;
+            float z_far=cloud_proj_params.y;
+            float fog_max=max(cloud_proj_params.z,256.0);
+            float z_fwd=(z_far*z_near)/max(z_far-hw_z*(z_far-z_near),1e-5);
+            t_scene=z_fwd/max(dot(rd,cloud_forward),1e-4);
+            has_terrain_hit=true;
+            float scene_horiz=length(rd.xz)*t_scene;
+            terrain_fog_tail=smoothstep(0.84,0.992,scene_horiz/fog_max);
+            if(terrain_fog_tail<=0.01) {
+                if(t_scene<=t0+0.5) discard;
+                t1=min(t1,t_scene);
+            } else if(t_scene<=t0+0.5 && terrain_fog_tail<0.02) {
+                discard;
+            }
+        }
+    }
+
     float span=t1-t0;
     if(span<=1.0) discard;
 
     const float inv_scale=1.0/4800.0;
     float total_qxz=length(rd.xz)*(span*inv_scale);
-    // Midpoint Lipschitz cull: when looking up into clear blue sky, 1 midpoint sample
-    // proves the entire [t0, t1] segment is cloud-free and discards in O(1) before marching!
-    vec2 q_mid=cloud_anchor.xz+rd.xz*(0.5*(t0+t1)*inv_scale);
+    // Conservative 3-point clear-sky cull so cloud rims are never clipped into terraced rings:
+    vec2 q_a=cloud_anchor.xz+rd.xz*((t0+0.20*span)*inv_scale);
+    vec2 q_b=cloud_anchor.xz+rd.xz*((t0+0.50*span)*inv_scale);
+    vec2 q_c=cloud_anchor.xz+rd.xz*((t0+0.80*span)*inv_scale);
     if(cloud_layer==0) {
-        if(eval_cumulus_cov_raw(q_mid)<0.42-0.75*total_qxz) discard;
+        float max_c=max(eval_cumulus_cov_raw(q_a),max(eval_cumulus_cov_raw(q_b),eval_cumulus_cov_raw(q_c)));
+        if(max_c<0.40-0.65*total_qxz) discard;
     } else {
-        if(vnoise2(q_mid*0.25+vec2(149.0,97.0))<0.54-0.25*total_qxz) discard;
+        float max_h=max(vnoise2(q_a*0.25+vec2(149.0,97.0)),
+                    max(vnoise2(q_b*0.25+vec2(149.0,97.0)),vnoise2(q_c*0.25+vec2(149.0,97.0))));
+        if(max_h<0.52-0.22*total_qxz) discard;
     }
 
-    float jitter=0.25+0.50*ign_jitter(floor(gl_FragCoord.xy));
+    float jitter=ign_jitter(floor(gl_FragCoord.xy));
 
-    // Adaptive step count: looking upward crosses a short vertical slab (span ~ slab_h),
-    // so 10 steps achieve even finer world-space spacing than 16 steps near the horizon!
-    float elev=smoothstep(0.16,0.82,abs(rd.y));
-    int steps=(cloud_layer==0)?int(mix(16.0,10.0,elev)+0.5):int(mix(6.0,4.0,elev)+0.5);
+    // Uniformly dithered volumetric raymarching with zero step-skipping ring artifacts:
+    float elev=smoothstep(0.14,0.82,abs(rd.y));
+    int steps=(cloud_layer==0)?int(mix(22.0,14.0,elev)+0.5):int(mix(8.0,5.0,elev)+0.5);
     float dt=span/float(steps);
     float cos_sun=dot(rd,cloud_sun_dir);
     // Dual-lobe Henyey-Greenstein forward silver-lining + soft back-scatter:
@@ -402,22 +438,26 @@ void main() {
     float avg_horiz=0.0;
     float weight_sum=0.0;
 
-    float sigma_k=(cloud_layer==0)?0.00110:0.00075;
-    float step_qxz_len=total_qxz/float(steps);
-    float skip1_cov=0.43-1.36*step_qxz_len;
-    float skip2_cov=0.43-2.72*step_qxz_len;
-    float skip1_hi=0.55-0.44*step_qxz_len;
+    float sigma_k=(cloud_layer==0)?0.00108:0.00075;
     vec3 sun_step1=cloud_sun_dir*(slab_h*0.38);
     vec3 sun_q1=sun_step1*inv_scale;
 
-    int skip_steps=0;
-    for(int i=0;i<16;++i) {
-        if(i>=steps || trans<0.018) break;
-        if(skip_steps>0) {
-            --skip_steps;
-            continue;
-        }
+    for(int i=0;i<22;++i) {
+        if(i>=steps || trans<0.015) break;
         float t=t0+(float(i)+jitter)*dt;
+        float terrain_atten=1.0;
+        if(has_terrain_hit) {
+            float clear_d=t_scene-t;
+            if(clear_d<=0.0) {
+                terrain_atten=terrain_fog_tail;
+                if(terrain_atten<=0.01) break;
+            } else {
+                // Soft 16 m volumetric mist wrap where cloud kisses mountain slopes:
+                float contact_soft=smoothstep(0.0,160.0,clear_d);
+                terrain_atten=mix(contact_soft,1.0,terrain_fog_tail);
+            }
+        }
+
         vec3 rel=rd*t;
         float h_frac=clamp((rel.y-dy_bot)/slab_h,0.0,1.0);
         vec3 p3=cloud_anchor+rel*inv_scale;
@@ -425,34 +465,25 @@ void main() {
         float dens=0.0;
         if(cloud_layer==0) {
             float raw_cov=eval_cumulus_cov_raw(p3.xz);
-            if(raw_cov>0.43) {
+            if(raw_cov>0.42) {
                 dens=eval_cumulus_3d_from_raw(p3,h_frac,raw_cov,true);
-            } else if(raw_cov<skip2_cov) {
-                skip_steps=2;
-                continue;
-            } else if(raw_cov<skip1_cov) {
-                skip_steps=1;
-                continue;
             }
         } else {
             float hi_syn=0.0;
             dens=eval_high_deck_3d(p3,h_frac,hi_syn);
-            if(dens<=0.0 && hi_syn<skip1_hi) {
-                skip_steps=1;
-                continue;
-            }
         }
+        dens*=terrain_atten;
 
-        if(dens>0.003) {
+        if(dens>0.0025) {
             vec3 c_step;
             if(cloud_layer==0) {
                 float h_s1=(rel.y+sun_step1.y-dy_bot)/slab_h;
                 float d_s1=(h_s1>0.0 && h_s1<1.0)?eval_cumulus_3d(p3+sun_q1,h_s1,false):0.0;
-                float tau_sun=d_s1*3.35;
+                float tau_sun=d_s1*3.25;
 
                 // Dual-scattering Beer-Lambert + Beer-Powder self-shadowing:
-                float sun_trans=0.74*exp(-tau_sun*1.90)+0.26*exp(-tau_sun*0.45);
-                float powder=0.74+0.26*(1.0-exp(-dens*4.6));
+                float sun_trans=0.74*exp(-tau_sun*1.85)+0.26*exp(-tau_sun*0.45);
+                float powder=0.76+0.24*(1.0-exp(-dens*4.4));
 
                 // Vertical ambient gradient (deep cool blue-grey shadow base -> bright sky-lit crown):
                 float height_amb=smoothstep(0.0,0.78,h_frac);
@@ -475,13 +506,13 @@ void main() {
     }
 
     float raw_alpha=(1.0-trans)*cloud_opacity;
-    if(raw_alpha<0.004 || weight_sum<=1e-5) discard;
+    if(raw_alpha<0.003 || weight_sum<=1e-5) discard;
     vec3 body=accum_rgb/weight_sum;
     float mean_d=clamp((avg_horiz/weight_sum)/max_ext,0.0,1.0);
-    float horizon_fade=1.0-smoothstep(0.55,0.98,mean_d);
+    float horizon_fade=1.0-smoothstep(0.52,0.98,mean_d);
     float final_alpha=raw_alpha*horizon_fade;
-    if(final_alpha<0.004) discard;
-    float aerial=smoothstep(0.22,0.95,mean_d)*((cloud_layer==0)?0.68:0.50);
+    if(final_alpha<0.003) discard;
+    float aerial=smoothstep(0.18,0.94,mean_d)*((cloud_layer==0)?0.72:0.54);
     gl_FragColor=vec4(mix(body,cloud_fog_color,aerial),final_alpha);
 }
 )GLSL";

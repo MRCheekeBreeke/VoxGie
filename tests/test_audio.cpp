@@ -386,6 +386,10 @@ int main(int argc, char** argv) {
 
         const auto* splash = engine.inspect_effect_clip(WorldSoundEffect::water_enter_heavy, 0);
         CHECK(splash != nullptr && splash->samples.size() > static_cast<std::size_t>(AudioEngine::kSampleRate));
+        CHECK(nyquist_hiss_energy_ratio(splash->samples) < 0.006);
+        const auto* swim = engine.inspect_effect_clip(WorldSoundEffect::water_swim_surface, 0);
+        CHECK(swim != nullptr && swim->rms > 0.03f && swim->peak > 0.25f);
+        CHECK(nyquist_hiss_energy_ratio(swim->samples) < 0.006);
     }
 
     // 9. Verify the 12-track "Volume 0: Pre-Alpha" OST album in `assets/music/` & multi-instrument synth!

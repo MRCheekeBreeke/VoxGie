@@ -73,8 +73,13 @@ void move_player(Player& p, double dx, double dz, double vertical, double dt, co
     if (!std::isfinite(dz)) dz = 0.0;
     if (!std::isfinite(vertical)) vertical = 0.0;
     if (!std::isfinite(dt)) dt = 0.0;
+    if (!std::isfinite(p.step_smooth_y)) p.step_smooth_y = 0.0;
     clamp_feet_to_barrier(p.feet, &p.velocity_y);
     dt = std::clamp(dt, 0.0, 0.05);
+    p.step_smooth_y *= std::exp(-22.0 * dt);
+    if (std::abs(p.step_smooth_y) < 1e-4) p.step_smooth_y = 0.0;
+    const double y_before_move = p.feet.y;
+    bool did_auto_step = false;
     auto horizontal = [&](double x, double z) {
         // Small steps prevent tunnelling and permit walking up one 10 cm voxel.
         int steps = std::max(1, static_cast<int>(std::ceil(std::max(std::abs(x),std::abs(z)) / 0.4)));
@@ -87,7 +92,7 @@ void move_player(Player& p, double dx, double dz, double vertical, double dt, co
                 Point up=p.feet; bool clear=true;
                 for (int j=0; j<4; ++j) { up.y+=0.26; if (player_collides(up,solid)) { clear=false; break; } }
                 up.x=next.x; up.z=next.z;
-                if (clear && !player_collides(up,solid)) { p.feet=up; continue; }
+                if (clear && !player_collides(up,solid)) { p.feet=up; did_auto_step=true; continue; }
             }
         }
     };
@@ -110,6 +115,9 @@ void move_player(Player& p, double dx, double dz, double vertical, double dt, co
         p.feet=next;
     }
     clamp_feet_to_barrier(p.feet, &p.velocity_y);
+    if (did_auto_step && !p.flying && p.feet.y > y_before_move + 0.01) {
+        p.step_smooth_y = std::clamp(p.step_smooth_y - (p.feet.y - y_before_move), -3.2, 0.8);
+    }
 }
 
 void step_player_movement(Player& p, const PlayerMoveInput& input, double dt,
@@ -118,6 +126,7 @@ void step_player_movement(Player& p, const PlayerMoveInput& input, double dt,
     if (!std::isfinite(p.velocity_x)) p.velocity_x = 0.0;
     if (!std::isfinite(p.velocity_y)) p.velocity_y = 0.0;
     if (!std::isfinite(p.velocity_z)) p.velocity_z = 0.0;
+    if (!std::isfinite(p.step_smooth_y)) p.step_smooth_y = 0.0;
     clamp_feet_to_barrier(p.feet, &p.velocity_y, &p.velocity_x, &p.velocity_z);
     dt = std::clamp(dt, 0.0, 0.05);
 
@@ -137,10 +146,23 @@ void step_player_movement(Player& p, const PlayerMoveInput& input, double dt,
     p.sneaking = (!p.flying && !p.swimming && input.sneak_held);
     p.sprinting = has_wish && input.sprint_held && !p.sneaking;
 
-    // Smooth camera eye-height transition (16.2 standing -> 13.6 sneaking -> 14.8 swimming)
-    const double target_eye = p.sneaking ? 13.6 : (p.swimming ? 14.8 : 16.2);
+    // Smooth camera eye-height transition (16.2 standing -> 13.6 sneaking -> 12.8 streamlined swimming)
+    const double target_eye = p.sneaking ? 13.6 : (p.swimming ? 12.8 : 16.2);
     const double eye_blend = 1.0 - std::exp(-16.0 * dt);
     p.eye_offset_y += (target_eye - p.eye_offset_y) * eye_blend;
+
+    // Slew-limited exponential step-up damper: glides camera up voxel slopes like a true smooth ramp!
+    if (p.flying || p.velocity_y > 8.0 || (!on_ground && !in_water && p.velocity_y < -14.0)) {
+        p.step_smooth_y *= std::exp(-45.0 * dt);
+    } else if (std::abs(p.step_smooth_y) > 1e-4) {
+        const double hspd = std::hypot(p.velocity_x, p.velocity_z);
+        const double exp_step = std::abs(p.step_smooth_y) * (1.0 - std::exp(-13.0 * dt));
+        const double max_slew = (9.5 + 0.24 * hspd) * dt;
+        const double catchup = std::min(exp_step, max_slew);
+        if (p.step_smooth_y < 0.0) p.step_smooth_y = std::min(0.0, p.step_smooth_y + catchup);
+        else                       p.step_smooth_y = std::max(0.0, p.step_smooth_y - catchup);
+    }
+    if (std::abs(p.step_smooth_y) < 1e-4) p.step_smooth_y = 0.0;
 
     // 1. Horizontal acceleration & natural friction / inertia
     double max_speed = 38.0;
@@ -238,6 +260,8 @@ void step_player_movement(Player& p, const PlayerMoveInput& input, double dt,
 
     // 3. Sweep horizontal movement with 1-voxel step-up AND Minecraft-style Sneak Ledge Protection!
     const bool guard_ledge = (p.sneaking && on_ground);
+    const double y_before_sweep = p.feet.y;
+    bool did_auto_step = false;
     auto sweep_axis = [&](double delta, bool is_x) {
         if (std::abs(delta) < 1e-9) return;
         const int steps = std::max(1, static_cast<int>(std::ceil(std::abs(delta) / 0.35)));
@@ -276,7 +300,17 @@ void step_player_movement(Player& p, const PlayerMoveInput& input, double dt,
                 up.x = next.x;
                 up.z = next.z;
                 if (clear && !player_collides(up, solid)) {
+                    // Settle cleanly onto the stepped surface so repeated steps never accumulate air gap!
+                    double low_y = p.feet.y, high_y = up.y;
+                    for (int k = 0; k < 12; ++k) {
+                        const double mid_y = 0.5 * (low_y + high_y);
+                        Point probe{up.x, mid_y, up.z};
+                        if (player_collides(probe, solid)) low_y = mid_y;
+                        else high_y = mid_y;
+                    }
+                    up.y = high_y;
                     p.feet = up;
+                    did_auto_step = true;
                     continue;
                 }
             }
@@ -320,5 +354,8 @@ void step_player_movement(Player& p, const PlayerMoveInput& input, double dt,
         }
     }
     clamp_feet_to_barrier(p.feet, &p.velocity_y, &p.velocity_x, &p.velocity_z);
+    if (did_auto_step && !p.flying && p.feet.y > y_before_sweep + 0.01) {
+        p.step_smooth_y = std::clamp(p.step_smooth_y - (p.feet.y - y_before_sweep), -3.5, 0.8);
+    }
 }
 }

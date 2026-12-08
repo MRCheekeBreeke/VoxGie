@@ -183,6 +183,45 @@ int main() {
         }
         CHECK(saw_swim);
         CHECK(swimmer.feet.y >= 14.5 && swimmer.feet.z > 8.0); // climbed out onto the y=15 shore!
+
+        // Smooth hill/staircase ascent (`step_smooth_y` eliminates 1-voxel camera staircase jolts):
+        auto slope_solid = [](Vec3 c) {
+            const std::int64_t step_h = (c.z > 0) ? (c.z / 3) : 0;
+            return c.y < step_h;
+        };
+        Player climber{};
+        climber.feet = {0.0, 0.0, 0.0};
+        PlayerMoveInput climb_in{0.0, 1.0, false, false, false, true};
+        double prev_smooth_eye_y = climber.feet.y + climber.step_smooth_y + climber.eye_offset_y;
+        double max_frame_eye_jump = 0.0;
+        for (int i = 0; i < 90; ++i) {
+            step_player_movement(climber, climb_in, 0.016, slope_solid, no_water);
+            const double cur_smooth_eye_y = climber.feet.y + climber.step_smooth_y + climber.eye_offset_y;
+            max_frame_eye_jump = std::max(max_frame_eye_jump, std::abs(cur_smooth_eye_y - prev_smooth_eye_y));
+            prev_smooth_eye_y = cur_smooth_eye_y;
+        }
+        CHECK(climber.feet.y >= 8.0);          // climbed multiple 1-voxel steps uphill
+        CHECK(max_frame_eye_jump < 0.45);      // zero raw 1.0-voxel staircase snaps!
+
+        // Full horizontal swimming pose: legs trail behind torso and arms sweep across stroke cycle:
+        double sw_body_yaw = 0.0;
+        const auto stroke_a = evaluate_avatar_kinematics(1, {0, 0, 0}, 0.0, 0.0, 27.0, 0.0, false, 1.4, 0.0, sw_body_yaw, 0.016, true, false, true);
+        const auto stroke_b = evaluate_avatar_kinematics(1, {0, 0, 0}, 0.0, 0.0, 27.0, 0.0, false, 4.5, 0.0, sw_body_yaw, 0.016, true, false, true);
+        CHECK(stroke_a.swim_amount > 0.95 && stroke_a.swim_body_pitch < -0.95);
+        CHECK(std::abs(stroke_a.right_arm_pitch - stroke_b.right_arm_pitch) > 0.8);
+        PlayerModelQuad r_boot_q{}, l_boot_q{};
+        r_boot_q.anim_group = 4u; // RightLeg
+        l_boot_q.anim_group = 5u; // LeftLeg
+        for (int vi = 0; vi < 4; ++vi) {
+            r_boot_q.p[vi][0] = -0.9f; r_boot_q.p[vi][1] = 0.5f; r_boot_q.p[vi][2] = 0.0f;
+            l_boot_q.p[vi][0] =  0.9f; l_boot_q.p[vi][1] = 0.5f; l_boot_q.p[vi][2] = 0.0f;
+        }
+        const auto r_boot_sw = PlayerVoxelModel::transform_quad(r_boot_q, stroke_a, 0, 0, 0);
+        const auto l_boot_sw = PlayerVoxelModel::transform_quad(l_boot_q, stroke_a, 0, 0, 0);
+        // Facing +Z (yaw = 0) while swimming horizontally trails both boots behind origin (-Z) with active flutter kick!
+        CHECK(r_boot_sw.p[0][2] < -5.5f && l_boot_sw.p[0][2] < -5.5f);
+        CHECK(0.5f * (r_boot_sw.p[0][1] + l_boot_sw.p[0][1]) > 4.5f);
+        CHECK(std::abs(r_boot_sw.p[0][1] - l_boot_sw.p[0][1]) > 3.0f);
     }
 
     std::cout << "Player tests passed\n";

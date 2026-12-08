@@ -203,7 +203,7 @@ std::string player_request(Client& client, const std::vector<Client>& clients, c
                 int y_hi = 472, y_lo = -96;
                 if(world.terrain_version()==voxgie::TerrainVersion::realistic) {
                     const auto col = voxgie::sample_earth_column_fast(voxgie::TerrainVersion::realistic, x, z, world.seed());
-                    y_hi = (world.modified_chunks() == 0) ? (col.ground_y + 96) : std::max(472, col.ground_y + 196);
+                    y_hi = (world.modified_chunks() == 0) ? (col.ground_y + 224) : std::max(472, col.ground_y + 224);
                     y_lo = std::min(-96, col.ground_y - 32);
                 }
                 for(int y=y_hi;y>=y_lo;--y) {

@@ -68,7 +68,7 @@ class GLScene {
     X(glMatrixMode) X(glPushMatrix) X(glPopMatrix) X(glLoadIdentity) X(glLoadMatrixd) X(glTranslated) X(glRotated) X(glFrustum) X(glOrtho) X(glViewport) \
     X(glClear) X(glClearColor) X(glColorMask) X(glEnable) X(glDisable) X(glFrontFace) X(glCullFace) X(glDepthFunc) X(glDepthMask) X(glBlendFunc) \
     X(glFogf) X(glFogi) X(glFogfv) X(glPolygonOffset) X(glEnableClientState) X(glDisableClientState) X(glVertexPointer) X(glColorPointer) X(glNormalPointer) X(glTexCoordPointer) X(glDrawArrays) \
-    X(glGenTextures) X(glDeleteTextures) X(glBindTexture) X(glTexParameteri) X(glTexImage2D) X(glPixelStorei) X(glDrawBuffer) X(glReadBuffer)
+    X(glGenTextures) X(glDeleteTextures) X(glBindTexture) X(glTexParameteri) X(glTexImage2D) X(glCopyTexSubImage2D) X(glPixelStorei) X(glDrawBuffer) X(glReadBuffer)
 #define DECLARE_GL(name) decltype(&::name) name##_ = nullptr;
     GL_BASE_LIST(DECLARE_GL)
 #undef DECLARE_GL
@@ -93,6 +93,7 @@ class GLScene {
     PFNGLUNIFORM1IPROC uniform1i_=nullptr;
     PFNGLUNIFORM1FPROC uniform1f_=nullptr;
     PFNGLUNIFORM3FPROC uniform3f_=nullptr;
+    PFNGLUNIFORM4FPROC uniform4f_=nullptr;
     PFNGLUNIFORMMATRIX3FVPROC uniform_mat3_=nullptr;
     PFNGLUNIFORMMATRIX4FVPROC uniform_mat4_=nullptr;
     PFNGLACTIVETEXTUREPROC active_texture_=nullptr;
@@ -111,7 +112,9 @@ class GLScene {
     bool shadow_enabled_=false;
     GLuint shadow_fbo_=0, shadow_texture_=0, shadow_program_=0;
     GLint shadow_chunk_offset_=-1;
-    GLuint program_=0, cloud_program_=0, material_texture_=0, biome_texture_=0, cloud_noise_texture_=0, stream_buffer_=0;
+    GLuint program_=0, cloud_program_=0, material_texture_=0, biome_texture_=0, cloud_noise_texture_=0, scene_depth_texture_=0, stream_buffer_=0;
+    int scene_depth_w_=0, scene_depth_h_=0;
+    bool scene_depth_ready_=false;
     GLint phase_=-1, max_distance_=-1, atlas_location_=-1, chunk_offset_=-1, pitch_trig_=-1;
     GLint pixel_world_scale_=-1, unified_fog_=-1, lod_scale_=-1;
     GLint biome_map_loc_=-1, biome_tint_strength_=-1, biome_uv_transform_=-1;
@@ -121,6 +124,8 @@ class GLScene {
     std::string gpu_renderer_str_, gpu_version_str_;
     GLint cloud_layer_loc_=-1, cloud_eye_rel_=-1, cloud_anchor_loc_=-1, cloud_morph_loc_=-1;
     GLint cloud_slab_=-1, cloud_opacity_=-1, cloud_sun_dir_=-1, cloud_noise_tex_loc_=-1;
+    GLint cloud_scene_depth_tex_loc_=-1, cloud_has_scene_depth_loc_=-1;
+    GLint cloud_viewport_loc_=-1, cloud_proj_params_loc_=-1, cloud_forward_loc_=-1;
     GLint cloud_lit_color_=-1, cloud_shade_color_=-1, cloud_fog_color_=-1;
     static constexpr int biome_tex_size=256;
     static constexpr std::int64_t biome_tex_step=512;
@@ -677,7 +682,7 @@ public:
         GL_PROC(link_program_,PFNGLLINKPROGRAMPROC,"glLinkProgram") GL_PROC(get_program_,PFNGLGETPROGRAMIVPROC,"glGetProgramiv")
         GL_PROC(program_log_,PFNGLGETPROGRAMINFOLOGPROC,"glGetProgramInfoLog") GL_PROC(delete_program_,PFNGLDELETEPROGRAMPROC,"glDeleteProgram")
         GL_PROC(uniform_location_,PFNGLGETUNIFORMLOCATIONPROC,"glGetUniformLocation") GL_PROC(uniform1i_,PFNGLUNIFORM1IPROC,"glUniform1i")
-        GL_PROC(uniform1f_,PFNGLUNIFORM1FPROC,"glUniform1f") GL_PROC(uniform3f_,PFNGLUNIFORM3FPROC,"glUniform3f")
+        GL_PROC(uniform1f_,PFNGLUNIFORM1FPROC,"glUniform1f") GL_PROC(uniform3f_,PFNGLUNIFORM3FPROC,"glUniform3f") GL_PROC(uniform4f_,PFNGLUNIFORM4FPROC,"glUniform4f")
         GL_PROC(uniform_mat3_,PFNGLUNIFORMMATRIX3FVPROC,"glUniformMatrix3fv") GL_PROC(uniform_mat4_,PFNGLUNIFORMMATRIX4FVPROC,"glUniformMatrix4fv")
         GL_PROC(active_texture_,PFNGLACTIVETEXTUREPROC,"glActiveTexture")
         GL_PROC(client_active_texture_,PFNGLCLIENTACTIVETEXTUREARBPROC,"glClientActiveTexture")
@@ -768,6 +773,11 @@ public:
         cloud_shade_color_=uniform_location_(cloud_program_,"cloud_shade_color");
         cloud_fog_color_=uniform_location_(cloud_program_,"cloud_fog_color");
         cloud_noise_tex_loc_=uniform_location_(cloud_program_,"cloud_noise_tex");
+        cloud_scene_depth_tex_loc_=uniform_location_(cloud_program_,"cloud_scene_depth_tex");
+        cloud_has_scene_depth_loc_=uniform_location_(cloud_program_,"cloud_has_scene_depth");
+        cloud_viewport_loc_=uniform_location_(cloud_program_,"cloud_viewport");
+        cloud_proj_params_loc_=uniform_location_(cloud_program_,"cloud_proj_params");
+        cloud_forward_loc_=uniform_location_(cloud_program_,"cloud_forward");
 
         gen_(1,&stream_buffer_);
         if(!stream_buffer_) return false;
@@ -814,6 +824,18 @@ public:
                 }
             }
             upload_rgba_tex2d(256,256,noise_rgba.data());
+        }
+
+        if(glCopyTexSubImage2D_) {
+            glGenTextures_(1,&scene_depth_texture_);
+            if(scene_depth_texture_) {
+                glBindTexture_(GL_TEXTURE_2D,scene_depth_texture_);
+                glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+                glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+                glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+                glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+                clear_gl_errors();
+            }
         }
 
         // Optional real-time directional solar shadow map FBO (2048x2048 depth texture)
@@ -882,6 +904,7 @@ public:
         }
         if(shadow_fbo_ && del_fbo_) del_fbo_(1,&shadow_fbo_);
         if(shadow_texture_ && glDeleteTextures_) glDeleteTextures_(1,&shadow_texture_);
+        if(scene_depth_texture_ && glDeleteTextures_) glDeleteTextures_(1,&scene_depth_texture_);
         if(material_texture_ && glDeleteTextures_) glDeleteTextures_(1,&material_texture_);
         if(biome_texture_ && glDeleteTextures_) glDeleteTextures_(1,&biome_texture_);
         if(cloud_noise_texture_ && glDeleteTextures_) glDeleteTextures_(1,&cloud_noise_texture_);
@@ -2108,8 +2131,9 @@ public:
             temp_draw(extra);extra.clear();
         }
         if(use_unified_fog && cloud_program_ && !eye_underwater) {
-            // Two well-separated atmospheric cloud decks rendered with 32-bit float 3D volumetric raymarching:
-            //   Layer 0 (720-1,180 m, 460 m thick): True 3D Volumetric Cumulus (humilis & congestus domes on flat LCL base)
+            // Two well-separated atmospheric cloud decks rendered with 32-bit float 3D volumetric raymarching
+            // and hardware scene-depth volumetric occlusion against mountain slopes:
+            //   Layer 0 (960-1,340 m, 380 m thick): True 3D Volumetric Cumulus (humilis & congestus domes on flat LCL base)
             //   Layer 1 (2,650-2,880 m):            Sparse high-troposphere Altocumulus flocks & delicate Cirrus wisps
             struct CloudDeckSpec {
                 int layer_id;
@@ -2120,7 +2144,7 @@ public:
                 double min_extent;
             };
             static constexpr std::array<CloudDeckSpec,2> decks={{
-                {0,  7600.0, 11000.0, 114.4,  72.6,  0.0075, 0.0038, -0.0058, 0.96f,  92000.0},
+                {0,  9600.0, 13400.0, 114.4,  72.6,  0.0075, 0.0038, -0.0058, 0.96f,  92000.0},
                 {1, 26500.0, 28800.0, 184.8,  92.4,  0.0055, 0.0028,  0.0048, 0.72f, 140000.0}
             }};
             // Back-to-front vertical sort so high cirrus sits behind lower 3D cumulus when viewed from ground,
@@ -2129,6 +2153,40 @@ public:
             if(std::abs(0.5*(decks[0].y_bot+decks[0].y_top)-eye.y) >
                std::abs(0.5*(decks[1].y_bot+decks[1].y_top)-eye.y)) {
                 order_idx={0,1};
+            }
+
+            // Capture opaque terrain/mountain depth buffer once per frame for true 3D volumetric cloud-slope clipping:
+            const int vx=(w-vw)/2;
+            const int vy=(h-vh)/2;
+            bool depth_tex_ok=false;
+            if(scene_depth_texture_ && glCopyTexSubImage2D_ && vw>0 && vh>0) {
+                active_texture_(GL_TEXTURE1);
+                glBindTexture_(GL_TEXTURE_2D,scene_depth_texture_);
+                if(scene_depth_w_!=vw || scene_depth_h_!=vh) {
+                    clear_gl_errors();
+                    glTexImage2D_(GL_TEXTURE_2D,0,GL_DEPTH_COMPONENT24,vw,vh,0,GL_DEPTH_COMPONENT,GL_UNSIGNED_INT,nullptr);
+                    if(glGetError_()!=GL_NO_ERROR) {
+                        clear_gl_errors();
+                        glTexImage2D_(GL_TEXTURE_2D,0,GL_DEPTH_COMPONENT,vw,vh,0,GL_DEPTH_COMPONENT,GL_UNSIGNED_SHORT,nullptr);
+                    }
+                    scene_depth_ready_=(glGetError_()==GL_NO_ERROR);
+                    scene_depth_w_=vw;
+                    scene_depth_h_=vh;
+                    clear_gl_errors();
+                }
+                if(scene_depth_ready_) {
+                    glCopyTexSubImage2D_(GL_TEXTURE_2D,0,0,0,vx,vy,vw,vh);
+                    if(glGetError_()==GL_NO_ERROR) {
+                        depth_tex_ok=true;
+                    } else {
+                        clear_gl_errors();
+                        scene_depth_ready_=false;
+                    }
+                }
+            }
+            if(!depth_tex_ok) {
+                active_texture_(GL_TEXTURE1);
+                glBindTexture_(GL_TEXTURE_2D,biome_texture_);
             }
 
             // Pre-divide by 4800.0 in 64-bit double & wrap modulo 1024.0 (= 4 * 256.0) so float32 shader coords
@@ -2152,10 +2210,19 @@ public:
             glBindTexture_(GL_TEXTURE_2D,cloud_noise_texture_);
             use_(cloud_program_);
             if(cloud_noise_tex_loc_>=0)uniform1i_(cloud_noise_tex_loc_,0);
+            if(cloud_scene_depth_tex_loc_>=0)uniform1i_(cloud_scene_depth_tex_loc_,1);
+            if(cloud_has_scene_depth_loc_>=0)uniform1i_(cloud_has_scene_depth_loc_,depth_tex_ok?1:0);
+            if(cloud_viewport_loc_>=0 && uniform4f_) {
+                uniform4f_(cloud_viewport_loc_,float(vx),float(vy),
+                           1.0f/float(std::max(vw,1)),1.0f/float(std::max(vh,1)));
+            }
+            if(cloud_proj_params_loc_>=0)uniform3f_(cloud_proj_params_loc_,float(n),float(f),float(fog_maxdist));
+            if(cloud_forward_loc_>=0)uniform3f_(cloud_forward_loc_,float(forward.x),float(forward.y),float(forward.z));
             if(cloud_eye_rel_>=0)uniform3f_(cloud_eye_rel_,ex,ey,ez);
             if(cloud_sun_dir_>=0)uniform3f_(cloud_sun_dir_,float(sun_dir.x),float(sun_dir.y),float(sun_dir.z));
             if(cloud_fog_color_>=0)uniform3f_(cloud_fog_color_,sky_r,sky_g,sky_b);
             glEnable_(GL_BLEND);glBlendFunc_(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+            if(depth_tex_ok) glDisable_(GL_DEPTH_TEST);
 
             for(int li:order_idx) {
                 const auto& d=decks[std::size_t(li)];
@@ -2182,13 +2249,13 @@ public:
                 shd_r+=(0.52f-shd_r)*tw_cloud; shd_g+=(0.34f-shd_g)*tw_cloud; shd_b+=(0.42f-shd_b)*tw_cloud;
 
                 extra.clear();
-                if(eye.y<d.y_bot-6.0 || eye.y>d.y_top+6.0) {
+                if(!depth_tex_ok && (eye.y<d.y_bot-6.0 || eye.y>d.y_top+6.0)) {
                     const double proxy_wy=(eye.y<d.y_bot)?d.y_bot:d.y_top;
                     const float cy=float(proxy_wy-y_origin);
                     const float cp[4][3]={{ex-cr,cy,ez-cr},{ex+cr,cy,ez-cr},{ex+cr,cy,ez+cr},{ex-cr,cy,ez+cr}};
                     for(int i:{0,1,2,0,2,3})extra.push_back({cp[i][0],cp[i][1],cp[i][2],1,1,1,1,0,0,0});
                 } else {
-                    const float r=1.8f;
+                    const float r=float(std::max(2.4,n*3.0));
                     const float p[8][3]={
                         {ex-r,ey-r,ez-r},{ex+r,ey-r,ez-r},{ex+r,ey+r,ez-r},{ex-r,ey+r,ez-r},
                         {ex-r,ey-r,ez+r},{ex+r,ey-r,ez+r},{ex+r,ey+r,ez+r},{ex-r,ey+r,ez+r}
@@ -2207,9 +2274,11 @@ public:
                 temp_draw(extra);
             }
             extra.clear();
+            if(depth_tex_ok) glEnable_(GL_DEPTH_TEST);
             glDisable_(GL_BLEND);
             use_(0);
-            glBindTexture_(GL_TEXTURE_2D,0);
+            active_texture_(GL_TEXTURE1);glBindTexture_(GL_TEXTURE_2D,biome_texture_);
+            active_texture_(GL_TEXTURE0);glBindTexture_(GL_TEXTURE_2D,0);
         }
 
         // Pass 2: Translucent shimmering rivers, lakes, and alpine tarns (visible from above & underwater!).
@@ -2254,9 +2323,10 @@ public:
             const float p[8][3]={{float(x0),float(y0),float(z0)},{float(x1),float(y0),float(z0)},{float(x1),float(y1),float(z0)},{float(x0),float(y1),float(z0)},{float(x0),float(y0),float(z1)},{float(x1),float(y0),float(z1)},{float(x1),float(y1),float(z1)},{float(x0),float(y1),float(z1)}};
             for(int i : {0,1,2,0,2,3,4,6,5,4,7,6,0,4,5,0,5,1,3,2,6,3,6,7,0,3,7,0,7,4,1,5,6,1,6,2}) extra.push_back({p[i][0],p[i][1],p[i][2],r,g,b,a,0,0,0});
         };
-        if(!players.empty()) {
+        const bool draw_fp_swim_arms = (shadow_self != nullptr && shadow_self->oriented && shadow_self->swim_amount > 0.22);
+        if(!players.empty() || draw_fp_swim_arms) {
             const auto avatar_model=active_player_voxel_model();
-            extra.reserve(extra.size()+players.size()*avatar_model->quads.size()*6u);
+            extra.reserve(extra.size()+(players.size()+(draw_fp_swim_arms?1u:0u))*avatar_model->quads.size()*6u);
             const float sun_above=float(sstep(-0.04,0.22,sun_dir.y));
             const float lamp_gain=0.85f+std::max(0.0f,0.92f-sun_lg)*0.18f;
             auto sample_player_env=[&](double wx,double wy,double wz,float& out_sky,float& out_sun_vis,float& lr,float& lg,float& lb) {
@@ -2301,30 +2371,73 @@ public:
                     out_sun_vis=0.0f;
                 }
             };
+            auto emit_lit_quad=[&](const PlayerModelQuad& q, float p_sky, float p_sun_vis, float p_lr, float p_lg, float p_lb) {
+                const float ndotl=std::max(0.0f,q.nx*float(sun_dir.x)+q.ny*float(sun_dir.y)+q.nz*float(sun_dir.z));
+                const float hemi=0.78f+0.22f*q.ny;
+                const float sky_dome=p_sky*(1.0f+(0.36f-1.0f)*sun_above)*hemi;
+                const float sun_beam=p_sky*sun_above*p_sun_vis*(0.14f+0.92f*ndotl);
+                const float dl_r=std::max(amb_floor*hemi,(sky_dome*0.90f+sun_beam)*sun_lr);
+                const float dl_g=std::max(amb_floor*hemi,(sky_dome*0.95f+sun_beam)*sun_lg);
+                const float dl_b=std::max(amb_floor*hemi,(sky_dome*1.06f+sun_beam)*sun_lb);
+                const float tot_r=std::min(1.25f,std::max(dl_r,p_lr)+std::min(dl_r,p_lr)*0.30f);
+                const float tot_g=std::min(1.25f,std::max(dl_g,p_lg)+std::min(dl_g,p_lg)*0.30f);
+                const float tot_b=std::min(1.25f,std::max(dl_b,p_lb)+std::min(dl_b,p_lb)*0.30f);
+                const float cr=std::clamp(q.r*tot_r,0.0f,1.0f);
+                const float cg=std::clamp(q.g*tot_g,0.0f,1.0f);
+                const float cb=std::clamp(q.b*tot_b,0.0f,1.0f);
+                for(int vi:{0,1,2,0,2,3}) {
+                    extra.push_back({q.p[vi][0],q.p[vi][1],q.p[vi][2],cr,cg,cb,1.0f,q.nx,q.ny,q.nz});
+                }
+            };
             for(const auto& pl:players) {
                 float p_sky=1.0f, p_sun_vis=1.0f, p_lr=0.0f, p_lg=0.0f, p_lb=0.0f;
                 sample_player_env(pl.position.x,pl.position.y+12.0,pl.position.z,p_sky,p_sun_vis,p_lr,p_lg,p_lb);
                 for(const auto& src_q:avatar_model->quads) {
                     const auto q=PlayerVoxelModel::transform_quad(src_q,pl,x_origin,y_origin,z_origin);
-                    const float ndotl=std::max(0.0f,q.nx*float(sun_dir.x)+q.ny*float(sun_dir.y)+q.nz*float(sun_dir.z));
-                    const float hemi=0.78f+0.22f*q.ny;
-                    const float sky_dome=p_sky*(1.0f+(0.36f-1.0f)*sun_above)*hemi;
-                    const float sun_beam=p_sky*sun_above*p_sun_vis*(0.14f+0.92f*ndotl);
-                    const float dl_r=std::max(amb_floor*hemi,(sky_dome*0.90f+sun_beam)*sun_lr);
-                    const float dl_g=std::max(amb_floor*hemi,(sky_dome*0.95f+sun_beam)*sun_lg);
-                    const float dl_b=std::max(amb_floor*hemi,(sky_dome*1.06f+sun_beam)*sun_lb);
-                    const float tot_r=std::min(1.25f,std::max(dl_r,p_lr)+std::min(dl_r,p_lr)*0.30f);
-                    const float tot_g=std::min(1.25f,std::max(dl_g,p_lg)+std::min(dl_g,p_lg)*0.30f);
-                    const float tot_b=std::min(1.25f,std::max(dl_b,p_lb)+std::min(dl_b,p_lb)*0.30f);
-                    const float cr=std::clamp(q.r*tot_r,0.0f,1.0f);
-                    const float cg=std::clamp(q.g*tot_g,0.0f,1.0f);
-                    const float cb=std::clamp(q.b*tot_b,0.0f,1.0f);
-                    for(int vi:{0,1,2,0,2,3}) {
-                        extra.push_back({q.p[vi][0],q.p[vi][1],q.p[vi][2],cr,cg,cb,1.0f,q.nx,q.ny,q.nz});
-                    }
+                    emit_lit_quad(q,p_sky,p_sun_vis,p_lr,p_lg,p_lb);
                 }
             }
-            temp_draw(extra); extra.clear();
+            if(draw_fp_swim_arms) {
+                // First-person swimming hands & forearms sweeping through water in front of camera:
+                AvatarPose fp_pose=*shadow_self;
+                fp_pose.body_yaw=yaw;
+                fp_pose.head_yaw_rel=0.0;
+                fp_pose.swim_amount=1.0;
+                fp_pose.swim_body_pitch=-1.34+std::clamp(pitch,-0.95,0.95);
+                fp_pose.position={0.0,0.0,0.0};
+                PlayerModelQuad sh_probe{};
+                sh_probe.anim_group=0u;
+                for(int vi=0;vi<4;++vi) { sh_probe.p[vi][0]=0.0f; sh_probe.p[vi][1]=12.6f; sh_probe.p[vi][2]=0.0f; }
+                const auto sh_world=PlayerVoxelModel::transform_quad(sh_probe,fp_pose,0.0,0.0,0.0);
+                const double drop=1.75+1.8*(1.0-shadow_self->swim_amount);
+                const double tgt_sx=eye.x-up.x*drop-forward.x*0.95;
+                const double tgt_sy=eye.y-up.y*drop-forward.y*0.95;
+                const double tgt_sz=eye.z-up.z*drop-forward.z*0.95;
+                fp_pose.position={
+                    tgt_sx-double(sh_world.p[0][0]),
+                    tgt_sy-double(sh_world.p[0][1]),
+                    tgt_sz-double(sh_world.p[0][2])
+                };
+                float p_sky=1.0f, p_sun_vis=1.0f, p_lr=0.0f, p_lg=0.0f, p_lb=0.0f;
+                sample_player_env(eye.x,eye.y,eye.z,p_sky,p_sun_vis,p_lr,p_lg,p_lb);
+                const float min_cam_z=float(n+0.14);
+                for(const auto& src_q:avatar_model->quads) {
+                    if(src_q.anim_group!=2u && src_q.anim_group!=3u) continue;
+                    // Render forearm & hand segments below upper deltoid cap so shoulder never clips near plane:
+                    if(src_q.p[0][1]>10.8f || src_q.p[1][1]>10.8f || src_q.p[2][1]>10.8f || src_q.p[3][1]>10.8f) continue;
+                    const auto q=PlayerVoxelModel::transform_quad(src_q,fp_pose,x_origin,y_origin,z_origin);
+                    bool in_front=true;
+                    for(int vi=0;vi<4;++vi) {
+                        const float dx=q.p[vi][0]-float(rebased_eye.x);
+                        const float dy=q.p[vi][1]-float(rebased_eye.y);
+                        const float dz=q.p[vi][2]-float(rebased_eye.z);
+                        const float fz=dx*float(forward.x)+dy*float(forward.y)+dz*float(forward.z);
+                        if(fz<min_cam_z) { in_front=false; break; }
+                    }
+                    if(in_front) emit_lit_quad(q,p_sky,p_sun_vis,p_lr,p_lg,p_lb);
+                }
+            }
+            if(!extra.empty()) { temp_draw(extra); extra.clear(); }
         }
         if(selected.voxel) {
             const int r2=brush*brush;

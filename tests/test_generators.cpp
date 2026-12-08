@@ -411,6 +411,29 @@ int main() {
             const auto far_addr = address_of({far_cx * 16 + 8, far_col.ground_y, far_cz * 16 + 8});
             const Chunk far_surface = real_w.chunk(far_addr.chunk);
             CHECK(far_surface[index(far_addr.x, far_addr.y, far_addr.z)] != air);
+
+            // Tall trees (> 96 voxels above ground) MUST NOT have their upper canopy chunks culled to air by known_uniform_chunk!
+            bool verified_tall_canopy = false;
+            for (int cell_z = -40; cell_z <= 40 && !verified_tall_canopy; ++cell_z) {
+                for (int cell_x = -40; cell_x <= 40 && !verified_tall_canopy; ++cell_x) {
+                    const auto ti = describe_world_tree(TerrainVersion::realistic, cell_x, cell_z, 777777ULL);
+                    if (!ti.valid || ti.height < 105) continue;
+                    const std::int64_t canopy_wx = ti.x + static_cast<std::int64_t>(std::llround(ti.lean_x));
+                    const std::int64_t canopy_wz = ti.z + static_cast<std::int64_t>(std::llround(ti.lean_z));
+                    const std::int64_t canopy_wy = ti.base_y + ti.height - 2;
+                    const auto top_addr = address_of({canopy_wx, canopy_wy, canopy_wz});
+                    const Chunk top_c = real_w.chunk(top_addr.chunk);
+                    bool has_tree_vox = false;
+                    for (Voxel v : top_c) {
+                        if (v != air) { has_tree_vox = true; break; }
+                    }
+                    if (has_tree_vox) {
+                        CHECK(!real_w.known_uniform_chunk(top_addr.chunk, false).has_value());
+                        verified_tall_canopy = true;
+                    }
+                }
+            }
+            CHECK(verified_tall_canopy);
         }
     }
 

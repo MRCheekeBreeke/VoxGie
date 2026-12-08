@@ -1977,13 +1977,13 @@ std::optional<Voxel> World::known_uniform_chunk(Vec3 c,bool include_body_view) c
         if(base > realistic_sky_top)return air;
         const int min_gy = realistic_chunk_min_ground_y(c.x, c.z, seed_);
         const int max_sy = realistic_chunk_max_surf_y(c.x, c.z, seed_);
-        const int tree_pad = (min_gy >= 13500) ? 0 : 96;
+        const int tree_pad = (min_gy >= 13500) ? 0 : 224;
         if(base > std::int64_t(max_sy) + tree_pad)return air;
     } else if(terrain_==TerrainVersion::biomes) {
         if(base>464)return air;
         if(base+chunk_edge-1 < -160)return stone;
         const auto cec = cached_chunk_earth_columns(c.x, c.z);
-        if(base > std::int64_t(cec->max_surf_y) + 188)return air;
+        if(base > std::int64_t(cec->max_surf_y) + 224)return air;
         if(base + chunk_edge - 1 < std::int64_t(cec->min_ground_y) - 52)return stone;
     } else {
         if(base>160)return air;
@@ -2004,7 +2004,7 @@ Chunk World::generate_chunk(Vec3 c) const {
         if(base_y+chunk_edge-1 < stone_floor) { out.fill(stone); return out; }
         if(terrain_==TerrainVersion::biomes) {
             const auto cec = cached_chunk_earth_columns(c.x, c.z);
-            if(base_y > std::int64_t(cec->max_surf_y) + 188) {
+            if(base_y > std::int64_t(cec->max_surf_y) + 224) {
                 out.fill(air);
                 return out;
             }
@@ -2024,7 +2024,7 @@ Chunk World::generate_chunk(Vec3 c) const {
                     }
                 }
             }
-            if(base_y <= std::int64_t(cec->max_surf_y) + 188 && base_y + chunk_edge - 1 >= std::int64_t(cec->min_ground_y) - 16) {
+            if(base_y <= std::int64_t(cec->max_surf_y) + 224 && base_y + chunk_edge - 1 >= std::int64_t(cec->min_ground_y) - 16) {
                 for(const auto& tree:organic_near(c.x*chunk_edge+8,c.z*chunk_edge+8,true,false,true)) {
                     auto it=tree->by_chunk.find(c);if(it==tree->by_chunk.end())continue;
                     for(auto [i,v]:it->second) out[i]=overlay_tree(out[i],v);
@@ -2216,7 +2216,7 @@ SkyOccluders World::compute_procedural_sky_layers(std::int64_t x,std::int64_t z)
                         if(tc.x != x || tc.z != z || vec.empty()) continue;
                         const std::int64_t base_y = tc.y * chunk_edge;
                         if(base_y + chunk_edge - 1 < std::int64_t(min_gy) - 6 ||
-                           base_y > std::int64_t(max_sy) + 192) continue;
+                           base_y > std::int64_t(max_sy) + 224) continue;
                         for(const auto& [idx, tv] : vec) {
                             const int lx = int(idx & 15u);
                             const int lz = int((idx >> 4) & 15u);
@@ -2289,7 +2289,7 @@ SkyOccluders World::compute_procedural_sky_layers(std::int64_t x,std::int64_t z)
             for(const auto& [tc, vec] : tree->by_chunk) {
                 if(tc.x != x || tc.z != z || vec.empty()) continue;
                 const std::int64_t base_y = tc.y * chunk_edge;
-                if(base_y > std::int64_t(cec->max_surf_y) + 188 ||
+                if(base_y > std::int64_t(cec->max_surf_y) + 224 ||
                    base_y + chunk_edge - 1 < std::int64_t(cec->min_ground_y) - 16) continue;
                 for(const auto& [idx, tv] : vec) {
                     const int lx = int(idx & 15u);

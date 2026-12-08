@@ -271,14 +271,14 @@ AudioClip synthesize_seamless_ambience_loop(AmbienceLoop loop, std::uint64_t see
             }
             case AmbienceLoop::brook_water: {
                 if ((i & 63u) == 0u) {
-                    f1_l.set_bandpass(280.0f + 130.0f * ml, 0.80f);
-                    f1_r.set_bandpass(295.0f + 130.0f * mr, 0.80f);
-                    f2_l.set_bandpass(820.0f + 340.0f * ml, 0.75f);
-                    f2_r.set_bandpass(850.0f + 340.0f * mr, 0.75f);
+                    f1_l.set_bandpass(235.0f + 145.0f * ml, 0.92f);
+                    f1_r.set_bandpass(250.0f + 145.0f * mr, 0.92f);
+                    f2_l.set_bandpass(780.0f + 420.0f * ml, 0.82f);
+                    f2_r.set_bandpass(820.0f + 420.0f * mr, 0.82f);
                 }
-                // Gentle laminar stream bed (bubbles added seamlessly below!)
-                sl = f1_l.tick(bl * 0.60f + pl * 0.40f) * 0.34f + f2_l.tick(pl) * 0.18f * ml;
-                sr = f1_r.tick(br * 0.60f + pr * 0.40f) * 0.34f + f2_r.tick(pr) * 0.18f * mr;
+                // Warm continuous laminar stream body over river stones
+                sl = f1_l.tick(bl * 0.58f + pl * 0.42f) * 0.48f + f2_l.tick(pl) * 0.28f * ml;
+                sr = f1_r.tick(br * 0.58f + pr * 0.42f) * 0.48f + f2_r.tick(pr) * 0.28f * mr;
                 break;
             }
             case AmbienceLoop::cave_air:
@@ -318,23 +318,37 @@ AudioClip synthesize_seamless_ambience_loop(AmbienceLoop loop, std::uint64_t see
         }
     }
 
-    // Layer authentic babbling-brook Minnaert bubbles seamlessly wrapped modulo loop_frames!
+    // Layer organic multi-scale river riffles & shoreline wavelets seamlessly wrapped modulo loop_frames!
     if (loop == AmbienceLoop::brook_water) {
-        for (int b = 0; b < 250; ++b) {
+        // Deep cobble-bed water eddies & gentle shoreline laps
+        for (int w = 0; w < 95; ++w) {
             const auto start_f = static_cast<std::size_t>(rng.uniform01() * static_cast<float>(loop_frames));
-            const float r_mm = 0.85f + 5.8f * std::pow(rng.uniform01(), 1.85f);
-            const float amp = (0.045f + 0.075f * std::sqrt(r_mm / 6.65f)) * rng.range(0.55f, 1.25f);
-            const float chirp = (rng.uniform01() < 0.28f) ? rng.range(0.05f, 0.16f) : rng.range(0.22f, 0.55f);
-            const float pan = rng.range(-0.82f, 0.82f);
-            dsp::render_looped_stereo_bubble(looped, loop_frames, start_f, r_mm, amp, chirp, pan, rng);
+            const float dur = rng.range(0.085f, 0.28f);
+            const float f0 = rng.range(210.0f, 820.0f);
+            const float f1 = std::clamp(f0 * rng.range(0.68f, 1.48f), 190.0f, 1350.0f);
+            const float amp = rng.range(0.055f, 0.125f);
+            const float pan = rng.range(-0.85f, 0.85f);
+            dsp::render_looped_stereo_wavelet(looped, loop_frames, start_f, dur, f0, f1, amp, pan, rng);
+        }
+        // Silky upper-mid riffle shimmer over pebbles (zero synthetic bubble chirping!)
+        for (int w = 0; w < 65; ++w) {
+            const auto start_f = static_cast<std::size_t>(rng.uniform01() * static_cast<float>(loop_frames));
+            const float dur = rng.range(0.055f, 0.16f);
+            const float f0 = rng.range(850.0f, 1850.0f);
+            const float f1 = std::clamp(f0 * rng.range(0.72f, 1.35f), 700.0f, 2350.0f);
+            const float amp = rng.range(0.025f, 0.058f);
+            const float pan = rng.range(-0.88f, 0.88f);
+            dsp::render_looped_stereo_wavelet(looped, loop_frames, start_f, dur, f0, f1, amp, pan, rng);
         }
     } else if (loop == AmbienceLoop::underwater) {
-        for (int b = 0; b < 24; ++b) {
+        // Slow, deep underwater current surges & muffled sub-surface eddies
+        for (int w = 0; w < 32; ++w) {
             const auto start_f = static_cast<std::size_t>(rng.uniform01() * static_cast<float>(loop_frames));
-            const float r_mm = rng.range(4.5f, 12.5f);
-            dsp::render_looped_stereo_bubble(looped, loop_frames, start_f, r_mm,
-                                             rng.range(0.03f, 0.07f), rng.range(0.06f, 0.20f),
-                                             rng.range(-0.75f, 0.75f), rng);
+            const float dur = rng.range(0.24f, 0.68f);
+            const float f0 = rng.range(120.0f, 290.0f);
+            const float f1 = rng.range(115.0f, 310.0f);
+            dsp::render_looped_stereo_wavelet(looped, loop_frames, start_f, dur, f0, f1,
+                                              rng.range(0.05f, 0.11f), rng.range(-0.75f, 0.75f), rng);
         }
     }
 

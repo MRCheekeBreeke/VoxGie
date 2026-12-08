@@ -1378,7 +1378,7 @@ void generate_realistic_chunk(Vec3 c, std::uint64_t seed, Chunk& out) {
         return;
     }
     const auto crc = cached_chunk_realistic_columns(c.x, c.z, seed);
-    constexpr int tree_sky_pad = 192;
+    constexpr int tree_sky_pad = 224;
     if (base_y > std::int64_t(crc->max_surf_y) + tree_sky_pad) {
         out.fill(air);
         return;
@@ -1527,9 +1527,9 @@ Voxel sample_realistic_world_voxel(Vec3 p, std::uint64_t seed) {
     const auto& col = crc->cols[std::size_t(lz * chunk_edge + lx)];
 
     Voxel v = sample_realistic_voxel(col, p.x, p.y, p.z, false, seed);
-    if (crc->min_ground_y < 19500 &&
+    if (crc->min_ground_y < 13500 &&
         p.y >= std::int64_t(crc->min_ground_y) - 6 &&
-        p.y <= std::int64_t(crc->max_surf_y) + 192) {
+        p.y <= std::int64_t(crc->max_surf_y) + 224) {
         const std::int64_t gx0 = fdiv(p.x + 8 - lx, 80);
         const std::int64_t gz0 = fdiv(p.z + 8 - lz, 80);
         for (std::int64_t dz = -1; dz <= 1; ++dz) {

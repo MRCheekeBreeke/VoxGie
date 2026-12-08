@@ -1363,7 +1363,7 @@ int main(int argc, char** argv) {
     bool loading=screenshot.empty() || loading_smoke;
     bool have_spawn=false; int loading_count=0,loading_total=0;
     int camera_mode=0;
-    double local_body_yaw=yaw, local_walk_phase=0.0, local_swing_until=-1.0;
+    double local_body_yaw=yaw, local_walk_phase=0.0, local_swing_until=-1.0, local_swim_blend=0.0;
     Point prev_feet=player.feet;
     double local_vx=0.0, local_vy=0.0, local_vz=0.0;
     double day_phase=0.23, cloud_time=0.0;
@@ -1941,6 +1941,9 @@ int main(int argc, char** argv) {
             cloud_time+=sim_dt;
             if(hotbar_label_timer>0.0) hotbar_label_timer=std::max(0.0,hotbar_label_timer-sim_dt);
             const double lhspeed=std::hypot(local_vx,local_vz);
+            const double swim_target=player.swimming?1.0:0.0;
+            local_swim_blend+=(swim_target-local_swim_blend)*(1.0-std::exp(-8.5*sim_dt));
+            if(std::abs(local_swim_blend-swim_target)<1e-4)local_swim_blend=swim_target;
             if(lhspeed>0.8 || player.swimming) {
                 const double cadence = avatar_walk_cadence(lhspeed, player.swimming);
                 local_walk_phase=std::fmod(local_walk_phase+sim_dt*cadence,6.283185307179586);
@@ -1950,15 +1953,18 @@ int main(int argc, char** argv) {
         }
         jump_requested=false;
         if(jump_stage) jump_peak=std::max(jump_peak,player.feet.y);
-        Vector eye{player.feet.x,player.feet.y+player.eye_offset_y,player.feet.z};
+        const double smooth_feet_y=player.feet.y+player.step_smooth_y;
+        const double swim_bob=(local_swim_blend>0.01)?(0.16*std::sin(local_walk_phase)*local_swim_blend):0.0;
+        Vector eye{player.feet.x,smooth_feet_y+player.eye_offset_y+swim_bob,player.feet.z};
         Hit selected;
         if(!paused && !loading && !chat_active && !catalog_open && network.connected() && camera_mode!=2) selected=trace_scene(cache,visual_entities,eye,look(yaw,pitch),50,true);
 
         const double local_swing_prog=(local_swing_until>now_sec)?(1.0-(local_swing_until-now_sec)/0.30):0.0;
         const AvatarPose self_pose=evaluate_avatar_kinematics(
-            self_id,player.feet,yaw,pitch,std::hypot(local_vx,local_vz),local_vy,
+            self_id,Point{player.feet.x,smooth_feet_y,player.feet.z},yaw,pitch,
+            std::hypot(local_vx,local_vz),local_vy,
             local_grounded,local_walk_phase,local_swing_prog,local_body_yaw,std::min(dt,0.1),true,
-            player.sneaking,player.swimming
+            player.sneaking,player.swimming,local_swim_blend
         );
 
         Vector render_eye=eye;
@@ -1968,7 +1974,7 @@ int main(int argc, char** argv) {
         if(camera_mode!=0) {
             render_players.push_back(self_pose);
             first_person_shadow = nullptr; // already in render_players!
-            const Vector cam_pivot{player.feet.x,player.feet.y+player.eye_offset_y-0.6,player.feet.z};
+            const Vector cam_pivot{player.feet.x,smooth_feet_y+player.eye_offset_y-0.6,player.feet.z};
             constexpr double max_cam_dist=36.0;
             if(camera_mode==1) {
                 const Vector f_dir=look(yaw,pitch);

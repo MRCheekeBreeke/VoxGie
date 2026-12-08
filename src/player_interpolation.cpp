@@ -122,6 +122,7 @@ std::vector<AvatarPose> PlayerInterpolation::sample_avatars(const std::vector<Re
         init.body_yaw=player.yaw;
         init.vx=player.vx; init.vy=player.vy; init.vz=player.vz;
         init.smooth_hspeed=std::hypot(player.vx,player.vz);
+        init.smooth_swim=((player.anim_flags & avatar_flag_swimming)!=0u)?1.0:0.0;
         init.smoothed_gap=player.has_pose?0.025:0.10;
         init.anim_flags=player.anim_flags;
         init.started=now; init.last_eval=now;
@@ -212,6 +213,9 @@ std::vector<AvatarPose> PlayerInterpolation::sample_avatars(const std::vector<Re
                 }
                 return tgt;
             };
+            if((player.anim_flags & avatar_flag_grounded)!=0u && dy>0.25 && dy<1.45 && std::abs(player.vy)<4.0) {
+                tr.step_smooth_y=std::clamp(tr.step_smooth_y-dy,-3.2,0.8);
+            }
             tr.net_target=player.position;
             tr.from=cp;
             tr.to={resolve_target(cp.x, player.position.x, player.vx),
@@ -238,8 +242,11 @@ std::vector<AvatarPose> PlayerInterpolation::sample_avatars(const std::vector<Re
 
         const double dt=std::clamp(now-tr.last_eval,0.0,0.1);
         tr.last_eval=now;
+        tr.step_smooth_y*=std::exp(-18.0*dt);
+        if(std::abs(tr.step_smooth_y)<1e-4)tr.step_smooth_y=0.0;
         Point pos_now{}; double inst_vx=0.0, inst_vy=0.0, inst_vz=0.0;
         eval_kinematics(pos_now, inst_vx, inst_vy, inst_vz);
+        pos_now.y+=tr.step_smooth_y;
         if(!tr.oriented) {
             out.push_back(AvatarPose::from_point(pos_now,player.id));
             continue;
@@ -250,6 +257,9 @@ std::vector<AvatarPose> PlayerInterpolation::sample_avatars(const std::vector<Re
         tr.smooth_hspeed += (raw_hspeed - tr.smooth_hspeed) * blend_k;
         const double hspeed=(raw_hspeed>0.8 && tr.smooth_hspeed<0.8) ? raw_hspeed : tr.smooth_hspeed;
         const bool swimming=(tr.anim_flags & avatar_flag_swimming)!=0u;
+        const double swim_target=swimming?1.0:0.0;
+        tr.smooth_swim += (swim_target - tr.smooth_swim) * (1.0 - std::exp(-8.5 * std::max(dt, 0.001)));
+        if(std::abs(tr.smooth_swim - swim_target) < 1e-4) tr.smooth_swim = swim_target;
         if(hspeed>0.8 || swimming) {
             tr.walk_phase=std::fmod(tr.walk_phase+dt*avatar_walk_cadence(hspeed, swimming),6.283185307179586);
         } else {
@@ -263,7 +273,7 @@ std::vector<AvatarPose> PlayerInterpolation::sample_avatars(const std::vector<Re
         out.push_back(evaluate_avatar_kinematics(
             player.id,pos_now,cur_yaw(),cur_pitch(),
             hspeed,tr.vy,grounded,tr.walk_phase,swing_prog,tr.body_yaw,dt,true,
-            crouching,swimming
+            crouching,swimming,tr.smooth_swim
         ));
     }
     for(auto it=avatar_tracks_.begin();it!=avatar_tracks_.end();)

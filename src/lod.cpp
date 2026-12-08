@@ -503,7 +503,7 @@ void lod_column_vertical_bounds(TerrainVersion version, int level,
                                          static_cast<int>(std::min<std::int64_t>(cell_world, 65536)),
                                          world_seed, r_min, r_max);
         surf_min_wy = std::int64_t(r_min) - 16;
-        const std::int64_t canopy_pad = (level >= 6) ? (2 * s) : (r_min < 13800 ? 112 : 16);
+        const std::int64_t canopy_pad = (level >= 6) ? (2 * s) : (r_min < 13800 ? 224 : 16);
         surf_max_wy = std::int64_t(r_max) + canopy_pad;
     } else if (version == TerrainVersion::biomes) {
         struct BiomesBoundsEntry {

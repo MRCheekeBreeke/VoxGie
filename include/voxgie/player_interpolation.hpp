@@ -29,6 +29,8 @@ class PlayerInterpolation {
         double body_yaw=0.0;
         double vx=0.0, vy=0.0, vz=0.0;
         double smooth_hspeed=0.0;
+        double smooth_swim=0.0;
+        double step_smooth_y=0.0;
         double smoothed_gap=0.025;
         std::uint32_t anim_flags=0;
         double walk_phase=0.0;

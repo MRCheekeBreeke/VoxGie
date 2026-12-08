@@ -585,6 +585,169 @@ inline void render_looped_stereo_bubble(std::vector<float>& stereo_lr,
     }
 }
 
+// Natural Hydrodynamic Wavelet / Water-Sheet Slosh Burst (zero synthetic sine-bubble ringing!):
+// Models a folding tongue of real liquid: a sweeping formant cavity resonance (180..950 Hz) + secondary
+// liquid fold harmonic + silky surface spray sheet, driven by organic Pink/Brown turbulence.
+inline void render_water_wavelet_slosh(std::vector<float>& mix,
+                                       std::size_t start_sample,
+                                       float dur_sec,
+                                       float f_start_hz,
+                                       float f_end_hz,
+                                       float amplitude,
+                                       float spray_amount,
+                                       Rng& rng,
+                                       float q_formant = 2.1f,
+                                       float sr = kSampleRate) {
+    if (start_sample >= mix.size() || amplitude <= 0.0f || dur_sec <= 0.008f) return;
+    const std::size_t len = std::min<std::size_t>(
+        mix.size() - start_sample, static_cast<std::size_t>(dur_sec * sr));
+    if (len < 16) return;
+
+    PinkNoise pink;
+    BrownNoise brown;
+    Biquad body_lp, cavity_bp1, cavity_bp2, spray_bp;
+    const float f0 = std::clamp(f_start_hz, 110.0f, 2400.0f);
+    const float f1 = std::clamp(f_end_hz,   110.0f, 2800.0f);
+    const float q1 = std::clamp(q_formant, 1.15f, 3.4f);
+    const float fold_ratio = rng.range(1.85f, 2.45f);
+    body_lp.set_lowpass(std::clamp(std::min(f0, f1) * 0.68f, 95.0f, 280.0f), 0.78f);
+    cavity_bp1.set_bandpass(f0, q1);
+    cavity_bp2.set_bandpass(std::min(4600.0f, f0 * fold_ratio), q1 * 0.82f);
+    spray_bp.set_bandpass(rng.range(1750.0f, 3600.0f), 0.82f);
+
+    for (std::size_t k = 0; k < len; ++k) {
+        const float u = static_cast<float>(k) / static_cast<float>(len);
+        if ((k & 31u) == 0u) {
+            const float cur_f = f0 + (f1 - f0) * std::pow(u, 0.78f);
+            cavity_bp1.set_bandpass(cur_f, q1);
+            cavity_bp2.set_bandpass(std::min(4800.0f, cur_f * fold_ratio), q1 * 0.82f);
+        }
+        const float env = std::sin(kPi * std::min(1.0f, std::pow(u, 0.54f))) * std::exp(-2.35f * u);
+        const float spray_env = std::sin(kPi * std::min(1.0f, std::pow(u, 0.42f))) * std::exp(-3.4f * u);
+        const float p = pink.tick(rng);
+        const float b = brown.tick(rng);
+        const float wet_src = p * 0.74f + b * 0.26f;
+        const float sample = body_lp.tick(b) * env * 0.34f
+                           + cavity_bp1.tick(wet_src) * env * 0.92f
+                           + cavity_bp2.tick(p) * env * 0.52f
+                           + spray_bp.tick(p) * spray_env * spray_amount;
+        mix[start_sample + k] += amplitude * sample;
+    }
+}
+
+// Multi-scale Turbulent Water Churn & Natural Droplet Patter:
+// Combines overlapping sweeping liquid slosh wavelets with heavily damped, noise-infused wet droplets
+// (Q ~ 3.6..6.2 instead of synthetic Q ~ 30 sine chirps) so water sounds unmistakably real and organic!
+inline void render_turbulent_water_churn(std::vector<float>& mix,
+                                         float t_start_sec,
+                                         float t_span_sec,
+                                         int wavelet_count,
+                                         int droplet_count,
+                                         float f_lo_hz,
+                                         float f_hi_hz,
+                                         float base_amp,
+                                         float spray_amount,
+                                         Rng& rng,
+                                         float sr = kSampleRate) {
+    if (mix.empty() || t_span_sec <= 0.005f || base_amp <= 0.0f) return;
+    const float lo_f = std::max(115.0f, std::min(f_lo_hz, f_hi_hz));
+    const float hi_f = std::max(lo_f + 40.0f, std::max(f_lo_hz, f_hi_hz));
+
+    for (int w = 0; w < wavelet_count; ++w) {
+        const float u_t = std::pow(rng.uniform01(), 1.25f);
+        const float t0 = t_start_sec + u_t * t_span_sec * 0.82f;
+        const auto idx = static_cast<std::size_t>(std::max(0.0f, t0) * sr);
+        if (idx >= mix.size()) continue;
+        const float dur = rng.range(0.042f, 0.145f) * (1.0f - 0.30f * u_t);
+        const float fa = lo_f + (hi_f - lo_f) * std::pow(rng.uniform01(), 1.15f);
+        const float sweep = (rng.uniform01() < 0.58f) ? rng.range(1.28f, 1.85f) : rng.range(0.56f, 0.82f);
+        const float fb = std::clamp(fa * sweep, lo_f * 0.78f, hi_f * 1.45f);
+        const float fade = (1.0f - 0.55f * u_t) * rng.range(0.65f, 1.25f);
+        render_water_wavelet_slosh(mix, idx, dur, fa, fb, base_amp * fade,
+                                   spray_amount * rng.range(0.65f, 1.25f), rng,
+                                   rng.range(1.65f, 2.75f), sr);
+    }
+
+    // Short, heavily damped wet surface droplets (no cartoon sine-wave "bloop"!)
+    PinkNoise drop_pink;
+    for (int d = 0; d < droplet_count; ++d) {
+        const float u_t = std::pow(rng.uniform01(), 1.10f);
+        const float t0 = t_start_sec + u_t * t_span_sec;
+        const auto idx = static_cast<std::size_t>(std::max(0.0f, t0) * sr);
+        if (idx >= mix.size()) continue;
+
+        const float f0 = rng.range(320.0f, 2100.0f);
+        const float q_wet = rng.range(3.6f, 6.4f); // Fast radiation damping on turbulent water!
+        const float decay = kPi * f0 / q_wet;
+        const float dur_d = std::clamp(4.2f / decay, 0.005f, 0.028f);
+        const std::size_t len = std::min<std::size_t>(
+            mix.size() - idx, static_cast<std::size_t>(dur_d * sr));
+        if (len < 8) continue;
+
+        Biquad pat_bp;
+        pat_bp.set_bandpass(f0 * 1.15f, 1.8f);
+        const float amp = base_amp * 0.24f * (1.0f - 0.45f * u_t) * rng.range(0.55f, 1.25f);
+        const float chirp = rng.range(0.03f, 0.11f);
+        const std::size_t att_n = std::max<std::size_t>(8, static_cast<std::size_t>(0.0007f * sr));
+        float ph = rng.range(0.0f, kTwoPi);
+        for (std::size_t k = 0; k < len; ++k) {
+            const float t = static_cast<float>(k) / sr;
+            const float att = (k < att_n)
+                ? (0.5f - 0.5f * std::cos(kPi * static_cast<float>(k) / static_cast<float>(att_n)))
+                : 1.0f;
+            const float env = att * std::exp(-decay * t);
+            const float inst_f = f0 * (1.0f + chirp * (t / dur_d));
+            ph += kTwoPi * inst_f / sr;
+            if (ph > kTwoPi) ph -= kTwoPi;
+            const float splash_tex = pat_bp.tick(drop_pink.tick(rng)) * 1.35f + 0.38f * std::sin(ph);
+            mix[idx + k] += amp * env * splash_tex;
+        }
+    }
+}
+
+// Seamless wrap-around stereo liquid riffle/wavelet for natural babbling brooks & rivers (zero seam click!).
+inline void render_looped_stereo_wavelet(std::vector<float>& stereo_lr,
+                                         std::size_t total_frames,
+                                         std::size_t start_frame,
+                                         float dur_sec,
+                                         float f_start_hz,
+                                         float f_end_hz,
+                                         float amp,
+                                         float pan,
+                                         Rng& rng,
+                                         float sr = kSampleRate) {
+    if (total_frames == 0 || stereo_lr.size() < total_frames * 2 || amp <= 0.0f) return;
+    const std::size_t len = std::clamp<std::size_t>(
+        static_cast<std::size_t>(dur_sec * sr), 32, total_frames / 2);
+    PinkNoise pink;
+    BrownNoise brown;
+    Biquad bp1, bp2;
+    const float q = rng.range(1.75f, 2.95f);
+    const float fold = rng.range(1.85f, 2.35f);
+    bp1.set_bandpass(f_start_hz, q);
+    bp2.set_bandpass(std::min(4400.0f, f_start_hz * fold), q * 0.8f);
+
+    const float ang = (std::clamp(pan, -0.92f, 0.92f) + 1.0f) * (kPi * 0.25f);
+    const float gl = std::cos(ang) * amp;
+    const float gr = std::sin(ang) * amp;
+
+    for (std::size_t k = 0; k < len; ++k) {
+        const float u = static_cast<float>(k) / static_cast<float>(len);
+        if ((k & 31u) == 0u) {
+            const float cf = f_start_hz + (f_end_hz - f_start_hz) * u;
+            bp1.set_bandpass(cf, q);
+            bp2.set_bandpass(std::min(4600.0f, cf * fold), q * 0.8f);
+        }
+        const float env = 0.5f - 0.5f * std::cos(kTwoPi * u);
+        const float p = pink.tick(rng);
+        const float b = brown.tick(rng);
+        const float s = (bp1.tick(p * 0.72f + b * 0.28f) * 0.88f + bp2.tick(p) * 0.45f) * env;
+        const std::size_t idx = ((start_frame + k) % total_frames) * 2;
+        stereo_lr[idx]     += s * gl;
+        stereo_lr[idx + 1] += s * gr;
+    }
+}
+
 // Gentle asymmetric analog-style soft saturator (adds subtle natural compression on hard peaks).
 inline float soft_saturate(float x) noexcept {
     const float ax = std::abs(x);

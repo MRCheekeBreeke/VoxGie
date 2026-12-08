@@ -12,6 +12,7 @@ struct Player {
     double velocity_y = 0.0;
     double velocity_z = 0.0;
     double eye_offset_y = 16.2;
+    double step_smooth_y = 0.0;
     bool flying = false;
     bool sneaking = false;
     bool sprinting = false;
