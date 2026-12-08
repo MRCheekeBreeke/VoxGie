@@ -1,7 +1,12 @@
 {
-  "width": 960,
-  "height": 540,
-  "samples": 147550856,
-  "hits": 377909,
-  "render_ms": 1827.36
+  "version": "0.0.7b",
+  "chunk_gen_us": {
+    "realistic": 121.611,
+    "classic": 23.296,
+    "islands": 46.882,
+    "flat": 2.616
+  },
+  "rigid6d_active_ms": [0.296, 0.963, 1.433, 3.071, 4.342, 6.078],
+  "rigid6d_sleep_ms": [0.000, 0.000, 0.000, 0.000, 0.000, 0.000],
+  "entity_stream_256_us": 3.174
 }

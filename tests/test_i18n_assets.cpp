@@ -150,6 +150,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::cout << "All 6 languages, 12x12 CJK font, 37 PNG assets, splashes, and resourcepack overrides verified\n";
+    std::cout << "All 6 languages, 12x12 CJK font, 63 PNG assets, splashes, and resourcepack overrides verified\n";
     return 0;
 }
