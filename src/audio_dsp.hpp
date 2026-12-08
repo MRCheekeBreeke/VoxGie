@@ -85,30 +85,23 @@ struct BrownNoise {
     }
 };
 
-// Sparse stochastic Velvet / Crackle impulse generator + Soft-Contact Micro-Friction Stream:
-// Real granular/fibrous materials emit rounded 0.3..2.2 ms contact bursts (smoothed at ~3.4 kHz
-// so there is ZERO "hissy/static microphone" harshness above 6 kHz!).
+// Smooth organic pink-brown friction stream (ZERO Geiger-counter static crackle!):
+// Replaces discontinuous impulse bursts with continuous 1/f pink micro-friction gently
+// contoured by slow natural contact-pressure variation, eliminating all static/radio crackle.
 struct VelvetCrackle {
-    int countdown = 0;
-    float burst_env = 0.0f;
-    float burst_decay = 0.85f;
-    float z1 = 0.0f;
+    PinkNoise pink;
+    float tilt_z = 0.0f;
+    float env_z = 0.0f;
 
-    float tick(Rng& rng, float density_hz, float power_exp = 1.6f, float grain_ms = 0.75f) noexcept {
-        if (countdown <= 0) {
-            const float safe_d = std::clamp(density_hz, 8.0f, 8000.0f);
-            const float mean_step = kSampleRate / safe_d;
-            countdown = std::max(1, static_cast<int>(mean_step * rng.range(0.22f, 1.78f)));
-            burst_env = std::min(1.6f, burst_env + rng.fracture_amp(power_exp) * 2.3f);
-            const float tau_samps = std::max(3.0f, grain_ms * 0.001f * kSampleRate * rng.range(0.65f, 1.45f));
-            burst_decay = std::exp(-1.0f / tau_samps);
-        } else {
-            --countdown;
-        }
-        const float raw = burst_env * rng.bipolar();
-        burst_env *= burst_decay;
-        z1 += 0.36f * (raw - z1);
-        return z1;
+    float tick(Rng& rng, float density_hz, float /*power_exp*/ = 1.6f, float /*grain_ms*/ = 0.55f) noexcept {
+        // Higher density_hz gently opens top-end air (from 3.0 kHz up to 12.5 kHz), smoothly & continuously
+        const float cutoff = std::clamp(2600.0f + density_hz * 1.6f, 2800.0f, 12500.0f);
+        const float a = std::exp(-kTwoPi * cutoff * kInvSampleRate);
+        env_z = 0.9979f * env_z + 0.0021f * (rng.bipolar() * 1.4f);
+        const float mod = std::clamp(0.88f + 0.24f * env_z, 0.68f, 1.16f);
+        const float x = pink.tick(rng);
+        tilt_z = (1.0f - a) * x + a * tilt_z;
+        return tilt_z * mod * 1.35f;
     }
 };
 
@@ -299,6 +292,7 @@ struct SolidBodyWaveguide {
     std::array<std::size_t, 4> len = {19, 37, 67, 113};
     std::array<std::size_t, 4> wp{};
     std::array<OnePoleLP, 4> damp{};
+    OnePoleLP direct_lp{};
     float feedback = 0.55f;
 
     void configure(float size_ms, float t60_ms, float damp_hz, Rng& rng, float sr = kSampleRate) noexcept {
@@ -316,6 +310,8 @@ struct SolidBodyWaveguide {
             damp[i].set_cutoff(damp_hz * rng.range(0.88f, 1.12f), sr);
             mean_samps += static_cast<float>(d);
         }
+        direct_lp.reset();
+        direct_lp.set_cutoff(std::clamp(damp_hz * 1.45f, 2200.0f, 11000.0f), sr);
         mean_samps *= 0.25f;
         const float safe_t60 = std::max(1.5f, t60_ms) * 0.001f * sr;
         feedback = std::clamp(std::pow(10.0f, -3.0f * mean_samps / safe_t60), 0.05f, 0.89f);
@@ -342,7 +338,7 @@ struct SolidBodyWaveguide {
             buf[i][wp[i]] = h[i] * feedback + inj;
             if (++wp[i] >= len[i]) wp[i] = 0;
         }
-        return (r[0] - r[1] + r[2] - r[3]) * 0.65f;
+        return (r[0] - r[1] + r[2] - r[3]) * 0.65f + direct_lp.tick(x) * 0.22f;
     }
 };
 
@@ -370,17 +366,17 @@ inline void add_friedlander_shocklet(std::vector<float>& out,
 
     for (std::size_t k = 0; k < len; ++k) {
         const float u = static_cast<float>(k) * inv_tau;
-        // Smooth 1-sample onset ramp to prevent Nyquist aliasing on ultra-fast 0.04 ms cracks
-        const float onset = (k == 0) ? 0.45f : 1.0f;
+        // Smooth 3-sample onset ramp prevents digital needle/vinyl click artifacts!
+        const float onset = (k == 0) ? 0.22f : ((k == 1) ? 0.62f : ((k == 2) ? 0.90f : 1.0f));
         const float w = onset * (1.0f - u) * std::exp(-u);
         out[start_sample + k] += amp * w;
         if (ground_refl != 0.0f && start_sample + k + refl_delay < out.size()) {
-            out[start_sample + k + refl_delay] -= amp * ground_refl * w * 0.72f;
+            out[start_sample + k + refl_delay] -= amp * ground_refl * w * 0.65f;
         }
     }
 }
 
-// Nonlinear Hertzian solid contact force pulse with broadband micro-asperities.
+// Nonlinear Hertzian solid contact force pulse with smooth micro-contour (no noise crackle).
 inline void add_hertz_contact_pulse(std::vector<float>& force_buf,
                                     std::size_t start_sample,
                                     float contact_ms,
@@ -393,20 +389,19 @@ inline void add_hertz_contact_pulse(std::vector<float>& force_buf,
         4, static_cast<std::size_t>(std::lround(contact_ms * 0.001f * sr)));
     const std::size_t end = std::min(force_buf.size(), start_sample + dur);
     OnePoleLP rough_lp;
-    rough_lp.set_cutoff(std::clamp(4200.0f / std::max(0.25f, contact_ms), 800.0f, 16000.0f), sr);
+    rough_lp.set_cutoff(1400.0f, sr);
     const float inv_dur = kPi / static_cast<float>(dur);
     for (std::size_t i = start_sample; i < end; ++i) {
         const float phase = static_cast<float>(i - start_sample) * inv_dur;
         const float s = std::sin(phase);
         const float hertz = s * std::sqrt(std::max(0.0f, s));
         const float micro = rough_lp.tick(rng.bipolar());
-        force_buf[i] += amplitude * hertz * (1.0f + roughness * micro);
+        force_buf[i] += amplitude * hertz * (1.0f + roughness * 0.22f * micro);
     }
 }
 
 // Realistic Studio Footwear Thud & Subtle Leather/Fabric Foley:
-// Anchors footsteps with a tight, controlled rubber/leather boot sole thud that NEVER
-// overwhelms the surface texture (soft sand/snow/foliage get gentle low-end; hard wood/stone get crisp tap).
+// Full-bodied low-end boot sole impact + smooth, crackle-free fabric movement.
 inline void add_footwear_foley_base(std::vector<float>& out,
                                     std::size_t heel_idx,
                                     std::size_t toe_idx,
@@ -417,37 +412,36 @@ inline void add_footwear_foley_base(std::vector<float>& out,
     if (heel_idx >= out.size() || weight_gain <= 0.0f) return;
 
     const float foot_asym = right_foot ? 1.04f : 0.96f;
-    const float f_sole = (74.0f + 68.0f * surface_hardness) * foot_asym * rng.range(0.95f, 1.05f);
-    const float decay_sole = 115.0f + 55.0f * (1.0f - surface_hardness); // tight 10..16 ms thud!
-    const float sole_amp = weight_gain * (0.075f + 0.095f * surface_hardness);
-    const std::size_t sole_len = std::min<std::size_t>(out.size() - heel_idx, 1200);
+    const float f_sole = (68.0f + 62.0f * surface_hardness) * foot_asym * rng.range(0.95f, 1.05f);
+    const float decay_sole = 98.0f + 48.0f * (1.0f - surface_hardness);
+    const float sole_amp = weight_gain * (0.13f + 0.12f * surface_hardness);
+    const std::size_t sole_len = std::min<std::size_t>(out.size() - heel_idx, 1400);
     float ph = 0.0f;
     for (std::size_t k = 0; k < sole_len; ++k) {
         const float t = static_cast<float>(k) * kInvSampleRate;
-        const float f_inst = f_sole * (1.0f + 0.50f * std::exp(-240.0f * t));
+        const float f_inst = f_sole * (1.0f + 0.45f * std::exp(-220.0f * t));
         ph += kTwoPi * f_inst * kInvSampleRate;
-        const float env = std::min(1.0f, t * 1100.0f) * std::exp(-decay_sole * t);
+        const float env = std::min(1.0f, t * 900.0f) * std::exp(-decay_sole * t);
         out[heel_idx + k] += sole_amp * env * std::sin(ph);
     }
-    // Crisp sole-tread contact transient on hard surfaces (stone, wood, ice, slate, glass)
     if (surface_hardness > 0.45f) {
-        const float snap_amp = weight_gain * (surface_hardness - 0.35f) * 0.48f;
-        add_friedlander_shocklet(out, heel_idx, rng.range(0.12f, 0.30f), snap_amp, rng, 0.45f);
+        const float snap_amp = weight_gain * (surface_hardness - 0.35f) * 0.42f;
+        add_friedlander_shocklet(out, heel_idx, rng.range(0.14f, 0.32f), snap_amp, rng, 0.42f);
         if (toe_idx < out.size()) {
-            add_friedlander_shocklet(out, toe_idx, rng.range(0.16f, 0.36f), snap_amp * 0.62f, rng, 0.40f);
+            add_friedlander_shocklet(out, toe_idx, rng.range(0.18f, 0.38f), snap_amp * 0.58f, rng, 0.38f);
         }
     }
 
-    // Subtle leather boot flex & heavy canvas/denim trouser rustle
-    VelvetCrackle cloth_weave;
+    // Smooth broadband denim/canvas trouser rustle (pure PinkNoise, zero crackle!)
+    PinkNoise cloth_pink;
     Biquad cloth_bp;
-    cloth_bp.set_bandpass(rng.range(1250.0f, 2100.0f) * foot_asym, 1.10f);
+    cloth_bp.set_bandpass(rng.range(900.0f, 1650.0f) * foot_asym, 0.75f);
     const std::size_t rustle_len = std::min<std::size_t>(
-        out.size() - heel_idx, static_cast<std::size_t>(0.115f * kSampleRate));
+        out.size() - heel_idx, static_cast<std::size_t>(0.110f * kSampleRate));
     for (std::size_t k = 0; k < rustle_len; ++k) {
         const float u = static_cast<float>(k) / static_cast<float>(rustle_len);
-        const float env = std::sin(kPi * std::pow(u, 0.7f)) * std::exp(-2.6f * u);
-        out[heel_idx + k] += weight_gain * 0.045f * env * cloth_bp.tick(cloth_weave.tick(rng, 1800.0f, 1.6f, 0.5f));
+        const float env = std::sin(kPi * std::pow(u, 0.72f)) * std::exp(-2.6f * u);
+        out[heel_idx + k] += weight_gain * 0.032f * env * cloth_bp.tick(cloth_pink.tick(rng));
     }
 }
 
@@ -467,9 +461,9 @@ inline void render_minnaert_bubble(std::vector<float>& mix,
     const float r_mm = std::clamp(radius_mm, 0.30f, 22.0f);
     const float f0 = std::clamp(3260.0f / r_mm, 145.0f, 11000.0f);
 
-    // Broadband water-film pinch-off snap at bubble birth!
-    add_friedlander_shocklet(mix, start_sample, std::clamp(0.08f + 0.04f * r_mm, 0.08f, 0.65f),
-                             amplitude * 0.42f, rng, -0.30f, sr);
+    // Smooth water-film pinch-off onset at bubble birth (zero dry click!)
+    add_hertz_contact_pulse(mix, start_sample, std::clamp(0.22f + 0.04f * r_mm, 0.22f, 0.65f),
+                            amplitude * 0.24f, 0.0f, rng, sr);
 
     // Realistic turbulent-water Q (~4..9 in splashes, ~13..18 only for isolated calm cave drips)
     const float q_bubble = (q_override > 0.5f)
@@ -512,14 +506,14 @@ inline void finalize_mono_clip(std::vector<float>& samples,
                                float target_peak,
                                float fade_in_ms = 0.30f,
                                float fade_out_ms = 4.5f,
-                               float studio_mic_lp_hz = 5000.0f,
+                               float studio_mic_lp_hz = 16500.0f,
                                float sr = kSampleRate) {
     if (samples.empty()) return;
     DcBlocker dc;
-    Biquad mic_lp;
-    mic_lp.set_lowpass(std::clamp(studio_mic_lp_hz, 1200.0f, 16000.0f), 0.707f, sr);
+    OnePoleLP air_smooth;
+    air_smooth.set_cutoff(std::clamp(studio_mic_lp_hz, 1600.0f, 19000.0f), sr);
     for (float& s : samples) {
-        s = mic_lp.tick(dc.tick(s));
+        s = air_smooth.tick(dc.tick(s));
     }
 
     float max_abs = 0.0f;

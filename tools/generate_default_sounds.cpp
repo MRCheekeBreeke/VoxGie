@@ -199,47 +199,47 @@ AudioClip synthesize_seamless_ambience_loop(AmbienceLoop loop, std::uint64_t see
 
     dsp::BrownNoise br_l, br_r;
     dsp::PinkNoise pn_l, pn_r;
-    dsp::VelvetCrackle cr_l, cr_r;
-    dsp::Biquad f1_l, f1_r, f2_l, f2_r, mic_lp_l, mic_lp_r;
+    dsp::Biquad f1_l, f1_r, f2_l, f2_r;
+    dsp::OnePoleLP air_lp_l, air_lp_r;
     dsp::OnePoleLP mod_l, mod_r;
-    mod_l.set_cutoff(1.4f);
-    mod_r.set_cutoff(1.4f);
+    mod_l.set_cutoff(1.1f);
+    mod_r.set_cutoff(1.1f);
 
     float target_peak = 0.42f;
     switch (loop) {
         case AmbienceLoop::wind_valley:
-            f1_l.set_lowpass(195.0f, 0.85f); f1_r.set_lowpass(195.0f, 0.85f);
-            mic_lp_l.set_lowpass(950.0f, 0.707f); mic_lp_r.set_lowpass(950.0f, 0.707f);
-            target_peak = 0.45f;
+            f1_l.set_lowpass(185.0f, 0.80f); f1_r.set_lowpass(185.0f, 0.80f);
+            air_lp_l.set_cutoff(2200.0f); air_lp_r.set_cutoff(2200.0f);
+            target_peak = 0.44f;
             break;
         case AmbienceLoop::wind_ridge:
-            f1_l.set_bandpass(420.0f, 1.35f); f1_r.set_bandpass(435.0f, 1.35f);
-            mic_lp_l.set_lowpass(1650.0f, 0.707f); mic_lp_r.set_lowpass(1650.0f, 0.707f);
-            target_peak = 0.38f;
-            break;
-        case AmbienceLoop::forest_leaves:
-            f1_l.set_bandpass(820.0f, 1.05f);  f1_r.set_bandpass(860.0f, 1.05f);
-            f2_l.set_bandpass(1850.0f, 1.00f); f2_r.set_bandpass(1920.0f, 1.00f);
-            mic_lp_l.set_lowpass(3100.0f, 0.707f); mic_lp_r.set_lowpass(3100.0f, 0.707f);
+            f1_l.set_bandpass(420.0f, 0.90f); f1_r.set_bandpass(435.0f, 0.90f);
+            air_lp_l.set_cutoff(4200.0f); air_lp_r.set_cutoff(4200.0f);
             target_peak = 0.36f;
             break;
+        case AmbienceLoop::forest_leaves:
+            f1_l.set_bandpass(950.0f, 0.68f);  f1_r.set_bandpass(1020.0f, 0.68f);
+            f2_l.set_bandpass(3200.0f, 0.65f); f2_r.set_bandpass(3400.0f, 0.65f);
+            air_lp_l.set_cutoff(9500.0f); air_lp_r.set_cutoff(9500.0f);
+            target_peak = 0.34f;
+            break;
         case AmbienceLoop::brook_water:
-            f1_l.set_bandpass(360.0f, 1.15f);  f1_r.set_bandpass(380.0f, 1.15f);
-            f2_l.set_bandpass(1050.0f, 1.10f); f2_r.set_bandpass(1120.0f, 1.10f);
-            mic_lp_l.set_lowpass(2700.0f, 0.707f); mic_lp_r.set_lowpass(2700.0f, 0.707f);
-            mod_l.set_cutoff(6.5f); mod_r.set_cutoff(6.5f);
-            target_peak = 0.40f;
+            f1_l.set_bandpass(340.0f, 0.82f);  f1_r.set_bandpass(360.0f, 0.82f);
+            f2_l.set_bandpass(1450.0f, 0.72f); f2_r.set_bandpass(1540.0f, 0.72f);
+            air_lp_l.set_cutoff(9000.0f); air_lp_r.set_cutoff(9000.0f);
+            mod_l.set_cutoff(4.2f); mod_r.set_cutoff(4.2f);
+            target_peak = 0.38f;
             break;
         case AmbienceLoop::cave_air:
-            f1_l.set_lowpass(115.0f, 0.90f); f1_r.set_lowpass(118.0f, 0.90f);
-            mic_lp_l.set_lowpass(420.0f, 0.707f); mic_lp_r.set_lowpass(420.0f, 0.707f);
+            f1_l.set_lowpass(115.0f, 0.85f); f1_r.set_lowpass(118.0f, 0.85f);
+            air_lp_l.set_cutoff(900.0f); air_lp_r.set_cutoff(900.0f);
             target_peak = 0.34f;
             break;
         case AmbienceLoop::underwater:
         default:
-            f1_l.set_lowpass(150.0f, 0.95f); f1_r.set_lowpass(155.0f, 0.95f);
-            f2_l.set_bandpass(280.0f, 1.10f); f2_r.set_bandpass(295.0f, 1.10f);
-            mic_lp_l.set_lowpass(620.0f, 0.707f); mic_lp_r.set_lowpass(620.0f, 0.707f);
+            f1_l.set_lowpass(150.0f, 0.90f); f1_r.set_lowpass(155.0f, 0.90f);
+            f2_l.set_bandpass(280.0f, 0.90f); f2_r.set_bandpass(295.0f, 0.90f);
+            air_lp_l.set_cutoff(850.0f); air_lp_r.set_cutoff(850.0f);
             target_peak = 0.42f;
             break;
     }
@@ -250,8 +250,8 @@ AudioClip synthesize_seamless_ambience_loop(AmbienceLoop loop, std::uint64_t see
     for (std::size_t i = 0; i < total_frames; ++i) {
         const float bl = br_l.tick(rng), br = br_r.tick(rng);
         const float pl = pn_l.tick(rng), pr = pn_r.tick(rng);
-        const float ml = std::clamp(0.68f + 0.55f * mod_l.tick(rng.bipolar() * 2.0f), 0.22f, 1.45f);
-        const float mr = std::clamp(0.68f + 0.55f * mod_r.tick(rng.bipolar() * 2.0f), 0.22f, 1.45f);
+        const float ml = std::clamp(0.84f + 0.34f * mod_l.tick(rng.bipolar() * 1.6f), 0.55f, 1.25f);
+        const float mr = std::clamp(0.84f + 0.34f * mod_r.tick(rng.bipolar() * 1.6f), 0.55f, 1.25f);
 
         float sl = 0.0f, sr = 0.0f;
         switch (loop) {
@@ -260,27 +260,24 @@ AudioClip synthesize_seamless_ambience_loop(AmbienceLoop loop, std::uint64_t see
                 sr = f1_r.tick(br) * mr;
                 break;
             case AmbienceLoop::wind_ridge:
-                sl = f1_l.tick(pl * 0.7f + bl * 0.3f) * ml;
-                sr = f1_r.tick(pr * 0.7f + br * 0.3f) * mr;
+                sl = f1_l.tick(pl * 0.65f + bl * 0.35f) * ml;
+                sr = f1_r.tick(pr * 0.65f + br * 0.35f) * mr;
                 break;
             case AmbienceLoop::forest_leaves: {
-                const float cl = cr_l.tick(rng, 680.0f + 1100.0f * ml, 1.65f, 0.90f);
-                const float cr = cr_r.tick(rng, 680.0f + 1100.0f * mr, 1.65f, 0.90f);
-                sl = (f1_l.tick(cl * 0.72f + pl * 0.28f) * 0.75f + f2_l.tick(cl) * 0.32f) * ml;
-                sr = (f1_r.tick(cr * 0.72f + pr * 0.28f) * 0.75f + f2_r.tick(cr) * 0.32f) * mr;
+                // Smooth, open wind-in-canopy swish (pure Pink+Brown air, ZERO static crackle!)
+                sl = (bl * 0.14f + f1_l.tick(pl) * 0.68f + f2_l.tick(pl) * 0.40f) * ml;
+                sr = (br * 0.14f + f1_r.tick(pr) * 0.68f + f2_r.tick(pr) * 0.40f) * mr;
                 break;
             }
             case AmbienceLoop::brook_water: {
                 if ((i & 63u) == 0u) {
-                    f1_l.set_bandpass(310.0f + 190.0f * ml, 1.15f);
-                    f1_r.set_bandpass(320.0f + 190.0f * mr, 1.15f);
-                    f2_l.set_bandpass(860.0f + 480.0f * ml, 1.10f);
-                    f2_r.set_bandpass(880.0f + 480.0f * mr, 1.10f);
+                    f1_l.set_bandpass(290.0f + 160.0f * ml, 0.82f);
+                    f1_r.set_bandpass(300.0f + 160.0f * mr, 0.82f);
+                    f2_l.set_bandpass(1150.0f + 520.0f * ml, 0.72f);
+                    f2_r.set_bandpass(1180.0f + 520.0f * mr, 0.72f);
                 }
-                const float cl = cr_l.tick(rng, 320.0f + 540.0f * ml, 1.65f, 0.85f);
-                const float cr = cr_r.tick(rng, 320.0f + 540.0f * mr, 1.65f, 0.85f);
-                sl = f1_l.tick(bl * 0.50f + cl * 0.50f) * 0.78f + f2_l.tick(cl * 0.72f + pl * 0.28f) * 0.38f;
-                sr = f1_r.tick(br * 0.50f + cr * 0.50f) * 0.78f + f2_r.tick(cr * 0.72f + pr * 0.28f) * 0.38f;
+                sl = f1_l.tick(bl * 0.55f + pl * 0.45f) * 0.82f + f2_l.tick(pl) * 0.42f * ml;
+                sr = f1_r.tick(br * 0.55f + pr * 0.45f) * 0.82f + f2_r.tick(pr) * 0.42f * mr;
                 break;
             }
             case AmbienceLoop::cave_air:
@@ -294,8 +291,8 @@ AudioClip synthesize_seamless_ambience_loop(AmbienceLoop loop, std::uint64_t see
                 break;
         }
 
-        sl = mic_lp_l.tick(dc_l.tick(sl));
-        sr = mic_lp_r.tick(dc_r.tick(sr));
+        sl = air_lp_l.tick(dc_l.tick(sl));
+        sr = air_lp_r.tick(dc_r.tick(sr));
         if (i >= warm_frames) {
             const std::size_t k = i - warm_frames;
             raw[k * 2]     = sl;
