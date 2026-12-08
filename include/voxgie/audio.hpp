@@ -122,12 +122,22 @@ enum class AmbienceLoop : std::uint8_t {
 inline constexpr std::size_t ambience_loop_count =
     static_cast<std::size_t>(AmbienceLoop::count);
 
+// Official debut soundtrack album — composed during the Pre-Alpha era of VoxGie.
+inline constexpr const char* kSoundtrackAlbumTitle = "VoxGie - Volume 0: Pre-Alpha (Sketches Before the Horizon)";
+
 enum class MusicTrack : std::uint8_t {
-    morning_meadows = 0, // "Morning Dew on Silent Hills" — F Lydian / F Major
-    wooden_hearth,       // "Warmth of Timber & Rain"     — Db Major 3/4 Waltz
-    starlight_valley,    // "Drifting Beneath Quiet Stars"— E Major / C#m9 Nocturne
-    crystal_caverns,     // "Echoes in Deep Stone"        — A Dorian 6/8 Cavern
-    snowfall_peaks,      // "Where Clouds Touch the Pines"— G Major / E Minor Chorale
+    pre_alpha_overture = 0, // 01. "Zero Point (Pre-Alpha Overture)"  — Main menu & dawn (Bb Lydian)
+    wooden_hearth,          // 02. "Warmth of Timber & Rain"          — Main menu, cabin & rain (Db Major 3/4)
+    morning_meadows,        // 03. "Morning Dew on Silent Hills"      — Sunlit meadows & hills (F Lydian 4/4)
+    birch_breeze,           // 04. "Sunbeams Through Birch Leaves"    — Woodlands & groves (A Major 4/4)
+    ripples_on_water,       // 05. "Ripples on Still Water"           — Rivers, lakes & shores (Eb Major 6/4)
+    amber_sandstone,        // 06. "Amber Wind Over Sandstone"        — Canyons, dunes & warm wind (D Mixolydian 4/4)
+    starlight_valley,       // 07. "Drifting Beneath Quiet Stars"     — Twilight & starry night I (E Major / C#m9 4/4)
+    lunar_lanterns,         // 08. "Lanterns on Sleeping Water"       — Quiet moonlit night II (Ab Major / Fm9 3/4)
+    crystal_caverns,        // 09. "Echoes in Deep Stone"             — Underground caverns I (A Dorian 6/8)
+    ancient_depths,         // 10. "Glowworms in Basalt Vaults"       — Deep stone & basalt vaults II (C Dorian 4/4)
+    snowfall_peaks,         // 11. "Where Clouds Touch the Pines"     — Snowy peaks & ridges I (G Major / Em 4/4)
+    aurora_glacier,         // 12. "Aurora Over Frozen Pines"         — Glaciers, frost & high sky II (D Major / Bm 6/8)
     count
 };
 
@@ -135,6 +145,7 @@ inline constexpr std::size_t music_track_count =
     static_cast<std::size_t>(MusicTrack::count);
 
 const char* music_track_slug(MusicTrack track) noexcept;
+const char* music_track_filename(MusicTrack track) noexcept; // e.g. "01_pre_alpha_overture.wav"
 const char* music_track_title(MusicTrack track) noexcept;
 
 enum class ReverbPreset : std::uint8_t {
@@ -279,6 +290,7 @@ public:
     // Diagnostic & test inspection helpers.
     std::size_t active_voice_count() const noexcept;
     std::size_t total_clips_generated() const noexcept;
+    std::size_t music_tracks_in_bank() const noexcept;
     std::size_t external_wav_overrides_loaded() const noexcept;
     const AudioClip* inspect_material_clip(AcousticMaterial family,
                                            MaterialSoundAction action,
@@ -286,7 +298,8 @@ public:
     const AudioClip* inspect_effect_clip(WorldSoundEffect effect,
                                          std::size_t variation = 0) const noexcept;
     const AudioClip* inspect_ambience_loop(AmbienceLoop loop) const noexcept;
-    const AudioClip* inspect_music_override(MusicTrack track) const noexcept;
+    std::filesystem::path inspect_music_track_path(MusicTrack track) const;
+    bool has_music_pack_override(MusicTrack track) const noexcept;
 
 private:
     struct Impl;

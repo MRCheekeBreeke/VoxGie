@@ -71,23 +71,55 @@ MaterialAcousticProps classify_voxel_acoustics(Voxel v) noexcept {
 
 const char* music_track_slug(MusicTrack track) noexcept {
     switch (track) {
-        case MusicTrack::morning_meadows:  return "morning_meadows";
-        case MusicTrack::wooden_hearth:    return "wooden_hearth";
-        case MusicTrack::starlight_valley: return "starlight_valley";
-        case MusicTrack::crystal_caverns:  return "crystal_caverns";
-        case MusicTrack::snowfall_peaks:   return "snowfall_peaks";
-        default:                           return "morning_meadows";
+        case MusicTrack::pre_alpha_overture: return "pre_alpha_overture";
+        case MusicTrack::wooden_hearth:      return "wooden_hearth";
+        case MusicTrack::morning_meadows:    return "morning_meadows";
+        case MusicTrack::birch_breeze:       return "birch_breeze";
+        case MusicTrack::ripples_on_water:   return "ripples_on_water";
+        case MusicTrack::amber_sandstone:    return "amber_sandstone";
+        case MusicTrack::starlight_valley:   return "starlight_valley";
+        case MusicTrack::lunar_lanterns:     return "lunar_lanterns";
+        case MusicTrack::crystal_caverns:    return "crystal_caverns";
+        case MusicTrack::ancient_depths:     return "ancient_depths";
+        case MusicTrack::snowfall_peaks:     return "snowfall_peaks";
+        case MusicTrack::aurora_glacier:     return "aurora_glacier";
+        default:                             return "pre_alpha_overture";
+    }
+}
+
+const char* music_track_filename(MusicTrack track) noexcept {
+    switch (track) {
+        case MusicTrack::pre_alpha_overture: return "01_pre_alpha_overture.wav";
+        case MusicTrack::wooden_hearth:      return "02_wooden_hearth.wav";
+        case MusicTrack::morning_meadows:    return "03_morning_meadows.wav";
+        case MusicTrack::birch_breeze:       return "04_birch_breeze.wav";
+        case MusicTrack::ripples_on_water:   return "05_ripples_on_water.wav";
+        case MusicTrack::amber_sandstone:    return "06_amber_sandstone.wav";
+        case MusicTrack::starlight_valley:   return "07_starlight_valley.wav";
+        case MusicTrack::lunar_lanterns:     return "08_lunar_lanterns.wav";
+        case MusicTrack::crystal_caverns:    return "09_crystal_caverns.wav";
+        case MusicTrack::ancient_depths:     return "10_ancient_depths.wav";
+        case MusicTrack::snowfall_peaks:     return "11_snowfall_peaks.wav";
+        case MusicTrack::aurora_glacier:     return "12_aurora_glacier.wav";
+        default:                             return "01_pre_alpha_overture.wav";
     }
 }
 
 const char* music_track_title(MusicTrack track) noexcept {
     switch (track) {
-        case MusicTrack::morning_meadows:  return "Morning Dew on Silent Hills";
-        case MusicTrack::wooden_hearth:    return "Warmth of Timber & Rain";
-        case MusicTrack::starlight_valley: return "Drifting Beneath Quiet Stars";
-        case MusicTrack::crystal_caverns:  return "Echoes in Deep Stone";
-        case MusicTrack::snowfall_peaks:   return "Where Clouds Touch the Pines";
-        default:                           return "Morning Dew on Silent Hills";
+        case MusicTrack::pre_alpha_overture: return "Zero Point (Pre-Alpha Overture)";
+        case MusicTrack::wooden_hearth:      return "Warmth of Timber & Rain";
+        case MusicTrack::morning_meadows:    return "Morning Dew on Silent Hills";
+        case MusicTrack::birch_breeze:       return "Sunbeams Through Birch Leaves";
+        case MusicTrack::ripples_on_water:   return "Ripples on Still Water";
+        case MusicTrack::amber_sandstone:    return "Amber Wind Over Sandstone";
+        case MusicTrack::starlight_valley:   return "Drifting Beneath Quiet Stars";
+        case MusicTrack::lunar_lanterns:     return "Lanterns on Sleeping Water";
+        case MusicTrack::crystal_caverns:    return "Echoes in Deep Stone";
+        case MusicTrack::ancient_depths:     return "Glowworms in Basalt Vaults";
+        case MusicTrack::snowfall_peaks:     return "Where Clouds Touch the Pines";
+        case MusicTrack::aurora_glacier:     return "Aurora Over Frozen Pines";
+        default:                             return "Zero Point (Pre-Alpha Overture)";
     }
 }
 
@@ -401,8 +433,10 @@ struct SoundBank {
     std::array<std::array<std::vector<AudioClip>, material_sound_action_count>, acoustic_material_count> material_clips{};
     std::array<std::vector<AudioClip>, world_sound_effect_count> effect_clips{};
     std::array<AudioClip, ambience_loop_count> ambience_loops{};
-    std::array<AudioClip, music_track_count> music_overrides{};
+    std::array<std::filesystem::path, music_track_count> music_paths{};
+    std::array<bool, music_track_count> music_overridden_by_pack{};
     std::size_t total_clips = 0;
+    std::size_t music_tracks_resolved = 0;
     std::size_t wav_overrides = 0;
 };
 
@@ -683,6 +717,15 @@ std::filesystem::path resolve_default_assets_dir(const std::filesystem::path& as
     return assets_dir;
 }
 
+bool probe_wav_header_valid(const std::filesystem::path& path) noexcept {
+    try {
+        music::WavMusicStreamer probe;
+        return probe.open(path);
+    } catch (...) {
+        return false;
+    }
+}
+
 void scan_sound_directory_into_bank(const std::filesystem::path& root,
                                     SoundBank& bank,
                                     bool count_as_override) {
@@ -756,16 +799,26 @@ void scan_sound_directory_into_bank(const std::filesystem::path& root,
         }
     }
 
-    // Optional stereo music track overrides in <root>/music/<slug>.wav or <root>/sounds/music/<slug>.wav
+    // Streamed stereo music tracks in <root>/music/ or <root>/sounds/music/:
+    // Accepts both album-numbered `<NN>_<slug>.wav` (e.g. `03_morning_meadows.wav` in `assets/music/`)
+    // and clean `<slug>.wav` (e.g. `morning_meadows.wav` in resource packs!).
     for (const auto& mus_dir : {root / "music", snd_dir / "music"}) {
         if (!std::filesystem::exists(mus_dir, ec)) continue;
         for (std::size_t t = 0; t < music_track_count; ++t) {
             const auto trk = static_cast<MusicTrack>(t);
-            const auto p = mus_dir / (std::string(music_track_slug(trk)) + ".wav");
-            AudioClip loaded;
-            if (std::filesystem::exists(p, ec) && load_wav_file_48k_ex(p, loaded, true, false)) {
-                if (count_as_override) ++bank.wav_overrides;
-                bank.music_overrides[t] = std::move(loaded);
+            const std::array<std::filesystem::path, 2> candidates = {
+                mus_dir / (std::string(music_track_slug(trk)) + ".wav"),
+                mus_dir / music_track_filename(trk)
+            };
+            for (const auto& cand : candidates) {
+                if (std::filesystem::exists(cand, ec) && probe_wav_header_valid(cand)) {
+                    if (count_as_override && !bank.music_overridden_by_pack[t]) {
+                        ++bank.wav_overrides;
+                        bank.music_overridden_by_pack[t] = true;
+                    }
+                    bank.music_paths[t] = cand;
+                    break;
+                }
             }
         }
     }
@@ -780,9 +833,11 @@ void recompute_bank_totals(SoundBank& bank) noexcept {
     for (const auto& lp : bank.ambience_loops) {
         if (!lp.samples.empty()) ++count;
     }
-    for (const auto& mo : bank.music_overrides) {
-        if (!mo.samples.empty()) ++count;
+    std::size_t mus_count = 0;
+    for (const auto& mp : bank.music_paths) {
+        if (!mp.empty()) ++mus_count;
     }
+    bank.music_tracks_resolved = mus_count;
     bank.total_clips = count;
 }
 
@@ -846,6 +901,7 @@ struct AudioEngine::Impl {
 
         auto merged = std::make_shared<SoundBank>(*base_bank_);
         merged->wav_overrides = 0;
+        merged->music_overridden_by_pack.fill(false);
         if (!pack_dir.empty()) {
             scan_sound_directory_into_bank(pack_dir, *merged, true);
         }
@@ -1036,9 +1092,9 @@ AudioClip AudioEngine::render_music_track_offline(MusicTrack track, float max_se
     out.channels = 2;
     if (static_cast<std::size_t>(track) >= music_track_count) return out;
 
-    std::array<AudioClip, music_track_count> empty_overrides{};
+    std::array<std::filesystem::path, music_track_count> empty_paths{};
     auto director = std::make_unique<music::MusicDirector>();
-    director->start_track(track, empty_overrides, true);
+    director->start_track(track, &empty_paths, true);
 
     AudioEnvironmentState env{};
     const std::size_t hard_cap_frames = (max_seconds > 0.0f)
@@ -1054,7 +1110,7 @@ AudioClip AudioEngine::render_music_track_offline(MusicTrack track, float max_se
         const std::size_t chunk = std::min<std::size_t>(512, hard_cap_frames - rendered);
         std::fill(blk_l.begin(), blk_l.begin() + chunk, 0.0f);
         std::fill(blk_r.begin(), blk_r.begin() + chunk, 0.0f);
-        director->render_block(env, empty_overrides, 1.0f, false, blk_l.data(), blk_r.data(), chunk, false);
+        director->render_block(env, &empty_paths, 1.0f, false, blk_l.data(), blk_r.data(), chunk, false);
         for (std::size_t i = 0; i < chunk; ++i) {
             out.samples.push_back(dsp::soft_saturate(dc_l.tick(blk_l[i])));
             out.samples.push_back(dsp::soft_saturate(dc_r.tick(blk_r[i])));
@@ -1147,7 +1203,7 @@ void AudioEngine::mix_stereo(float* out_interleaved_lr, std::size_t frames) noex
 
     const int req_trk = impl_->pending_music_track_.exchange(-1, std::memory_order_acq_rel);
     if (req_trk >= 0 && static_cast<std::size_t>(req_trk) < music_track_count && impl_->music_director_) {
-        impl_->music_director_->start_track(static_cast<MusicTrack>(req_trk), bank.music_overrides, false);
+        impl_->music_director_->start_track(static_cast<MusicTrack>(req_trk), &bank.music_paths, false);
     }
 
     switch (env.reverb) {
@@ -1195,7 +1251,7 @@ void AudioEngine::mix_stereo(float* out_interleaved_lr, std::size_t frames) noex
 
         if (impl_->music_director_) {
             impl_->music_director_->render_block(
-                env, bank.music_overrides, vols.music, is_paused,
+                env, &bank.music_paths, vols.music, is_paused,
                 music_bus_l.data(), music_bus_r.data(), block, true);
         }
 
@@ -1437,13 +1493,25 @@ const AudioClip* AudioEngine::inspect_ambience_loop(AmbienceLoop loop) const noe
     return clip.samples.empty() ? nullptr : &clip;
 }
 
-const AudioClip* AudioEngine::inspect_music_override(MusicTrack track) const noexcept {
+std::size_t AudioEngine::music_tracks_in_bank() const noexcept {
     std::lock_guard lock(impl_->bank_mutex_);
-    if (!impl_->active_bank_) return nullptr;
+    return impl_->active_bank_ ? impl_->active_bank_->music_tracks_resolved : 0;
+}
+
+std::filesystem::path AudioEngine::inspect_music_track_path(MusicTrack track) const {
+    std::lock_guard lock(impl_->bank_mutex_);
+    if (!impl_->active_bank_) return {};
     const auto t = static_cast<std::size_t>(track);
-    if (t >= music_track_count) return nullptr;
-    const auto& clip = impl_->active_bank_->music_overrides[t];
-    return clip.samples.empty() ? nullptr : &clip;
+    if (t >= music_track_count) return {};
+    return impl_->active_bank_->music_paths[t];
+}
+
+bool AudioEngine::has_music_pack_override(MusicTrack track) const noexcept {
+    std::lock_guard lock(impl_->bank_mutex_);
+    if (!impl_->active_bank_) return false;
+    const auto t = static_cast<std::size_t>(track);
+    if (t >= music_track_count) return false;
+    return impl_->active_bank_->music_overridden_by_pack[t];
 }
 
 } // namespace voxgie

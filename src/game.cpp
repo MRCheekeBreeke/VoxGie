@@ -592,14 +592,21 @@ int main(int argc, char** argv) {
         draw_vol_row(7, 262, 275, "audio.ambience", settings.audio_ambience_pct);
         draw_vol_row(8, 316, 329, "audio.ui",       settings.audio_ui_pct);
 
-        text_centered(renderer, 184, 592, 382, i18n.str("audio.hint"), 1, {164, 202, 186, 235});
+        text_centered(renderer, 184, 592, 378, i18n.str("audio.hint"), 1, {164, 202, 186, 235});
         if (sdl_audio.active()) {
             std::string drv_info = "48 KHZ STEREO BINAURAL 3D  /  " +
-                std::to_string(audio_engine.total_clips_generated()) + " WAV SOUNDS  +  5 SCORE TRACKS";
+                std::to_string(audio_engine.total_clips_generated()) + " WAV SOUNDS  +  " +
+                std::to_string(music_track_count) + " OST TRACKS";
             if (audio_engine.external_wav_overrides_loaded() > 0) {
                 drv_info += " (+" + std::to_string(audio_engine.external_wav_overrides_loaded()) + " PACK)";
             }
-            text_centered(renderer, 184, 592, 404, drv_info, 1, {138, 214, 178, 220});
+            text_centered(renderer, 184, 592, 398, drv_info, 1, {138, 214, 178, 220});
+
+            std::string ost_line = "OST: VOXGIE - VOLUME 0: PRE-ALPHA";
+            if (audio_engine.is_music_playing()) {
+                ost_line += "  |  " + std::string(music_track_title(audio_engine.current_music_track()));
+            }
+            text_centered(renderer, 184, 592, 416, ost_line, 1, {186, 232, 208, 220});
         }
 
         ui_button(renderer, 184, 446, 206, 38, i18n.str("audio.test_btn"), 1, UiBtnStyle::accent,

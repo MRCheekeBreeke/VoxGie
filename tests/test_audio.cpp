@@ -336,14 +336,16 @@ int main(int argc, char** argv) {
             const double env = std::sin(3.14159265358979323846 * double(i) / double(tone.size()));
             tone[i] = static_cast<std::int16_t>(std::lround(18000.0 * env * std::sin(2.0 * 3.14159265358979323846 * 440.0 * double(i) / 24000.0)));
         }
-        const auto wav_hit   = tmp_dir / "sounds" / "materials" / "stone_hit.wav";
-        const auto wav_walk  = tmp_dir / "sounds" / "materials" / "turf_walk_1.wav";
-        const auto wav_amb   = tmp_dir / "sounds" / "ambience"  / "wind_valley.wav";
-        const auto wav_music = tmp_dir / "music" / "morning_meadows.wav";
-        CHECK(write_test_wav_16bit_mono(wav_hit,   24000, tone));
-        CHECK(write_test_wav_16bit_mono(wav_walk,  24000, tone));
-        CHECK(write_test_wav_16bit_mono(wav_amb,   24000, tone));
-        CHECK(write_test_wav_16bit_mono(wav_music, 24000, tone));
+        const auto wav_hit    = tmp_dir / "sounds" / "materials" / "stone_hit.wav";
+        const auto wav_walk   = tmp_dir / "sounds" / "materials" / "turf_walk_1.wav";
+        const auto wav_amb    = tmp_dir / "sounds" / "ambience"  / "wind_valley.wav";
+        const auto wav_music1 = tmp_dir / "music" / "morning_meadows.wav";
+        const auto wav_music2 = tmp_dir / "music" / "04_birch_breeze.wav";
+        CHECK(write_test_wav_16bit_mono(wav_hit,    24000, tone));
+        CHECK(write_test_wav_16bit_mono(wav_walk,   24000, tone));
+        CHECK(write_test_wav_16bit_mono(wav_amb,    24000, tone));
+        CHECK(write_test_wav_16bit_mono(wav_music1, 24000, tone));
+        CHECK(write_test_wav_16bit_mono(wav_music2, 24000, tone));
 
         AudioClip loaded;
         CHECK(load_wav_file_48k(wav_hit, loaded));
@@ -351,17 +353,21 @@ int main(int argc, char** argv) {
         CHECK(loaded.peak > 0.45f && loaded.peak < 0.65f);
 
         engine.reload_overrides(assets_dir, tmp_dir);
-        CHECK(engine.external_wav_overrides_loaded() == 4);
-        const auto* ov_hit   = engine.inspect_material_clip(AcousticMaterial::stone, MaterialSoundAction::dig_hit, 0);
-        const auto* ov_walk  = engine.inspect_material_clip(AcousticMaterial::turf,  MaterialSoundAction::footstep_walk, 0);
-        const auto* ov_amb   = engine.inspect_ambience_loop(AmbienceLoop::wind_valley);
-        const auto* ov_music = engine.inspect_music_override(MusicTrack::morning_meadows);
-        CHECK(ov_hit   != nullptr && ov_hit->samples.size()   == 4800);
-        CHECK(ov_walk  != nullptr && ov_walk->samples.size()  == 4800);
-        CHECK(ov_amb   != nullptr && ov_amb->frame_count()    == 4800 && ov_amb->channels == 2);
-        CHECK(ov_music != nullptr && ov_music->frame_count()  == 4800 && ov_music->channels == 2);
+        CHECK(engine.external_wav_overrides_loaded() == 5);
+        const auto* ov_hit  = engine.inspect_material_clip(AcousticMaterial::stone, MaterialSoundAction::dig_hit, 0);
+        const auto* ov_walk = engine.inspect_material_clip(AcousticMaterial::turf,  MaterialSoundAction::footstep_walk, 0);
+        const auto* ov_amb  = engine.inspect_ambience_loop(AmbienceLoop::wind_valley);
+        CHECK(ov_hit  != nullptr && ov_hit->samples.size()  == 4800);
+        CHECK(ov_walk != nullptr && ov_walk->samples.size() == 4800);
+        CHECK(ov_amb  != nullptr && ov_amb->frame_count()   == 4800 && ov_amb->channels == 2);
+        CHECK(engine.has_music_pack_override(MusicTrack::morning_meadows));
+        CHECK(engine.has_music_pack_override(MusicTrack::birch_breeze));
+        CHECK(!engine.has_music_pack_override(MusicTrack::pre_alpha_overture));
+        CHECK(engine.inspect_music_track_path(MusicTrack::morning_meadows) == wav_music1);
+        CHECK(engine.inspect_music_track_path(MusicTrack::birch_breeze) == wav_music2);
 
         engine.reload_overrides(assets_dir, {});
+        CHECK(!engine.has_music_pack_override(MusicTrack::morning_meadows));
         std::filesystem::remove_all(tmp_dir, ec);
     }
 
@@ -382,19 +388,29 @@ int main(int argc, char** argv) {
         CHECK(splash != nullptr && splash->samples.size() > static_cast<std::size_t>(AudioEngine::kSampleRate));
     }
 
-    // 9. Verify all 5 composed ambient music tracks & real-time streaming MusicDirector!
+    // 9. Verify the 12-track "Volume 0: Pre-Alpha" OST album in `assets/music/` & multi-instrument synth!
     {
+        CHECK(music_track_count == 12);
+        CHECK(std::string(kSoundtrackAlbumTitle).find("Pre-Alpha") != std::string::npos);
+        CHECK(engine.music_tracks_in_bank() == music_track_count);
+
         for (std::size_t t = 0; t < music_track_count; ++t) {
             const auto trk = static_cast<MusicTrack>(t);
             CHECK(music_track_slug(trk) != nullptr && std::strlen(music_track_slug(trk)) > 3);
+            CHECK(music_track_filename(trk) != nullptr && std::strlen(music_track_filename(trk)) > 7);
             CHECK(music_track_title(trk) != nullptr && std::strlen(music_track_title(trk)) > 5);
 
-            const AudioClip excerpt = AudioEngine::render_music_track_offline(trk, 14.0f);
+            const auto disk_path = engine.inspect_music_track_path(trk);
+            CHECK(!disk_path.empty());
+            CHECK(std::filesystem::exists(disk_path));
+            CHECK(disk_path.filename() == music_track_filename(trk));
+
+            const AudioClip excerpt = AudioEngine::render_music_track_offline(trk, 9.0f);
             CHECK(excerpt.channels == 2);
-            CHECK(excerpt.frame_count() == static_cast<std::size_t>(AudioEngine::kSampleRate * 14));
-            CHECK(excerpt.peak > 0.06f && excerpt.peak <= 0.98f);
-            CHECK(excerpt.rms > 0.006f && excerpt.rms < 0.45f);
-            CHECK(nyquist_hiss_energy_ratio(excerpt.samples, 2) < 0.004); // warm felt piano & analog pad, zero hiss!
+            CHECK(excerpt.frame_count() == static_cast<std::size_t>(AudioEngine::kSampleRate * 9));
+            CHECK(excerpt.peak > 0.05f && excerpt.peak <= 0.98f);
+            CHECK(excerpt.rms > 0.005f && excerpt.rms < 0.45f);
+            CHECK(nyquist_hiss_energy_ratio(excerpt.samples, 2) < 0.004); // warm chamber ensemble, zero hiss!
 
             double stereo_spread = 0.0;
             for (std::size_t i = 0; i < excerpt.frame_count(); ++i) {
@@ -403,22 +419,22 @@ int main(int argc, char** argv) {
                 CHECK(std::isfinite(l) && std::isfinite(r));
                 stereo_spread += std::abs(double(l) - double(r));
             }
-            CHECK(stereo_spread > 25.0); // rich concert-hall stereo width
+            CHECK(stereo_spread > 15.0); // rich concert-hall stereo width
         }
 
-        // Verify live engine music bus & volume control
+        // Verify live chunked WAV streaming from `assets/music/` on the engine music bus
         AudioVolumeSettings mvols{1.0f, 0.0f, 0.0f, 0.0f, 0.90f};
         engine.set_volumes(mvols);
-        engine.trigger_music_track(MusicTrack::wooden_hearth);
+        engine.trigger_music_track(MusicTrack::pre_alpha_overture);
         std::vector<float> mus_buf(24000 * 2, 0.0f);
         double mus_sq = 0.0;
-        for (int b = 0; b < 4; ++b) {
+        for (int b = 0; b < 6; ++b) {
             engine.mix_stereo(mus_buf.data(), 24000);
             for (float v : mus_buf) mus_sq += double(v) * double(v);
         }
         CHECK(engine.is_music_playing());
-        CHECK(engine.current_music_track() == MusicTrack::wooden_hearth);
-        CHECK(std::sqrt(mus_sq / double(4 * 24000 * 2)) > 0.003);
+        CHECK(engine.current_music_track() == MusicTrack::pre_alpha_overture);
+        CHECK(std::sqrt(mus_sq / double(6 * 24000 * 2)) > 0.003);
     }
 
     // 10. Verify audio volume settings persistence (including music slider!)

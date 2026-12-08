@@ -25,11 +25,18 @@ Place custom resource pack folders inside this `resourcepacks/` directory:
           brook_water.wav
           ...
       music/
-        morning_meadows.wav  (optional stereo WAV override for built-in ambient piano/synth soundtrack)
-        wooden_hearth.wav
+        pre_alpha_overture.wav  (override any of the 12 tracks from `assets/music/` — see `assets/music/README.md`;
+        wooden_hearth.wav        accepts either `<slug>.wav` or numbered `<NN>_<slug>.wav`, e.g. `04_birch_breeze.wav`)
+        morning_meadows.wav
+        birch_breeze.wav
+        ripples_on_water.wav
+        amber_sandstone.wav
         starlight_valley.wav
+        lunar_lanterns.wav
         crystal_caverns.wav
+        ancient_depths.wav
         snowfall_peaks.wav
+        aurora_glacier.wav
       lang/
         ru.lang              (UTF-8 key = value localization overrides)
         en.lang

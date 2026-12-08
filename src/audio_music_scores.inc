@@ -5,7 +5,8 @@ namespace voxgie::music {
 
 namespace pitch {
     // Octave 1
-    inline constexpr std::uint8_t F1 = 29, Fs1 = 30, Gb1 = 30, G1 = 31, Gs1 = 32, Ab1 = 32, A1 = 33, As1 = 34, Bb1 = 34, B1 = 35;
+    inline constexpr std::uint8_t C1 = 24, Cs1 = 25, Db1 = 25, D1 = 26, Ds1 = 27, Eb1 = 27, E1 = 28, F1 = 29,
+                                  Fs1 = 30, Gb1 = 30, G1 = 31, Gs1 = 32, Ab1 = 32, A1 = 33, As1 = 34, Bb1 = 34, B1 = 35;
     // Octave 2
     inline constexpr std::uint8_t C2 = 36, Cs2 = 37, Db2 = 37, D2 = 38, Ds2 = 39, Eb2 = 39, E2 = 40, F2 = 41,
                                   Fs2 = 42, Gb2 = 42, G2 = 43, Gs2 = 44, Ab2 = 44, A2 = 45, As2 = 46, Bb2 = 46, B2 = 47;
@@ -86,6 +87,35 @@ struct ScoreBuilder {
             const float pan = (i % 2 == 0) ? -0.18f : 0.18f;
             n(bar_beat + static_cast<float>(i) * 0.5f, 1.4f, seq[static_cast<std::size_t>(i)],
               vel * accent, inst, pan);
+        }
+    }
+
+    // Warm fingerstyle acoustic guitar 4/4 pattern (8 eighth-notes per bar)
+    void gtr_pick4(float bar_beat, std::uint8_t bass, std::uint8_t p1, std::uint8_t p2, std::uint8_t p3,
+                   float vel, float pan = -0.16f) {
+        const std::array<std::uint8_t, 8> seq = {bass, p1, p2, p1, p3, p1, p2, p1};
+        for (int i = 0; i < 8; ++i) {
+            const float acc = (i == 0) ? 1.08f : ((i == 4) ? 0.96f : (i % 2 == 0 ? 0.88f : 0.76f));
+            n(bar_beat + static_cast<float>(i) * 0.5f, (i == 0 ? 2.6f : 1.1f),
+              seq[static_cast<std::size_t>(i)], vel * acc, Instrument::acoustic_guitar, pan);
+        }
+    }
+
+    void cello(float beat, float dur, std::uint8_t midi, float vel, float pan = 0.18f) {
+        n(beat, dur, midi, vel, Instrument::solo_cello, pan);
+    }
+
+    void flute(float beat, float dur, std::uint8_t midi, float vel, float pan = -0.14f) {
+        n(beat, dur, midi, vel, Instrument::wooden_flute, pan);
+    }
+
+    void marimba_ost4(float bar_beat, std::uint8_t p0, std::uint8_t p1, std::uint8_t p2, std::uint8_t p3, float vel) {
+        const std::array<std::uint8_t, 8> seq = {p0, p1, p2, p3, p0, p1, p3, p2};
+        for (int i = 0; i < 8; ++i) {
+            const float acc = (i == 0 || i == 4) ? 1.00f : 0.78f;
+            const float pan = (i % 2 == 0) ? -0.22f : 0.22f;
+            n(bar_beat + static_cast<float>(i) * 0.5f, 0.9f, seq[static_cast<std::size_t>(i)],
+              vel * acc, Instrument::marimba, pan);
         }
     }
 
@@ -1166,13 +1196,1198 @@ inline ScorePiece compose_snowfall_peaks() {
     return b.finish();
 }
 
+// ============================================================================
+// ALBUM TRACK 01: "Zero Point (Pre-Alpha Overture)" (Bb Lydian / Gm, 4/4, ~62 BPM)
+// Title theme of "VoxGie - Volume 0: Pre-Alpha": Vintage Rhodes, Fingerstyle
+// Guitar, Felt Piano, Singing Cello & Wooden Alto Flute (~1:52)
+// ============================================================================
+inline ScorePiece compose_pre_alpha_overture() {
+    using namespace pitch;
+    ScoreBuilder b;
+    b.p.id = MusicTrack::pre_alpha_overture;
+    b.p.slug = "pre_alpha_overture";
+    b.p.title = "Zero Point (Pre-Alpha Overture)";
+    b.p.hall_wet = 0.35f;
+    b.p.tail_seconds = 6.2f;
+
+    b.tempo(0.0f,  58.0f);
+    b.tempo(16.0f, 62.0f);
+    b.tempo(48.0f, 64.0f);
+    b.tempo(64.0f, 66.0f);
+    b.tempo(88.0f, 60.0f);
+    b.tempo(96.0f, 52.0f);
+
+    // --- INTRO (Bars 1..4, beats 0..16): Warm Vintage Suitcase Rhodes & dawn bells ---
+    // Bbmaj9(#11) [Lydian E4!] -> Fadd9/A -> Gm11 -> Ebadd9
+    b.ped(0.0f, 4.0f);
+    b.roll(0.0f, 3.8f, {Bb2, F3, A3, C4, E4}, 0.42f, 0.07f, Instrument::vintage_rhodes);
+    b.n(2.5f, 2.2f, F5, 0.28f, Instrument::celesta, 0.22f);
+
+    b.ped(4.0f, 8.0f);
+    b.roll(4.0f, 3.8f, {A2, F3, C4, G4}, 0.40f, 0.07f, Instrument::vintage_rhodes);
+    b.n(6.5f, 2.2f, A5, 0.27f, Instrument::celesta, -0.22f);
+
+    b.ped(8.0f, 12.0f);
+    b.roll(8.0f, 3.8f, {G2, D3, Bb3, C4, F4}, 0.42f, 0.07f, Instrument::vintage_rhodes);
+    b.n(10.5f, 2.2f, D5, 0.32f, Instrument::harp_harm, 0.18f);
+
+    b.ped(12.0f, 16.0f);
+    b.roll(12.0f, 3.8f, {Eb2, Bb2, G3, D4, F4}, 0.42f, 0.07f, Instrument::vintage_rhodes);
+    b.n(14.0f, 2.0f, C5, 0.34f, Instrument::harp_harm, -0.18f);
+
+    // --- SECTION A (Bars 5..12, beats 16..48): Fingerstyle Guitar + Felt Piano Theme ---
+    // Bar 5 (16..20): Bbmaj9(#11)
+    b.ped(16.0f, 20.0f);
+    b.gtr_pick4(16.0f, Bb2, F3, C4, D4, 0.42f, -0.20f);
+    b.n(16.5f, 1.5f, F4, 0.52f);
+    b.n(18.0f, 1.0f, C5, 0.56f);
+    b.n(19.0f, 1.2f, D5, 0.60f);
+
+    // Bar 6 (20..24): Fadd9/A — Lydian E5 shimmer!
+    b.ped(20.0f, 24.0f);
+    b.gtr_pick4(20.0f, A2, F3, C4, G4, 0.40f, -0.20f);
+    b.roll(20.0f, 2.2f, {A4, E5}, 0.62f, 0.05f);
+    b.n(22.5f, 1.5f, C5, 0.54f);
+
+    // Bar 7 (24..28): Gm11
+    b.ped(24.0f, 28.0f);
+    b.gtr_pick4(24.0f, G2, D3, Bb3, F4, 0.42f, -0.20f);
+    b.n(24.0f, 1.5f, D5, 0.58f);
+    b.n(25.5f, 0.5f, F5, 0.56f);
+    b.n(26.0f, 2.0f, G5, 0.63f);
+
+    // Bar 8 (28..32): Ebadd9 -> Fsus4
+    b.ped(28.0f, 32.0f);
+    b.gtr_pick4(28.0f, Eb2, Bb2, G3, F4, 0.41f, -0.20f);
+    b.n(28.0f, 2.0f, F5, 0.58f);
+    b.n(30.0f, 2.0f, D5, 0.52f);
+    b.roll(30.0f, 1.9f, {F3, Bb3, C4}, 0.36f, 0.05f, Instrument::vintage_rhodes);
+
+    // Bars 9..12 (32..48): Solo Cello enters warmly beneath answering phrase!
+    b.pad(32.0f, 15.5f, {Bb2, F3, D4}, 0.28f);
+
+    // Bar 9 (32..36): Bbmaj9
+    b.ped(32.0f, 36.0f);
+    b.gtr_pick4(32.0f, Bb2, F3, C4, D4, 0.43f, -0.20f);
+    b.cello(32.0f, 3.8f, Bb2, 0.48f, 0.22f);
+    b.n(32.5f, 1.5f, F5, 0.58f);
+    b.n(34.0f, 1.0f, G5, 0.60f);
+    b.n(35.0f, 1.0f, A5, 0.65f);
+
+    // Bar 10 (36..40): Dm7/A
+    b.ped(36.0f, 40.0f);
+    b.gtr_pick4(36.0f, A2, F3, C4, D4, 0.42f, -0.20f);
+    b.cello(36.0f, 3.8f, A2, 0.46f, 0.22f);
+    b.roll(36.0f, 2.2f, {C5, G5}, 0.62f, 0.05f);
+    b.n(38.5f, 1.5f, F5, 0.56f);
+
+    // Bar 11 (40..44): Ebmaj9
+    b.ped(40.0f, 44.0f);
+    b.gtr_pick4(40.0f, Eb2, Bb2, G3, D4, 0.43f, -0.20f);
+    b.cello(40.0f, 3.8f, G3, 0.50f, 0.22f);
+    b.n(40.0f, 2.0f, D5, 0.58f);
+    b.n(42.0f, 2.0f, C5, 0.55f);
+
+    // Bar 12 (44..48): Cm9 -> F9sus4
+    b.ped(44.0f, 48.0f);
+    b.lh_flow4(44.0f, C2, G2, Eb3, Bb3, 0.39f);
+    b.cello(44.0f, 2.0f, Eb3, 0.48f, 0.22f);
+    b.cello(46.0f, 2.0f, F3,  0.50f, 0.22f);
+    b.roll(46.0f, 1.9f, {F2, C3, G3, Bb3, C4}, 0.44f, 0.05f, Instrument::vintage_rhodes);
+
+    // --- SECTION B (Bars 13..20, beats 48..80): Horizon Blossom — Alto Flute & Full Chamber ---
+    b.pad(48.0f, 7.6f, {G2,  D3,  Bb3, F4}, 0.44f); // Gm11
+    b.pad(56.0f, 7.6f, {Eb2, Bb2, G3,  D4}, 0.46f); // Ebmaj9
+    b.pad(64.0f, 7.6f, {Bb1, F2,  D3,  A3}, 0.48f); // Bbmaj9
+    b.pad(72.0f, 7.6f, {Eb2, Bb2, Gb3, C4}, 0.44f); // Ebm6 -> F9sus4
+
+    // Bar 13 (48..52): Gm11 — Wooden Alto Flute takes flight!
+    b.lh_flow4(48.0f, G2, D3, Bb3, F4, 0.40f);
+    b.flute(48.5f, 1.5f, D5, 0.56f, -0.15f);
+    b.flute(50.0f, 2.0f, F5, 0.60f, -0.15f);
+    b.cello(48.0f, 3.8f, G3, 0.50f,  0.22f);
+
+    // Bar 14 (52..56): Dm9/F
+    b.lh_flow4(52.0f, F2, C3, A3, E4, 0.40f);
+    b.flute(52.0f, 2.2f, A5, 0.64f, -0.15f);
+    b.flute(54.5f, 1.5f, G5, 0.58f, -0.15f);
+    b.cello(52.0f, 3.8f, F3, 0.50f,  0.22f);
+
+    // Bar 15 (56..60): Ebmaj9
+    b.lh_flow4(56.0f, Eb2, Bb2, G3, D4, 0.42f);
+    b.flute(56.0f, 2.0f, F5, 0.60f, -0.15f);
+    b.flute(58.0f, 2.0f, D5, 0.56f, -0.15f);
+    b.n(57.0f, 2.2f, Bb5, 0.30f, Instrument::vibraphone, 0.25f);
+    b.cello(56.0f, 3.8f, Eb3, 0.52f, 0.22f);
+
+    // Bar 16 (60..64): Bbadd9/D -> Cm7
+    b.lh_flow4(60.0f, D2, Bb2, F3, C4, 0.40f);
+    b.flute(60.0f, 2.0f, C5,  0.54f, -0.15f);
+    b.flute(62.0f, 2.0f, D5,  0.56f, -0.15f);
+    b.cello(60.0f, 3.8f, D3,  0.48f,  0.22f);
+
+    // Bar 17 (64..68): Radiant Pre-Alpha Peak on Bbmaj9(#11)!
+    b.lh_flow4(64.0f, Bb1, F2, D3, A3, 0.44f);
+    b.roll(64.0f, 2.0f, {C5, E5, A5}, 0.66f, 0.05f);
+    b.flute(64.2f, 2.0f, A5, 0.62f, -0.14f);
+    b.n(66.0f, 2.0f, G5, 0.62f);
+    b.n(64.5f, 2.5f, C6, 0.28f, Instrument::celesta, 0.28f);
+
+    // Bar 18 (68..72): Fadd9/A
+    b.lh_flow4(68.0f, A1, F2, C3, G3, 0.42f);
+    b.n(68.0f, 2.0f, F5, 0.60f);
+    b.n(70.0f, 2.0f, C5, 0.55f);
+    b.cello(68.0f, 3.8f, C4, 0.52f, 0.22f);
+
+    // Bar 19 (72..76): Bittersweet minor-iv Ebm6 (Eb - Bb - Gb - C - F)!
+    b.lh_flow4(72.0f, Eb2, Bb2, Gb3, C4, 0.42f);
+    b.roll(72.0f, 2.2f, {Gb4, C5, F5}, 0.60f, 0.06f);
+    b.n(74.5f, 1.5f, D5, 0.54f);
+    b.cello(72.0f, 3.8f, Gb3, 0.50f, 0.22f);
+
+    // Bar 20 (76..80): F9sus4 -> F7(b9) gentle resolution
+    b.ped(76.0f, 80.0f);
+    b.roll(76.0f, 3.8f, {F2, C3, G3, Bb3, Eb4}, 0.46f, 0.06f, Instrument::vintage_rhodes);
+    b.n(78.0f, 2.0f, C5, 0.50f);
+
+    // --- CODA (Bars 21..26, beats 80..104): Returning to the quiet first block ---
+    b.pad(80.0f, 15.5f, {Bb2, F3, D4}, 0.30f);
+
+    b.ped(80.0f, 84.0f);
+    b.gtr_pick4(80.0f, Bb2, F3, C4, D4, 0.36f, -0.18f);
+    b.n(81.0f, 2.5f, F5, 0.46f);
+
+    b.ped(84.0f, 88.0f);
+    b.gtr_pick4(84.0f, A2, F3, C4, E4, 0.34f, -0.18f);
+    b.n(85.0f, 2.5f, E5, 0.44f); // Lydian farewell!
+
+    b.ped(88.0f, 92.0f);
+    b.roll(88.0f, 3.8f, {Eb2, Bb2, G3, D4, F4}, 0.36f, 0.07f, Instrument::vintage_rhodes);
+    b.n(90.0f, 2.2f, D5, 0.36f, Instrument::harp_harm, 0.20f);
+
+    b.ped(92.0f, 96.0f);
+    b.roll(92.0f, 3.8f, {Eb2, Bb2, Gb3, C4}, 0.34f, 0.07f, Instrument::vintage_rhodes);
+    b.n(94.0f, 2.0f, C5, 0.40f);
+
+    // Final 2 bars (96..104): Glowing Bbmaj9(#11) chord into horizon silence
+    b.ped(96.0f, 104.0f);
+    b.roll(96.0f, 7.8f, {Bb1, F2, D3, A3, C4, E4, F4, D5}, 0.38f, 0.09f);
+    b.n(99.0f,  4.5f, A5, 0.26f, Instrument::celesta, -0.22f);
+    b.n(101.0f, 4.0f, F6, 0.22f, Instrument::celesta,  0.24f);
+
+    return b.finish();
+}
+
+// ============================================================================
+// ALBUM TRACK 04: "Sunbeams Through Birch Leaves" (A Major / F#m, 4/4, ~68 BPM)
+// Woodlands, birch & oak groves: Acoustic Guitar, Wooden Flute, Marimba & Piano (~1:46)
+// ============================================================================
+inline ScorePiece compose_birch_breeze() {
+    using namespace pitch;
+    ScoreBuilder b;
+    b.p.id = MusicTrack::birch_breeze;
+    b.p.slug = "birch_breeze";
+    b.p.title = "Sunbeams Through Birch Leaves";
+    b.p.hall_wet = 0.29f;
+    b.p.tail_seconds = 5.4f;
+
+    b.tempo(0.0f,  65.0f);
+    b.tempo(16.0f, 68.0f);
+    b.tempo(64.0f, 70.0f);
+    b.tempo(96.0f, 64.0f);
+    b.tempo(104.0f, 55.0f);
+
+    // --- INTRO (Bars 1..4, beats 0..16): Dappled sunlight on Fingerstyle Guitar & Marimba ---
+    b.ped(0.0f, 4.0f);
+    b.gtr_pick4(0.0f, A2, E3, B3, Cs4, 0.44f, -0.18f);
+    b.n(2.0f, 1.5f, E5, 0.28f, Instrument::marimba, 0.22f);
+    b.n(3.0f, 1.5f, B4, 0.25f, Instrument::marimba, 0.16f);
+
+    b.ped(4.0f, 8.0f);
+    b.gtr_pick4(4.0f, Gs2, E3, B3, Fs4, 0.42f, -0.18f);
+    b.n(6.0f, 1.5f, Gs4, 0.26f, Instrument::marimba, 0.20f);
+
+    b.ped(8.0f, 12.0f);
+    b.gtr_pick4(8.0f, Fs2, Cs3, A3, E4, 0.43f, -0.18f);
+    b.n(10.0f, 1.5f, Cs5, 0.28f, Instrument::marimba, -0.18f);
+
+    b.ped(12.0f, 16.0f);
+    b.gtr_pick4(12.0f, D2, A2, Fs3, E4, 0.43f, -0.18f);
+    b.n(14.0f, 1.8f, A4, 0.30f, Instrument::harp_harm, 0.22f);
+
+    // --- SECTION A (Bars 5..12, beats 16..48): Wooden Flute & Guitar Woodland Walk ---
+    // Bar 5 (16..20): Amaj9
+    b.ped(16.0f, 20.0f);
+    b.gtr_pick4(16.0f, A2, E3, B3, Cs4, 0.44f, -0.20f);
+    b.flute(16.5f, 1.5f, Cs5, 0.56f, 0.14f);
+    b.flute(18.0f, 1.0f, E5,  0.60f, 0.14f);
+    b.flute(19.0f, 1.2f, Fs5, 0.62f, 0.14f);
+
+    // Bar 6 (20..24): Eadd9/G#
+    b.ped(20.0f, 24.0f);
+    b.gtr_pick4(20.0f, Gs2, E3, B3, E4, 0.42f, -0.20f);
+    b.flute(20.0f, 2.2f, E5, 0.58f, 0.14f);
+    b.flute(22.5f, 1.5f, B4, 0.52f, 0.14f);
+    b.n(21.0f, 1.5f, Gs5, 0.36f);
+
+    // Bar 7 (24..28): F#m11
+    b.ped(24.0f, 28.0f);
+    b.gtr_pick4(24.0f, Fs2, Cs3, A3, E4, 0.43f, -0.20f);
+    b.flute(24.0f, 1.5f, Cs5, 0.56f, 0.14f);
+    b.flute(25.5f, 0.5f, E5,  0.54f, 0.14f);
+    b.flute(26.0f, 2.0f, A5,  0.64f, 0.14f);
+
+    // Bar 8 (28..32): Dmaj9 -> E6
+    b.ped(28.0f, 32.0f);
+    b.gtr_pick4(28.0f, D2, A2, Fs3, Cs4, 0.43f, -0.20f);
+    b.flute(28.0f, 2.0f, Gs5, 0.58f, 0.14f);
+    b.flute(30.0f, 2.0f, Fs5, 0.54f, 0.14f);
+    b.roll(30.0f, 1.8f, {E3, B3, Gs4}, 0.40f, 0.05f);
+
+    // Bars 9..12 (32..48): Felt Piano & Marimba answer the Flute!
+    b.marimba_ost4(32.0f, A3, E4, B4, Cs5, 0.28f);
+    b.lh_flow4(32.0f, A2, E3, B3, Cs4, 0.38f);
+    b.n(32.0f, 1.5f, E5,  0.58f);
+    b.n(33.5f, 0.5f, Fs5, 0.56f);
+    b.n(34.0f, 2.0f, Gs5, 0.62f);
+
+    b.marimba_ost4(36.0f, Gs3, E4, B4, E5, 0.27f);
+    b.lh_flow4(36.0f, Gs2, E3, B3, E4, 0.37f);
+    b.n(36.0f, 2.0f, E5,  0.56f);
+    b.n(38.0f, 2.0f, Cs5, 0.52f);
+
+    b.marimba_ost4(40.0f, Fs3, Cs4, A4, E5, 0.28f);
+    b.lh_flow4(40.0f, Fs2, Cs3, A3, E4, 0.38f);
+    b.roll(40.0f, 2.0f, {A4, E5}, 0.60f, 0.05f);
+    b.n(42.0f, 2.0f, Cs5, 0.54f);
+
+    b.marimba_ost4(44.0f, D3, A3, Fs4, Cs5, 0.28f);
+    b.lh_flow4(44.0f, D2, A2, Fs3, Cs4, 0.38f);
+    b.n(44.0f, 2.0f, B4,  0.54f);
+    b.n(46.0f, 2.0f, Cs5, 0.52f);
+
+    // --- SECTION B (Bars 13..20, beats 48..80): Fresh Mixolydian Woodland Breeze ---
+    // Gadd9 (natural G!) -> D/F# -> Bm9 -> E9sus4 -> F#m11 -> Dmaj9 -> Dm6 -> Amaj9
+    b.pad(48.0f, 7.6f, {G2,  D3,  A3,  B3},  0.42f); // Gadd9 breeze!
+    b.pad(56.0f, 7.6f, {B1,  Fs2, D3,  A3},  0.44f); // Bm9 -> E9sus4
+    b.pad(64.0f, 7.6f, {Fs2, Cs3, A3,  E4},  0.46f); // F#m11 -> Dmaj9
+    b.pad(72.0f, 7.6f, {D2,  A2,  B3,  F4},  0.42f); // Dm6 -> E7sus4
+
+    // Bar 13 (48..52): Gadd9 (G - D - A - B)
+    b.gtr_pick4(48.0f, G2, D3, A3, B3, 0.44f, -0.20f);
+    b.flute(48.0f, 2.2f, G5,  0.62f, 0.14f);
+    b.flute(50.5f, 1.5f, Fs5, 0.56f, 0.14f);
+    b.cello(48.0f, 3.8f, G3,  0.48f, 0.22f);
+
+    // Bar 14 (52..56): Dadd9/F#
+    b.gtr_pick4(52.0f, Fs2, D3, A3, E4, 0.42f, -0.20f);
+    b.flute(52.0f, 2.0f, E5, 0.58f, 0.14f);
+    b.flute(54.0f, 2.0f, D5, 0.54f, 0.14f);
+    b.cello(52.0f, 3.8f, Fs3, 0.46f, 0.22f);
+
+    // Bar 15 (56..60): Bm11
+    b.lh_flow4(56.0f, B1, Fs2, D3, A3, 0.40f);
+    b.n(56.0f, 1.5f, D5,  0.58f);
+    b.n(57.5f, 0.5f, E5,  0.56f);
+    b.n(58.0f, 2.0f, Fs5, 0.62f);
+    b.cello(56.0f, 3.8f, B2, 0.48f, 0.22f);
+
+    // Bar 16 (60..64): E9sus4
+    b.lh_flow4(60.0f, E2, B2, Fs3, A3, 0.40f);
+    b.roll(60.0f, 2.0f, {A4, E5}, 0.58f, 0.05f);
+    b.n(62.0f, 2.0f, Gs4, 0.52f);
+
+    // Bar 17 (64..68): F#m11 — Soaring flute & piano unison octave!
+    b.lh_flow4(64.0f, Fs2, Cs3, A3, E4, 0.42f);
+    b.flute(64.0f, 2.0f, A5,  0.64f, 0.14f);
+    b.n(64.0f, 2.0f, A4, 0.54f);
+    b.flute(66.0f, 2.0f, Gs5, 0.58f, 0.14f);
+    b.n(66.0f, 2.0f, Gs4, 0.50f);
+
+    // Bar 18 (68..72): Dmaj9
+    b.lh_flow4(68.0f, D2, A2, Fs3, Cs4, 0.41f);
+    b.flute(68.0f, 2.0f, Fs5, 0.60f, 0.14f);
+    b.flute(70.0f, 2.0f, E5,  0.56f, 0.14f);
+    b.n(69.0f, 2.0f, A5, 0.28f, Instrument::celesta, -0.24f);
+
+    // Bar 19 (72..76): Tender Dm6 (D - A - B - F natural)!
+    b.lh_flow4(72.0f, D2, A2, B3, F4, 0.40f);
+    b.roll(72.0f, 2.2f, {B4, F5}, 0.58f, 0.05f);
+    b.n(74.5f, 1.5f, E5, 0.54f);
+    b.cello(72.0f, 3.8f, D3, 0.48f, 0.22f);
+
+    // Bar 20 (76..80): E9sus4 -> E7
+    b.ped(76.0f, 80.0f);
+    b.gtr_pick4(76.0f, E2, B2, Fs3, A3, 0.38f, -0.20f);
+    b.n(76.5f, 2.0f, Cs5, 0.52f);
+    b.n(78.5f, 1.5f, B4,  0.48f);
+
+    // --- CODA (Bars 21..28, beats 80..112): Sunbeams fading through canopy ---
+    b.pad(80.0f, 15.5f, {A2, E3, Cs4}, 0.28f);
+
+    b.ped(80.0f, 84.0f);
+    b.gtr_pick4(80.0f, A2, E3, B3, Cs4, 0.38f, -0.18f);
+    b.flute(81.0f, 2.8f, E5, 0.50f, 0.14f);
+
+    b.ped(84.0f, 88.0f);
+    b.gtr_pick4(84.0f, D2, A2, Fs3, Cs4, 0.36f, -0.18f);
+    b.flute(85.0f, 2.8f, Cs5, 0.46f, 0.14f);
+
+    b.ped(88.0f, 92.0f);
+    b.gtr_pick4(88.0f, Fs2, Cs3, A3, E4, 0.35f, -0.18f);
+    b.n(89.5f, 2.0f, E5, 0.26f, Instrument::marimba, 0.20f);
+
+    b.ped(92.0f, 96.0f);
+    b.gtr_pick4(92.0f, D2, A2, F3, B3, 0.34f, -0.18f); // Dm6 whisper
+    b.n(93.5f, 2.0f, B4, 0.38f);
+
+    b.ped(96.0f, 104.0f);
+    b.gtr_pick4(96.0f, A2, E3, B3, Cs4, 0.33f, -0.18f);
+    b.n(98.0f, 3.0f, Cs5, 0.36f, Instrument::harp_harm, 0.20f);
+    b.n(101.0f, 3.0f, E5, 0.32f, Instrument::harp_harm, -0.20f);
+
+    b.ped(104.0f, 112.0f);
+    b.roll(104.0f, 7.8f, {A1, E2, B2, Cs3, E3, A3, Cs4, E4, A4}, 0.36f, 0.08f, Instrument::acoustic_guitar);
+    b.n(107.0f, 4.5f, E5, 0.24f, Instrument::celesta, 0.22f);
+    b.n(109.0f, 4.0f, A5, 0.21f, Instrument::celesta, -0.20f);
+
+    return b.finish();
+}
+
+// ============================================================================
+// ALBUM TRACK 05: "Ripples on Still Water" (Eb Major / Cm9, 6/4, ~66 BPM)
+// Rivers, lakes, shorelines & reflections: Tremolo Vibraphone, Vintage Rhodes,
+// Felt Piano, Harp Harmonics & Singing Cello (~1:48)
+// ============================================================================
+inline ScorePiece compose_ripples_on_water() {
+    using namespace pitch;
+    ScoreBuilder b;
+    b.p.id = MusicTrack::ripples_on_water;
+    b.p.slug = "ripples_on_water";
+    b.p.title = "Ripples on Still Water";
+    b.p.hall_wet = 0.37f;
+    b.p.tail_seconds = 6.2f;
+
+    b.tempo(0.0f,  62.0f);
+    b.tempo(18.0f, 66.0f);
+    b.tempo(54.0f, 68.0f);
+    b.tempo(90.0f, 60.0f);
+    b.tempo(96.0f, 52.0f);
+
+    // Helper for 6/4 bar (two gentle 3-beat water swells per bar!)
+    auto water_bar6 = [&](float bar, std::uint8_t bass,
+                          std::uint8_t v1, std::uint8_t v2, std::uint8_t v3, float vel) {
+        b.ped(bar, bar + 6.0f);
+        b.n(bar + 0.0f, 5.6f, bass, vel * 1.02f);
+        b.roll(bar + 1.0f, 2.6f, {v1, v2, v3}, vel * 0.84f, 0.06f, Instrument::vibraphone);
+        b.n(bar + 3.0f, 2.6f, v1, vel * 0.72f, Instrument::vintage_rhodes, -0.18f);
+        b.n(bar + 4.0f, 2.0f, v2, vel * 0.74f, Instrument::vintage_rhodes,  0.18f);
+        b.n(bar + 5.0f, 1.5f, v3, vel * 0.70f, Instrument::harp_harm, 0.0f);
+    };
+
+    // --- INTRO (Bars 1..3, beats 0..18): Shimmering Vibraphone & Rhodes reflections ---
+    water_bar6(0.0f,  Eb2, Bb3, F4, G4,  0.38f); // Ebmaj9
+    water_bar6(6.0f,  C2,  Bb3, D4, G4,  0.37f); // Cm9
+    water_bar6(12.0f, Ab1, Eb3, C4, G4,  0.38f); // Abmaj9
+
+    // --- SECTION A (Bars 4..9, beats 18..54): Felt Piano Water Melody ---
+    // Bar 4 (18..24): Ebmaj9
+    water_bar6(18.0f, Eb2, Bb3, F4, G4, 0.40f);
+    b.n(18.5f, 2.0f, Bb4, 0.56f);
+    b.n(21.0f, 1.5f, C5,  0.58f);
+    b.n(22.5f, 1.5f, D5,  0.60f);
+
+    // Bar 5 (24..30): Bbadd9/D
+    water_bar6(24.0f, D2, Bb3, C4, F4, 0.39f);
+    b.roll(24.0f, 3.0f, {F4, F5}, 0.62f, 0.05f);
+    b.n(27.0f, 3.0f, Eb5, 0.58f);
+
+    // Bar 6 (30..36): Cm11
+    water_bar6(30.0f, C2, G3, Bb3, F4, 0.40f);
+    b.n(30.0f, 2.0f, D5,  0.58f);
+    b.n(32.0f, 1.0f, C5,  0.55f);
+    b.n(33.0f, 3.0f, G4,  0.54f);
+
+    // Bar 7 (36..42): Abmaj7(#11) [Ab - Eb - G - C - D]
+    water_bar6(36.0f, Ab1, Eb3, G3, C4, 0.41f);
+    b.roll(36.0f, 3.0f, {C5, G5}, 0.64f, 0.06f);
+    b.n(39.0f, 3.0f, F5, 0.58f);
+
+    // Bar 8 (42..48): Fm9
+    water_bar6(42.0f, F2, C4, Eb4, G4, 0.40f);
+    b.n(42.0f, 2.0f, Eb5, 0.58f);
+    b.n(44.0f, 1.0f, D5,  0.55f);
+    b.n(45.0f, 3.0f, C5,  0.54f);
+
+    // Bar 9 (48..54): Bb9sus4 -> Bb7
+    water_bar6(48.0f, Bb1, F3, Ab3, C4, 0.39f);
+    b.n(48.0f, 3.0f, C5,  0.54f);
+    b.n(51.0f, 3.0f, Bb4, 0.50f);
+
+    // --- SECTION B (Bars 10..15, beats 54..90): Solo Cello Cantilena over Deep Lake ---
+    b.pad(54.0f, 17.5f, {C2,  G2,  Eb3, Bb3}, 0.44f);
+    b.pad(72.0f, 17.5f, {Ab1, Eb2, C3,  G3},  0.46f);
+
+    // Bar 10 (54..60): Cm9 — Solo Cello sings!
+    water_bar6(54.0f, C2, G3, Bb3, D4, 0.41f);
+    b.cello(54.0f, 3.0f, G3,  0.56f, 0.20f);
+    b.cello(57.0f, 3.0f, C4,  0.62f, 0.20f);
+    b.n(55.5f, 2.5f, G5, 0.34f, Instrument::vibraphone, -0.24f);
+
+    // Bar 11 (60..66): Gm7/Bb
+    water_bar6(60.0f, Bb1, F3, Bb3, D4, 0.40f);
+    b.cello(60.0f, 3.0f, Bb3, 0.58f, 0.20f);
+    b.cello(63.0f, 3.0f, F3,  0.52f, 0.20f);
+    b.n(61.5f, 2.5f, F5, 0.52f);
+
+    // Bar 12 (66..72): Abmaj9
+    water_bar6(66.0f, Ab1, Eb3, G3, Bb3, 0.42f);
+    b.cello(66.0f, 3.0f, Eb3, 0.54f, 0.20f);
+    b.cello(69.0f, 3.0f, G3,  0.56f, 0.20f);
+    b.roll(66.0f, 3.0f, {Bb4, Eb5, Bb5}, 0.62f, 0.06f);
+    b.n(69.0f, 3.0f, G5, 0.58f);
+
+    // Bar 13 (72..78): Ebmaj9/G
+    water_bar6(72.0f, G1, Eb3, Bb3, D4, 0.41f);
+    b.cello(72.0f, 6.0f, Bb3, 0.56f, 0.20f);
+    b.n(72.0f, 3.0f, F5,  0.58f);
+    b.n(75.0f, 3.0f, Eb5, 0.56f);
+
+    // Bar 14 (78..84): Minor-iv Abm6 (Ab - Eb - Cb[B3] - F4) — nostalgic reflection!
+    water_bar6(78.0f, Ab1, Eb3, B3, F4, 0.41f);
+    b.cello(78.0f, 3.0f, B3,  0.54f, 0.20f);
+    b.cello(81.0f, 3.0f, Ab3, 0.52f, 0.20f);
+    b.roll(78.0f, 3.0f, {B4, F5}, 0.58f, 0.06f);
+    b.n(81.0f, 3.0f, Eb5, 0.54f);
+
+    // Bar 15 (84..90): Bb9sus4
+    water_bar6(84.0f, Bb1, F3, Ab3, C4, 0.39f);
+    b.cello(84.0f, 6.0f, F3, 0.48f, 0.20f);
+    b.n(84.0f, 3.0f, D5, 0.52f);
+    b.n(87.0f, 3.0f, C5, 0.48f);
+
+    // --- CODA (Bars 16..18, beats 90..108): Still glass surface ---
+    water_bar6(90.0f, Eb2, Bb3, F4, G4, 0.34f);
+    b.n(92.0f, 3.5f, Bb5, 0.28f, Instrument::celesta, 0.25f);
+
+    water_bar6(96.0f, Ab1, Eb3, B3, F4, 0.32f);
+    b.n(98.0f, 3.5f, F5, 0.26f, Instrument::celesta, -0.25f);
+
+    b.ped(102.0f, 108.0f);
+    b.roll(102.0f, 6.0f, {Eb2, Bb2, G3, Bb3, F4, G4, Eb5}, 0.36f, 0.08f, Instrument::vibraphone);
+    b.n(104.5f, 4.0f, Bb5, 0.24f, Instrument::celesta, 0.22f);
+    b.n(106.0f, 4.0f, Eb6, 0.21f, Instrument::celesta, -0.20f);
+
+    return b.finish();
+}
+
+// ============================================================================
+// ALBUM TRACK 06: "Amber Wind Over Sandstone" (D Mixolydian, 4/4, ~58 BPM)
+// Canyons, desert dunes, mesas & warm sunsets: Rosewood Marimba, Acoustic
+// Guitar, Wooden Alto Flute, Solo Cello & Warm Pad (~1:50)
+// ============================================================================
+inline ScorePiece compose_amber_sandstone() {
+    using namespace pitch;
+    ScoreBuilder b;
+    b.p.id = MusicTrack::amber_sandstone;
+    b.p.slug = "amber_sandstone";
+    b.p.title = "Amber Wind Over Sandstone";
+    b.p.hall_wet = 0.38f;
+    b.p.tail_seconds = 6.0f;
+
+    b.tempo(0.0f,  56.0f);
+    b.tempo(16.0f, 58.0f);
+    b.tempo(48.0f, 60.0f);
+    b.tempo(80.0f, 55.0f);
+    b.tempo(92.0f, 49.0f);
+
+    // --- INTRO (Bars 1..4, beats 0..16): Hypnotic Rosewood Marimba & Open D5 Guitar ---
+    // Dadd9 -> Cadd9/D (Mixolydian bVII over pedal D!) -> Gmaj7/D -> Asus4/D
+    b.ped(0.0f, 4.0f);
+    b.n(0.0f, 3.8f, D2, 0.46f, Instrument::acoustic_guitar, -0.20f);
+    b.marimba_ost4(0.0f, A3, D4, E4, Fs4, 0.34f);
+
+    b.ped(4.0f, 8.0f);
+    b.n(4.0f, 3.8f, D2, 0.44f, Instrument::acoustic_guitar, -0.20f);
+    b.marimba_ost4(4.0f, G3, C4, E4, G4, 0.33f); // Cadd9/D!
+
+    b.ped(8.0f, 12.0f);
+    b.n(8.0f, 3.8f, D2, 0.45f, Instrument::acoustic_guitar, -0.20f);
+    b.marimba_ost4(8.0f, G3, B3, D4, Fs4, 0.34f); // Gmaj7/D
+
+    b.ped(12.0f, 16.0f);
+    b.n(12.0f, 3.8f, D2, 0.44f, Instrument::acoustic_guitar, -0.20f);
+    b.marimba_ost4(12.0f, A3, D4, E4, A4, 0.33f);
+
+    // --- SECTION A (Bars 5..12, beats 16..48): Desert Alto Flute over Canyon Pulse ---
+    b.pad(16.0f, 15.5f, {D2, A2, E3}, 0.28f);
+
+    // Bar 5 (16..20): Dadd9
+    b.gtr_pick4(16.0f, D2, A2, E3, Fs3, 0.42f, -0.20f);
+    b.marimba_ost4(16.0f, A3, D4, E4, Fs4, 0.30f);
+    b.flute(16.5f, 1.5f, A4,  0.56f, 0.12f);
+    b.flute(18.0f, 2.0f, D5,  0.60f, 0.12f);
+
+    // Bar 6 (20..24): Cadd9/D — Mixolydian C-natural breeze!
+    b.gtr_pick4(20.0f, D2, G2, C3, E3, 0.41f, -0.20f);
+    b.marimba_ost4(20.0f, G3, C4, E4, G4, 0.30f);
+    b.flute(20.0f, 2.2f, E5,  0.62f, 0.12f);
+    b.flute(22.5f, 1.5f, C5,  0.58f, 0.12f);
+
+    // Bar 7 (24..28): G6/D
+    b.gtr_pick4(24.0f, D2, G2, B2, E3, 0.42f, -0.20f);
+    b.marimba_ost4(24.0f, G3, B3, D4, E4, 0.30f);
+    b.flute(24.0f, 2.0f, D5,  0.58f, 0.12f);
+    b.flute(26.0f, 2.0f, B4,  0.54f, 0.12f);
+
+    // Bar 8 (28..32): Dadd9
+    b.gtr_pick4(28.0f, D2, A2, E3, Fs3, 0.41f, -0.20f);
+    b.marimba_ost4(28.0f, A3, D4, E4, Fs4, 0.30f);
+    b.flute(28.0f, 3.2f, A4,  0.54f, 0.12f);
+
+    // Bars 9..12 (32..48): Second arch rising to high canyon mirage!
+    b.pad(32.0f, 15.5f, {C2, G2, D3, E3}, 0.34f);
+
+    // Bar 9 (32..36): Dadd9
+    b.gtr_pick4(32.0f, D2, A2, E3, Fs3, 0.43f, -0.20f);
+    b.flute(32.5f, 1.5f, D5,  0.58f, 0.12f);
+    b.flute(34.0f, 1.0f, E5,  0.60f, 0.12f);
+    b.flute(35.0f, 1.0f, Fs5, 0.62f, 0.12f);
+
+    // Bar 10 (36..40): Cadd9
+    b.gtr_pick4(36.0f, C2, G2, D3, E3, 0.42f, -0.20f);
+    b.flute(36.0f, 2.2f, G5,  0.64f, 0.12f);
+    b.flute(38.5f, 1.5f, E5,  0.58f, 0.12f);
+    b.cello(36.0f, 3.8f, C3,  0.48f, 0.22f);
+
+    // Bar 11 (40..44): G/B -> Gm/Bb (warm desert mirage!)
+    b.gtr_pick4(40.0f, B1, G2, D3, G3, 0.41f, -0.20f);
+    b.flute(40.0f, 2.0f, D5,  0.58f, 0.12f);
+    b.cello(40.0f, 2.0f, B2,  0.48f, 0.22f);
+    b.cello(42.0f, 2.0f, Bb2, 0.50f, 0.22f);
+    b.roll(42.0f, 1.9f, {Bb2, D3, G3, D4}, 0.42f, 0.05f, Instrument::vintage_rhodes);
+
+    // Bar 12 (44..48): A9sus4
+    b.ped(44.0f, 48.0f);
+    b.lh_flow4(44.0f, A1, E2, D3, G3, 0.39f);
+    b.flute(44.0f, 3.2f, A4, 0.54f, 0.12f);
+
+    // --- SECTION B (Bars 13..20, beats 48..80): Sunset Cello, Felt Piano & Mirage Chords ---
+    // Em9 -> D/F# -> Gmaj9 -> Bbmaj7 (#11=E!) -> Cadd9 -> Asus4 -> Dadd9
+    b.pad(48.0f, 7.6f, {E2,  B2,  G3,  D4}, 0.44f);
+    b.pad(56.0f, 7.6f, {G2,  D3,  B3,  Fs4}, 0.46f);
+    b.pad(64.0f, 7.6f, {Bb1, F2,  D3,  A3}, 0.48f); // Bbmaj7 desert horizon!
+    b.pad(72.0f, 7.6f, {C2,  G2,  D3,  E3}, 0.44f); // Cadd9 -> A7sus4
+
+    // Bar 13 (48..52): Em9
+    b.lh_flow4(48.0f, E2, B2, G3, D4, 0.40f);
+    b.cello(48.0f, 3.8f, E3, 0.54f, 0.22f);
+    b.n(48.5f, 1.5f, B4, 0.56f);
+    b.n(50.0f, 2.0f, D5, 0.58f);
+
+    // Bar 14 (52..56): Dadd9/F#
+    b.lh_flow4(52.0f, Fs2, D3, A3, E4, 0.40f);
+    b.cello(52.0f, 3.8f, Fs3, 0.54f, 0.22f);
+    b.n(52.0f, 2.0f, E5, 0.60f);
+    b.n(54.0f, 2.0f, A4, 0.54f);
+
+    // Bar 15 (56..60): Gmaj9
+    b.lh_flow4(56.0f, G2, D3, B3, Fs4, 0.42f);
+    b.cello(56.0f, 3.8f, G3, 0.56f, 0.22f);
+    b.roll(56.0f, 2.0f, {B4, Fs5}, 0.62f, 0.05f);
+    b.n(58.0f, 2.0f, E5, 0.58f);
+
+    // Bar 16 (60..64): D/A
+    b.lh_flow4(60.0f, A1,Fs2, D3, A3, 0.40f);
+    b.cello(60.0f, 3.8f, A3, 0.54f, 0.22f);
+    b.n(60.0f, 2.0f, D5, 0.56f);
+    b.n(62.0f, 2.0f, A4, 0.52f);
+
+    // Bar 17 (64..68): Vast Sandstone Vista on Bbmaj7 (Bb - F - D - A)!
+    b.lh_flow4(64.0f, Bb1, F2, D3, A3, 0.44f);
+    b.flute(64.0f, 2.2f, A5, 0.64f, -0.14f);
+    b.roll(64.0f, 2.0f, {D5, A5}, 0.62f, 0.05f);
+    b.flute(66.5f, 1.5f, F5, 0.58f, -0.14f);
+    b.cello(64.0f, 3.8f, Bb2, 0.54f, 0.22f);
+
+    // Bar 18 (68..72): Fadd9/A -> Gm7
+    b.lh_flow4(68.0f, A1, F2, C3, G3, 0.41f);
+    b.flute(68.0f, 2.0f, G5, 0.60f, -0.14f);
+    b.flute(70.0f, 2.0f, D5, 0.56f, -0.14f);
+
+    // Bar 19 (72..76): Cadd9
+    b.lh_flow4(72.0f, C2, G2, D3, E3, 0.41f);
+    b.roll(72.0f, 2.0f, {G4, E5}, 0.58f, 0.05f);
+    b.n(74.0f, 2.0f, D5, 0.54f);
+    b.cello(72.0f, 3.8f, C3, 0.50f, 0.22f);
+
+    // Bar 20 (76..80): A9sus4
+    b.lh_flow4(76.0f, A1, E2, D3, G3, 0.39f);
+    b.n(76.0f, 2.0f, C5, 0.52f);
+    b.n(78.0f, 2.0f, A4, 0.48f);
+
+    // --- CODA (Bars 21..25, beats 80..100): Cooling amber dusk ---
+    b.pad(80.0f, 19.0f, {D2, A2, E3, Fs3}, 0.28f);
+
+    b.ped(80.0f, 84.0f);
+    b.marimba_ost4(80.0f, A3, D4, E4, Fs4, 0.28f);
+    b.flute(81.0f, 2.8f, Fs5, 0.48f, 0.12f);
+
+    b.ped(84.0f, 88.0f);
+    b.marimba_ost4(84.0f, G3, C4, E4, G4, 0.26f);
+    b.flute(85.0f, 2.8f, E5, 0.45f, 0.12f);
+
+    b.ped(88.0f, 92.0f);
+    b.marimba_ost4(88.0f, G3, Bb3, D4, F4, 0.24f); // Gm7 dusk echo
+    b.n(89.5f, 2.2f, D5, 0.40f);
+
+    b.ped(92.0f, 100.0f);
+    b.roll(92.0f, 7.8f, {D2, A2, E3, Fs3, A3, D4, E4, A4}, 0.36f, 0.08f, Instrument::acoustic_guitar);
+    b.n(95.0f, 4.0f, Fs5, 0.24f, Instrument::harp_harm, 0.20f);
+    b.n(97.0f, 4.0f, A5,  0.21f, Instrument::celesta,  -0.20f);
+
+    return b.finish();
+}
+
+// ============================================================================
+// ALBUM TRACK 08: "Lanterns on Sleeping Water" (Ab Major / Fm9, 3/4, ~56 BPM)
+// Nocturne II — Warm moonlit lullaby: Tremolo Vibraphone, Felt Piano,
+// Singing Cello & Starlight Celesta (~1:54)
+// ============================================================================
+inline ScorePiece compose_lunar_lanterns() {
+    using namespace pitch;
+    ScoreBuilder b;
+    b.p.id = MusicTrack::lunar_lanterns;
+    b.p.slug = "lunar_lanterns";
+    b.p.title = "Lanterns on Sleeping Water";
+    b.p.hall_wet = 0.42f;
+    b.p.tail_seconds = 6.8f;
+
+    b.tempo(0.0f,  54.0f);
+    b.tempo(12.0f, 57.0f);
+    b.tempo(48.0f, 59.0f);
+    b.tempo(84.0f, 53.0f);
+    b.tempo(96.0f, 46.0f);
+
+    auto nocturne_waltz3 = [&](float bar, std::uint8_t bass,
+                               std::uint8_t c1, std::uint8_t c2, std::uint8_t c3, float vel) {
+        b.ped(bar, bar + 3.0f);
+        b.n(bar + 0.0f, 2.85f, bass, vel * 1.04f);
+        b.roll(bar + 1.0f, 1.8f, {c1, c2, c3}, vel * 0.78f, 0.04f, Instrument::vibraphone);
+        b.n(bar + 2.0f, 1.1f, c3, vel * 0.66f, Instrument::felt_piano, 0.12f);
+    };
+
+    // --- INTRO (Bars 1..4, beats 0..12): Lantern glow on Vibraphone ---
+    nocturne_waltz3(0.0f, Ab1, Eb3, Bb3, C4,  0.38f); // Abmaj9
+    nocturne_waltz3(3.0f, G1,  Eb3, Bb3, C4,  0.36f); // Cm7/G
+    nocturne_waltz3(6.0f, F1,  C3,  G3,  Ab3, 0.38f); // Fm9
+    nocturne_waltz3(9.0f, Db2, Ab2, Eb3, F3,  0.37f); // Dbadd9
+
+    // --- SECTION A (Bars 5..16, beats 12..48): Intimate Moonlit Lullaby ---
+    // Bars 5..8 (12..24)
+    nocturne_waltz3(12.0f, Ab1, Eb3, Bb3, C4, 0.40f);
+    b.n(12.0f, 2.0f, Eb5, 0.56f);
+    b.n(14.0f, 1.0f, C5,  0.52f);
+
+    nocturne_waltz3(15.0f, G1, Eb3, Bb3, D4, 0.39f); // Ebmaj7/G
+    b.n(15.0f, 2.0f, Bb4, 0.54f);
+    b.n(17.0f, 1.0f, C5,  0.52f);
+
+    nocturne_waltz3(18.0f, F1, C3, G3, Ab3, 0.40f); // Fm9
+    b.roll(18.0f, 2.0f, {Ab4, F5}, 0.60f, 0.05f);
+    b.n(20.0f, 1.0f, Eb5, 0.55f);
+
+    nocturne_waltz3(21.0f, Eb1, Bb2, G3, Db4, 0.38f);
+    b.n(21.0f, 2.8f, C5, 0.52f);
+
+    // Bars 9..12 (24..36): Warm modulation through Ebm9 -> Ab7 -> Dbmaj9 -> Dbm6!
+    nocturne_waltz3(24.0f, Eb2, Bb2, Gb3, F4, 0.40f); // Ebm9
+    b.n(24.0f, 2.0f, F5,  0.58f);
+    b.n(26.0f, 1.0f, Gb5, 0.56f);
+
+    nocturne_waltz3(27.0f, Ab1, Eb3, Gb3, C4, 0.40f); // Ab13
+    b.n(27.0f, 2.0f, F5,  0.58f);
+    b.n(29.0f, 1.0f, Eb5, 0.54f);
+
+    nocturne_waltz3(30.0f, Db2, Ab2, F3, C4, 0.42f); // Dbmaj9
+    b.roll(30.0f, 2.0f, {F4, C5, Ab5}, 0.64f, 0.05f);
+    b.n(32.0f, 1.0f, F5, 0.56f);
+    b.n(30.5f, 2.2f, C6, 0.25f, Instrument::celesta, 0.26f);
+
+    nocturne_waltz3(33.0f, Db2, Ab2, E3, Bb3, 0.40f); // Dbm6 (Fb = E3)!
+    b.n(33.0f, 2.0f, E5,  0.56f);
+    b.n(35.0f, 1.0f, Eb5, 0.52f);
+
+    // Bars 13..16 (36..48): Settling cadence
+    nocturne_waltz3(36.0f, C2, Ab2, Eb3, Bb3, 0.39f); // Ab/C
+    b.n(36.0f, 2.0f, Eb5, 0.54f);
+    b.n(38.0f, 1.0f, C5,  0.50f);
+
+    nocturne_waltz3(39.0f, F1, C3, Eb3, Ab3, 0.39f); // Fm7
+    b.n(39.0f, 2.0f, Bb4, 0.52f);
+    b.n(41.0f, 1.0f, Ab4, 0.50f);
+
+    nocturne_waltz3(42.0f, Bb1, F2, Db3, Ab3, 0.38f); // Bbm7
+    b.n(42.0f, 2.8f, C5, 0.50f);
+
+    nocturne_waltz3(45.0f, Eb1, Bb2, Db3, Ab3, 0.38f); // Eb9sus4
+    b.n(45.0f, 2.8f, Bb4, 0.48f);
+
+    // --- SECTION B (Bars 17..28, beats 48..84): Singing Cello & Starlight Constellations ---
+    b.pad(48.0f, 11.5f, {F2,  C3,  Ab3, Eb4}, 0.42f); // Fm9
+    b.pad(60.0f, 11.5f, {Db2, Ab2, F3,  C4},  0.44f); // Dbmaj9
+    b.pad(72.0f, 11.5f, {Ab1, Eb2, C3,  G3},  0.42f); // Abmaj9 -> Eb9sus4
+
+    nocturne_waltz3(48.0f, F1, C3, G3, Ab3, 0.40f);
+    b.cello(48.0f, 3.0f, C3,  0.54f, 0.22f);
+    b.n(48.5f, 2.2f, G5, 0.56f);
+
+    nocturne_waltz3(51.0f, Eb1, Bb2, G3, Db4, 0.39f);
+    b.cello(51.0f, 3.0f, Eb3, 0.56f, 0.22f);
+    b.n(51.5f, 2.2f, F5, 0.54f);
+
+    nocturne_waltz3(54.0f, C2, G2, Eb3, Bb3, 0.40f); // Cm7
+    b.cello(54.0f, 3.0f, G3,  0.58f, 0.22f);
+    b.n(54.0f, 3.0f, Eb5, 0.56f);
+
+    nocturne_waltz3(57.0f, F1, C3, Eb3, A3, 0.40f); // F7 gentle secondary warmth!
+    b.cello(57.0f, 3.0f, A3,  0.56f, 0.22f);
+    b.n(57.0f, 3.0f, C5,  0.54f);
+
+    nocturne_waltz3(60.0f, Bb1, F2, Db3, Ab3, 0.42f); // Bbm9
+    b.cello(60.0f, 3.0f, Bb3, 0.60f, 0.22f);
+    b.roll(60.0f, 2.0f, {Db5, Ab5}, 0.62f, 0.05f);
+    b.n(62.0f, 1.0f, F5, 0.56f);
+
+    nocturne_waltz3(63.0f, Db2, Ab2, E3, Bb3, 0.41f); // Dbm6
+    b.cello(63.0f, 3.0f, E3,  0.54f, 0.22f);
+    b.n(63.0f, 2.0f, E5,  0.56f);
+    b.n(65.0f, 1.0f, Db5, 0.52f);
+
+    nocturne_waltz3(66.0f, Eb2, Ab2, C3, Eb4, 0.41f); // Ab/Eb
+    b.cello(66.0f, 6.0f, Eb3, 0.56f, 0.22f);
+    b.n(66.0f, 3.0f, C5,  0.56f);
+    nocturne_waltz3(69.0f, C2, G2, Bb2, E3, 0.38f);
+    b.n(69.0f, 3.0f, Bb4, 0.52f);
+
+    nocturne_waltz3(72.0f, F1, C3, G3, Ab3, 0.40f);
+    b.cello(72.0f, 3.0f, F3, 0.52f, 0.22f);
+    b.n(72.0f, 2.0f, C5,  0.54f);
+    b.n(74.0f, 1.0f, Eb5, 0.56f);
+
+    nocturne_waltz3(75.0f, Db2, Ab2, F3, C4, 0.40f);
+    b.cello(75.0f, 3.0f, Db3, 0.52f, 0.22f);
+    b.n(75.0f, 3.0f, F5, 0.58f);
+    b.n(76.0f, 2.5f, Ab5, 0.28f, Instrument::celesta, -0.25f);
+
+    nocturne_waltz3(78.0f, Eb1, Bb2, Db3, Ab3, 0.38f);
+    b.n(78.0f, 3.0f, Eb5, 0.52f);
+    nocturne_waltz3(81.0f, Eb1, Bb2, Db3, G3, 0.36f);
+    b.n(81.0f, 3.0f, Bb4, 0.48f);
+
+    // --- CODA (Bars 29..34, beats 84..102): Sleeping water lanterns ---
+    b.pad(84.0f, 17.5f, {Ab1, Eb2, Bb2, C3}, 0.28f);
+
+    nocturne_waltz3(84.0f, Ab1, Eb3, Bb3, C4, 0.34f);
+    b.n(85.0f, 2.5f, Eb5, 0.28f, Instrument::celesta, 0.24f);
+
+    nocturne_waltz3(87.0f, Db2, Ab2, F3, C4, 0.33f);
+    b.n(88.0f, 2.5f, C5, 0.27f, Instrument::celesta, -0.24f);
+
+    nocturne_waltz3(90.0f, Db2, Ab2, E3, Bb3, 0.32f); // Dbm6 sigh
+    b.n(91.0f, 2.5f, Bb4, 0.36f);
+
+    nocturne_waltz3(93.0f, Ab1, Eb3, Bb3, C4, 0.31f);
+    b.n(94.0f, 2.5f, Ab5, 0.25f, Instrument::celesta, 0.20f);
+
+    b.ped(96.0f, 102.0f);
+    b.roll(96.0f, 6.0f, {Ab1, Eb2, Bb2, C3, Eb3, Ab3, Bb3, Eb4}, 0.36f, 0.08f);
+    b.n(98.5f, 4.0f, C6,  0.22f, Instrument::celesta, -0.22f);
+    b.n(100.0f, 4.0f, Eb6, 0.20f, Instrument::celesta,  0.22f);
+
+    return b.finish();
+}
+
+// ============================================================================
+// ALBUM TRACK 10: "Glowworms in Basalt Vaults" (C Dorian, 4/4, ~52 BPM)
+// Caverns II — Deep subterranean vaults, underground rivers & bioluminescence:
+// Singing Solo Cello, Rosewood Marimba, Vintage Rhodes, Felt Piano & Harp (~1:52)
+// ============================================================================
+inline ScorePiece compose_ancient_depths() {
+    using namespace pitch;
+    ScoreBuilder b;
+    b.p.id = MusicTrack::ancient_depths;
+    b.p.slug = "ancient_depths";
+    b.p.title = "Glowworms in Basalt Vaults";
+    b.p.hall_wet = 0.46f;
+    b.p.tail_seconds = 7.2f;
+
+    b.tempo(0.0f,  50.0f);
+    b.tempo(16.0f, 52.0f);
+    b.tempo(48.0f, 54.0f);
+    b.tempo(76.0f, 49.0f);
+    b.tempo(84.0f, 44.0f);
+
+    // --- INTRO (Bars 1..4, beats 0..16): Subterranean Marimba echoes & Rhodes resonance ---
+    // Cm9 -> F/C (Dorian A-natural!) -> Cm9 -> Fadd9/C
+    b.pad(0.0f, 15.5f, {C2, G2, D3, Eb3}, 0.34f);
+
+    b.ped(0.0f, 4.0f);
+    b.roll(0.0f, 3.8f, {C2, G2, D3, Eb3, G3}, 0.38f, 0.08f, Instrument::vintage_rhodes);
+    b.n(2.0f, 1.5f, G4,  0.28f, Instrument::marimba, -0.25f);
+    b.n(3.0f, 1.5f, D4,  0.25f, Instrument::marimba,  0.25f);
+
+    b.ped(4.0f, 8.0f);
+    b.roll(4.0f, 3.8f, {C2, A2, F3, C4}, 0.37f, 0.08f, Instrument::vintage_rhodes); // Dorian F/C!
+    b.n(6.0f, 1.5f, A4,  0.28f, Instrument::marimba,  0.25f);
+    b.n(7.0f, 1.5f, F4,  0.25f, Instrument::marimba, -0.25f);
+
+    b.ped(8.0f, 12.0f);
+    b.roll(8.0f, 3.8f, {C2, G2, Eb3, Bb3}, 0.38f, 0.08f, Instrument::vintage_rhodes);
+    b.n(10.5f, 2.2f, D5, 0.28f, Instrument::harp_harm, -0.22f);
+
+    b.ped(12.0f, 16.0f);
+    b.roll(12.0f, 3.8f, {Ab1, Eb2, C3, G3}, 0.38f, 0.08f, Instrument::vintage_rhodes); // Abmaj7
+    b.n(14.0f, 2.2f, G4, 0.28f, Instrument::harp_harm,  0.22f);
+
+    // --- SECTION A (Bars 5..12, beats 16..48): Deep Solo Cello Dorian Elegy ---
+    b.pad(16.0f, 15.5f, {C2, G2, Eb3, Bb3}, 0.38f);
+
+    // Bar 5 (16..20): Cm9
+    b.ped(16.0f, 20.0f);
+    b.marimba_ost4(16.0f, G3, C4, D4, Eb4, 0.26f);
+    b.cello(16.0f, 2.5f, C3,  0.56f, 0.16f);
+    b.cello(18.5f, 1.5f, G3,  0.60f, 0.16f);
+
+    // Bar 6 (20..24): F/C — Noble Dorian sixth A3!
+    b.ped(20.0f, 24.0f);
+    b.marimba_ost4(20.0f, F3, A3, C4, F4, 0.26f);
+    b.cello(20.0f, 2.2f, Bb3, 0.62f, 0.16f);
+    b.cello(22.2f, 1.8f, A3,  0.60f, 0.16f);
+    b.n(21.0f, 2.2f, C5, 0.42f);
+
+    // Bar 7 (24..28): Abmaj7 (no A-natural here — pure Ab - Eb - G - C!)
+    b.ped(24.0f, 28.0f);
+    b.lh_flow4(24.0f, Ab1, Eb2, C3, G3, 0.38f);
+    b.cello(24.0f, 2.2f, G3,  0.58f, 0.16f);
+    b.cello(26.2f, 1.8f, Eb3, 0.54f, 0.16f);
+    b.n(25.0f, 2.5f, G5, 0.26f, Instrument::celesta, -0.26f);
+
+    // Bar 8 (28..32): G7sus4 -> Gm7
+    b.ped(28.0f, 32.0f);
+    b.lh_flow4(28.0f, G1, D2, Bb2, F3, 0.37f);
+    b.cello(28.0f, 3.8f, D3, 0.52f, 0.16f);
+
+    // Bars 9..12 (32..48): Felt Piano answers in upper bioluminescent vault
+    b.pad(32.0f, 15.5f, {Eb2, Bb2, G3, D4}, 0.42f);
+
+    // Bar 9 (32..36): Ebmaj9
+    b.lh_flow4(32.0f, Eb2, Bb2, G3, D4, 0.40f);
+    b.n(32.0f, 1.5f, G4,  0.54f);
+    b.n(33.5f, 0.5f, Bb4, 0.54f);
+    b.n(34.0f, 2.0f, F5,  0.60f);
+    b.cello(32.0f, 3.8f, Eb3, 0.50f, 0.16f);
+
+    // Bar 10 (36..40): Bb/D -> Cm7
+    b.lh_flow4(36.0f, D2, Bb2, F3, C4, 0.39f);
+    b.n(36.0f, 2.0f, Eb5, 0.58f);
+    b.n(38.0f, 2.0f, D5,  0.54f);
+    b.cello(36.0f, 3.8f, D3,  0.48f, 0.16f);
+
+    // Bar 11 (40..44): Fm9
+    b.lh_flow4(40.0f, F1, C2, Ab2, G3, 0.40f);
+    b.roll(40.0f, 2.0f, {Eb4, C5}, 0.58f, 0.05f);
+    b.n(42.0f, 2.0f, Bb4, 0.54f);
+
+    // Bar 12 (44..48): G7sus4
+    b.lh_flow4(44.0f, G1, D2, C3, F3, 0.38f);
+    b.n(44.0f, 3.5f, G4, 0.50f);
+
+    // --- SECTION B (Bars 13..19, beats 48..76): Underground Cathedral Wonder ---
+    // Abmaj9 -> Ebmaj9/G -> Fm11 -> Dbmaj7(#11) [Neapolitan subterranean glow!] -> Cm9 -> F/C -> Gsus4
+    b.pad(48.0f, 7.6f, {Ab1, Eb2, C3,  G3}, 0.48f);
+    b.pad(56.0f, 7.6f, {F1,  C2,  Ab2, Eb3}, 0.48f);
+    b.pad(64.0f, 11.5f, {C2, G2,  Eb3, D4}, 0.44f);
+
+    // Bar 13 (48..52): Abmaj9
+    b.lh_flow4(48.0f, Ab1, Eb2, C3, G3, 0.42f);
+    b.roll(48.0f, 2.0f, {Bb4, G5}, 0.64f, 0.05f);
+    b.n(50.0f, 2.0f, F5, 0.58f);
+    b.cello(48.0f, 3.8f, C4, 0.56f, 0.18f);
+
+    // Bar 14 (52..56): Ebmaj9/G
+    b.lh_flow4(52.0f, G1, Eb2, Bb2, F3, 0.41f);
+    b.n(52.0f, 2.0f, Eb5, 0.58f);
+    b.n(54.0f, 2.0f,Bb4,  0.54f);
+    b.cello(52.0f, 3.8f, Bb3, 0.54f, 0.18f);
+
+    // Bar 15 (56..60): Fm11
+    b.lh_flow4(56.0f, F1, C2, Ab2, Eb3, 0.42f);
+    b.n(56.0f, 2.0f, C5,  0.58f);
+    b.n(58.0f, 2.0f, Eb5, 0.60f);
+    b.n(57.0f, 2.5f, G5,  0.28f, Instrument::vibraphone, 0.24f);
+
+    // Bar 16 (60..64): Mysterious Dbmaj7(#11) [Db - Ab - C - F - G]!
+    b.lh_flow4(60.0f, Db2, Ab2, F3, C4, 0.42f);
+    b.roll(60.0f, 2.2f, {C5, G5}, 0.62f, 0.06f);
+    b.n(62.5f, 1.5f, F5, 0.56f);
+    b.cello(60.0f, 3.8f, Db3, 0.54f, 0.18f);
+
+    // Bar 17 (64..68): Cm9 return
+    b.lh_flow4(64.0f, C2, G2, Eb3, D4, 0.40f);
+    b.n(64.0f, 2.0f, Eb5, 0.56f);
+    b.n(66.0f, 2.0f, D5,  0.52f);
+    b.cello(64.0f, 3.8f, C3, 0.52f, 0.18f);
+
+    // Bar 18 (68..72): Dorian Fadd9/C
+    b.lh_flow4(68.0f, C2, F2, A2, C3, 0.39f);
+    b.roll(68.0f, 2.2f, {F4, A4, C5}, 0.54f, 0.06f, Instrument::vintage_rhodes);
+    b.n(70.5f, 1.5f, G4, 0.48f);
+
+    // Bar 19 (72..76): G7sus4
+    b.ped(72.0f, 76.0f);
+    b.roll(72.0f, 3.8f, {G1, D2, C3, F3, G3}, 0.38f, 0.07f, Instrument::vintage_rhodes);
+
+    // --- CODA (Bars 20..23, beats 76..92): Distant glowworms in dark stone ---
+    b.pad(76.0f, 15.5f, {C2, G2, D3, Eb3}, 0.28f);
+
+    b.ped(76.0f, 80.0f);
+    b.marimba_ost4(76.0f, G3, C4, D4, Eb4, 0.22f);
+    b.n(78.0f, 2.5f, G5, 0.25f, Instrument::celesta, -0.26f);
+
+    b.ped(80.0f, 84.0f);
+    b.marimba_ost4(80.0f, F3, A3, C4, D4, 0.20f);
+    b.n(82.0f, 2.5f, D5, 0.25f, Instrument::harp_harm, 0.24f);
+
+    b.ped(84.0f, 92.0f);
+    b.roll(84.0f, 7.8f, {C2, G2, D3, Eb3, G3, D4, G4}, 0.35f, 0.09f, Instrument::vintage_rhodes);
+    b.n(87.0f, 4.5f, D5, 0.23f, Instrument::celesta,  0.22f);
+    b.n(89.0f, 4.0f, G5, 0.20f, Instrument::celesta, -0.22f);
+
+    return b.finish();
+}
+
+// ============================================================================
+// ALBUM TRACK 12: "Aurora Over Frozen Pines" (D Major / B Minor, 6/8, ~58 BPM)
+// Snowy Peaks II — Glaciers, boreal taiga & polar lights: Harp, Tremolo
+// Vibraphone, Wooden Flute, Felt Piano, Singing Cello & Warm Pad (~1:52)
+// ============================================================================
+inline ScorePiece compose_aurora_glacier() {
+    using namespace pitch;
+    ScoreBuilder b;
+    b.p.id = MusicTrack::aurora_glacier;
+    b.p.slug = "aurora_glacier";
+    b.p.title = "Aurora Over Frozen Pines";
+    b.p.hall_wet = 0.44f;
+    b.p.tail_seconds = 7.0f;
+
+    // 1 bar of 6/8 = 3 quarter-note beats
+    b.tempo(0.0f,  55.0f);
+    b.tempo(12.0f, 58.0f);
+    b.tempo(48.0f, 60.0f);
+    b.tempo(84.0f, 54.0f);
+    b.tempo(96.0f, 46.0f);
+
+    // --- INTRO (Bars 1..4, beats 0..12): Polar Harp & Vibraphone ribbons ---
+    // Bm11 -> F#m7/A -> Gmaj9 -> Asus4
+    b.ped(0.0f, 3.0f);
+    b.arp_6_8(0.0f, B2, Fs3, A3, D4, E4, Fs4, 0.34f, Instrument::harp_harm);
+    b.n(0.0f, 2.8f, B1, 0.36f);
+
+    b.ped(3.0f, 6.0f);
+    b.arp_6_8(3.0f, A2, Fs3, A3, Cs4, E4, Fs4, 0.33f, Instrument::harp_harm);
+    b.n(3.0f, 2.8f, A1, 0.35f);
+
+    b.ped(6.0f, 9.0f);
+    b.arp_6_8(6.0f, G2, D3, A3, B3, D4, Fs4, 0.34f, Instrument::harp_harm);
+    b.n(6.0f, 2.8f, G1, 0.36f);
+
+    b.ped(9.0f, 12.0f);
+    b.arp_6_8(9.0f, A2, E3, A3, D4, E4, A4, 0.33f, Instrument::harp_harm);
+    b.n(9.0f, 2.8f, A1, 0.35f);
+
+    // --- SECTION A (Bars 5..16, beats 12..48): Boreal Wooden Flute & Felt Piano ---
+    b.pad(12.0f, 17.5f, {B2, Fs3, D4}, 0.28f);
+
+    // Bars 5..8 (12..24)
+    b.ped(12.0f, 15.0f);
+    b.arp_6_8(12.0f, B2, Fs3, A3, D4, E4, Fs4, 0.33f);
+    b.flute(12.0f, 2.0f, Fs5, 0.58f, -0.14f);
+    b.flute(14.0f, 1.0f, E5,  0.54f, -0.14f);
+
+    b.ped(15.0f, 18.0f);
+    b.arp_6_8(15.0f, A2, Fs3, A3, Cs4, E4, Fs4, 0.32f);
+    b.flute(15.0f, 2.0f, D5,  0.56f, -0.14f);
+    b.flute(17.0f, 1.0f, A4,  0.50f, -0.14f);
+
+    b.ped(18.0f, 21.0f);
+    b.arp_6_8(18.0f, G2, D3, A3, B3, D4, Fs4, 0.34f);
+    b.flute(18.0f, 2.0f, B4,  0.56f, -0.14f);
+    b.flute(20.0f, 1.0f, D5,  0.58f, -0.14f);
+
+    b.ped(21.0f, 24.0f);
+    b.arp_6_8(21.0f, Fs2, D3, A3, D4, E4, Fs4, 0.33f); // Dadd9/F#
+    b.flute(21.0f, 2.8f, E5,  0.56f, -0.14f);
+
+    // Bars 9..16 (24..48): Rising into D Major aurora light
+    b.pad(24.0f, 23.5f, {G2, D3, B3, Fs4}, 0.34f);
+
+    b.ped(24.0f, 27.0f);
+    b.arp_6_8(24.0f, E2, B2, G3, B3, D4,Fs4, 0.34f); // Em9
+    b.n(24.0f, 2.0f, Fs5, 0.58f);
+    b.n(26.0f, 1.0f, G5,  0.60f);
+
+    b.ped(27.0f, 30.0f);
+    b.arp_6_8(27.0f, Fs2, D3, A3, D4, E4, A4, 0.34f); // D/F#
+    b.roll(27.0f, 2.0f, {A4, A5}, 0.64f, 0.05f);
+    b.n(29.0f, 1.0f, Fs5, 0.58f);
+
+    b.ped(30.0f, 33.0f);
+    b.arp_6_8(30.0f, G2, D3, B3, D4, Fs4, A4, 0.35f); // Gmaj9
+    b.n(30.0f, 2.0f, E5,  0.58f);
+    b.n(32.0f, 1.0f, D5,  0.54f);
+    b.n(30.5f, 2.2f, B5,  0.27f, Instrument::vibraphone, 0.25f);
+
+    b.ped(33.0f, 36.0f);
+    b.arp_6_8(33.0f, A2, E3, A3, Cs4, E4, A4, 0.33f);
+    b.n(33.0f, 2.8f, E5,  0.54f);
+
+    b.ped(36.0f, 39.0f);
+    b.arp_6_8(36.0f, B2, Fs3, A3, D4, E4, Fs4, 0.34f);
+    b.flute(36.0f, 2.0f, Fs5, 0.58f, -0.14f);
+    b.flute(38.0f, 1.0f, A5,  0.62f, -0.14f);
+
+    b.ped(39.0f, 42.0f);
+    b.arp_6_8(39.0f, G2, D3, B3, D4, E4, G4, 0.34f);
+    b.flute(39.0f, 2.0f, G5,  0.60f, -0.14f);
+    b.flute(41.0f, 1.0f, D5,  0.54f, -0.14f);
+
+    b.ped(42.0f, 45.0f);
+    b.arp_6_8(42.0f, D2, A2, Fs3, A3, D4, E4, 0.34f);
+    b.n(42.0f, 2.8f, Fs5, 0.56f);
+
+    b.ped(45.0f, 48.0f);
+    b.arp_6_8(45.0f, A2, E3, A3, D4, E4, A4, 0.33f);
+    b.n(45.0f, 2.8f, E5,  0.52f);
+
+    // --- SECTION B (Bars 17..28, beats 48..84): Full Northern Lights — Cello, Pad & Vibraphone ---
+    // Dmaj9 -> F#m7 -> Gmaj9 -> Gm6 [minor-iv polar glow!] -> Bm11 -> Gmaj7(#11) -> Asus4
+    b.pad(48.0f, 11.5f, {D2, A2, Fs3, Cs4}, 0.48f);
+    b.pad(60.0f, 11.5f, {G2, D3, B3,  Fs4}, 0.50f);
+    b.pad(72.0f, 11.5f, {B1, Fs2, D3, A3},  0.46f);
+
+    // Bar 17..18 (48..54): Dmaj9 -> A/C#
+    b.ped(48.0f, 51.0f);
+    b.arp_6_8(48.0f, D2, A2, Fs3, A3, Cs4, E4, 0.36f, Instrument::vibraphone);
+    b.roll(48.0f, 2.0f, {A4, Fs5, A5}, 0.66f, 0.05f);
+    b.n(50.0f, 1.0f, Fs5, 0.56f);
+    b.cello(48.0f, 3.0f, D3, 0.56f, 0.22f);
+
+    b.ped(51.0f, 54.0f);
+    b.arp_6_8(51.0f, Cs2, A2, E3, A3, Cs4, E4, 0.35f, Instrument::vibraphone);
+    b.n(51.0f, 2.0f, E5,  0.60f);
+    b.n(53.0f, 1.0f, Cs5, 0.54f);
+    b.cello(51.0f, 3.0f, Cs3, 0.54f, 0.22f);
+
+    // Bar 19..20 (54..60): Bm11 -> D/A
+    b.ped(54.0f, 57.0f);
+    b.arp_6_8(54.0f, B1, Fs2, D3, A3, D4, Fs4, 0.36f, Instrument::vibraphone);
+    b.flute(54.0f, 2.0f, D5,  0.60f, -0.14f);
+    b.flute(56.0f, 1.0f, Fs5, 0.62f, -0.14f);
+    b.cello(54.0f, 3.0f, B2,  0.56f, 0.22f);
+
+    b.ped(57.0f, 60.0f);
+    b.arp_6_8(57.0f, A1,Fs2, D3, A3, D4, E4, 0.35f, Instrument::vibraphone);
+    b.flute(57.0f, 3.0f, A5,  0.64f, -0.14f);
+    b.cello(57.0f, 3.0f, A2,  0.54f, 0.22f);
+
+    // Bar 21..22 (60..66): Gmaj9 -> Gm6 (Bb3 + E4)!
+    b.ped(60.0f, 63.0f);
+    b.arp_6_8(60.0f, G2, D3, B3, D4, Fs4, A4, 0.36f, Instrument::harp_harm);
+    b.roll(60.0f, 2.0f, {B4,Fs5}, 0.62f, 0.05f);
+    b.n(62.0f, 1.0f, E5, 0.58f);
+    b.cello(60.0f, 3.0f, G3, 0.58f, 0.22f);
+
+    b.ped(63.0f, 66.0f);
+    b.arp_6_8(63.0f, G2, D3, Bb3, D4, E4, G4, 0.36f, Instrument::harp_harm); // Gm6!
+    b.roll(63.0f, 2.0f, {Bb4, E5}, 0.60f, 0.05f);
+    b.n(65.0f, 1.0f, D5, 0.56f);
+    b.cello(63.0f, 3.0f, Bb3, 0.56f, 0.22f);
+
+    // Bar 23..24 (66..72): Dadd9/F# -> Em9
+    b.ped(66.0f, 69.0f);
+    b.arp_6_8(66.0f, Fs2, D3, A3, D4, E4, Fs4, 0.35f, Instrument::vibraphone);
+    b.n(66.0f, 3.0f, A5, 0.60f);
+    b.n(66.5f, 2.5f, D6, 0.25f, Instrument::celesta, 0.26f);
+    b.cello(66.0f, 3.0f, A3, 0.54f, 0.22f);
+
+    b.ped(69.0f, 72.0f);
+    b.arp_6_8(69.0f, E2, B2, G3, B3, D4, Fs4, 0.34f, Instrument::vibraphone);
+    b.n(69.0f, 3.0f,Fs5, 0.56f);
+
+    // Bar 25..28 (72..84): Gentle descent through Bm11 -> Gmaj9 -> A9sus4
+    b.ped(72.0f, 75.0f);
+    b.arp_6_8(72.0f, B1, Fs2, D3, A3, D4, E4, 0.34f);
+    b.flute(72.0f, 2.0f, Fs5, 0.56f, -0.14f);
+    b.flute(74.0f, 1.0f, E5,  0.52f, -0.14f);
+
+    b.ped(75.0f, 78.0f);
+    b.arp_6_8(75.0f, G1, D2, B2, G3, B3, D4, 0.34f);
+    b.flute(75.0f, 3.0f, D5,  0.54f, -0.14f);
+
+    b.ped(78.0f, 81.0f);
+    b.arp_6_8(78.0f, A1, E2, A2, D3, E3, A3, 0.33f);
+    b.n(78.0f, 3.0f, E5, 0.50f);
+
+    b.ped(81.0f, 84.0f);
+    b.arp_6_8(81.0f, A1, E2, A2, Cs3, E3, A3, 0.31f);
+    b.n(81.0f, 3.0f, Cs5, 0.46f);
+
+    // --- CODA (Bars 29..34, beats 84..102): Frost crystals settling on silent pines ---
+    b.pad(84.0f, 17.5f, {D2, A2, Fs3, A3}, 0.28f);
+
+    b.ped(84.0f, 87.0f);
+    b.arp_6_8(84.0f, D2, A2, Fs3, A3, D4, E4, 0.30f, Instrument::harp_harm);
+    b.n(85.0f, 2.5f, A5, 0.26f, Instrument::celesta, 0.24f);
+
+    b.ped(87.0f, 90.0f);
+    b.arp_6_8(87.0f, G2, D3, B3, D4, E4,Fs4, 0.29f, Instrument::harp_harm);
+    b.n(88.0f, 2.5f, Fs5, 0.25f, Instrument::celesta, -0.24f);
+
+    b.ped(90.0f, 93.0f);
+    b.arp_6_8(90.0f, G2, D3, Bb3, D4, E4, G4, 0.28f, Instrument::harp_harm); // Gm6 farewell
+    b.n(91.0f, 2.5f, E5, 0.36f);
+
+    b.ped(93.0f, 96.0f);
+    b.arp_6_8(93.0f, D2, A2, Fs3, A3, D4, E4, 0.27f, Instrument::harp_harm);
+
+    b.ped(96.0f, 102.0f);
+    b.roll(96.0f, 6.0f, {D2, A2, Fs3, A3, D4, E4,Fs4, D5}, 0.36f, 0.08f);
+    b.n(98.0f,  4.0f, A5, 0.23f, Instrument::celesta,  0.22f);
+    b.n(99.8f,  4.0f, D6, 0.20f, Instrument::celesta, -0.20f);
+
+    return b.finish();
+}
+
+// ============================================================================
+// Complete 12-track debut album:
+// "VoxGie - Volume 0: Pre-Alpha (Sketches Before the Horizon)"
+// Ordered strictly to match `enum class MusicTrack` (0..11).
+// ============================================================================
 inline std::array<ScorePiece, music_track_count> build_voxgie_soundtrack() {
     return {
-        compose_morning_meadows(),
-        compose_wooden_hearth(),
-        compose_starlight_valley(),
-        compose_crystal_caverns(),
-        compose_snowfall_peaks()
+        compose_pre_alpha_overture(), // 01_pre_alpha_overture.wav
+        compose_wooden_hearth(),      // 02_wooden_hearth.wav
+        compose_morning_meadows(),    // 03_morning_meadows.wav
+        compose_birch_breeze(),       // 04_birch_breeze.wav
+        compose_ripples_on_water(),   // 05_ripples_on_water.wav
+        compose_amber_sandstone(),    // 06_amber_sandstone.wav
+        compose_starlight_valley(),   // 07_starlight_valley.wav
+        compose_lunar_lanterns(),     // 08_lunar_lanterns.wav
+        compose_crystal_caverns(),    // 09_crystal_caverns.wav
+        compose_ancient_depths(),     // 10_ancient_depths.wav
+        compose_snowfall_peaks(),     // 11_snowfall_peaks.wav
+        compose_aurora_glacier()      // 12_aurora_glacier.wav
     };
 }
 
