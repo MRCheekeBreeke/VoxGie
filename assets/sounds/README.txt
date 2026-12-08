@@ -50,3 +50,10 @@ Directory layout:
       brook_water.wav                (seamless stereo loop)
       cave_air.wav                   (seamless stereo loop)
       underwater.wav                 (seamless stereo loop)
+
+    music/                           (optional stereo WAV soundtrack overrides; also checked in <pack>/music/)
+      morning_meadows.wav            ("Morning Dew on Silent Hills" — sunlit meadows & forests)
+      wooden_hearth.wav              ("Warmth of Timber & Rain" — main menu, afternoon & lakeside)
+      starlight_valley.wav           ("Drifting Beneath Quiet Stars" — twilight & night sky)
+      crystal_caverns.wav            ("Echoes in Deep Stone" — underground caverns)
+      snowfall_peaks.wav             ("Where Clouds Touch the Pines" — snowy peaks & pine ridges)

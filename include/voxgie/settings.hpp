@@ -95,6 +95,7 @@ struct GraphicsSettings {
 #endif
     int mouse_sensitivity_pct = 100; // 15..300%
     int audio_master_pct = 90;       // 0..125%
+    int audio_music_pct = 85;        // 0..125%
     int audio_world_pct = 100;       // 0..125%
     int audio_ambience_pct = 85;     // 0..125%
     int audio_ui_pct = 80;           // 0..125%
@@ -112,6 +113,7 @@ struct GraphicsSettings {
     }
     void reset_audio() noexcept {
         audio_master_pct = 90;
+        audio_music_pct = 85;
         audio_world_pct = 100;
         audio_ambience_pct = 85;
         audio_ui_pct = 80;

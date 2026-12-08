@@ -69,11 +69,12 @@ double high_freq_ratio(const std::vector<float>& s) {
 }
 
 // Second-difference Nyquist hiss energy ratio: catches harsh >8 kHz microphone hiss / crackle
-double nyquist_hiss_energy_ratio(const std::vector<float>& s) {
-    if (s.size() < 8) return 0.0;
+double nyquist_hiss_energy_ratio(const std::vector<float>& s, int channels = 1) {
+    const std::size_t ch = static_cast<std::size_t>(std::max(1, channels));
+    if (s.size() < 4 * ch) return 0.0;
     double d2_sq = 0.0, sig_sq = 1e-12;
-    for (std::size_t i = 2; i < s.size(); ++i) {
-        const double d2 = 0.25 * (static_cast<double>(s[i]) - 2.0 * static_cast<double>(s[i - 1]) + static_cast<double>(s[i - 2]));
+    for (std::size_t i = 2 * ch; i < s.size(); ++i) {
+        const double d2 = 0.25 * (static_cast<double>(s[i]) - 2.0 * static_cast<double>(s[i - ch]) + static_cast<double>(s[i - 2 * ch]));
         d2_sq  += d2 * d2;
         sig_sq += static_cast<double>(s[i]) * static_cast<double>(s[i]);
     }
@@ -222,7 +223,7 @@ int main(int argc, char** argv) {
     }
 
     // 5. Verify 3D binaural localization (ITD + Head Shadow + Panning), distance attenuation, and voxel occlusion!
-    AudioVolumeSettings vols{1.0f, 1.0f, 0.0f, 1.0f}; // mute ambience to isolate 3D point-source behavior
+    AudioVolumeSettings vols{1.0f, 1.0f, 0.0f, 1.0f, 0.0f}; // mute ambience & music to isolate 3D point-source behavior
     engine.set_volumes(vols);
 
     AudioListenerState listener{};
@@ -328,18 +329,21 @@ int main(int argc, char** argv) {
         std::filesystem::remove_all(tmp_dir, ec);
         std::filesystem::create_directories(tmp_dir / "sounds" / "materials");
         std::filesystem::create_directories(tmp_dir / "sounds" / "ambience");
+        std::filesystem::create_directories(tmp_dir / "music");
 
         std::vector<std::int16_t> tone(2400, 0); // 0.1 s at 24 kHz -> must resample to 4800 frames at 48 kHz!
         for (std::size_t i = 0; i < tone.size(); ++i) {
             const double env = std::sin(3.14159265358979323846 * double(i) / double(tone.size()));
             tone[i] = static_cast<std::int16_t>(std::lround(18000.0 * env * std::sin(2.0 * 3.14159265358979323846 * 440.0 * double(i) / 24000.0)));
         }
-        const auto wav_hit  = tmp_dir / "sounds" / "materials" / "stone_hit.wav";
-        const auto wav_walk = tmp_dir / "sounds" / "materials" / "turf_walk_1.wav";
-        const auto wav_amb  = tmp_dir / "sounds" / "ambience"  / "wind_valley.wav";
-        CHECK(write_test_wav_16bit_mono(wav_hit,  24000, tone));
-        CHECK(write_test_wav_16bit_mono(wav_walk, 24000, tone));
-        CHECK(write_test_wav_16bit_mono(wav_amb,  24000, tone));
+        const auto wav_hit   = tmp_dir / "sounds" / "materials" / "stone_hit.wav";
+        const auto wav_walk  = tmp_dir / "sounds" / "materials" / "turf_walk_1.wav";
+        const auto wav_amb   = tmp_dir / "sounds" / "ambience"  / "wind_valley.wav";
+        const auto wav_music = tmp_dir / "music" / "morning_meadows.wav";
+        CHECK(write_test_wav_16bit_mono(wav_hit,   24000, tone));
+        CHECK(write_test_wav_16bit_mono(wav_walk,  24000, tone));
+        CHECK(write_test_wav_16bit_mono(wav_amb,   24000, tone));
+        CHECK(write_test_wav_16bit_mono(wav_music, 24000, tone));
 
         AudioClip loaded;
         CHECK(load_wav_file_48k(wav_hit, loaded));
@@ -347,22 +351,82 @@ int main(int argc, char** argv) {
         CHECK(loaded.peak > 0.45f && loaded.peak < 0.65f);
 
         engine.reload_overrides(assets_dir, tmp_dir);
-        CHECK(engine.external_wav_overrides_loaded() == 3);
-        const auto* ov_hit  = engine.inspect_material_clip(AcousticMaterial::stone, MaterialSoundAction::dig_hit, 0);
-        const auto* ov_walk = engine.inspect_material_clip(AcousticMaterial::turf,  MaterialSoundAction::footstep_walk, 0);
-        const auto* ov_amb  = engine.inspect_ambience_loop(AmbienceLoop::wind_valley);
-        CHECK(ov_hit  != nullptr && ov_hit->samples.size()  == 4800);
-        CHECK(ov_walk != nullptr && ov_walk->samples.size() == 4800);
-        CHECK(ov_amb  != nullptr && ov_amb->frame_count()   == 4800 && ov_amb->channels == 2);
+        CHECK(engine.external_wav_overrides_loaded() == 4);
+        const auto* ov_hit   = engine.inspect_material_clip(AcousticMaterial::stone, MaterialSoundAction::dig_hit, 0);
+        const auto* ov_walk  = engine.inspect_material_clip(AcousticMaterial::turf,  MaterialSoundAction::footstep_walk, 0);
+        const auto* ov_amb   = engine.inspect_ambience_loop(AmbienceLoop::wind_valley);
+        const auto* ov_music = engine.inspect_music_override(MusicTrack::morning_meadows);
+        CHECK(ov_hit   != nullptr && ov_hit->samples.size()   == 4800);
+        CHECK(ov_walk  != nullptr && ov_walk->samples.size()  == 4800);
+        CHECK(ov_amb   != nullptr && ov_amb->frame_count()    == 4800 && ov_amb->channels == 2);
+        CHECK(ov_music != nullptr && ov_music->frame_count()  == 4800 && ov_music->channels == 2);
 
+        engine.reload_overrides(assets_dir, {});
         std::filesystem::remove_all(tmp_dir, ec);
     }
 
-    // 8. Verify audio volume settings persistence
+    // 8. Verify Minnaert liquid cave drip & realistic water hydrodynamics
+    {
+        const auto* drip = engine.inspect_effect_clip(WorldSoundEffect::ambience_cave_drip, 0);
+        CHECK(drip != nullptr);
+        // Must have sustained liquid bubble ring (not a dry 1-ms click!)
+        double tail_sq = 0.0;
+        const std::size_t n_drip = drip->samples.size();
+        for (std::size_t i = 240; i < std::min<std::size_t>(n_drip, 2800); ++i) {
+            tail_sq += double(drip->samples[i]) * double(drip->samples[i]);
+        }
+        CHECK(std::sqrt(tail_sq / 2560.0) > 0.04);
+        CHECK(nyquist_hiss_energy_ratio(drip->samples) < 0.005); // pure pitched droplet, zero clicky hiss!
+
+        const auto* splash = engine.inspect_effect_clip(WorldSoundEffect::water_enter_heavy, 0);
+        CHECK(splash != nullptr && splash->samples.size() > static_cast<std::size_t>(AudioEngine::kSampleRate));
+    }
+
+    // 9. Verify all 5 composed ambient music tracks & real-time streaming MusicDirector!
+    {
+        for (std::size_t t = 0; t < music_track_count; ++t) {
+            const auto trk = static_cast<MusicTrack>(t);
+            CHECK(music_track_slug(trk) != nullptr && std::strlen(music_track_slug(trk)) > 3);
+            CHECK(music_track_title(trk) != nullptr && std::strlen(music_track_title(trk)) > 5);
+
+            const AudioClip excerpt = AudioEngine::render_music_track_offline(trk, 14.0f);
+            CHECK(excerpt.channels == 2);
+            CHECK(excerpt.frame_count() == static_cast<std::size_t>(AudioEngine::kSampleRate * 14));
+            CHECK(excerpt.peak > 0.06f && excerpt.peak <= 0.98f);
+            CHECK(excerpt.rms > 0.006f && excerpt.rms < 0.45f);
+            CHECK(nyquist_hiss_energy_ratio(excerpt.samples, 2) < 0.004); // warm felt piano & analog pad, zero hiss!
+
+            double stereo_spread = 0.0;
+            for (std::size_t i = 0; i < excerpt.frame_count(); ++i) {
+                const float l = excerpt.samples[i * 2];
+                const float r = excerpt.samples[i * 2 + 1];
+                CHECK(std::isfinite(l) && std::isfinite(r));
+                stereo_spread += std::abs(double(l) - double(r));
+            }
+            CHECK(stereo_spread > 25.0); // rich concert-hall stereo width
+        }
+
+        // Verify live engine music bus & volume control
+        AudioVolumeSettings mvols{1.0f, 0.0f, 0.0f, 0.0f, 0.90f};
+        engine.set_volumes(mvols);
+        engine.trigger_music_track(MusicTrack::wooden_hearth);
+        std::vector<float> mus_buf(24000 * 2, 0.0f);
+        double mus_sq = 0.0;
+        for (int b = 0; b < 4; ++b) {
+            engine.mix_stereo(mus_buf.data(), 24000);
+            for (float v : mus_buf) mus_sq += double(v) * double(v);
+        }
+        CHECK(engine.is_music_playing());
+        CHECK(engine.current_music_track() == MusicTrack::wooden_hearth);
+        CHECK(std::sqrt(mus_sq / double(4 * 24000 * 2)) > 0.003);
+    }
+
+    // 10. Verify audio volume settings persistence (including music slider!)
     {
         const auto cfg_path = std::filesystem::temp_directory_path() / "voxgie_audio_settings_test.cfg";
         GraphicsSettings s;
         s.audio_master_pct = 77;
+        s.audio_music_pct = 93;
         s.audio_world_pct = 110;
         s.audio_ambience_pct = 62;
         s.audio_ui_pct = 45;
@@ -370,6 +434,7 @@ int main(int argc, char** argv) {
         CHECK(save_settings(cfg_path, s, err));
         const GraphicsSettings loaded = load_settings(cfg_path);
         CHECK(loaded.audio_master_pct == 77);
+        CHECK(loaded.audio_music_pct == 93);
         CHECK(loaded.audio_world_pct == 110);
         CHECK(loaded.audio_ambience_pct == 62);
         CHECK(loaded.audio_ui_pct == 45);
@@ -378,6 +443,6 @@ int main(int argc, char** argv) {
     }
 
     std::cout << "AUDIO ENGINE OK: " << engine.total_clips_generated()
-              << " 48kHz WAV clips & loops verified\n";
+              << " 48kHz WAV clips/loops + " << music_track_count << " score tracks verified\n";
     return 0;
 }

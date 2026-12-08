@@ -244,6 +244,7 @@ options.audio = AUDIO SETTINGS...
 audio.btn = AUDIO
 audio.title = AUDIO & ACOUSTICS
 audio.master = MASTER VOLUME
+audio.music = MUSIC
 audio.world = WORLD & PHYSICS 3D
 audio.ambience = BIOME & CAVE AMBIENCE
 audio.ui = INTERFACE SOUNDS

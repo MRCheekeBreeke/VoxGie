@@ -122,6 +122,21 @@ enum class AmbienceLoop : std::uint8_t {
 inline constexpr std::size_t ambience_loop_count =
     static_cast<std::size_t>(AmbienceLoop::count);
 
+enum class MusicTrack : std::uint8_t {
+    morning_meadows = 0, // "Morning Dew on Silent Hills" — F Lydian / F Major
+    wooden_hearth,       // "Warmth of Timber & Rain"     — Db Major 3/4 Waltz
+    starlight_valley,    // "Drifting Beneath Quiet Stars"— E Major / C#m9 Nocturne
+    crystal_caverns,     // "Echoes in Deep Stone"        — A Dorian 6/8 Cavern
+    snowfall_peaks,      // "Where Clouds Touch the Pines"— G Major / E Minor Chorale
+    count
+};
+
+inline constexpr std::size_t music_track_count =
+    static_cast<std::size_t>(MusicTrack::count);
+
+const char* music_track_slug(MusicTrack track) noexcept;
+const char* music_track_title(MusicTrack track) noexcept;
+
 enum class ReverbPreset : std::uint8_t {
     open_air = 0,
     forest,
@@ -163,6 +178,7 @@ struct AudioEnvironmentState {
     float humidity = 0.55f;           // 0 = bone-dry desert, 1 = lush wetland/forest
     float player_air_speed = 0.0f;    // voxel/s speed for aerodynamic wind rush in ears
     bool volcanic_depths = false;     // basalt_depths underground rumble
+    bool in_main_menu = false;        // true on title/menu screens (plays menu music, mutes world ambience)
     ReverbPreset reverb = ReverbPreset::open_air;
 };
 
@@ -171,6 +187,7 @@ struct AudioVolumeSettings {
     float world = 1.0f;     // footsteps, blocks, water, 6-DOF physics
     float ambience = 0.85f; // wind, forest rustle, rivers, caves, birds/crickets
     float ui = 0.85f;       // tactile menu/HUD clicks
+    float music = 0.85f;    // peaceful ambient soundtrack
 };
 
 struct SoundPlayParams {
@@ -249,6 +266,12 @@ public:
     // Convenience non-spatial UI trigger.
     void play_ui(WorldSoundEffect ui_effect, float gain = 1.0f, float pitch = 1.0f);
 
+    // Music playback control & offline studio renderer (for tests & WAV soundtrack export).
+    void trigger_music_track(MusicTrack track);
+    bool is_music_playing() const noexcept;
+    MusicTrack current_music_track() const noexcept;
+    static AudioClip render_music_track_offline(MusicTrack track, float max_seconds = 0.0f);
+
     // Real-time lock-free stereo render callback (interleaved L, R float32 in [-1, 1]).
     // Safe to call from SDL_AudioCallback or unit tests with zero heap allocations.
     void mix_stereo(float* out_interleaved_lr, std::size_t frames) noexcept;
@@ -263,6 +286,7 @@ public:
     const AudioClip* inspect_effect_clip(WorldSoundEffect effect,
                                          std::size_t variation = 0) const noexcept;
     const AudioClip* inspect_ambience_loop(AmbienceLoop loop) const noexcept;
+    const AudioClip* inspect_music_override(MusicTrack track) const noexcept;
 
 private:
     struct Impl;

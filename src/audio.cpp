@@ -1,5 +1,6 @@
 #include "voxgie/audio.hpp"
 #include "audio_dsp.hpp"
+#include "audio_music.hpp"
 
 #include <algorithm>
 #include <array>
@@ -68,6 +69,28 @@ MaterialAcousticProps classify_voxel_acoustics(Voxel v) noexcept {
     }
 }
 
+const char* music_track_slug(MusicTrack track) noexcept {
+    switch (track) {
+        case MusicTrack::morning_meadows:  return "morning_meadows";
+        case MusicTrack::wooden_hearth:    return "wooden_hearth";
+        case MusicTrack::starlight_valley: return "starlight_valley";
+        case MusicTrack::crystal_caverns:  return "crystal_caverns";
+        case MusicTrack::snowfall_peaks:   return "snowfall_peaks";
+        default:                           return "morning_meadows";
+    }
+}
+
+const char* music_track_title(MusicTrack track) noexcept {
+    switch (track) {
+        case MusicTrack::morning_meadows:  return "Morning Dew on Silent Hills";
+        case MusicTrack::wooden_hearth:    return "Warmth of Timber & Rain";
+        case MusicTrack::starlight_valley: return "Drifting Beneath Quiet Stars";
+        case MusicTrack::crystal_caverns:  return "Echoes in Deep Stone";
+        case MusicTrack::snowfall_peaks:   return "Where Clouds Touch the Pines";
+        default:                           return "Morning Dew on Silent Hills";
+    }
+}
+
 namespace {
 
 void compute_clip_metrics(AudioClip& clip) noexcept {
@@ -105,12 +128,13 @@ float hermite4(float frac, float ym1, float y0, float y1, float y2) noexcept {
 
 bool load_wav_file_48k_ex(const std::filesystem::path& path,
                           AudioClip& out,
-                          bool preserve_stereo) noexcept {
+                          bool preserve_stereo,
+                          bool circular_wrap = false) noexcept {
     try {
         std::ifstream in(path, std::ios::binary | std::ios::ate);
         if (!in) return false;
         const auto sz_pos = in.tellg();
-        if (sz_pos < 44 || sz_pos > 32 * 1024 * 1024) return false;
+        if (sz_pos < 44 || sz_pos > 96 * 1024 * 1024) return false;
         const std::size_t file_size = static_cast<std::size_t>(sz_pos);
         std::vector<std::uint8_t> bytes(file_size);
         in.seekg(0, std::ios::beg);
@@ -223,11 +247,11 @@ bool load_wav_file_48k_ex(const std::filesystem::path& path,
             decoded.samples.resize(dst_frames * static_cast<std::size_t>(out_ch));
             for (int c = 0; c < out_ch; ++c) {
                 auto at_ch = [&](long long idx) noexcept -> float {
-                    if (preserve_stereo) {
+                    if (circular_wrap) {
                         // Circular wrap for seamless ambience loops!
                         long long wrapped = idx % static_cast<long long>(src_frames);
                         if (wrapped < 0) wrapped += static_cast<long long>(src_frames);
-                        return src_buf[static_cast<std::size_t>(wrapped) * 2 + static_cast<std::size_t>(c)];
+                        return src_buf[static_cast<std::size_t>(wrapped) * static_cast<std::size_t>(out_ch) + static_cast<std::size_t>(c)];
                     }
                     if (idx < 0) return src_buf[static_cast<std::size_t>(c)];
                     if (static_cast<std::size_t>(idx) >= src_frames) {
@@ -377,6 +401,7 @@ struct SoundBank {
     std::array<std::array<std::vector<AudioClip>, material_sound_action_count>, acoustic_material_count> material_clips{};
     std::array<std::vector<AudioClip>, world_sound_effect_count> effect_clips{};
     std::array<AudioClip, ambience_loop_count> ambience_loops{};
+    std::array<AudioClip, music_track_count> music_overrides{};
     std::size_t total_clips = 0;
     std::size_t wav_overrides = 0;
 };
@@ -664,7 +689,6 @@ void scan_sound_directory_into_bank(const std::filesystem::path& root,
     if (root.empty()) return;
     const std::filesystem::path snd_dir = root / "sounds";
     std::error_code ec;
-    if (!std::filesystem::exists(snd_dir, ec)) return;
 
     auto try_load_series = [&](const std::filesystem::path& sub,
                                const std::string& primary_stem,
@@ -674,13 +698,13 @@ void scan_sound_directory_into_bank(const std::filesystem::path& root,
         auto scan_stem = [&](const std::string& stem) {
             const auto single = sub / (stem + ".wav");
             AudioClip loaded;
-            if (std::filesystem::exists(single, ec) && load_wav_file_48k_ex(single, loaded, false)) {
+            if (std::filesystem::exists(single, ec) && load_wav_file_48k_ex(single, loaded, false, false)) {
                 custom.push_back(std::move(loaded));
             }
             for (int k = 1; k <= 8; ++k) {
                 const auto numbered = sub / (stem + "_" + std::to_string(k) + ".wav");
                 AudioClip lk;
-                if (std::filesystem::exists(numbered, ec) && load_wav_file_48k_ex(numbered, lk, false)) {
+                if (std::filesystem::exists(numbered, ec) && load_wav_file_48k_ex(numbered, lk, false, false)) {
                     custom.push_back(std::move(lk));
                 }
             }
@@ -695,37 +719,53 @@ void scan_sound_directory_into_bank(const std::filesystem::path& root,
         }
     };
 
-    const auto mat_dir = snd_dir / "materials";
-    if (std::filesystem::exists(mat_dir, ec)) {
-        for (std::size_t m = 0; m < acoustic_material_count; ++m) {
-            const std::string m_slug = material_family_slug(static_cast<AcousticMaterial>(m));
-            for (std::size_t act = 0; act < material_sound_action_count; ++act) {
-                const auto action_enum = static_cast<MaterialSoundAction>(act);
-                const std::string primary = m_slug + "_" + material_action_slug(action_enum);
-                const char* alias_act = material_action_legacy_alias(action_enum);
-                const std::string legacy = alias_act ? (m_slug + "_" + alias_act) : std::string{};
-                try_load_series(mat_dir, primary, alias_act ? legacy.c_str() : nullptr, bank.material_clips[m][act]);
+    if (std::filesystem::exists(snd_dir, ec)) {
+        const auto mat_dir = snd_dir / "materials";
+        if (std::filesystem::exists(mat_dir, ec)) {
+            for (std::size_t m = 0; m < acoustic_material_count; ++m) {
+                const std::string m_slug = material_family_slug(static_cast<AcousticMaterial>(m));
+                for (std::size_t act = 0; act < material_sound_action_count; ++act) {
+                    const auto action_enum = static_cast<MaterialSoundAction>(act);
+                    const std::string primary = m_slug + "_" + material_action_slug(action_enum);
+                    const char* alias_act = material_action_legacy_alias(action_enum);
+                    const std::string legacy = alias_act ? (m_slug + "_" + alias_act) : std::string{};
+                    try_load_series(mat_dir, primary, alias_act ? legacy.c_str() : nullptr, bank.material_clips[m][act]);
+                }
+            }
+        }
+
+        const auto eff_dir = snd_dir / "effects";
+        if (std::filesystem::exists(eff_dir, ec)) {
+            for (std::size_t e = 0; e < world_sound_effect_count; ++e) {
+                const auto eff_enum = static_cast<WorldSoundEffect>(e);
+                try_load_series(eff_dir, world_effect_slug(eff_enum), world_effect_legacy_alias(eff_enum), bank.effect_clips[e]);
+            }
+        }
+
+        const auto amb_dir = snd_dir / "ambience";
+        if (std::filesystem::exists(amb_dir, ec)) {
+            for (std::size_t l = 0; l < ambience_loop_count; ++l) {
+                const auto loop_enum = static_cast<AmbienceLoop>(l);
+                const auto p = amb_dir / (std::string(ambience_loop_slug(loop_enum)) + ".wav");
+                AudioClip loaded;
+                if (std::filesystem::exists(p, ec) && load_wav_file_48k_ex(p, loaded, true, true)) {
+                    if (count_as_override) ++bank.wav_overrides;
+                    bank.ambience_loops[l] = std::move(loaded);
+                }
             }
         }
     }
 
-    const auto eff_dir = snd_dir / "effects";
-    if (std::filesystem::exists(eff_dir, ec)) {
-        for (std::size_t e = 0; e < world_sound_effect_count; ++e) {
-            const auto eff_enum = static_cast<WorldSoundEffect>(e);
-            try_load_series(eff_dir, world_effect_slug(eff_enum), world_effect_legacy_alias(eff_enum), bank.effect_clips[e]);
-        }
-    }
-
-    const auto amb_dir = snd_dir / "ambience";
-    if (std::filesystem::exists(amb_dir, ec)) {
-        for (std::size_t l = 0; l < ambience_loop_count; ++l) {
-            const auto loop_enum = static_cast<AmbienceLoop>(l);
-            const auto p = amb_dir / (std::string(ambience_loop_slug(loop_enum)) + ".wav");
+    // Optional stereo music track overrides in <root>/music/<slug>.wav or <root>/sounds/music/<slug>.wav
+    for (const auto& mus_dir : {root / "music", snd_dir / "music"}) {
+        if (!std::filesystem::exists(mus_dir, ec)) continue;
+        for (std::size_t t = 0; t < music_track_count; ++t) {
+            const auto trk = static_cast<MusicTrack>(t);
+            const auto p = mus_dir / (std::string(music_track_slug(trk)) + ".wav");
             AudioClip loaded;
-            if (std::filesystem::exists(p, ec) && load_wav_file_48k_ex(p, loaded, true)) {
+            if (std::filesystem::exists(p, ec) && load_wav_file_48k_ex(p, loaded, true, false)) {
                 if (count_as_override) ++bank.wav_overrides;
-                bank.ambience_loops[l] = std::move(loaded);
+                bank.music_overrides[t] = std::move(loaded);
             }
         }
     }
@@ -740,13 +780,16 @@ void recompute_bank_totals(SoundBank& bank) noexcept {
     for (const auto& lp : bank.ambience_loops) {
         if (!lp.samples.empty()) ++count;
     }
+    for (const auto& mo : bank.music_overrides) {
+        if (!mo.samples.empty()) ++count;
+    }
     bank.total_clips = count;
 }
 
 } // namespace
 
 bool load_wav_file_48k(const std::filesystem::path& path, AudioClip& out) noexcept {
-    return load_wav_file_48k_ex(path, out, false);
+    return load_wav_file_48k_ex(path, out, false, false);
 }
 
 struct AudioEngine::Impl {
@@ -773,6 +816,11 @@ struct AudioEngine::Impl {
     std::array<ActiveVoice, AudioEngine::kMaxVoices> voices_{};
     std::shared_ptr<const SoundBank> render_bank_keepalive_;
     WavAmbiencePlayer ambience_player_{};
+    std::unique_ptr<music::MusicDirector> music_director_ = std::make_unique<music::MusicDirector>();
+    std::atomic<int> pending_music_track_{-1};
+    std::atomic<bool> music_playing_stat_{false};
+    std::atomic<std::uint8_t> current_music_track_stat_{0};
+
     dsp::FdnStereoReverb fdn_reverb_{};
     dsp::Biquad underwater_lp_l_{}, underwater_lp_r_{};
     float underwater_mix_ = 0.0f;
@@ -843,6 +891,7 @@ void AudioEngine::set_volumes(const AudioVolumeSettings& volumes) noexcept {
     impl_->volumes_.world    = std::clamp(volumes.world,    0.0f, 1.5f);
     impl_->volumes_.ambience = std::clamp(volumes.ambience, 0.0f, 1.5f);
     impl_->volumes_.ui       = std::clamp(volumes.ui,       0.0f, 1.5f);
+    impl_->volumes_.music    = std::clamp(volumes.music,    0.0f, 1.5f);
 }
 
 AudioVolumeSettings AudioEngine::volumes() const noexcept {
@@ -969,6 +1018,66 @@ void AudioEngine::play_ui(WorldSoundEffect ui_effect, float gain, float pitch) {
     play_effect(ui_effect, p);
 }
 
+void AudioEngine::trigger_music_track(MusicTrack track) {
+    if (static_cast<std::size_t>(track) >= music_track_count) return;
+    impl_->pending_music_track_.store(static_cast<int>(track), std::memory_order_release);
+}
+
+bool AudioEngine::is_music_playing() const noexcept {
+    return impl_->music_playing_stat_.load(std::memory_order_relaxed);
+}
+
+MusicTrack AudioEngine::current_music_track() const noexcept {
+    return static_cast<MusicTrack>(impl_->current_music_track_stat_.load(std::memory_order_relaxed));
+}
+
+AudioClip AudioEngine::render_music_track_offline(MusicTrack track, float max_seconds) {
+    AudioClip out;
+    out.channels = 2;
+    if (static_cast<std::size_t>(track) >= music_track_count) return out;
+
+    std::array<AudioClip, music_track_count> empty_overrides{};
+    auto director = std::make_unique<music::MusicDirector>();
+    director->start_track(track, empty_overrides, true);
+
+    AudioEnvironmentState env{};
+    const std::size_t hard_cap_frames = (max_seconds > 0.0f)
+        ? static_cast<std::size_t>(std::ceil(max_seconds * static_cast<float>(kSampleRate)))
+        : static_cast<std::size_t>(kSampleRate) * 240u;
+
+    out.samples.reserve(std::min<std::size_t>(hard_cap_frames, static_cast<std::size_t>(kSampleRate) * 180u) * 2u);
+
+    dsp::DcBlocker dc_l{}, dc_r{};
+    std::array<float, 512> blk_l{}, blk_r{};
+    std::size_t rendered = 0;
+    while (director->is_playing() && rendered < hard_cap_frames) {
+        const std::size_t chunk = std::min<std::size_t>(512, hard_cap_frames - rendered);
+        std::fill(blk_l.begin(), blk_l.begin() + chunk, 0.0f);
+        std::fill(blk_r.begin(), blk_r.begin() + chunk, 0.0f);
+        director->render_block(env, empty_overrides, 1.0f, false, blk_l.data(), blk_r.data(), chunk, false);
+        for (std::size_t i = 0; i < chunk; ++i) {
+            out.samples.push_back(dsp::soft_saturate(dc_l.tick(blk_l[i])));
+            out.samples.push_back(dsp::soft_saturate(dc_r.tick(blk_r[i])));
+        }
+        rendered += chunk;
+    }
+
+    // Smooth click-free fade-out when truncated by max_seconds
+    if (max_seconds > 0.0f && out.frame_count() > 2400) {
+        const std::size_t nf = out.frame_count();
+        const std::size_t fade = std::min<std::size_t>(nf / 4, static_cast<std::size_t>(kSampleRate * 2));
+        for (std::size_t i = 0; i < fade; ++i) {
+            const float g = 0.5f - 0.5f * std::cos(dsp::kPi * static_cast<float>(i) / static_cast<float>(fade));
+            const std::size_t f = nf - 1 - i;
+            out.samples[f * 2]     *= g;
+            out.samples[f * 2 + 1] *= g;
+        }
+    }
+
+    compute_clip_metrics(out);
+    return out;
+}
+
 void AudioEngine::mix_stereo(float* out_interleaved_lr, std::size_t frames) noexcept {
     if (!out_interleaved_lr || frames == 0) return;
     std::fill(out_interleaved_lr, out_interleaved_lr + frames * 2, 0.0f);
@@ -1036,6 +1145,11 @@ void AudioEngine::mix_stereo(float* out_interleaved_lr, std::size_t frames) noex
 
     const bool is_paused = impl_->paused_.load(std::memory_order_acquire);
 
+    const int req_trk = impl_->pending_music_track_.exchange(-1, std::memory_order_acq_rel);
+    if (req_trk >= 0 && static_cast<std::size_t>(req_trk) < music_track_count && impl_->music_director_) {
+        impl_->music_director_->start_track(static_cast<MusicTrack>(req_trk), bank.music_overrides, false);
+    }
+
     switch (env.reverb) {
         case ReverbPreset::open_air:
             impl_->fdn_reverb_.set_preset_target(0.22f, 4400.0f, 0.68f, 0.024f + 0.05f * env.cave_enclosure);
@@ -1065,8 +1179,9 @@ void AudioEngine::mix_stereo(float* out_interleaved_lr, std::size_t frames) noex
         std::array<float, 64> world_bus_l{}, world_bus_r{};
         std::array<float, 64> rev_send_l{}, rev_send_r{};
         std::array<float, 64> ui_bus_l{}, ui_bus_r{};
+        std::array<float, 64> music_bus_l{}, music_bus_r{};
 
-        const float amb_gain = is_paused ? 0.0f : vols.ambience;
+        const float amb_gain = (is_paused || env.in_main_menu) ? 0.0f : vols.ambience;
         if (amb_gain > 0.0005f) {
             for (std::size_t i = 0; i < block; ++i) {
                 float al = 0.0f, ar = 0.0f, rl = 0.0f, rr = 0.0f;
@@ -1076,6 +1191,12 @@ void AudioEngine::mix_stereo(float* out_interleaved_lr, std::size_t frames) noex
                 rev_send_l[i]  += rl;
                 rev_send_r[i]  += rr;
             }
+        }
+
+        if (impl_->music_director_) {
+            impl_->music_director_->render_block(
+                env, bank.music_overrides, vols.music, is_paused,
+                music_bus_l.data(), music_bus_r.data(), block, true);
         }
 
         for (auto& v : impl_->voices_) {
@@ -1240,8 +1361,8 @@ void AudioEngine::mix_stereo(float* out_interleaved_lr, std::size_t frames) noex
                 impl_->underwater_lp_r_.reset();
             }
 
-            float mix_l = impl_->master_dc_l_.tick((wl + ui_bus_l[i]) * vols.master);
-            float mix_r = impl_->master_dc_r_.tick((wr + ui_bus_r[i]) * vols.master);
+            float mix_l = impl_->master_dc_l_.tick((wl + ui_bus_l[i] + music_bus_l[i]) * vols.master);
+            float mix_r = impl_->master_dc_r_.tick((wr + ui_bus_r[i] + music_bus_r[i]) * vols.master);
 
             const float peak = std::max(std::abs(mix_l), std::abs(mix_r));
             const float coeff = (peak > impl_->limiter_env_) ? 0.065f : 0.00022f;
@@ -1262,6 +1383,11 @@ void AudioEngine::mix_stereo(float* out_interleaved_lr, std::size_t frames) noex
     std::size_t live = 0;
     for (const auto& v : impl_->voices_) if (v.active) ++live;
     impl_->active_voices_stat_.store(live, std::memory_order_relaxed);
+    if (impl_->music_director_) {
+        impl_->music_playing_stat_.store(impl_->music_director_->is_playing(), std::memory_order_relaxed);
+        impl_->current_music_track_stat_.store(
+            static_cast<std::uint8_t>(impl_->music_director_->active_track()), std::memory_order_relaxed);
+    }
 }
 
 std::size_t AudioEngine::active_voice_count() const noexcept {
@@ -1308,6 +1434,15 @@ const AudioClip* AudioEngine::inspect_ambience_loop(AmbienceLoop loop) const noe
     const auto l = static_cast<std::size_t>(loop);
     if (l >= ambience_loop_count) return nullptr;
     const auto& clip = impl_->active_bank_->ambience_loops[l];
+    return clip.samples.empty() ? nullptr : &clip;
+}
+
+const AudioClip* AudioEngine::inspect_music_override(MusicTrack track) const noexcept {
+    std::lock_guard lock(impl_->bank_mutex_);
+    if (!impl_->active_bank_) return nullptr;
+    const auto t = static_cast<std::size_t>(track);
+    if (t >= music_track_count) return nullptr;
+    const auto& clip = impl_->active_bank_->music_overrides[t];
     return clip.samples.empty() ? nullptr : &clip;
 }
 

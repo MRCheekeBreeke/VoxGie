@@ -244,6 +244,7 @@ options.audio = AJUSTES DE SONIDO...
 audio.btn = SONIDO
 audio.title = SONIDO Y ACUSTICA 3D
 audio.master = VOLUMEN GENERAL
+audio.music = MUSICA
 audio.world = MUNDO Y FISICA 3D
 audio.ambience = AMBIENTE Y CUEVAS
 audio.ui = SONIDOS DE INTERFAZ

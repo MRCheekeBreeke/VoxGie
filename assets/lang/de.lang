@@ -244,6 +244,7 @@ options.audio = AUDIOEINSTELLUNGEN...
 audio.btn = AUDIO
 audio.title = AUDIO UND 3D-AKUSTIK
 audio.master = GESAMTLAUTSTAERKE
+audio.music = MUSIK
 audio.world = WELT UND PHYSIK 3D
 audio.ambience = NATUR UND HOEHLEN
 audio.ui = MENUE-KLAENGE

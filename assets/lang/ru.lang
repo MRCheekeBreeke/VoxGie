@@ -244,6 +244,7 @@ options.audio = НАСТРОЙКИ ЗВУКА...
 audio.btn = ЗВУК
 audio.title = ЗВУК И 3D-АКУСТИКА
 audio.master = ОБЩАЯ ГРОМКОСТЬ
+audio.music = МУЗЫКА
 audio.world = МИР И ФИЗИКА 3D
 audio.ambience = ПРИРОДА, ВЕТЕР И ПЕЩЕРЫ
 audio.ui = ЗВУКИ ИНТЕРФЕЙСА

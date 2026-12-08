@@ -398,37 +398,54 @@ AudioClip synthesize_material_variation(AcousticMaterial fam,
     dsp::Rng rng(seed);
     const bool right_foot = ((seed >> 7) & 1ULL) != 0ULL;
 
-    // Pure hydrodynamic block interaction for water_liquid (open natural splash, zero radio filter!)
+    // Pure hydrodynamic block interaction for water_liquid (authentic Van den Doel bubble ensemble!)
     if (fam == AcousticMaterial::water_liquid) {
-        const float dur = (action == MaterialSoundAction::block_break || action == MaterialSoundAction::land_heavy)
-            ? 0.72f : 0.45f;
+        const bool big = (action == MaterialSoundAction::block_break ||
+                          action == MaterialSoundAction::land_heavy ||
+                          action == MaterialSoundAction::debris_cascade);
+        const bool gentle = (action == MaterialSoundAction::footstep_sneak);
+        const float dur = big ? 0.78f : (gentle ? 0.44f : 0.56f);
         std::vector<float> buf(static_cast<std::size_t>(dur * dsp::kSampleRate), 0.0f);
+
         dsp::PinkNoise pink;
         dsp::BrownNoise brown;
-        dsp::VelvetCrackle spray_drops;
-        dsp::Biquad slosh_bp, spray_bp, plunge_lp;
-        slosh_bp.set_bandpass(rng.range(420.0f, 820.0f), 0.72f);
-        spray_bp.set_bandpass(rng.range(1850.0f, 3400.0f), 0.68f);
-        plunge_lp.set_lowpass(195.0f, 0.85f);
+        dsp::Biquad swell_lp, slosh_bp, sheet_bp;
+        swell_lp.set_lowpass(220.0f, 0.78f);
+        slosh_bp.set_bandpass(rng.range(420.0f, 760.0f), 0.70f);
+        sheet_bp.set_bandpass(rng.range(1450.0f, 2600.0f), 0.68f);
 
         for (std::size_t i = 0; i < buf.size(); ++i) {
             const float t = static_cast<float>(i) * dsp::kInvSampleRate;
-            const float slap = std::sin(dsp::kPi * std::min(1.0f, t * 38.0f)) * std::exp(-8.5f * t);
-            const float tail = std::sin(dsp::kPi * std::min(1.0f, t * 11.0f)) * std::exp(-3.8f * t);
-            const float drops = spray_drops.tick(rng, 950.0f + 2200.0f * tail, 1.65f, 0.55f);
+            const float slap  = std::sin(dsp::kPi * std::min(1.0f, t * 28.0f)) * std::exp(-8.0f * t);
+            const float wake  = std::sin(dsp::kPi * std::min(1.0f, t * 8.5f)) * std::exp(-3.6f * t);
             const float p = pink.tick(rng);
-            buf[i] += plunge_lp.tick(brown.tick(rng)) * std::exp(-12.0f * t) * 0.28f
-                    + slosh_bp.tick(p) * slap * 0.88f
-                    + spray_bp.tick(drops * 0.55f + p * 0.45f) * tail * 0.52f;
+            buf[i] += swell_lp.tick(brown.tick(rng)) * slap * (big ? 0.34f : 0.24f)
+                    + slosh_bp.tick(p) * (slap * 0.44f + wake * 0.28f)
+                    + sheet_bp.tick(p) * (slap * 0.30f + wake * 0.20f);
         }
-        dsp::add_friedlander_shocklet(buf, 36, rng.range(0.45f, 0.85f), 0.32f, rng, -0.35f);
-        const int nb = (action == MaterialSoundAction::footstep_sneak) ? 4 : 8;
-        for (int b = 0; b < nb; ++b) {
-            const std::size_t pos = static_cast<std::size_t>(
-                rng.range(0.025f, dur * 0.65f) * dsp::kSampleRate);
-            dsp::render_minnaert_bubble(buf, pos, rng.range(1.4f, 7.8f), rng.range(0.06f, 0.16f), 0.08f, rng);
-        }
-        dsp::finalize_mono_clip(buf, 0.80f, 0.35f, 6.0f, 15000.0f);
+
+        // 1) Deep entrained air pockets ("glug / blub") — turbulent splash damping Q ~ 9..15
+        dsp::render_liquid_bubble_stream(
+            buf, 0.008f, big ? 0.26f : 0.15f,
+            gentle ? 6 : (big ? 18 : 11),
+            4.5f, big ? 13.0f : 9.5f, 1.45f,
+            big ? 0.16f : 0.12f, 0.14f, 0.36f, rng, 0.48f);
+
+        // 2) Dense mid-band sloshing & splashing bubble foam ("plish-plosh")
+        dsp::render_liquid_bubble_stream(
+            buf, 0.012f, dur * 0.68f,
+            gentle ? 28 : (big ? 85 : 52),
+            1.4f, 5.0f, 1.75f,
+            big ? 0.11f : 0.095f, 0.22f, 0.54f, rng, 0.52f);
+
+        // 3) Trailing droplets falling back onto the water surface (clearer individual drops!)
+        dsp::render_liquid_bubble_stream(
+            buf, 0.060f, dur * 0.82f,
+            gentle ? 14 : (big ? 42 : 26),
+            0.75f, 2.2f, 1.85f,
+            0.075f, 0.24f, 0.55f, rng, 0.72f);
+
+        dsp::finalize_mono_clip(buf, gentle ? 0.56f : (big ? 0.88f : 0.78f), 0.60f, 8.0f, 15000.0f);
         AudioClip clip;
         clip.samples = std::move(buf);
         clip.channels = 1;

@@ -244,6 +244,7 @@ options.audio = 音频设置...
 audio.btn = 音效
 audio.title = 音效与三维声学
 audio.master = 主音量
+audio.music = 背景音乐
 audio.world = 世界与物理音效
 audio.ambience = 环境风声与溶洞
 audio.ui = 界面音效

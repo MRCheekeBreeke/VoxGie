@@ -244,6 +244,7 @@ options.audio = ЗВУКОВОЙ ВАЙБ...
 audio.btn = ЗВУК
 audio.title = САУНД И 3D-АКУСТИКА
 audio.master = ОБЩИЙ ЗВУК
+audio.music = ЧИЛЛ МУЗОН
 audio.world = КРАШ БЛОКОВ И ФИЗУХА
 audio.ambience = ШУМ ЛЕСА И ПЕЩЕР
 audio.ui = КЛИКИ МЕНЮШКИ
