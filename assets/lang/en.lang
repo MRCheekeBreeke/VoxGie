@@ -240,3 +240,14 @@ controls.mouse4 = MOUSE 4
 controls.mouse5 = MOUSE 5
 catalog.title = BLOCK SELECTION
 catalog.hint = CLICK BLOCK OR PRESS 1-9 TO ASSIGN TO HOTBAR / ESC OR E TO CLOSE
+options.audio = AUDIO SETTINGS...
+audio.btn = AUDIO
+audio.title = AUDIO & ACOUSTICS
+audio.master = MASTER VOLUME
+audio.world = WORLD & PHYSICS 3D
+audio.ambience = BIOME & CAVE AMBIENCE
+audio.ui = INTERFACE SOUNDS
+audio.test_btn = PREVIEW 3D SOUND
+audio.reset = RESET AUDIO
+audio.hint = DRAG SLIDERS TO ADJUST REALISTIC 3D ACOUSTICS
+

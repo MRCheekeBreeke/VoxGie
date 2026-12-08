@@ -94,6 +94,10 @@ struct GraphicsSettings {
     int renderer = 1; // only OpenGL is available in the game
 #endif
     int mouse_sensitivity_pct = 100; // 15..300%
+    int audio_master_pct = 90;       // 0..125%
+    int audio_world_pct = 100;       // 0..125%
+    int audio_ambience_pct = 85;     // 0..125%
+    int audio_ui_pct = 80;           // 0..125%
     std::array<std::int32_t, control_action_count> controls = default_control_bindings;
 
     std::int32_t binding(ControlAction a) const noexcept {
@@ -105,6 +109,12 @@ struct GraphicsSettings {
     void reset_controls() noexcept {
         mouse_sensitivity_pct = 100;
         controls = default_control_bindings;
+    }
+    void reset_audio() noexcept {
+        audio_master_pct = 90;
+        audio_world_pct = 100;
+        audio_ambience_pct = 85;
+        audio_ui_pct = 80;
     }
     double mouse_sensitivity_scale() const noexcept {
         return static_cast<double>(std::clamp(mouse_sensitivity_pct, 15, 300)) * 0.01;

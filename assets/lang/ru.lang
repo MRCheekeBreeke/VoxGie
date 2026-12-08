@@ -240,3 +240,14 @@ controls.mouse4 = МЫШЬ 4
 controls.mouse5 = МЫШЬ 5
 catalog.title = КАТАЛОГ БЛОКОВ
 catalog.hint = КЛИКНИТЕ БЛОК ИЛИ НАЖМИТЕ 1-9 ДЛЯ СЛОТА ХОТБАРА / ESC ИЛИ E ЗАКРЫТЬ
+options.audio = НАСТРОЙКИ ЗВУКА...
+audio.btn = ЗВУК
+audio.title = ЗВУК И 3D-АКУСТИКА
+audio.master = ОБЩАЯ ГРОМКОСТЬ
+audio.world = МИР И ФИЗИКА 3D
+audio.ambience = ПРИРОДА, ВЕТЕР И ПЕЩЕРЫ
+audio.ui = ЗВУКИ ИНТЕРФЕЙСА
+audio.test_btn = ПРОВЕРКА 3D-ЗВУКА
+audio.reset = ПО УМОЛЧАНИЮ
+audio.hint = ПЕРЕТЯГИВАЙТЕ ПОЛЗУНКИ ДЛЯ НАСТРОЙКИ АКУСТИКИ МИРА
+

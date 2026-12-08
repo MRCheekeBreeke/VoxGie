@@ -240,3 +240,14 @@ controls.mouse4 = MOUSE 4
 controls.mouse5 = MOUSE 5
 catalog.title = BLOCK STASH
 catalog.hint = CLICK BLOCK OR 1-9 FOR HOTBAR / ESC OR E CLOSE
+options.audio = ЗВУКОВОЙ ВАЙБ...
+audio.btn = ЗВУК
+audio.title = САУНД И 3D-АКУСТИКА
+audio.master = ОБЩИЙ ЗВУК
+audio.world = КРАШ БЛОКОВ И ФИЗУХА
+audio.ambience = ШУМ ЛЕСА И ПЕЩЕР
+audio.ui = КЛИКИ МЕНЮШКИ
+audio.test_btn = ЧЕКНУТЬ 3D-САУНД
+audio.reset = ДЕФОЛТ ЗВУКА
+audio.hint = КРУТИ ПОЛЗУНКИ ЧТОБЫ СЛЫШАТЬ КАЖДЫЙ ЛИСТОЧЕК
+

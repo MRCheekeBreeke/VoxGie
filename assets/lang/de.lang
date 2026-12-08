@@ -240,3 +240,14 @@ controls.mouse4 = MAUS 4
 controls.mouse5 = MAUS 5
 catalog.title = BLOCKAUSWAHL
 catalog.hint = BLOCK KLICKEN ODER 1-9 FUER SCHNELLLEISTE / ESC ODER E SCHLIESSEN
+options.audio = AUDIOEINSTELLUNGEN...
+audio.btn = AUDIO
+audio.title = AUDIO UND 3D-AKUSTIK
+audio.master = GESAMTLAUTSTAERKE
+audio.world = WELT UND PHYSIK 3D
+audio.ambience = NATUR UND HOEHLEN
+audio.ui = MENUE-KLAENGE
+audio.test_btn = 3D-KLANG TESTEN
+audio.reset = STANDARD
+audio.hint = REGLER ZIEHEN FUER REALISTISCHE 3D-AKUSTIK
+

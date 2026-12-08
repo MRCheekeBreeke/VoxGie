@@ -240,3 +240,14 @@ controls.mouse4 = 侧键4
 controls.mouse5 = 侧键5
 catalog.title = 方块选择
 catalog.hint = 点击方块或按1-9放入快捷栏 / ESC或E关闭
+options.audio = 音频设置...
+audio.btn = 音效
+audio.title = 音效与三维声学
+audio.master = 主音量
+audio.world = 世界与物理音效
+audio.ambience = 环境风声与溶洞
+audio.ui = 界面音效
+audio.test_btn = 试听三维音效
+audio.reset = 恢复默认
+audio.hint = 拖动滑块调节真实物理声学音量
+

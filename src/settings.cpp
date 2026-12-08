@@ -46,6 +46,10 @@ GraphicsSettings load_settings(const std::filesystem::path& path) {
         }
         else if (key=="opengl_present" && (value==0 || value==1)) s.opengl_present=value!=0;
         else if (key=="mouse_sensitivity" && value>=15 && value<=300) s.mouse_sensitivity_pct=value;
+        else if (key=="audio_master" && value>=0 && value<=125) s.audio_master_pct=value;
+        else if (key=="audio_world" && value>=0 && value<=125) s.audio_world_pct=value;
+        else if (key=="audio_ambience" && value>=0 && value<=125) s.audio_ambience_pct=value;
+        else if (key=="audio_ui" && value>=0 && value<=125) s.audio_ui_pct=value;
         else {
             for(std::size_t ai=0;ai<control_action_count;++ai) {
                 if(key==control_action_keys[ai]) {
@@ -75,7 +79,11 @@ bool save_settings(const std::filesystem::path& path, const GraphicsSettings& s,
 #else
             << 1
 #endif
-            << "\nmouse_sensitivity " << std::clamp(s.mouse_sensitivity_pct,15,300) << '\n';
+            << "\nmouse_sensitivity " << std::clamp(s.mouse_sensitivity_pct,15,300)
+            << "\naudio_master " << std::clamp(s.audio_master_pct,0,125)
+            << "\naudio_world " << std::clamp(s.audio_world_pct,0,125)
+            << "\naudio_ambience " << std::clamp(s.audio_ambience_pct,0,125)
+            << "\naudio_ui " << std::clamp(s.audio_ui_pct,0,125) << '\n';
         for(std::size_t ai=0;ai<control_action_count;++ai) {
             out << control_action_keys[ai] << ' ' << s.controls[ai] << '\n';
         }

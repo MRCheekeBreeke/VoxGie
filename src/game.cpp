@@ -29,9 +29,11 @@
 #include "voxgie/entity_interpolation.hpp"
 #include "voxgie/entity_mesh.hpp"
 #include "voxgie/ambient.hpp"
+#include "voxgie/audio.hpp"
 #include "voxgie/light.hpp"
 #include "voxgie/storage.hpp"
 #include "materials.hpp"
+#include "sdl_audio_output.hpp"
 #include <SDL.h>
 #include <SDL_opengl.h>
 #ifdef VOXGIE_VULKAN_FIXTURE
@@ -197,6 +199,17 @@ int main(int argc, char** argv) {
     const AssetPaths asset_paths = AssetPaths::discover(argv[0]);
     MaterialAtlas material_atlas;
     Localization i18n;
+    AudioEngine audio_engine;
+    SdlAudioOutput sdl_audio;
+    WorldAudioDirector audio_director(&audio_engine);
+    auto sync_audio_volumes = [&]() noexcept {
+        AudioVolumeSettings vols{};
+        vols.master   = static_cast<float>(std::clamp(settings.audio_master_pct,   0, 125)) * 0.01f;
+        vols.world    = static_cast<float>(std::clamp(settings.audio_world_pct,    0, 125)) * 0.01f;
+        vols.ambience = static_cast<float>(std::clamp(settings.audio_ambience_pct, 0, 125)) * 0.01f;
+        vols.ui       = static_cast<float>(std::clamp(settings.audio_ui_pct,       0, 125)) * 0.01f;
+        audio_engine.set_volumes(vols);
+    };
     const bool has_cli_skin = [&]() {
         for(int i=1;i<argc;++i) if(std::string_view(argv[i])=="--skin") return true;
         return false;
@@ -210,6 +223,9 @@ int main(int argc, char** argv) {
         }
         i18n.load(settings.language, asset_paths.assets_dir, pack_dir);
         material_atlas.load(asset_paths.assets_dir, pack_dir);
+        if (audio_engine.initialized()) {
+            audio_engine.reload_overrides(asset_paths.assets_dir, pack_dir);
+        }
         if (!has_cli_skin) {
             PlayerSkin skin = PlayerSkin::default_human();
             if (!pack_dir.empty() && std::filesystem::exists(pack_dir / "player_skin.png")) {
@@ -287,12 +303,27 @@ int main(int argc, char** argv) {
     }
     if(!rebuild_renderer()) { session_log.write("error",{{"message","renderer creation failed"},{"detail",SDL_GetError()}}); std::cerr<<"No usable GPU renderer. OpenGL is required when Vulkan is unavailable.\n";SDL_DestroyWindow(win);SDL_Quit();return 1; }
 
+    const char* force_audio_env = std::getenv("VOXGIE_AUDIO");
+    if(screenshot.empty() || (force_audio_env && std::strcmp(force_audio_env, "1") == 0)) {
+        audio_engine.init(asset_paths.assets_dir, asset_paths.resolve_pack_dir(settings.resource_pack));
+        sync_audio_volumes();
+        const bool audio_ok = sdl_audio.start(&audio_engine);
+        session_log.write("audio_init", {
+            {"active", audio_ok ? "yes" : "no"},
+            {"driver", audio_ok ? sdl_audio.driver_name() : sdl_audio.last_error()},
+            {"sample_rate", std::to_string(AudioEngine::kSampleRate)},
+            {"buffer_frames", std::to_string(sdl_audio.buffer_frames())},
+            {"clips_generated", std::to_string(audio_engine.total_clips_generated())},
+            {"wav_overrides", std::to_string(audio_engine.external_wav_overrides_loaded())}
+        });
+    }
+
     static_assert(default_control_bindings[static_cast<std::size_t>(ControlAction::sneak)] == SDLK_LSHIFT);
     static_assert(default_control_bindings[static_cast<std::size_t>(ControlAction::sprint)] == SDLK_LCTRL);
     static_assert(default_control_bindings[static_cast<std::size_t>(ControlAction::camera_mode)] == SDLK_F5);
     static_assert(default_control_bindings[static_cast<std::size_t>(ControlAction::debug_overlay)] == SDLK_F3);
 
-    bool running=true, paused=false, options_hub=false, graphics=false, controls_open=false, lang_in_pause=false, experimental=false, debug=false, jump_requested=false, catalog_open=false;
+    bool running=true, paused=false, options_hub=false, graphics=false, audio_open=false, controls_open=false, lang_in_pause=false, experimental=false, debug=false, jump_requested=false, catalog_open=false;
     int dragging_slider=0;
     int rebinding_action=-1;
     std::size_t controls_scroll=0;
@@ -369,6 +400,46 @@ int main(int argc, char** argv) {
     auto set_sensitivity_from_x = [&](float x) {
         const double ratio = std::clamp((double(x) - 240.0) / 460.0, 0.0, 1.0);
         settings.mouse_sensitivity_pct = std::clamp(static_cast<int>(std::lround(15.0 + ratio * 285.0)), 15, 300);
+    };
+    int prev_audio_tick_bucket = -1;
+    auto set_audio_slider_from_x = [&](int which, float x) {
+        const double ratio = std::clamp((double(x) - 240.0) / 460.0, 0.0, 1.0);
+        const int pct = std::clamp(static_cast<int>(std::lround(ratio * 125.0)), 0, 125);
+        if (which == 4) settings.audio_master_pct = pct;
+        else if (which == 5) settings.audio_world_pct = pct;
+        else if (which == 6) settings.audio_ambience_pct = pct;
+        else if (which == 7) settings.audio_ui_pct = pct;
+        sync_audio_volumes();
+        const int bucket = pct / 5;
+        if (bucket != prev_audio_tick_bucket) {
+            prev_audio_tick_bucket = bucket;
+            audio_engine.play_ui(WorldSoundEffect::ui_slider_tick, 0.55f, 0.85f + 0.35f * float(pct) / 125.0f);
+        }
+    };
+    auto play_3d_sound_preview = [&]() {
+        if (!audio_engine.initialized()) return;
+        AudioListenerState demo_l{};
+        demo_l.position = {0.0, 0.0, 0.0};
+        demo_l.forward  = {0.0, 0.0, 1.0};
+        demo_l.up       = {0.0, 1.0, 0.0};
+        demo_l.right    = {1.0, 0.0, 0.0};
+        if (!paused) audio_engine.update_listener(demo_l);
+
+        SoundPlayParams left_wood{};
+        left_wood.position = paused
+            ? AudioVec3{player.feet.x - std::cos(yaw) * 32.0, player.feet.y + 12.0, player.feet.z + std::sin(yaw) * 32.0}
+            : AudioVec3{-32.0, 2.0, 18.0};
+        left_wood.gain = 0.95f;
+        audio_engine.play_voxel_action(oak_wood, MaterialSoundAction::block_place, left_wood);
+
+        SoundPlayParams right_stone{};
+        right_stone.position = paused
+            ? AudioVec3{player.feet.x + std::cos(yaw) * 34.0, player.feet.y + 12.0, player.feet.z - std::sin(yaw) * 34.0}
+            : AudioVec3{34.0, 2.0, 18.0};
+        right_stone.gain = 0.90f;
+        audio_engine.play_voxel_action(granite, MaterialSoundAction::dig_hit, right_stone);
+
+        audio_engine.play_ui(WorldSoundEffect::ui_world_enter, 0.65f, 1.04f);
     };
 
     auto save_config = [&] {
@@ -473,12 +544,14 @@ int main(int argc, char** argv) {
     host = initial_host;
     port = initial_port;
     world_path = initial_world_path;
-    paused = false; options_hub = false; graphics = false; controls_open = false; lang_in_pause = false; experimental = false; jump_requested = false; catalog_open = false;
+    paused = false; options_hub = false; graphics = false; audio_open = false; controls_open = false; lang_in_pause = false; experimental = false; jump_requested = false; catalog_open = false;
     dragging_slider = 0; rebinding_action = -1; controls_scroll = 0;
     yaw = 0; pitch = -0.12;
     player = Player{};
     last_jump_tap_sec = -10.0;
     hotbar_label_timer = 2.0;
+    audio_director.reset_session();
+    audio_engine.set_paused(false);
     bool return_to_menu = false;
     std::string active_world_title;
 
@@ -488,14 +561,47 @@ int main(int argc, char** argv) {
         hgrad_rect(renderer, 280, top_y + 56, 200, 1, {96, 188, 148, 0}, {132, 228, 182, 145});
         hgrad_rect(renderer, 480, top_y + 56, 200, 1, {132, 228, 182, 145}, {96, 188, 148, 0});
 
-        ui_button(renderer, 260, top_y + 76, 440, 44, i18n.str("options.video"), 2, UiBtnStyle::secondary,
-                  pt_in_rect(mx, my, 260, top_y + 76, 440, 44));
-        ui_button(renderer, 260, top_y + 132, 440, 44, i18n.str("options.controls"), 2, UiBtnStyle::secondary,
-                  pt_in_rect(mx, my, 260, top_y + 132, 440, 44));
-        ui_button(renderer, 260, top_y + 188, 440, 44, i18n.str("options.language") + "  [" + i18n.language_name() + "]", 2, UiBtnStyle::accent,
-                  pt_in_rect(mx, my, 260, top_y + 188, 440, 44));
-        ui_button(renderer, 260, top_y + 266, 440, 42, i18n.str("options.done"), 2, UiBtnStyle::primary,
-                  pt_in_rect(mx, my, 260, top_y + 266, 440, 42));
+        ui_button(renderer, 260, top_y + 74, 440, 40, i18n.str("options.video"), 2, UiBtnStyle::secondary,
+                  pt_in_rect(mx, my, 260, top_y + 74, 440, 40));
+        ui_button(renderer, 260, top_y + 122, 440, 40, i18n.str("options.audio"), 2, UiBtnStyle::secondary,
+                  pt_in_rect(mx, my, 260, top_y + 122, 440, 40));
+        ui_button(renderer, 260, top_y + 170, 440, 40, i18n.str("options.controls"), 2, UiBtnStyle::secondary,
+                  pt_in_rect(mx, my, 260, top_y + 170, 440, 40));
+        ui_button(renderer, 260, top_y + 218, 440, 40, i18n.str("options.language") + "  [" + i18n.language_name() + "]", 2, UiBtnStyle::accent,
+                  pt_in_rect(mx, my, 260, top_y + 218, 440, 40));
+        ui_button(renderer, 260, top_y + 270, 440, 42, i18n.str("options.done"), 2, UiBtnStyle::primary,
+                  pt_in_rect(mx, my, 260, top_y + 270, 440, 42));
+    };
+
+    auto draw_audio_panel = [&](int mx, int my) {
+        ui_panel(renderer, 160, 74, 640, 428);
+        text_centered(renderer, 180, 600, 90, i18n.str("audio.title"), 2, {234, 248, 238, 255});
+
+        auto draw_vol_row = [&](int slot_id, int label_y, int slider_y, const char* key, int pct) {
+            const std::string lbl = i18n.str(key) + ": " + std::to_string(pct) + "%";
+            text_centered(renderer, 190, 580, label_y, lbl, 1, {192, 228, 206, 255});
+            const std::size_t step = static_cast<std::size_t>(std::clamp(pct, 0, 125));
+            ui_slider(renderer, 190, slider_y, 580, 34, 240, 460, step, 126,
+                      pt_in_rect(mx, my, 190, slider_y, 580, 34), dragging_slider == slot_id);
+        };
+        draw_vol_row(4, 114, 128, "audio.master",   settings.audio_master_pct);
+        draw_vol_row(5, 180, 194, "audio.world",    settings.audio_world_pct);
+        draw_vol_row(6, 246, 260, "audio.ambience", settings.audio_ambience_pct);
+        draw_vol_row(7, 312, 326, "audio.ui",       settings.audio_ui_pct);
+
+        text_centered(renderer, 184, 592, 384, i18n.str("audio.hint"), 1, {164, 202, 186, 235});
+        if (sdl_audio.active()) {
+            const std::string drv_info = "48 KHZ FLOAT32 STEREO BINAURAL 3D  /  " +
+                std::to_string(audio_engine.total_clips_generated()) + " SYNTH VARIATIONS";
+            text_centered(renderer, 184, 592, 404, drv_info, 1, {138, 214, 178, 220});
+        }
+
+        ui_button(renderer, 184, 442, 206, 38, i18n.str("audio.test_btn"), 1, UiBtnStyle::accent,
+                  pt_in_rect(mx, my, 184, 442, 206, 38));
+        ui_button(renderer, 400, 442, 172, 38, i18n.str("audio.reset"), 1, UiBtnStyle::danger,
+                  pt_in_rect(mx, my, 400, 442, 172, 38));
+        ui_button(renderer, 582, 442, 194, 38, i18n.str("options.done"), 2, UiBtnStyle::primary,
+                  pt_in_rect(mx, my, 582, 442, 194, 38));
     };
 
     auto draw_controls_panel = [&](int mx, int my) {
@@ -536,9 +642,10 @@ int main(int argc, char** argv) {
 
     // Interactive front end. CLI --port and automated direct smoke runs retain direct launch.
     if((screenshot.empty() && !external) || menu_smoke || experimental_smoke || discover_smoke || social_menu_smoke || worlds_smoke) {
-        enum class Menu { home, worlds, create_world, servers, options, settings, controls, experimental, language };
+        enum class Menu { home, worlds, create_world, servers, options, settings, audio, controls, experimental, language };
         Menu page = Menu::home;
         Menu lang_return_page = Menu::home;
+        int menu_dragging_slider = 0;
         bool chosen=false, editing_nickname=false, editing_world_name=false, editing_world_seed=false;
         std::string nickname_backup;
         int menu_stage=0; auto menu_start=Clock::now();
@@ -748,9 +855,24 @@ int main(int argc, char** argv) {
                     else if(page==Menu::settings && key==SDLK_t) set_vsync();
                     else if(page==Menu::settings && key==SDLK_e) page=Menu::experimental;
                     else if(page==Menu::experimental && key==SDLK_x) set_lod_distant_x2();
+                    else if(page==Menu::audio && key==SDLK_ESCAPE) { menu_dragging_slider=0; save_config(); page=Menu::settings; audio_engine.play_ui(WorldSoundEffect::ui_back); }
+                }
+                if(page==Menu::audio && menu_dragging_slider>=4 && menu_dragging_slider<=7) {
+                    if(e.type==SDL_MOUSEMOTION) {
+                        set_audio_slider_from_x(menu_dragging_slider, float(e.motion.x));
+                        continue;
+                    }
+                    if(e.type==SDL_MOUSEBUTTONUP && e.button.button==SDL_BUTTON_LEFT) {
+                        set_audio_slider_from_x(menu_dragging_slider, float(e.button.x));
+                        menu_dragging_slider=0;
+                        dragging_slider=0;
+                        save_config();
+                        continue;
+                    }
                 }
                 if(e.type==SDL_MOUSEBUTTONDOWN && e.button.button==SDL_BUTTON_LEFT) {
                     int x=e.button.x, y=e.button.y;
+                    audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
                     if(page==Menu::home) {
                         if(x>=260 && x<=740 && y>=18 && y<118) {
                             splash_idx = (splash_idx + 1 + std::size_t((x * 13 + y * 7) % 19)) % splash_count();
@@ -870,8 +992,9 @@ int main(int argc, char** argv) {
                         else if(y>=260 && y<404) {auto i=std::size_t((y-260)/24);if(i<found.size()) select_address(found[i].ip+":"+std::to_string(found[i].port));}
                         else if(y>=430 && y<470) {page=Menu::home;SDL_StopTextInput();}
                     } else if(page==Menu::settings && x>=260 && x<=700) {
-                        if(x>=490 && y>=100 && y<134) page=Menu::experimental;
-                        else if(x>=350 && x<=480 && y>=100 && y<134) { lang_return_page=Menu::settings; page=Menu::language; }
+                        if(x>=490 && y>=100 && y<136) page=Menu::experimental;
+                        else if(x>=350 && x<=480 && y>=100 && y<136) { lang_return_page=Menu::settings; page=Menu::language; }
+                        else if(x>=260 && x<=344 && y>=100 && y<136) page=Menu::audio;
                         else if(y>=145 && y<185) step_distance();
 #ifdef VOXGIE_HEADLESS_TEST
                         else if(y>=200 && y<240) set_quality();
@@ -880,6 +1003,18 @@ int main(int argc, char** argv) {
                         else if(y>=330 && y<370) step_total_distance();
                         else if(y>=380 && y<420) set_vsync();
                         else if(y>=430 && y<470) page=Menu::home;
+                    } else if(page==Menu::audio) {
+                        if(x>=190 && x<=770) {
+                            if(y>=128 && y<162) { menu_dragging_slider=4; dragging_slider=4; set_audio_slider_from_x(4, float(x)); }
+                            else if(y>=194 && y<228) { menu_dragging_slider=5; dragging_slider=5; set_audio_slider_from_x(5, float(x)); }
+                            else if(y>=260 && y<294) { menu_dragging_slider=6; dragging_slider=6; set_audio_slider_from_x(6, float(x)); }
+                            else if(y>=326 && y<360) { menu_dragging_slider=7; dragging_slider=7; set_audio_slider_from_x(7, float(x)); }
+                        }
+                        if(y>=442 && y<480) {
+                            if(x>=184 && x<=390) play_3d_sound_preview();
+                            else if(x>=400 && x<=572) { settings.reset_audio(); sync_audio_volumes(); save_config(); }
+                            else if(x>=582 && x<=776) { menu_dragging_slider=0; dragging_slider=0; save_config(); page=Menu::settings; }
+                        }
                     } else if(page==Menu::experimental && x>=260 && x<=700) {
                         if(y>=185 && y<225) set_lod_distant_x2();
                         else if(y>=430 && y<470) page=Menu::settings;
@@ -1025,17 +1160,21 @@ int main(int argc, char** argv) {
                           pt_in_rect(menu_mx, menu_my, 300, 430, 360, 40));
             } else if(page==Menu::options) {
                 draw_options_hub_panel(menu_mx, menu_my, 102);
+            } else if(page==Menu::audio) {
+                draw_audio_panel(menu_mx, menu_my);
             } else if(page==Menu::controls) {
                 draw_controls_panel(menu_mx, menu_my);
             } else if(page==Menu::settings) {
                 const int eff_native=effective_distance(settings.distance);
                 const int eff_total=effective_total_distance(settings);
-                ui_panel(renderer, 236, 86, 488, 412);
-                text_fit(renderer, 260, 108, 185, i18n.str("settings.title"), 2, {226, 246, 232, 255});
-                ui_button(renderer, 350, 100, 130, 34, i18n.language_name(), 1, UiBtnStyle::accent,
-                          pt_in_rect(menu_mx, menu_my, 350, 100, 130, 34));
-                ui_button(renderer, 490, 100, 210, 34, i18n.str("settings.experimental_btn"), 2, UiBtnStyle::accent,
-                          pt_in_rect(menu_mx, menu_my, 490, 100, 210, 34));
+                ui_panel(renderer, 236, 74, 488, 424);
+                text_centered(renderer, 256, 448, 82, i18n.str("settings.title"), 2, {226, 246, 232, 255});
+                ui_button(renderer, 260, 102, 84, 32, i18n.str("audio.btn"), 1, UiBtnStyle::accent,
+                          pt_in_rect(menu_mx, menu_my, 260, 102, 84, 32));
+                ui_button(renderer, 350, 102, 130, 32, i18n.language_name(), 1, UiBtnStyle::accent,
+                          pt_in_rect(menu_mx, menu_my, 350, 102, 130, 32));
+                ui_button(renderer, 490, 102, 210, 32, i18n.str("settings.experimental_btn"), 2, UiBtnStyle::accent,
+                          pt_in_rect(menu_mx, menu_my, 490, 102, 210, 32));
 
                 ui_button(renderer, 260, 145, 440, 40,
                           i18n.str("settings.native_dist") + " " + std::to_string(eff_native) + " (" + std::to_string((eff_native * 16 + 5) / 10) + " M)",
@@ -1093,7 +1232,7 @@ int main(int argc, char** argv) {
             SDL_RenderPresent(renderer);SDL_Delay(16);
         }
         SDL_StopTextInput();if(scan!=invalid_socket) net_close(scan);
-        if(!running) { gl_scene.reset();SDL_DestroyTexture(tex);SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();return 0; }
+        if(!running) { sdl_audio.shutdown(); gl_scene.reset();SDL_DestroyTexture(tex);SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();return 0; }
         SDL_SetRelativeMouseMode(SDL_TRUE);
     }
 
@@ -1142,7 +1281,7 @@ int main(int argc, char** argv) {
             if(!running) {
                 server_running=false; if(local_server.joinable()) local_server.join();
                 if(can_return_to_menu && return_to_menu) { running=true; SDL_SetRelativeMouseMode(SDL_FALSE); continue; }
-                gl_scene.reset();SDL_DestroyTexture(tex);SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();return 0;
+                sdl_audio.shutdown(); gl_scene.reset();SDL_DestroyTexture(tex);SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();return 0;
             }
             if (!started.error.empty()) {
                 if(screenshot.empty()) {
@@ -1158,7 +1297,7 @@ int main(int argc, char** argv) {
                         SDL_RenderPresent(renderer);SDL_Delay(16);
                     }
                 }
-                local_server.join(); gl_scene.reset(); SDL_DestroyTexture(tex);SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();
+                local_server.join(); sdl_audio.shutdown(); gl_scene.reset(); SDL_DestroyTexture(tex);SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();
                 std::cerr << "Could not start local world: " << started.error << '\n'; return 1;
             }
             port=started.port;
@@ -1166,7 +1305,7 @@ int main(int argc, char** argv) {
             std::cout << "LOCAL CLIENT TRANSPORT IN-PROCESS" << std::endl;
         } catch (const std::exception& e) {
             server_running=false; if(local_server.joinable()) local_server.join();
-            gl_scene.reset(); SDL_DestroyTexture(tex);SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();
+            sdl_audio.shutdown(); gl_scene.reset(); SDL_DestroyTexture(tex);SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();
             std::cerr << "Could not start local world: " << e.what() << '\n'; return 1;
         }
     }
@@ -1358,6 +1497,7 @@ int main(int argc, char** argv) {
                     const auto key=e.key.keysym.sym;
                     if(key==SDLK_ESCAPE || matches_binding_event(ControlAction::inventory,e)) {
                         catalog_open=false;
+                        audio_engine.play_ui(WorldSoundEffect::ui_catalog_close);
                         SDL_SetRelativeMouseMode(SDL_TRUE);
                     } else if(key>=SDLK_1 && key<=SDLK_9) {
                         const int target_slot=int(key-SDLK_1);
@@ -1371,6 +1511,7 @@ int main(int argc, char** argv) {
                                 hotbar_slots[static_cast<std::size_t>(target_slot)]=static_cast<Voxel>(idx+1);
                                 hotbar_slot=target_slot;
                                 hotbar_label_timer=2.2;
+                                audio_engine.play_ui(WorldSoundEffect::ui_pick_block, 0.72f);
                             }
                         }
                     }
@@ -1383,10 +1524,12 @@ int main(int argc, char** argv) {
                             hotbar_slots[static_cast<std::size_t>(hotbar_slot)]=static_cast<Voxel>(idx+1);
                             hotbar_label_timer=2.2;
                             catalog_open=false;
+                            audio_engine.play_ui(WorldSoundEffect::ui_pick_block, 0.72f);
                             SDL_SetRelativeMouseMode(SDL_TRUE);
                         }
                     } else if(!pt_in_rect(cx,cy,220,76,520,388)) {
                         catalog_open=false;
+                        audio_engine.play_ui(WorldSoundEffect::ui_catalog_close);
                         SDL_SetRelativeMouseMode(SDL_TRUE);
                     }
                 }
@@ -1406,14 +1549,17 @@ int main(int argc, char** argv) {
                 if(!paused && matches_binding_event(ControlAction::camera_mode,e)) { camera_mode=(camera_mode+1)%3; continue; }
                 if(!paused && matches_binding_event(ControlAction::inventory,e)) {
                     catalog_open=true;
+                    audio_engine.play_ui(WorldSoundEffect::ui_catalog_open);
                     SDL_SetRelativeMouseMode(SDL_FALSE);
                     continue;
                 }
                 if(key==SDLK_ESCAPE) {
                     if(dragging_slider) { dragging_slider=0; save_config(); }
                     rebinding_action=-1;
+                    audio_engine.play_ui(WorldSoundEffect::ui_back, 0.55f);
                     if(experimental) experimental=false;
                     else if(graphics) { graphics=false; options_hub=true; }
+                    else if(audio_open) { audio_open=false; options_hub=true; }
                     else if(controls_open) { controls_open=false; options_hub=true; }
                     else if(lang_in_pause) { lang_in_pause=false; options_hub=true; }
                     else if(options_hub) options_hub=false;
@@ -1437,18 +1583,27 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 if(paused) {
-                    if(key==SDLK_q && !options_hub && !controls_open && !lang_in_pause) {
+                    if(key==SDLK_q && !options_hub && !audio_open && !controls_open && !lang_in_pause) {
                         if(can_return_to_menu) return_to_menu=true;
                         else running=false;
                     }
                     continue;
                 }
                 if(key==SDLK_n) { step_time_of_day(); continue; }
-                if(key==SDLK_LEFTBRACKET)  { brush_radius=std::clamp(brush_radius-1,0,max_brush_radius); continue; }
-                if(key==SDLK_RIGHTBRACKET) { brush_radius=std::clamp(brush_radius+1,0,max_brush_radius); continue; }
+                if(key==SDLK_LEFTBRACKET)  {
+                    brush_radius=std::clamp(brush_radius-1,0,max_brush_radius);
+                    audio_engine.play_ui(WorldSoundEffect::ui_brush_step, 0.60f, 1.16f - 0.032f * float(brush_radius));
+                    continue;
+                }
+                if(key==SDLK_RIGHTBRACKET) {
+                    brush_radius=std::clamp(brush_radius+1,0,max_brush_radius);
+                    audio_engine.play_ui(WorldSoundEffect::ui_brush_step, 0.60f, 1.16f - 0.032f * float(brush_radius));
+                    continue;
+                }
                 if(key>=SDLK_1 && key<=SDLK_9) {
                     hotbar_slot=int(key-SDLK_1);
                     hotbar_label_timer=2.2;
+                    audio_engine.play_ui(WorldSoundEffect::ui_hotbar_select, 0.52f, 0.94f + 0.016f * float(hotbar_slot));
                     continue;
                 }
             }
@@ -1474,17 +1629,20 @@ int main(int argc, char** argv) {
                 if(dragging_slider==1 && graphics && !experimental) set_distance_from_x(float(e.motion.x));
                 else if(dragging_slider==2 && graphics && !experimental) set_total_distance_from_x(float(e.motion.x));
                 else if(dragging_slider==3 && controls_open) set_sensitivity_from_x(float(e.motion.x));
+                else if(dragging_slider>=4 && dragging_slider<=7 && audio_open) set_audio_slider_from_x(dragging_slider, float(e.motion.x));
                 continue;
             }
             if(paused && dragging_slider && e.type==SDL_MOUSEBUTTONUP && e.button.button==SDL_BUTTON_LEFT) {
                 if(dragging_slider==1 && graphics && !experimental) set_distance_from_x(float(e.button.x));
                 else if(dragging_slider==2 && graphics && !experimental) set_total_distance_from_x(float(e.button.x));
                 else if(dragging_slider==3 && controls_open) set_sensitivity_from_x(float(e.button.x));
+                else if(dragging_slider>=4 && dragging_slider<=7 && audio_open) set_audio_slider_from_x(dragging_slider, float(e.button.x));
                 dragging_slider=0; save_config(); continue;
             }
             if(paused && e.type==SDL_MOUSEBUTTONDOWN && e.button.button==SDL_BUTTON_LEFT) {
                 const float mx=float(e.button.x), my=float(e.button.y);
                 const int imx=int(mx), imy=int(my);
+                audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
                 if(experimental && mx>=255 && mx<=705) {
                     if(my>=195 && my<235) set_lod_distant_x2();
                     else if(my>=455 && my<495) experimental=false;
@@ -1498,6 +1656,18 @@ int main(int argc, char** argv) {
                     else if(my>=336 && my<376) { set_total_distance_from_x(mx); dragging_slider=2; }
                     else if(my>=405 && my<445) set_vsync();
                     else if(my>=455 && my<495) { graphics=false; options_hub=true; }
+                } else if(audio_open) {
+                    if(imx>=190 && imx<=770) {
+                        if(imy>=128 && imy<162) { dragging_slider=4; set_audio_slider_from_x(4, mx); }
+                        else if(imy>=194 && imy<228) { dragging_slider=5; set_audio_slider_from_x(5, mx); }
+                        else if(imy>=260 && imy<294) { dragging_slider=6; set_audio_slider_from_x(6, mx); }
+                        else if(imy>=326 && imy<360) { dragging_slider=7; set_audio_slider_from_x(7, mx); }
+                    }
+                    if(imy>=442 && imy<480) {
+                        if(imx>=184 && imx<=390) play_3d_sound_preview();
+                        else if(imx>=400 && imx<=572) { settings.reset_audio(); sync_audio_volumes(); save_config(); }
+                        else if(imx>=582 && imx<=776) { dragging_slider=0; save_config(); audio_open=false; options_hub=true; }
+                    }
                 } else if(controls_open) {
                     if(imx>=190 && imx<=770 && imy>=126 && imy<160) {
                         set_sensitivity_from_x(mx); dragging_slider=3;
@@ -1531,11 +1701,12 @@ int main(int argc, char** argv) {
                     }
                 } else if(options_hub && imx>=260 && imx<=700) {
                     constexpr int top_y=102;
-                    if(imy>=top_y+76 && imy<top_y+120) { options_hub=false; graphics=true; }
-                    else if(imy>=top_y+132 && imy<top_y+176) { options_hub=false; rebinding_action=-1; controls_scroll=0; controls_open=true; }
-                    else if(imy>=top_y+188 && imy<top_y+232) { options_hub=false; lang_in_pause=true; }
-                    else if(imy>=top_y+266 && imy<top_y+308) { options_hub=false; }
-                } else if(!graphics && !experimental && !options_hub && !controls_open && !lang_in_pause) {
+                    if(imy>=top_y+74 && imy<top_y+114) { options_hub=false; graphics=true; }
+                    else if(imy>=top_y+122 && imy<top_y+162) { options_hub=false; audio_open=true; }
+                    else if(imy>=top_y+170 && imy<top_y+210) { options_hub=false; rebinding_action=-1; controls_scroll=0; controls_open=true; }
+                    else if(imy>=top_y+218 && imy<top_y+258) { options_hub=false; lang_in_pause=true; }
+                    else if(imy>=top_y+270 && imy<top_y+312) { options_hub=false; }
+                } else if(!graphics && !experimental && !options_hub && !audio_open && !controls_open && !lang_in_pause) {
                     if(mx>=700 && mx<=944 && my>=48 && my<=84) {
                         cycle_language();
                     } else if(mx>=350 && mx<=610) {
@@ -1557,10 +1728,15 @@ int main(int argc, char** argv) {
             if(!paused && !catalog_open && e.type==SDL_MOUSEWHEEL) {
                 int dy=e.wheel.direction==SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
                 if(SDL_GetModState() & KMOD_SHIFT) {
+                    const int prev_r = brush_radius;
                     brush_radius=std::clamp(brush_radius+dy,0,max_brush_radius);
+                    if(brush_radius != prev_r) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_brush_step, 0.60f, 1.16f - 0.032f * float(brush_radius));
+                    }
                 } else if(dy!=0) {
                     hotbar_slot = ((hotbar_slot - (dy > 0 ? 1 : -1)) % 9 + 9) % 9;
                     hotbar_label_timer = 2.2;
+                    audio_engine.play_ui(WorldSoundEffect::ui_hotbar_select, 0.50f, 0.94f + 0.016f * float(hotbar_slot));
                 }
                 continue;
             }
@@ -1572,6 +1748,7 @@ int main(int argc, char** argv) {
                     if(do_attack || do_place) local_swing_until=std::chrono::duration<double>(now.time_since_epoch()).count()+0.30;
                     std::string status;bool entities_ready=false;std::shared_ptr<const EntitySnapshot> entities;auto cache=network.snapshot(status,nullptr,nullptr,&entities,&entities_ready);
                     Vector eye{player.feet.x,player.feet.y+player.eye_offset_y,player.feet.z};
+                    const AudioVec3 ear_vec{eye.x, eye.y, eye.z};
                     const auto& picking=same_entity_geometry(visual_entities,*entities)?visual_entities:*entities;
                     auto hit=trace_scene(*cache,picking,eye,look(yaw,pitch),50,true);
                     if(hit.voxel && hit.voxel!=255) {
@@ -1583,8 +1760,10 @@ int main(int argc, char** argv) {
                                 if(existing >= 0) hotbar_slot = existing;
                                 else hotbar_slots[std::size_t(hotbar_slot)] = picked;
                                 hotbar_label_timer = 2.2;
+                                audio_engine.play_ui(WorldSoundEffect::ui_pick_block, 0.72f);
                             }
                         } else if(do_attack) {
+                            audio_director.on_block_break(*cache, ear_vec, hit.entity, hit.cell, hit.local, hit.voxel, brush_radius);
                             if(hit.entity)network.remove_entity(hit.entity->id(),hit.entity->revision(),hit.local,brush_radius);
                             else network.remove(hit.cell,brush_radius);
                         } else if(!(hit.entity && (hit.entity->rotation_pivot() || hit.entity->pose6d()))) {
@@ -1602,13 +1781,17 @@ int main(int argc, char** argv) {
                                        !entity_solid(*entities,place) &&
                                        !entity_solid(picking,place) &&
                                        (active_mat==water || !make_player_block_box(player.feet.x,player.feet.y,player.feet.z).contains(place))) {
+                                        audio_director.on_block_place(*cache, ear_vec, place, active_mat, 0);
                                         network.place(place,active_mat,0);
                                     }
                                 } else {
+                                    audio_director.on_block_place(*cache, ear_vec, place, active_mat, brush_radius);
                                     network.place(place,active_mat,brush_radius);
                                 }
                             }
                         }
+                    } else if(do_attack) {
+                        audio_director.on_empty_swing();
                     }
                 }
             }
@@ -1777,6 +1960,22 @@ int main(int argc, char** argv) {
                 render_pitch=-pitch;
             }
         }
+        {
+            const Vector af = look(render_yaw, render_pitch);
+            const Vector ar{std::cos(render_yaw), 0.0, -std::sin(render_yaw)};
+            const Vector au{-std::sin(render_yaw)*std::sin(render_pitch), std::cos(render_pitch), -std::cos(render_yaw)*std::sin(render_pitch)};
+            audio_director.step_frame(
+                dt, loading, paused, cache, player,
+                local_vx, local_vy, local_vz, local_grounded, local_walk_phase,
+                AudioVec3{render_eye.x, render_eye.y, render_eye.z},
+                AudioVec3{af.x, af.y, af.z},
+                AudioVec3{au.x, au.y, au.z},
+                AudioVec3{ar.x, ar.y, ar.z},
+                player_nearby_entities, visual_entities, others,
+                static_cast<TerrainVersion>(network.terrain_version()),
+                network.world_seed(), day_phase);
+        }
+
         const int native_dist=effective_distance(settings.distance);
         const int total_dist=effective_total_distance(settings);
         auto render_start=Clock::now();GLSceneTiming gl_timing{};
@@ -1973,6 +2172,9 @@ int main(int argc, char** argv) {
                social_messages.size() != prev_social_msg_count ||
                cur_last_msg != prev_last_social_msg ||
                (!chat_notice.empty() && chat_notice != prev_chat_notice)) {
+                if (!cur_last_msg.empty() && cur_last_msg != prev_last_social_msg && prev_social_msg_count > 0) {
+                    audio_engine.play_ui(WorldSoundEffect::ui_chat_message, 0.55f);
+                }
                 chat_last_activity = now;
                 chat_ever_active = true;
             }
@@ -2118,6 +2320,10 @@ int main(int argc, char** argv) {
                 draw_dbg_right(1, "DISPLAY: " + std::to_string(rw) + "X" + std::to_string(rh) + " (SOFTWARE FIXTURE)");
             }
             draw_dbg_right(7, "NET: " + localized_status + "  FULL " + std::to_string(net_stats.full_chunks) + " / SAME " + std::to_string(net_stats.unchanged_chunks));
+            if (audio_engine.initialized()) {
+                draw_dbg_right(8, "AUDIO: 48 KHZ 3D (" + (sdl_audio.active() ? sdl_audio.driver_name() : std::string("MUTED")) +
+                                  ", VOICES " + std::to_string(audio_engine.active_voice_count()) + "/64)");
+            }
             if (selected.voxel && selected.voxel != 255) {
                 draw_dbg_right(9, std::string(selected.entity ? "TARGETED ENTITY: " : "TARGETED BLOCK: ") +
                                   std::to_string(selected.cell.x) + ", " + std::to_string(selected.cell.y) + ", " + std::to_string(selected.cell.z),
@@ -2187,6 +2393,8 @@ int main(int argc, char** argv) {
                 ui_button(renderer, 255, 455, 450, 40, i18n.str("menu.back"), 2, UiBtnStyle::primary,
                           pt_in_rect(ui_mx, ui_my, 255, 455, 450, 40));
                 if(!graphics_message.empty()) text_fit(renderer, 260, 506, 440, graphics_message, 1, {255, 190, 170, 255});
+            } else if(audio_open) {
+                draw_audio_panel(ui_mx, ui_my);
             } else if(controls_open) {
                 draw_controls_panel(ui_mx, ui_my);
             } else if(lang_in_pause) {
@@ -2340,6 +2548,7 @@ int main(int argc, char** argv) {
     }
     break;
     }
+    sdl_audio.shutdown();
     gl_scene.reset(); SDL_DestroyTexture(tex);SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();
     session_log.write("client_stop",{{"result",std::to_string(result)}});
     return result;

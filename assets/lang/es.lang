@@ -240,3 +240,14 @@ controls.mouse4 = RATON 4
 controls.mouse5 = RATON 5
 catalog.title = CATALOGO DE BLOQUES
 catalog.hint = CLIC EN BLOQUE O 1-9 PARA BARRA RAPIDA / ESC O E CERRAR
+options.audio = AJUSTES DE SONIDO...
+audio.btn = SONIDO
+audio.title = SONIDO Y ACUSTICA 3D
+audio.master = VOLUMEN GENERAL
+audio.world = MUNDO Y FISICA 3D
+audio.ambience = AMBIENTE Y CUEVAS
+audio.ui = SONIDOS DE INTERFAZ
+audio.test_btn = PROBAR SONIDO 3D
+audio.reset = RESTABLECER
+audio.hint = ARRASTRA LAS BARRAS PARA AJUSTAR LA ACUSTICA 3D
+
