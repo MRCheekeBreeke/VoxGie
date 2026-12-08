@@ -445,6 +445,30 @@ std::uint16_t LodLayout::border_mask(int level, Vec3 lod_coord) const noexcept {
     return mask;
 }
 
+std::uint16_t LodLayout::b0_fallback_border_mask(Vec3 lod1_coord) const noexcept {
+    if (!enabled) return 0;
+    // Horizontal inner-skirt bits (-X,+X,-Z,+Z = 0x33) seal each 2x2x2 fallback cell cleanly
+    // against already-loaded adjacent native chunks during progressive streaming.
+    std::uint16_t mask = static_cast<std::uint16_t>(lod_b0_fallback_mask_flag | 0x0033u);
+    if (1 < max_level) {
+        const auto& outer1 = boxes[1];
+        constexpr std::array<Vec3, 6> dirs = {
+            Vec3{-1, 0, 0}, Vec3{1, 0, 0},
+            Vec3{0, -1, 0}, Vec3{0, 1, 0},
+            Vec3{0, 0, -1}, Vec3{0, 0, 1}
+        };
+        for (int i = 0; i < 6; ++i) {
+            const Vec3 probe{(lod1_coord.x + dirs[i].x) * 2,
+                             (lod1_coord.y + dirs[i].y) * 2,
+                             (lod1_coord.z + dirs[i].z) * 2};
+            if (!outer1.contains_chunk(probe)) {
+                mask |= static_cast<std::uint16_t>(1u << (i + 6));
+            }
+        }
+    }
+    return mask;
+}
+
 LodEditSnapshot::LodEditSnapshot(std::vector<Entry> entries) : entries_(std::move(entries)) {
     if (entries_.empty()) return;
     std::sort(entries_.begin(), entries_.end(), [](const Entry& a, const Entry& b) {
@@ -617,20 +641,36 @@ std::vector<LodTarget> build_lod_level_targets(const LodLayout& layout, int leve
 
             std::int64_t col_ly0 = 0, col_ly1 = -1;
             lod_column_vertical_bounds(version, level, lx, lz, col_ly0, col_ly1, world_seed);
-            const std::int64_t band_ly0 = std::max(ly0, col_ly0);
+            const bool x_in = (lx * g >= inner.x0 && lx * g < inner.x1);
+            const bool check_inner = z_in && x_in;
+            const bool touches_b0_xz = (level == 1) &&
+                ((x_in && z_in) ||
+                 (x_in && (lz * g == inner.z0 - g || lz * g == inner.z1)) ||
+                 (z_in && (lx * g == inner.x0 - g || lx * g == inner.x1)));
+
+            std::int64_t eff_col_ly0 = col_ly0;
+            if (touches_b0_xz && (version == TerrainVersion::realistic || version == TerrainVersion::biomes)) {
+                const std::int64_t cave_floor_wy = (version == TerrainVersion::realistic) ? realistic_stone_floor : -144;
+                const std::int64_t cap_ly0 = std::max(floor_div_i64(cave_floor_wy, cell_world), (inner.y0 / g) - 1);
+                if (cap_ly0 <= col_ly1) {
+                    eff_col_ly0 = std::min(col_ly0, cap_ly0);
+                }
+            }
+            const std::int64_t band_ly0 = std::max(ly0, eff_col_ly0);
             const std::int64_t band_ly1 = std::min(ly1 - 1, col_ly1);
             if (band_ly0 > band_ly1) continue;
 
-            const bool check_inner = z_in && (lx * g >= inner.x0 && lx * g < inner.x1);
             for (std::int64_t ly = band_ly0; ly <= band_ly1; ++ly) {
                 if (check_inner && (ly * g >= inner.y0 && ly * g < inner.y1)) continue;
+                const Vec3 coord{lx, ly, lz};
+                const std::uint16_t bmask = layout.border_mask(level, coord);
+                if (ly < col_ly0 && (bmask & 0x003Fu) == 0u) continue;
                 const double wy_c = (double(ly) + 0.5) * double(cell_world) - cy_world;
                 const double d2_3d = horiz_d2 + wy_c * wy_c;
                 if (level == layout.max_level && d2_3d > max_sphere_r2) continue;
-                const Vec3 coord{lx, ly, lz};
                 result.push_back(LodTarget{
                     LodCell{level, coord},
-                    layout.border_mask(level, coord),
+                    bmask,
                     static_cast<float>(std::sqrt(d2_3d))
                 });
             }
@@ -682,6 +722,61 @@ std::vector<LodTarget> build_lod_targets(const LodLayout& layout, TerrainVersion
     return result;
 }
 
+std::vector<LodTarget> build_lod_b0_fallback_targets(const LodLayout& layout, TerrainVersion version,
+                                                     const LodEditSnapshot* edits,
+                                                     std::uint64_t world_seed) {
+    std::vector<LodTarget> result;
+    if (!layout.enabled) return result;
+    const auto& b0 = layout.boxes[0];
+    if (b0.empty()) return result;
+
+    constexpr int level = 1;
+    constexpr std::int64_t g = 2;
+    constexpr std::int64_t cell_world = 32;
+    const double cx_world = double(layout.centre.x) * 16.0 + 8.0;
+    const double cy_world = double(layout.centre.y) * 16.0 + 8.0;
+    const double cz_world = double(layout.centre.z) * 16.0 + 8.0;
+
+    const std::int64_t lx0 = b0.x0 / g, lx1 = b0.x1 / g;
+    const std::int64_t ly0 = b0.y0 / g, ly1 = b0.y1 / g;
+    const std::int64_t lz0 = b0.z0 / g, lz1 = b0.z1 / g;
+    result.reserve(static_cast<std::size_t>((lx1 - lx0) * (lz1 - lz0) * 2));
+
+    for (std::int64_t lz = lz0; lz < lz1; ++lz) {
+        const std::int64_t wz0 = lz * cell_world;
+        if (wz0 >= coordinate_limit || wz0 + cell_world <= -coordinate_limit) continue;
+        const double wz_c = (double(lz) + 0.5) * double(cell_world) - cz_world;
+        for (std::int64_t lx = lx0; lx < lx1; ++lx) {
+            const std::int64_t wx0 = lx * cell_world;
+            if (wx0 >= coordinate_limit || wx0 + cell_world <= -coordinate_limit) continue;
+            const double wx_c = (double(lx) + 0.5) * double(cell_world) - cx_world;
+            const double horiz_d2 = wx_c * wx_c + wz_c * wz_c;
+
+            std::int64_t col_ly0 = 0, col_ly1 = -1;
+            lod_column_vertical_bounds(version, level, lx, lz, col_ly0, col_ly1, world_seed);
+            const std::int64_t band_ly0 = std::max(ly0, col_ly0);
+            const std::int64_t band_ly1 = std::min(ly1 - 1, col_ly1);
+            for (std::int64_t ly = band_ly0; ly <= band_ly1; ++ly) {
+                const double wy_c = (double(ly) + 0.5) * double(cell_world) - cy_world;
+                const Vec3 coord{lx, ly, lz};
+                result.push_back(LodTarget{
+                    LodCell{level, coord},
+                    layout.b0_fallback_border_mask(coord),
+                    static_cast<float>(std::sqrt(horiz_d2 + wy_c * wy_c))
+                });
+            }
+        }
+    }
+    (void)edits;
+    std::sort(result.begin(), result.end(), [](const LodTarget& a, const LodTarget& b) {
+        if (a.approx_horiz_dist != b.approx_horiz_dist) return a.approx_horiz_dist < b.approx_horiz_dist;
+        if (a.cell.coord.y != b.cell.coord.y) return a.cell.coord.y < b.cell.coord.y;
+        if (a.cell.coord.z != b.cell.coord.z) return a.cell.coord.z < b.cell.coord.z;
+        return a.cell.coord.x < b.cell.coord.x;
+    });
+    return result;
+}
+
 std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod_coord,
                                      std::uint16_t border_mask, const LodEditSnapshot* edits,
                                      std::uint64_t world_seed) {
@@ -716,6 +811,48 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
     }
 
     const bool earth_like = (version == TerrainVersion::biomes || version == TerrainVersion::realistic);
+    const bool need_subterranean_b0_cap =
+        (level == 1 && earth_like && edit_sig == 0 &&
+         (border_mask & lod_b0_fallback_mask_flag) == 0u &&
+         (border_mask & 0x003Fu) != 0u &&
+         origin.y + 16 * s > deep_stone + 16);
+
+    auto build_subterranean_b0_cap = [&]() -> std::vector<MeshQuad> {
+        std::vector<MeshQuad> cap;
+        const auto cx = std::clamp(origin.x + 8 * s, -coordinate_limit, coordinate_limit - 1);
+        const auto cz = std::clamp(origin.z + 8 * s, -coordinate_limit, coordinate_limit - 1);
+        const EarthColumn col_c = sample_earth_column_fast(version, cx, cz, world_seed);
+        const std::int64_t wy_mid = std::min<std::int64_t>(origin.y + 8 * s, std::int64_t(col_c.ground_y) - 28);
+        Voxel rock = sample_earth_voxel(col_c, cx, wy_mid, cz, /*surface_hint=*/(version == TerrainVersion::realistic), world_seed, version);
+        if (!is_solid_material(rock) || is_foliage(rock) || rock == grass || rock == dirt || rock == sand || rock == snow) {
+            rock = stone;
+        }
+        const int edge = int(16 * s);
+        for (int face = 0; face < 6; ++face) {
+            if ((border_mask & (1u << face)) == 0u) continue;
+            const int axis = face / 2;
+            const int dir  = (face & 1) ? +1 : -1;
+            const int u = (axis + 1) % 3;
+            const int v = (axis + 2) % 3;
+            auto pt = [&](int du, int dv) noexcept {
+                int p[3]{};
+                p[axis] = (dir > 0) ? edge : 0;
+                p[u] = du;
+                p[v] = dv;
+                return MeshPoint{p[0], p[1], p[2]};
+            };
+            MeshQuad q{};
+            q.material = rock;
+            q.light_key = 1u;
+            q.axis = axis;
+            q.direction = dir;
+            q.ambient = {1, 1, 1, 1};
+            if (dir > 0) q.corners = {pt(0, 0), pt(edge, 0), pt(edge, edge), pt(0, edge)};
+            else         q.corners = {pt(0, 0), pt(0, edge), pt(edge, edge), pt(edge, 0)};
+            cap.push_back(q);
+        }
+        return cap;
+    };
 
     // Fast terrain envelope probe to skip pure-sky cells above lowlands/peaks
     // and pure-bedrock cells deep beneath mountains BEFORE allocating 18x18 grids.
@@ -742,7 +879,10 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
         const int treeline_h = (version == TerrainVersion::realistic) ? 19000 : 255;
         const std::int64_t canopy_Allowance = (level >= 6) ? 44 : ((probe_min_h > treeline_h) ? 0 : 192);
         if (min_wy > std::int64_t(probe_max_h) + biomes_peak_pad + canopy_Allowance + s) return {};
-        if (max_wy < std::int64_t(probe_min_h) - biomes_peak_pad - 4 * s) return {};
+        if (max_wy < std::int64_t(probe_min_h) - biomes_peak_pad - 4 * s) {
+            if (need_subterranean_b0_cap) return build_subterranean_b0_cap();
+            return {};
+        }
     }
 
     // Pre-collect nearby tree summaries for islands (non-islands columns cache this inside CachedLodColumnGrid!).
@@ -783,6 +923,7 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
         }
         if (edit_sig == 0) {
             if (cached_grid->all_valid && max_wy <= cached_grid->min_top_world - 3 * s) {
+                if (need_subterranean_b0_cap) return build_subterranean_b0_cap();
                 return {};
             }
             if (const std::uint8_t ab = static_cast<std::uint8_t>((border_mask | (border_mask >> 6)) & 0x3Fu);
@@ -1003,20 +1144,59 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
                 (gx == 16 && (any_border & (1u << 1))) ||
                 (gz == -1 && (any_border & (1u << 4))) ||
                 (gz == 16 && (any_border & (1u << 5)));
+            const bool sub_b0_halo = need_subterranean_b0_cap &&
+                ((gx == -1 && (inner_mask & (1u << 0))) ||
+                 (gx == 16 && (inner_mask & (1u << 1))) ||
+                 (gz == -1 && (inner_mask & (1u << 4))) ||
+                 (gz == 16 && (inner_mask & (1u << 5))));
+            if (need_subterranean_b0_cap) {
+                if (inner_mask & (1u << 2)) gy_lo = std::max(gy_lo, 0);
+                if (inner_mask & (1u << 3)) gy_cap = std::min(gy_cap, 15);
+            }
             const int min_nb_gy = static_cast<int>(floor_div_i64(min_neighbor_world, s) - lod_coord.y * 16 - 1);
-            const int fill_top = skirt_halo ? std::min(gy_surf - 2, min_nb_gy - 2) : gy_surf;
-            actual_ground_top_gy[cidx(gx, gz)] = fill_top;
+            const int surface_skirt_top = std::min(gy_surf - 2, min_nb_gy - 2);
+            const int fill_top = sub_b0_halo ? -2 : (skirt_halo ? surface_skirt_top : gy_surf);
+            actual_ground_top_gy[cidx(gx, gz)] = skirt_halo ? surface_skirt_top : gy_surf;
 
             const int gy_hi = std::min(gy_cap, fill_top);
             if (earth_like) {
                 EarthColumn col_lod = col_sample.earth;
                 col_lod.ground_y = h_world;
                 col_lod.water_y = -32768; // solid pass first; water filled explicitly below
+
+                int local_drop = 0;
+                if (gx >= 0 && gx <= 15 && gz >= 0 && gz <= 15) {
+                    const int h_l = col_valid[cidx(gx - 1, gz)] ? col_grid[cidx(gx - 1, gz)].raw_h : h_world;
+                    const int h_r = col_valid[cidx(gx + 1, gz)] ? col_grid[cidx(gx + 1, gz)].raw_h : h_world;
+                    const int h_d = col_valid[cidx(gx, gz - 1)] ? col_grid[cidx(gx, gz - 1)].raw_h : h_world;
+                    const int h_u = col_valid[cidx(gx, gz + 1)] ? col_grid[cidx(gx, gz + 1)].raw_h : h_world;
+                    local_drop = h_world - std::min({h_l, h_r, h_d, h_u});
+                }
+                const bool carve_cliff_caves =
+                    (version == TerrainVersion::realistic && level <= 4 && !skirt_halo &&
+                     gx >= 0 && gx <= 15 && gz >= 0 && gz <= 15 &&
+                     (col_lod.slope >= 3 || local_drop >= int(s) || col_lod.biome == Biome::karst));
+                const int cave_gy_min = carve_cliff_caves
+                    ? std::min(gy_surf - 8, static_cast<int>(floor_div_i64(std::int64_t(h_world - local_drop) - 6 * s, s) - lod_coord.y * 16))
+                    : 10000;
+                const bool gentle_turf_cover = (col_lod.slope < 5 && col_sample.water_y <= h_world);
+
                 for (int gy = gy_lo; gy <= gy_hi; ++gy) {
-                    const std::int64_t wy = (gy == gy_surf)
+                    const bool use_surface_mat = (gy == gy_surf) || (gentle_turf_cover && gy >= gy_surf - 2);
+                    const std::int64_t wy = use_surface_mat
                         ? std::int64_t(h_world)
                         : std::int64_t(h_world) - std::int64_t(gy_surf - gy) * s;
-                    padded[pidx(gx, gy, gz)] = sample_earth_voxel(col_lod, cx, wy, cz, true, world_seed, version);
+                    const bool eval_cave = carve_cliff_caves && (gy >= cave_gy_min);
+                    const std::int64_t wy_cave = std::int64_t(h_world) - std::int64_t(gy_surf - gy) * s;
+                    Voxel vox = sample_earth_voxel(col_lod, cx, eval_cave ? wy_cave : wy, cz, !eval_cave, world_seed, version);
+                    if (eval_cave && vox != air && gy < gy_surf && s >= 4 && (local_drop >= 6 || col_lod.slope >= 5)) {
+                        // Sub-cell probe so 8..14-voxel cliff cave portals remain visible at LOD 2..4!
+                        const Voxel vox_mid = sample_earth_voxel(col_lod, cx, wy_cave - s / 2, cz, false, world_seed, version);
+                        if (vox_mid == air) vox = air;
+                    } else if (eval_cave && vox != air && use_surface_mat) {
+                        vox = sample_earth_voxel(col_lod, cx, wy, cz, true, world_seed, version);
+                    }
+                    padded[pidx(gx, gy, gz)] = vox;
                 }
                 // Fill rivers, lakes, and mountain tarns on LOD 1..7!
                 if (col_sample.water_y > h_world) {
@@ -1406,12 +1586,24 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
         const int s_top = solid_top[cidx(gx, gz)];
         const int f_top = foliage_top[cidx(gx, gz)];
         if (gy <= s_top) {
+            // Check whether a solid rock roof sits overhead (carved LOD cliff cave portal!)
+            bool rock_roof_overhead = false;
+            if (gx >= 0 && gx <= 15 && gz >= 0 && gz <= 15 && gy < ground_surf_gy[cidx(gx, gz)]) {
+                const int hi_chk = std::min(16, ground_surf_gy[cidx(gx, gz)]);
+                for (int ry = std::max(0, gy + 1); ry <= hi_chk; ++ry) {
+                    const Voxel rv = padded[pidx(gx, ry, gz)];
+                    if (is_solid_material(rv) && !is_foliage(rv)) {
+                        rock_roof_overhead = true;
+                        break;
+                    }
+                }
+            }
             for (auto [dx, dz] : std::array<std::pair<int, int>, 4>{{{-1, 0}, {1, 0}, {0, -1}, {0, 1}}}) {
                 const int nx = std::clamp(gx + dx, -1, 16);
                 const int nz = std::clamp(gz + dz, -1, 16);
-                if (gy > solid_top[cidx(nx, nz)]) return 10u;
+                if (gy > solid_top[cidx(nx, nz)]) return rock_roof_overhead ? 5u : 10u;
             }
-            return 6u;
+            return rock_roof_overhead ? 2u : 6u;
         }
         if (gy <= f_top) {
             for (auto [dx, dz] : std::array<std::pair<int, int>, 4>{{{-1, 0}, {1, 0}, {0, -1}, {0, 1}}}) {
@@ -1427,7 +1619,7 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
     auto quads = mesh_chunk_fast(cells, outside, true, face_level);
     const int scale = int(s);
     for (auto& q : quads) {
-        const bool is_ring_skirt =
+        const bool on_border_plane =
             (!is_foliage(q.material) && !is_wood_or_bark(q.material) && q.material != water) &&
             ((q.axis == 0 && q.direction == -1 && q.corners[0].x == 0  && (any_border & (1u << 0))) ||
              (q.axis == 0 && q.direction == +1 && q.corners[0].x == 16 && (any_border & (1u << 1))) ||
@@ -1435,12 +1627,34 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
              (q.axis == 1 && q.direction == +1 && q.corners[0].y == 16 && (any_border & (1u << 3))) ||
              (q.axis == 2 && q.direction == -1 && q.corners[0].z == 0  && (any_border & (1u << 4))) ||
              (q.axis == 2 && q.direction == +1 && q.corners[0].z == 16 && (any_border & (1u << 5))));
-        if (is_ring_skirt) {
-            q.ambient = {3, 3, 3, 3};
-            if ((q.light_key & 15u) < 11u) {
-                q.light_key = (q.light_key & ~15u) | 12u;
+        if (on_border_plane) {
+            bool is_deep_subterranean_cap = false;
+            if (need_subterranean_b0_cap) {
+                int max_qy = 0;
+                int min_cx = 16, max_cx = 0, min_cz = 16, max_cz = 0;
+                for (const auto& pt : q.corners) {
+                    max_qy = std::max(max_qy, pt.y);
+                    min_cx = std::min(min_cx, std::clamp(pt.x, 0, 15));
+                    max_cx = std::max(max_cx, std::clamp(pt.x - 1, 0, 15));
+                    min_cz = std::min(min_cz, std::clamp(pt.z, 0, 15));
+                    max_cz = std::max(max_cz, std::clamp(pt.z - 1, 0, 15));
+                }
+                const int surf_a = ground_surf_gy[cidx(min_cx, min_cz)];
+                const int surf_b = ground_surf_gy[cidx(max_cx, max_cz)];
+                if (max_qy <= std::min(surf_a, surf_b) - 2) {
+                    is_deep_subterranean_cap = true;
+                }
             }
-            q.light_key |= lod_seam_skirt_flag;
+            if (is_deep_subterranean_cap) {
+                q.ambient = {1, 1, 1, 1};
+                q.light_key = (q.light_key & ~15u) | 2u;
+            } else {
+                q.ambient = {3, 3, 3, 3};
+                if ((q.light_key & 15u) < 11u) {
+                    q.light_key = (q.light_key & ~15u) | 12u;
+                }
+                q.light_key |= lod_seam_skirt_flag;
+            }
         }
         for (auto& pt : q.corners) {
             pt.x *= scale;

@@ -19,11 +19,13 @@ inline std::shared_ptr<const std::vector<ChunkOffset>> ordered_offsets(int radiu
     auto offsets=std::make_shared<std::vector<ChunkOffset>>();
     const int diameter=2*radius+1;
     const auto metric=[surface_priority](int x,int y,int z) noexcept -> std::size_t {
-        if(!surface_priority) return std::size_t(x*x+y*y+z*z);
-        const int wy=(std::abs(y)<=2)?(y*y):(16*y*y);
+        const int d2_3d=x*x+y*y+z*z;
+        if(!surface_priority || d2_3d<=36) return std::size_t(d2_3d);
+        const int ay=std::abs(y);
+        const int wy=(ay<=3)?(y*y):((y<-3)?(8*y*y-63):(4*y*y-27));
         return std::size_t(x*x+z*z+wy);
     };
-    const std::size_t max_distance=metric(radius,radius,radius);
+    const std::size_t max_distance=std::max(metric(radius,radius,radius),metric(radius,-radius,radius));
     offsets->resize(std::size_t(diameter)*diameter*diameter);
     std::vector<std::size_t> buckets(max_distance+1,0);
     for(int y=-radius;y<=radius;++y) for(int z=-radius;z<=radius;++z) for(int x=-radius;x<=radius;++x)

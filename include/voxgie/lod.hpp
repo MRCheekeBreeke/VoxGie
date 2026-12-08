@@ -1,5 +1,6 @@
 #pragma once
 #include "voxgie/cached_chunk.hpp"
+#include "voxgie/chunk_occlusion.hpp"
 #include "voxgie/mesh.hpp"
 #include "voxgie/world.hpp"
 #include <algorithm>
@@ -21,6 +22,7 @@ namespace voxgie {
 
 inline constexpr int max_lod_level = 7; // S = 2^level in {2, 4, 8, 16, 32, 64, 128} voxels
 inline constexpr std::uint32_t lod_seam_skirt_flag = 1u << 16;
+inline constexpr std::uint16_t lod_b0_fallback_mask_flag = 1u << 12;
 
 // Half-open box [x0, x1) x [y0, y1) x [z0, z1) in native 16-voxel chunk coordinates.
 struct LodBox {
@@ -72,7 +74,13 @@ struct LodLayout {
         const Vec3 probe{cell.coord.x * g, cell.coord.y * g, cell.coord.z * g};
         return boxes[cell.level].contains_chunk(probe) && !boxes[cell.level - 1].contains_chunk(probe);
     }
+    bool contains_b0_fallback_cell(const LodCell& cell) const noexcept {
+        if (!enabled || cell.level != 1) return false;
+        const Vec3 probe{cell.coord.x * 2, cell.coord.y * 2, cell.coord.z * 2};
+        return boxes[0].contains_chunk(probe);
+    }
     std::uint16_t border_mask(int level, Vec3 lod_coord) const noexcept;
+    std::uint16_t b0_fallback_border_mask(Vec3 lod1_coord) const noexcept;
 };
 
 struct LodTarget {
@@ -115,6 +123,10 @@ std::vector<LodTarget> build_lod_level_targets(const LodLayout& layout, int leve
 std::vector<LodTarget> build_lod_targets(const LodLayout& layout, TerrainVersion version,
                                          const LodEditSnapshot* edits = nullptr,
                                          std::uint64_t world_seed = 0);
+
+std::vector<LodTarget> build_lod_b0_fallback_targets(const LodLayout& layout, TerrainVersion version,
+                                                     const LodEditSnapshot* edits = nullptr,
+                                                     std::uint64_t world_seed = 0);
 
 std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod_coord,
                                      std::uint16_t border_mask = 0,

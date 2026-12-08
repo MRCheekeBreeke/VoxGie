@@ -1351,11 +1351,12 @@ void realistic_region_vertical_bounds(std::int64_t min_x, std::int64_t min_z, in
     int pad = 28;
     if (max_super_belt > 0.0 || max_belt > 0.0) {
         const double b_eff = std::clamp(std::max(max_belt, max_super_belt * 1.35), 0.0, 1.0);
-        pad = std::min(580, int(step_dist * (0.48 + 0.62 * b_eff)) + 32 + coarse_macro_pad);
+        const int slope_span = int((hi - lo) * 0.30);
+        pad = std::min(2400, int(step_dist * (1.05 + 1.35 * b_eff)) + slope_span + 56 + coarse_macro_pad);
     } else if (has_upland_feature || (hi - lo) > 60) {
-        pad = std::min(320, int(step_dist * 0.56) + 28 + coarse_macro_pad);
+        pad = std::min(840, int(step_dist * 0.85) + int((hi - lo) * 0.22) + 40 + coarse_macro_pad);
     } else {
-        pad = std::min(160, 22 + int(step_dist * 0.34) + coarse_macro_pad / 2);
+        pad = std::min(220, 26 + int(step_dist * 0.42) + coarse_macro_pad / 2);
     }
 
     out_min_y = std::max(realistic_stone_floor, lo - pad);

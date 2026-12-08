@@ -156,9 +156,22 @@ void main() {
     float sh_vis=1.0;
     if(unified_fog>0.5) {
         vec3 wn=normalize(world_normal);
+        bool is_soft_turf=(id==1 || id==4 || id==21 || id==28 || id==29 || id==30);
+        if(seam_blend>0.5) {
+            // Ring-transition skirts bridge adjacent LOD quantization steps of the same continuous surface:
+            // shade them with surface-top normal & full AO/sunlight so clipmap ring boundaries are invisible!
+            wn=normalize(mix(wn,vec3(0.0,1.0,0.0),0.94));
+            ambient=1.0;
+            sunlight=max(sunlight,0.97);
+        } else if(lod_scale>=1.5 && is_soft_turf && abs(wn.y)<0.5) {
+            // Smooth quantization risers on distant plains, steppes, snowfields, and dunes (preserves sharp rock cliffs!)
+            float smooth_t=clamp((lod_scale-1.0)/9.0,0.48,0.88);
+            wn=normalize(mix(wn,vec3(0.0,1.0,0.0),smooth_t));
+            ambient=mix(ambient,1.0,smooth_t*0.78);
+        }
         float hemi_shade=0.70+0.30*clamp(wn.y*0.5+0.5,0.0,1.0);
-        if(abs(wn.x)>0.5) hemi_shade*=0.94;
-        if(seam_blend>0.5) hemi_shade=max(hemi_shade,0.88);
+        if(abs(wn.x)>0.5 && seam_blend<=0.5) hemi_shade*=0.94;
+        if(seam_blend>0.5) hemi_shade=1.0;
         color*=hemi_shade*ambient;
 
         float sun_above=smoothstep(-0.04,0.14,sun_world_dir.y);
