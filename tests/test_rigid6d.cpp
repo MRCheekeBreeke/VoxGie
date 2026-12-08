@@ -1032,8 +1032,10 @@ int main() {
 
     // 13. Uncapped >100 Simultaneous 6-DOF Bodies (No 64-body "ERR capacity") + 100% Tall Tree Collapse (Zero Floating Crown)
     {
+        const auto tall_dir = base_dir / "uncapped_and_tall_tree";
+        fs::create_directories(tall_dir);
         World w;
-        Storage s(base_dir / "uncapped_and_tall_tree");
+        Storage s(tall_dir);
         s.load(w);
         s.set_fast_io(true);
         w.set_terrain_version(TerrainVersion::flat);

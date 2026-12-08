@@ -66,6 +66,9 @@ uniform float fullbright_mode;
 uniform float cave_enclosure;
 uniform vec3 sun_world_dir;
 uniform float water_time;
+uniform int num_point_lights;
+uniform vec4 point_light_pos[8];
+uniform vec3 point_light_col[8];
 varying vec4 v_pos_mat;
 varying vec4 v_norm_dist;
 varying vec4 v_wnorm_amb;
@@ -73,10 +76,26 @@ varying vec4 v_light_sun;
 varying vec4 v_wrel_seam;
 varying vec4 shadow_coord;
 varying vec2 biome_uv;
-vec3 sample_atlas_mip_scale(float u, float v, float layer, float scale) {
+bool allow_tile_d4(int id, vec3 normal) {
+    // Preserve directional grain on vertical tree bark & wood planks; allow D4 anti-tiling on natural rock/soil/snow/sand/turf!
+    if(id==6 || id==7 || id==9 || id==10 || id==12 || id==13 || id==15 || id==16 || id==18 || id==19 ||
+       (id>=38 && id<=55)) return false;
+    if(id==1 && abs(normal.y)<0.5) return false;
+    if(id==25) return false;
+    return true;
+}
+vec3 sample_atlas_mip_scale(float u, float v, float layer, float scale, float d4_code) {
     float tile=64.0*scale;
     float tx=mod(floor(u*scale),tile);
     float ty=mod(floor(v*scale),tile);
+    if(d4_code>=0.5 && tile>=8.0) {
+        int c=int(mod(d4_code,8.0));
+        float max_i=tile-1.0;
+        if(c>=4) { tx=max_i-tx; c-=4; }
+        if(c==1) { float t=tx; tx=max_i-ty; ty=t; }
+        else if(c==2) { tx=max_i-tx; ty=max_i-ty; }
+        else if(c==3) { float t=tx; tx=ty; ty=max_i-t; }
+    }
     float x_off=128.0-128.0*scale;
     vec2 uv=vec2((x_off+tx+0.5)/128.0,(layer*64.0+ty+0.5)/4032.0);
     return texture2D(atlas,uv).rgb;
@@ -84,21 +103,20 @@ vec3 sample_atlas_mip_scale(float u, float v, float layer, float scale) {
 float shadow_ign_angle(vec2 pix) {
     return 6.2831853 * fract(52.9829189 * fract(dot(pix, vec2(0.06711056, 0.00583715))));
 }
-float sample_sun_shadow(vec3 sc, float ndotl) {
-    if(has_shadow_map<0.5) return 1.0;
+float sample_sun_shadow(vec3 sc, float ndotl, float far_lit) {
+    if(has_shadow_map<0.5) return far_lit;
     vec2 edge_d=abs(sc.xy*2.0-1.0);
     float max_e=max(edge_d.x,edge_d.y);
-    if(max_e>=0.99 || sc.z<=0.001 || sc.z>=0.999) return 1.0;
-    float bias=clamp(0.00060+(1.0-ndotl)*0.0017,0.00045,0.0030);
+    if(max_e>=0.99 || sc.z<=0.001 || sc.z>=0.999) return far_lit;
+    float bias=clamp(0.00050+(1.0-ndotl)*0.0015,0.00038,0.0026);
     float ref_z=sc.z-bias;
-    float border_fade=smoothstep(0.84,0.985,max_e);
+    float border_fade=smoothstep(0.82,0.985,max_e);
 
-    // Rotated 4+4 Poisson-disk PCF with screen-space IGN rotation & early-out on uniform interior/sunlit regions:
-    // ~4 taps average on 95% of pixels (2.1x fewer texture fetches than 3x3!) and velvety 8-tap soft penumbra on shadow edges!
+    // Rotated 4+4 Poisson-disk PCF with screen-space IGN rotation & seamless blend to analytic distant relief shadow!
     float ang=shadow_ign_angle(floor(gl_FragCoord.xy));
     float ca=cos(ang), sa=sin(ang);
     mat2 rot=mat2(ca,sa,-sa,ca);
-    float r_outer=shadow_texel*1.28;
+    float r_outer=shadow_texel*1.45;
     vec2 o0=rot*vec2( 0.9239, 0.3827)*r_outer;
     vec2 o1=rot*vec2(-0.9239,-0.3827)*r_outer;
     vec2 o2=rot*vec2(-0.3827, 0.9239)*r_outer;
@@ -109,16 +127,16 @@ float sample_sun_shadow(vec3 sc, float ndotl) {
     float s2=(ref_z<=texture2D(shadow_map,sc.xy+o2).r)?1.0:0.0;
     float s3=(ref_z<=texture2D(shadow_map,sc.xy+o3).r)?1.0:0.0;
     float sum4=s0+s1+s2+s3;
-    if(sum4<=0.001) return border_fade;
-    if(sum4>=3.999) return 1.0;
+    if(sum4<=0.001) return mix(0.0,far_lit,border_fade);
+    if(sum4>=3.999) return mix(1.0,far_lit,border_fade);
 
-    float r_inner=shadow_texel*0.62;
+    float r_inner=shadow_texel*0.68;
     float s4=(ref_z<=texture2D(shadow_map,sc.xy).r)?1.0:0.0;
     float s5=(ref_z<=texture2D(shadow_map,sc.xy+rot*vec2( 0.7071,-0.7071)*r_inner).r)?1.0:0.0;
     float s6=(ref_z<=texture2D(shadow_map,sc.xy+rot*vec2(-0.7071, 0.7071)*r_inner).r)?1.0:0.0;
     float s7=(ref_z<=texture2D(shadow_map,sc.xy+rot*vec2( 0.7071, 0.7071)*r_inner).r)?1.0:0.0;
     float lit=(sum4+s4+s5+s6+s7)*0.125;
-    return mix(lit,1.0,border_fade);
+    return mix(lit,far_lit,border_fade);
 }
 void main() {
     float distance_to_eye=v_norm_dist.w;
@@ -142,14 +160,24 @@ void main() {
     vec3 cell=floor(position-normal*0.015625);
     float u=abs(normal.x)>0.5?cell.z:cell.x;
     float v=abs(normal.y)>0.5?cell.z:cell.y;
+    float d4_code=0.0;
+    if(allow_tile_d4(id,normal)) {
+        vec2 tile_ij=floor(vec2(u,v)*(1.0/64.0));
+        d4_code=floor(fract(sin(dot(tile_ij,vec2(127.1,311.7)))*43758.5453)*8.0);
+    }
     float lod=clamp(log2(max(distance_to_eye*pixel_world_scale,1.0)),0.0,6.0);
     float m0=floor(lod);
     float scale0=exp2(-m0);
-    vec3 color=sample_atlas_mip_scale(u,v,layer,scale0);
+    vec3 color=sample_atlas_mip_scale(u,v,layer,scale0,d4_code);
     float blend=lod-m0;
     if(blend>0.012) {
         float scale1=(m0<5.5)?(scale0*0.5):scale0;
-        color=mix(color,sample_atlas_mip_scale(u,v,layer,scale1),blend);
+        color=mix(color,sample_atlas_mip_scale(u,v,layer,scale1,d4_code),blend);
+    }
+    if(id!=25 && !(id>=22 && id<=24)) {
+        // Subtle macro mineral/foliage tone variation (+-3.2%) breaks repetition across vast rock faces & plains
+        float macro_n=sin(cell.x*0.043+cell.z*0.037+cell.y*0.029)*cos(cell.z*0.051-cell.x*0.031);
+        color*=(1.0+0.032*macro_n);
     }
     if(id==1 && biome_tint_strength>0.001) {
         vec3 btint=texture2D(biome_map,clamp(biome_uv,0.002,0.998)).rgb*2.0;
@@ -170,6 +198,29 @@ void main() {
         }
         return;
     }
+    // Extended perceptual block light + analytic long-range halo (up to 5.2 m = 52 voxels) for nearby RGB lamps!
+    vec3 soft_block=pow(max(block_light,vec3(0.0)),vec3(0.62))*(1.14+0.24*max(block_light.r,max(block_light.g,block_light.b)));
+    vec3 point_halo=vec3(0.0);
+    if(num_point_lights>0 && distance_to_eye<260.0) {
+        vec3 wn_l=normalize(world_normal);
+        float occ_gate=clamp(ambient*1.12,0.18,1.0);
+        for(int li=0;li<8;++li) {
+            if(li>=num_point_lights) break;
+            vec3 to_l=point_light_pos[li].xyz-world_rel_eye;
+            float d2=dot(to_l,to_l);
+            float rad=point_light_pos[li].w;
+            if(d2<rad*rad) {
+                float d=sqrt(max(d2,0.25));
+                vec3 ldir=to_l/d;
+                float fall=pow(clamp(1.0-d/rad,0.0,1.0),2.1)/(1.0+0.0075*d2);
+                float wrap_nl=0.35+0.65*max(dot(wn_l,ldir),0.0);
+                // Smoothly hand off from voxel-occluded block_light inside 12 voxels to wide cave-hall halo up to 52 voxels
+                float far_w=smoothstep(4.0,16.0,d);
+                point_halo+=point_light_col[li]*(fall*wrap_nl*occ_gate*mix(0.28,0.82,far_w));
+            }
+        }
+    }
+    vec3 total_lamp=max(soft_block,soft_block*0.68+point_halo);
     float sh_vis=1.0;
     if(unified_fog>0.5) {
         vec3 wn=normalize(world_normal);
@@ -197,7 +248,9 @@ void main() {
         float ndotl=max(dot(wn,sun_world_dir),0.0);
         float is_foliage_mat=(id==8 || id==11 || id==14 || id==17 || id==20 || id==40 || id==43 || id==46 || id==49 || id==52 || id==53 || (id>=56 && id<=58))?1.0:0.0;
         float eff_ndotl=mix(ndotl,max(ndotl,0.42),is_foliage_mat);
-        sh_vis=(sun_above>0.01 && eff_ndotl>0.005)?sample_sun_shadow(shadow_coord.xyz,eff_ndotl):0.0;
+        // Analytic distant slope & valley self-shadowing beyond the near shadow map cascade:
+        float far_lit=clamp(smoothstep(0.02,0.28,eff_ndotl)*mix(0.62,1.0,clamp(sunlight,0.0,1.0)),0.0,1.0);
+        sh_vis=(sun_above>0.01 && eff_ndotl>0.005)?sample_sun_shadow(shadow_coord.xyz,eff_ndotl,far_lit):0.0;
         // Sky dome fill (cool ambient daylight even in shadow) + crisp moving directional sun beam (calibrated to ~1.04 peak, zero blowout)!
         float sky_dome=sunlight*mix(1.0,0.38,sun_above);
         float sun_beam=sunlight*sun_above*sh_vis*(0.08+0.58*eff_ndotl);
@@ -207,11 +260,11 @@ void main() {
         float back_sun=is_foliage_mat*pow(clamp(dot(view_ray_dir,sun_world_dir),0.0,1.0),3.0);
         vec3 leaf_trans=sun_light_color*vec3(1.04,1.12,0.76)*(sunlight*sun_above*(0.22+0.78*sh_vis)*back_sun*0.20);
 
-        float lamp_gain=0.85+max(0.0,0.92-sun_light_color.g)*0.18;
+        float lamp_gain=0.92+max(0.0,0.92-sun_light_color.g)*0.22;
         vec3 sky_tint=mix(sun_light_color,mix(sun_light_color,sky_fog_color*1.18,0.35),1.0-sh_vis*sun_above);
         // Attenuate surface ambient floor inside zero-sunlight cave interiors while preserving subtle dark eye adaptation!
-        float local_amb_floor=ambient_floor*mix(0.32,1.0,clamp(sunlight*3.0+max(block_light.r,max(block_light.g,block_light.b))*1.5,0.0,1.0));
-        color*=vec3(local_amb_floor)+sky_tint*sky_dome+sun_light_color*sun_beam+leaf_trans+block_light*lamp_gain;
+        float local_amb_floor=ambient_floor*mix(0.32,1.0,clamp(sunlight*3.0+max(total_lamp.r,max(total_lamp.g,total_lamp.b))*1.5,0.0,1.0));
+        color*=vec3(local_amb_floor)+sky_tint*sky_dome+sun_light_color*sun_beam+leaf_trans+total_lamp*lamp_gain;
     } else {
         float dir_shade=normal.y>0.5?1.0:(abs(normal.x)>0.5?0.72:0.84);
         if(lod_scale>=1.5) {
@@ -220,27 +273,40 @@ void main() {
         }
         if(seam_blend>0.5) dir_shade=mix(dir_shade,0.94,0.5);
         color*=dir_shade*ambient;
-        float lamp_gain=0.85+max(0.0,0.92-sun_light_color.g)*0.18;
-        color*=vec3(ambient_floor)+sun_light_color*sunlight+block_light*lamp_gain;
+        float lamp_gain=0.92+max(0.0,0.92-sun_light_color.g)*0.22;
+        color*=vec3(ambient_floor)+sun_light_color*sunlight+total_lamp*lamp_gain;
     }
     float out_alpha=1.0;
     if(id==25) {
         vec2 wp=position.xz;
         float w1=sin(wp.x*0.21+wp.y*0.16+water_time*1.85);
         float w2=cos(wp.x*0.13-wp.y*0.27-water_time*1.35);
-        float wave=0.5*(w1+w2);
+        float w3=sin((wp.x-wp.y)*0.39+water_time*2.60);
+        float wave=(w1*0.42+w2*0.42+w3*0.16);
         color*=(0.94+0.06*wave);
         vec3 V=normalize(-world_rel_eye);
-        vec3 N=normalize(vec3(w1*0.040,1.0,w2*0.040));
+        vec3 N=normalize(vec3(w1*0.036+w3*0.016,1.0,w2*0.036-w3*0.016));
         float ndotv=clamp(abs(dot(N,V)),0.0,1.0);
         float fresnel=pow(1.0-ndotv,3.2);
-        color=mix(color,sky_fog_color*0.90+sun_light_color*0.14,fresnel*0.50);
-        if(sun_world_dir.y>0.01) {
+        // Context-aware reflection: open sky in lakes, emerald canopy/cliff tint in sheltered creeks, dark rock + lamp reflections in caves!
+        float sky_open=clamp(sunlight*(1.0-cave_enclosure*0.95),0.0,1.0);
+        float shelter=clamp((1.0-sunlight)*(1.0-cave_enclosure)+max(0.0,0.90-ambient)*1.4,0.0,1.0);
+        vec3 open_sky_refl=sky_fog_color*0.90+sun_light_color*0.14;
+        vec3 bank_canopy_refl=mix(vec3(0.09,0.16,0.14),sky_fog_color*0.42,clamp(sunlight,0.0,1.0));
+        vec3 cave_refl=vec3(0.018,0.024,0.032)+total_lamp*0.55;
+        vec3 env_refl=mix(cave_refl,mix(open_sky_refl,bank_canopy_refl,shelter*0.65),clamp(sky_open+shelter*0.35*(1.0-cave_enclosure),0.0,1.0));
+        color=mix(color,env_refl,fresnel*0.52);
+        if(sun_world_dir.y>0.01 && sky_open>0.02) {
             vec3 H=normalize(sun_world_dir+V);
-            float spec=pow(max(dot(N,H),0.0),44.0);
-            color+=sun_light_color*(spec*0.60*sunlight*sh_vis);
+            float spec=pow(max(dot(N,H),0.0),48.0);
+            color+=sun_light_color*(spec*0.62*sky_open*sh_vis);
         }
-        out_alpha=clamp(0.68+fresnel*0.24,0.68,0.92);
+        if(num_point_lights>0) {
+            color+=total_lamp*(fresnel*0.28);
+        }
+        // Smooth optical Beer-Lambert alpha across viewing angles & vertical water faces so layered water blends cleanly
+        float side_face=(abs(normal.y)<0.5)?0.82:1.0;
+        out_alpha=clamp((0.66+fresnel*0.26)*side_face,0.54,0.92);
     }
     float fog;
     vec3 final_fog_color=sky_fog_color;

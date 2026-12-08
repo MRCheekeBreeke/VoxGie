@@ -5,7 +5,11 @@
 namespace voxgie {
 bool WaterField::set(Vec3 p,unsigned amount) {
     if(!valid_voxel_position(p) || amount>8)return false;
-    if(amount==0)cells_.erase(p);else cells_[p]=static_cast<std::uint8_t>(amount);
+    if(amount==0)cells_.erase(p);
+    else {
+        if(cells_.bucket_count()<64)cells_.reserve(64);
+        cells_[p]=static_cast<std::uint8_t>(amount);
+    }
     return true;
 }
 unsigned WaterField::get(Vec3 p) const {auto it=cells_.find(p);return it==cells_.end()?0:it->second;}
@@ -18,7 +22,7 @@ bool WaterField::tick(const Blocked& blocked) {
     };
     thread_local std::vector<PosAmt> items;
     items.clear();
-    items.reserve(cells_.size());
+    if(items.capacity()<cells_.size())items.reserve(cells_.size());
     for(const auto& [p,v]:cells_) items.push_back({p,v});
     std::sort(items.begin(),items.end(),[](const PosAmt& a,const PosAmt& b) noexcept {
         if(a.pos.y!=b.pos.y)return a.pos.y<b.pos.y;
@@ -26,12 +30,35 @@ bool WaterField::tick(const Blocked& blocked) {
         return a.pos.x<b.pos.x;
     });
 
-    thread_local std::unordered_map<Vec3,std::uint8_t,Vec3Hash> blocked_memo;
-    blocked_memo.clear();
+    // Zero-allocation 2-way set-associative obstacle probe cache across the entire water tick
+    struct BlockedSlot {
+        Vec3 key{};
+        std::uint32_t gen=0u;
+        std::uint8_t val=0u;
+    };
+    static constexpr std::size_t kBlockedSets = 4096u;
+    thread_local std::array<BlockedSlot, kBlockedSets * 2u> tls_blocked_cache{};
+    thread_local std::uint32_t tls_blocked_gen = 1u;
+    ++tls_blocked_gen;
+    if(tls_blocked_gen==0u) {
+        for(auto& s:tls_blocked_cache)s.gen=0u;
+        tls_blocked_gen=1u;
+    }
+    const std::uint32_t cur_gen=tls_blocked_gen;
     auto is_blocked=[&](Vec3 q)->bool {
-        auto [it,inserted]=blocked_memo.emplace(q,std::uint8_t{0});
-        if(inserted) it->second=blocked(q)?std::uint8_t{2}:std::uint8_t{1};
-        return it->second==2u;
+        const std::uint64_t h =
+            static_cast<std::uint64_t>(q.x) * 0x9E3779B97F4A7C15ull ^
+            static_cast<std::uint64_t>(q.y) * 0xBF58476D1CE4E5B9ull ^
+            static_cast<std::uint64_t>(q.z) * 0x94D049BB133111EBull;
+        const std::size_t base = static_cast<std::size_t>((h ^ (h >> 29)) & (kBlockedSets - 1u)) * 2u;
+        auto& s0 = tls_blocked_cache[base];
+        if(s0.gen == cur_gen && s0.key == q) return s0.val != 0u;
+        auto& s1 = tls_blocked_cache[base + 1u];
+        if(s1.gen == cur_gen && s1.key == q) return s1.val != 0u;
+        const std::uint8_t res = blocked(q) ? 1u : 0u;
+        s1 = s0;
+        s0 = {q, cur_gen, res};
+        return res != 0u;
     };
 
     auto read=[&](Vec3 p)->unsigned {auto it=cells_.find(p);return it==cells_.end()?0u:unsigned(it->second);};

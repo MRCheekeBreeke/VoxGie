@@ -135,7 +135,7 @@ class GLScene {
     BindFboProc  bind_fbo_=nullptr;
     FboTex2DProc fbo_tex2d_=nullptr;
     CheckFboProc check_fbo_=nullptr;
-    static constexpr int shadow_map_size=2048;
+    static constexpr int shadow_map_size=3072;
     bool shadow_enabled_=false;
     GLuint shadow_fbo_=0, shadow_texture_=0, shadow_program_=0;
     GLint shadow_chunk_offset_=-1;
@@ -149,6 +149,9 @@ class GLScene {
     GLint fullbright_mode_=-1, cave_enclosure_=-1;
     GLint eye_rel_origin_=-1, sun_world_dir_=-1, water_time_=-1;
     GLint view_to_world_rot_=-1, sun_shadow_mvp_=-1, shadow_map_loc_=-1, has_shadow_map_=-1, shadow_texel_=-1;
+    GLint num_point_lights_=-1;
+    std::array<GLint,8> point_light_pos_{-1,-1,-1,-1,-1,-1,-1,-1};
+    std::array<GLint,8> point_light_col_{-1,-1,-1,-1,-1,-1,-1,-1};
     std::string gpu_renderer_str_, gpu_version_str_;
     GLint cloud_layer_loc_=-1, cloud_eye_rel_=-1, cloud_anchor_loc_=-1, cloud_morph_loc_=-1;
     GLint cloud_slab_=-1, cloud_opacity_=-1, cloud_sun_dir_=-1, cloud_noise_tex_loc_=-1;
@@ -962,6 +965,13 @@ public:
         shadow_map_loc_=uniform_location_(program_,"shadow_map");
         has_shadow_map_=uniform_location_(program_,"has_shadow_map");
         shadow_texel_=uniform_location_(program_,"shadow_texel");
+        num_point_lights_=uniform_location_(program_,"num_point_lights");
+        for(int li=0;li<8;++li) {
+            const std::string p_name="point_light_pos["+std::to_string(li)+"]";
+            const std::string c_name="point_light_col["+std::to_string(li)+"]";
+            point_light_pos_[std::size_t(li)]=uniform_location_(program_,p_name.c_str());
+            point_light_col_[std::size_t(li)]=uniform_location_(program_,c_name.c_str());
+        }
 
         GLuint cvs=shader(GL_VERTEX_SHADER,gl_cloud_vert),cfs=shader(GL_FRAGMENT_SHADER,gl_cloud_frag);
         if(!cvs || !cfs) {if(cvs) delete_shader_(cvs);if(cfs) delete_shader_(cfs);return false;}
@@ -2044,8 +2054,8 @@ public:
         };
         std::vector<Vertex> extra;
         if(cast_sun_shadows) {
-            constexpr double shadow_half_xy=136.0;
-            constexpr double shadow_half_z =296.0;
+            constexpr double shadow_half_xy=160.0;
+            constexpr double shadow_half_z =320.0;
             constexpr double texel_world   =(2.0*shadow_half_xy)/double(shadow_map_size);
             Vector up_ref=(std::abs(sun_dir.y)>0.92)?Vector{0.0,0.0,1.0}:Vector{0.0,1.0,0.0};
             Vector sun_r{
@@ -2063,7 +2073,7 @@ public:
             const Vector w_origin{x_origin,y_origin,z_origin};
             const double cx_abs=std::floor(dot(sun_r,eye)/texel_world)*texel_world;
             const double cy_abs=std::floor(dot(sun_u,eye)/texel_world)*texel_world;
-            const double cz_abs=std::floor(dot(sun_dir,eye)/4.0)*4.0;
+            const double cz_abs=std::floor(dot(sun_dir,eye)/texel_world)*texel_world;
             const double tx=dot(sun_r,w_origin)-cx_abs;
             const double ty=dot(sun_u,w_origin)-cy_abs;
             const double tz=dot(sun_dir,w_origin)-cz_abs;
@@ -2208,16 +2218,16 @@ public:
             bind_fbo_(0x8D40,static_cast<GLuint>(prev_fbo));
         }
 
+        int w=0,h=0; SDL_GL_GetDrawableSize(window_,&w,&h);
+        int vw=std::max(1,w), vh=std::max(1,h);
+        const double aspect=(w>0 && h>0)?std::clamp(double(vw)/double(vh),0.5,4.5):(960.0/540.0);
         glMatrixMode_(GL_PROJECTION); glPushMatrix_(); glLoadIdentity_();
         const double n=render_maxdist>32768.0?0.85:(render_maxdist>2048.0?0.5:0.2);
         const double f=std::max(render_maxdist*1.45+512.0,use_unified_fog?240000.0:256.0);
-        const double aspect=960.0/540;
         glFrustum_(-aspect*.65*n,aspect*.65*n,-.65*n,.65*n,n,f);
         GLdouble view[]={right.x,up.x,-forward.x,0,right.y,up.y,-forward.y,0,right.z,up.z,-forward.z,0,-dot(right,rebased_eye),-dot(up,rebased_eye),dot(forward,rebased_eye),1};
         glMatrixMode_(GL_MODELVIEW); glPushMatrix_(); glLoadMatrixd_(view);
-        int w=0,h=0; SDL_GL_GetDrawableSize(window_,&w,&h);
-        int vw=std::min(w,int(h*aspect)), vh=std::min(h,int(w/aspect));
-        glViewport_((w-vw)/2,(h-vh)/2,vw,vh);
+        glViewport_(0,0,vw,vh);
         glDisable_(GL_SCISSOR_TEST); glDisable_(GL_TEXTURE_2D);
         glDisable_(GL_BLEND); glDisable_(GL_CULL_FACE); glDisable_(GL_LIGHTING); glDisable_(GL_ALPHA_TEST); glEnable_(GL_DEPTH_TEST);
         glDepthMask_(GL_TRUE); glDepthFunc_(GL_LEQUAL); glClearColor_(sky_r,sky_g,sky_b,1); glClear_(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
@@ -2260,6 +2270,62 @@ public:
         if(shadow_map_loc_>=0)uniform1i_(shadow_map_loc_,2);
         if(has_shadow_map_>=0)uniform1f_(has_shadow_map_,cast_sun_shadows?1.0f:0.0f);
         if(shadow_texel_>=0)uniform1f_(shadow_texel_,1.0f/float(shadow_map_size));
+        if(num_point_lights_>=0) {
+            struct NearLamp { float rx,ry,rz,r,g,b,rad,d2; };
+            std::array<NearLamp,8> near_lamps{};
+            int n_lamps=0;
+            if(!fullbright_ && cache_snapshot) {
+                const Vec3 ec=address_of({static_cast<std::int64_t>(std::floor(eye.x)),
+                                          static_cast<std::int64_t>(std::floor(eye.y)),
+                                          static_cast<std::int64_t>(std::floor(eye.z))}).chunk;
+                for(int dy=-3;dy<=3;++dy)for(int dz=-5;dz<=5;++dz)for(int dx=-5;dx<=5;++dx) {
+                    const Vec3 cc{ec.x+dx,ec.y+dy,ec.z+dz};
+                    const auto* ch=cache_snapshot->get(cc);
+                    if(!ch || ch->lamps.empty())continue;
+                    const double bx=double(cc.x*16), by=double(cc.y*16), bz=double(cc.z*16);
+                    for(const auto& [lidx,lv]:ch->lamps) {
+                        const double lx=bx+double(lidx&15u)+0.5-eye.x;
+                        const double lz=bz+double((lidx>>4)&15u)+0.5-eye.z;
+                        const double ly=by+double((lidx>>8)&15u)+0.5-eye.y;
+                        const float d2=float(lx*lx+ly*ly+lz*lz);
+                        if(d2>260.0f*260.0f)continue;
+                        const Voxel mv=material_of(lv);
+                        const float lr=(mv==red_lamp)?1.0f:0.08f;
+                        const float lg=(mv==green_lamp)?1.0f:0.08f;
+                        const float lb=(mv==blue_lamp)?1.0f:0.08f;
+                        // Merge adjacent lamp blocks within 3.2 voxels into a brighter cluster so multi-block fixtures don't exhaust slots!
+                        bool merged=false;
+                        for(int k=0;k<n_lamps;++k) {
+                            const float mx=float(lx)-near_lamps[std::size_t(k)].rx;
+                            const float my=float(ly)-near_lamps[std::size_t(k)].ry;
+                            const float mz=float(lz)-near_lamps[std::size_t(k)].rz;
+                            if(mx*mx+my*my+mz*mz<10.5f) {
+                                near_lamps[std::size_t(k)].r=std::min(1.65f,near_lamps[std::size_t(k)].r+lr*0.35f);
+                                near_lamps[std::size_t(k)].g=std::min(1.65f,near_lamps[std::size_t(k)].g+lg*0.35f);
+                                near_lamps[std::size_t(k)].b=std::min(1.65f,near_lamps[std::size_t(k)].b+lb*0.35f);
+                                near_lamps[std::size_t(k)].rad=std::min(68.0f,near_lamps[std::size_t(k)].rad+4.0f);
+                                merged=true;break;
+                            }
+                        }
+                        if(merged)continue;
+                        const NearLamp cand{float(lx),float(ly),float(lz),lr,lg,lb,52.0f,d2};
+                        if(n_lamps<8) {
+                            near_lamps[std::size_t(n_lamps++)]=cand;
+                        } else {
+                            int worst=0;
+                            for(int k=1;k<8;++k)if(near_lamps[std::size_t(k)].d2>near_lamps[std::size_t(worst)].d2)worst=k;
+                            if(d2<near_lamps[std::size_t(worst)].d2)near_lamps[std::size_t(worst)]=cand;
+                        }
+                    }
+                }
+            }
+            uniform1i_(num_point_lights_,n_lamps);
+            for(int li=0;li<n_lamps;++li) {
+                const auto& nl=near_lamps[std::size_t(li)];
+                if(point_light_pos_[std::size_t(li)]>=0)uniform4f_(point_light_pos_[std::size_t(li)],nl.rx,nl.ry,nl.rz,nl.rad);
+                if(point_light_col_[std::size_t(li)]>=0)uniform3f_(point_light_col_[std::size_t(li)],nl.r,nl.g,nl.b);
+            }
+        }
 
         if(timing)phase_start=Clock::now();
         frame_water_draws_.clear();

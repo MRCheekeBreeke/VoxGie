@@ -1038,6 +1038,20 @@ BiomeTreePlan plan_biome_tree(std::int64_t gx, std::int64_t gz,
         if (nz_wy > nz_gy) return out;
         sample_foot_heights(x, z + 4, pz_gy, pz_wy);
         if (pz_wy > pz_gy || std::abs(pz_gy - nz_gy) > max_foot_diff) return out;
+
+        // Canopy cliff-clearance check in realistic mode: prevent wide crowns from growing right into sheer rock walls!
+        if (is_real) {
+            int cx_neg = 0, cx_pos = 0, cz_neg = 0, cz_pos = 0, dummy_w = 0;
+            sample_foot_heights(x - 18, z, cx_neg, dummy_w);
+            sample_foot_heights(x + 18, z, cx_pos, dummy_w);
+            sample_foot_heights(x, z - 18, cz_neg, dummy_w);
+            sample_foot_heights(x, z + 18, cz_pos, dummy_w);
+            const int max_wall_rise = 34;
+            if (cx_neg - ground_y > max_wall_rise || cx_pos - ground_y > max_wall_rise ||
+                cz_neg - ground_y > max_wall_rise || cz_pos - ground_y > max_wall_rise) {
+                return out;
+            }
+        }
     }
 
     int species = 0;

@@ -184,6 +184,29 @@ Storage::Storage(std::filesystem::path directory) : directory_(std::move(directo
 #endif
 }
 Storage::~Storage() {
+    if (!poisoned_ && has_deferred()) {
+        try {
+            std::vector<std::uint8_t> raw(5 + chunk_volume + 4);
+            raw[0] = 'V'; raw[1] = 'G'; raw[2] = 'C'; raw[3] = '0'; raw[4] = '1';
+            for (const auto& [dc, dchunk] : deferred_disk_chunks_) {
+                std::memcpy(raw.data() + 5, dchunk.data(), chunk_volume);
+                const std::uint32_t sum = checksum(dchunk);
+                raw[5 + chunk_volume + 0] = static_cast<std::uint8_t>(sum >> 24);
+                raw[5 + chunk_volume + 1] = static_cast<std::uint8_t>(sum >> 16);
+                raw[5 + chunk_volume + 2] = static_cast<std::uint8_t>(sum >> 8);
+                raw[5 + chunk_volume + 3] = static_cast<std::uint8_t>(sum);
+                bool pub = false;
+                const std::string fn = name(dc);
+                publish_file(directory_, fn.c_str(), raw, true, pub, !fast_io_);
+            }
+            if (deferred_body_snapshot_) {
+                bool pub = false;
+                publish_file(directory_, bodies_name, *deferred_body_snapshot_, true, pub, !fast_io_);
+            }
+            deferred_disk_chunks_.clear();
+            deferred_body_snapshot_.reset();
+        } catch (...) {}
+    }
 #ifdef _WIN32
     if (lock_handle_) CloseHandle(static_cast<HANDLE>(lock_handle_));
 #else
@@ -233,17 +256,38 @@ void Storage::load(World& world) {
         std::ifstream sin(seed_path); std::uint64_t seed_val=0; std::string extra;
         if((sin>>seed_val) && !(sin>>extra)) world.set_seed(seed_val);
     }
+    std::vector<std::filesystem::path> vgc_files;
+    vgc_files.reserve(256);
     for (const auto& entry : std::filesystem::directory_iterator(directory_)) {
         if (entry.path().extension() != ".vgc") continue;
-        Vec3 c; if (!entry.is_regular_file() || !parse_name(entry.path().filename().string(), c)) throw std::runtime_error("Invalid chunk file: " + entry.path().string());
-        std::ifstream file(entry.path(), std::ios::binary);
-        char header[5]{}; Chunk data{}; unsigned char sum[4]{};
-        file.read(header,5); file.read(reinterpret_cast<char*>(data.data()),data.size()); file.read(reinterpret_cast<char*>(sum),4);
-        if (!file || file.peek() != std::char_traits<char>::eof() || std::string(header,5) != "VGC01") throw std::runtime_error("Corrupt chunk: " + entry.path().string());
-        std::uint32_t stored = (std::uint32_t(sum[0])<<24)|(std::uint32_t(sum[1])<<16)|(std::uint32_t(sum[2])<<8)|sum[3];
-        if(!water_format_ && std::any_of(data.begin(),data.end(),is_water))throw std::runtime_error("Water data without world format marker");
-        if(!grain_format_ && std::any_of(data.begin(),data.end(),is_grain))throw std::runtime_error("Grain data without world format marker");
-        if (stored != checksum(data) || !world.load_chunk(c,data)) throw std::runtime_error("Invalid chunk content or world capacity exceeded: " + entry.path().string());
+        if (!entry.is_regular_file()) throw std::runtime_error("Invalid chunk file: " + entry.path().string());
+        vgc_files.push_back(entry.path());
+    }
+    char frame[5 + chunk_volume + 4];
+    Chunk data{};
+    for (const auto& path : vgc_files) {
+        Vec3 c;
+        if (!parse_name(path.filename().string(), c)) throw std::runtime_error("Invalid chunk file: " + path.string());
+        std::ifstream file(path, std::ios::binary);
+        file.read(frame, static_cast<std::streamsize>(sizeof(frame)));
+        if (!file || file.gcount() != static_cast<std::streamsize>(sizeof(frame)) || file.peek() != std::char_traits<char>::eof() ||
+            frame[0] != 'V' || frame[1] != 'G' || frame[2] != 'C' || frame[3] != '0' || frame[4] != '1') {
+            throw std::runtime_error("Corrupt chunk: " + path.string());
+        }
+        std::memcpy(data.data(), frame + 5, chunk_volume);
+        const auto* sum = reinterpret_cast<const unsigned char*>(frame + 5 + chunk_volume);
+        const std::uint32_t stored = (std::uint32_t(sum[0])<<24)|(std::uint32_t(sum[1])<<16)|(std::uint32_t(sum[2])<<8)|sum[3];
+        std::uint32_t h = 2166136261u;
+        bool found_water = false, found_grain = false;
+        for (std::size_t i = 0; i < chunk_volume; ++i) {
+            const Voxel b = data[i];
+            h = (h ^ b) * 16777619u;
+            found_water |= is_water(b);
+            found_grain |= is_grain(b);
+        }
+        if(!water_format_ && found_water)throw std::runtime_error("Water data without world format marker");
+        if(!grain_format_ && found_grain)throw std::runtime_error("Grain data without world format marker");
+        if (stored != h || !world.load_chunk(c,data)) throw std::runtime_error("Invalid chunk content or world capacity exceeded: " + path.string());
     }
     recover(world);
     if(world.water_units()>max_water_units)throw std::runtime_error("World water capacity exceeded");
@@ -547,6 +591,7 @@ bool Storage::set(World& world, Vec3 p, Voxel value, std::string& error) {
     auto a = address_of(p);
     if (!world.can_modify(a.chunk)) { error="capacity"; return false; }
     auto chunk = world.chunk(a.chunk); chunk[index(a.x,a.y,a.z)] = value;
+    if (fast_io_) return stage_fast_chunks(world,{{a.chunk,chunk}},error);
     if (has_deferred()) return commit(world,{{a.chunk,chunk}},nullptr,error);
     return set_chunk(world,a.chunk,chunk,error);
 }

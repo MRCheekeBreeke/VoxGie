@@ -935,29 +935,34 @@ private:
         }
 
         // 3) Nearby foliage canopy & river/lake water scan (sparse 5x3x5 grid around listener)
-        int leaf_hits = 0, conifer_hits = 0, water_hits = 0;
+        //    with voxel line-of-sight occlusion so exterior rivers/trees muffle behind closed stone walls!
+        float leaf_hits = 0.0f, conifer_hits = 0.0f, water_hits = 0.0f;
         AudioVec3 leaf_acc{}, water_acc{};
         for (int dy = -12; dy <= 16; dy += 7) {
             for (int dz = -24; dz <= 24; dz += 12) {
                 for (int dx = -24; dx <= 24; dx += 12) {
                     if (dx == 0 && dy == 0 && dz == 0) continue;
                     const Voxel v = sample_voxel_safe(cache, {ix + dx, iy + dy, iz + dz});
+                    if (v != water && !is_foliage(v)) continue;
+                    const AudioVec3 sample_pos{double(ix + dx) + 0.5, double(iy + dy) + 0.5, double(iz + dz) + 0.5};
+                    const float occ = compute_voxel_occlusion(cache, ear, sample_pos);
+                    const float trans = std::clamp(1.0f - 0.88f * occ, 0.08f, 1.0f);
                     if (v == water) {
-                        ++water_hits;
-                        const double inv = 1.0 / std::sqrt(double(dx * dx + dy * dy + dz * dz));
+                        water_hits += trans;
+                        const double inv = double(trans) / std::sqrt(double(dx * dx + dy * dy + dz * dz));
                         water_acc.x += dx * inv; water_acc.y += dy * inv; water_acc.z += dz * inv;
-                    } else if (is_foliage(v)) {
-                        ++leaf_hits;
-                        if (v == spruce_leaves || v == pine_leaves || v == redwood_leaves || v == larch_leaves) ++conifer_hits;
-                        const double inv = 1.0 / std::sqrt(double(dx * dx + dy * dy + dz * dz));
+                    } else {
+                        leaf_hits += trans;
+                        if (v == spruce_leaves || v == pine_leaves || v == redwood_leaves || v == larch_leaves) conifer_hits += trans;
+                        const double inv = double(trans) / std::sqrt(double(dx * dx + dy * dy + dz * dz));
                         leaf_acc.x += dx * inv; leaf_acc.y += dy * inv; leaf_acc.z += dz * inv;
                     }
                 }
             }
         }
-        env.wood_foliage_ratio = std::clamp(static_cast<float>(leaf_hits) / 14.0f, 0.0f, 1.0f);
-        env.conifer_ratio = (leaf_hits > 0) ? (static_cast<float>(conifer_hits) / static_cast<float>(leaf_hits)) : 0.0f;
-        env.water_proximity = std::clamp(static_cast<float>(water_hits) / 12.0f, 0.0f, 1.0f);
+        env.wood_foliage_ratio = std::clamp(leaf_hits / 14.0f, 0.0f, 1.0f);
+        env.conifer_ratio = (leaf_hits > 0.01f) ? (conifer_hits / leaf_hits) : 0.0f;
+        env.water_proximity = std::clamp(water_hits / 12.0f, 0.0f, 1.0f);
 
         const double ll = std::sqrt(leaf_acc.x * leaf_acc.x + leaf_acc.y * leaf_acc.y + leaf_acc.z * leaf_acc.z);
         if (ll > 1e-4) env.foliage_dir = {leaf_acc.x / ll, leaf_acc.y / ll, leaf_acc.z / ll};

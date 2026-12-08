@@ -333,8 +333,12 @@ int main(int argc, char** argv) {
     std::size_t controls_scroll=0;
     static constexpr std::size_t controls_visible_rows=6;
     double yaw=0, pitch=-0.12; int brush_radius=0;
-    std::array<Voxel, 9> hotbar_slots = { grass, stone, oak_wood, oak_leaves, sand, red_lamp, green_lamp, blue_lamp, water };
-    int hotbar_slot = 5; // default slot 6 = red_lamp, 1..9 switch any slot, E opens full 37-block catalog!
+    std::array<Voxel, 9> hotbar_slots{};
+    for(std::size_t si=0; si<9; ++si) {
+        const std::uint8_t sv = settings.hotbar[si];
+        hotbar_slots[si] = (sv >= 1 && sv <= max_material) ? static_cast<Voxel>(sv) : grass;
+    }
+    int hotbar_slot = std::clamp(settings.hotbar_slot, 0, 8); // 1..9 switch any slot, E opens full 63-block catalog!
     double hotbar_label_timer = 0.0;
     double last_jump_tap_sec = -10.0;
     Player player;
@@ -448,9 +452,30 @@ int main(int argc, char** argv) {
     };
 
     auto save_config = [&] {
+        for(std::size_t hi=0; hi<9; ++hi) {
+            settings.hotbar[hi] = static_cast<std::uint8_t>(std::clamp<int>(hotbar_slots[hi], 1, max_material));
+        }
+        settings.hotbar_slot = std::clamp(hotbar_slot, 0, 8);
         std::string error;
         if(!save_settings(settings_path,settings,error)) graphics_message="SAVE FAILED - CHECK DISK";
         else if(graphics_message=="SAVE FAILED - CHECK DISK") graphics_message.clear();
+    };
+    auto erase_last_word_utf8 = [](std::string& s) {
+        while(!s.empty() && s.back()==' ') s.pop_back();
+        while(!s.empty() && s.back()!=' ') erase_last_utf8(s);
+    };
+    auto read_clipboard_clean = []() -> std::string {
+        if(!SDL_HasClipboardText()) return {};
+        char* raw = SDL_GetClipboardText();
+        if(!raw) return {};
+        std::string out;
+        for(const char* p = raw; *p; ++p) {
+            const unsigned char c = static_cast<unsigned char>(*p);
+            if(c == '\r' || c == '\n' || c == '\t') out.push_back(' ');
+            else if(c >= 32u) out.push_back(*p);
+        }
+        SDL_free(raw);
+        return out;
     };
 #ifdef VOXGIE_HEADLESS_TEST
     auto set_quality = [&] {
@@ -830,15 +855,25 @@ int main(int argc, char** argv) {
                 }
                 if(e.type==SDL_KEYDOWN) {
                     auto key=e.key.keysym.sym;
+                    const bool ctrl_held=(e.key.keysym.mod & (KMOD_CTRL | KMOD_GUI)) != 0;
                     if(page==Menu::home && editing_nickname) {
                         if(key==SDLK_ESCAPE) {settings.nickname=nickname_backup;editing_nickname=false;SDL_StopTextInput();}
                         else if(key==SDLK_RETURN || key==SDLK_KP_ENTER) finish_nickname();
-                        else if(key==SDLK_BACKSPACE) erase_last_utf8(settings.nickname);
+                        else if(key==SDLK_BACKSPACE) { if(ctrl_held) erase_last_word_utf8(settings.nickname); else erase_last_utf8(settings.nickname); }
+                        else if(ctrl_held && key==SDLK_v) {
+                            auto candidate=settings.nickname+read_clipboard_clean();
+                            if(candidate.empty() || valid_nickname(candidate)) settings.nickname=std::move(candidate);
+                        }
                         continue;
                     }
                     if(page==Menu::create_world && (editing_world_name || editing_world_seed)) {
+                        std::string& field = editing_world_seed ? new_world_seed : new_world_name;
                         if(key==SDLK_ESCAPE || key==SDLK_RETURN || key==SDLK_KP_ENTER) finish_world_name();
-                        else if(key==SDLK_BACKSPACE) erase_last_utf8(editing_world_seed ? new_world_seed : new_world_name);
+                        else if(key==SDLK_BACKSPACE) { if(ctrl_held) erase_last_word_utf8(field); else erase_last_utf8(field); }
+                        else if(ctrl_held && key==SDLK_v) {
+                            auto candidate=field+read_clipboard_clean();
+                            if((!editing_world_seed || candidate.size()<=32) && valid_world_title_input(candidate)) field=std::move(candidate);
+                        }
                         continue;
                     }
                     if(key==SDLK_ESCAPE) {
@@ -1359,6 +1394,9 @@ int main(int argc, char** argv) {
     double jump_start=0, jump_peak=-10000;
     bool early_saved=false, lan_confirm=false, chat_active=false, show_players=false;
     std::string chat_input, chat_notice, prev_chat_notice;
+    std::vector<std::string> chat_sent_history;
+    int chat_history_cursor = -1;
+    std::string chat_draft_backup;
     Clock::time_point chat_last_activity{};
     bool chat_ever_active=false;
     std::size_t prev_social_msg_count=0;
@@ -1500,12 +1538,45 @@ int main(int argc, char** argv) {
                 if(e.type==SDL_TEXTINPUT) {
                     auto candidate=chat_input+std::string(e.text.text);
                     if(candidate.size()<=social_chat_bytes && (valid_chat(candidate) || candidate.find_first_not_of(' ')==std::string::npos))chat_input=std::move(candidate);
+                    chat_history_cursor=-1;
                 }
                 if(e.type==SDL_KEYDOWN) {
                     auto key=e.key.keysym.sym;
-                    if(key==SDLK_BACKSPACE)erase_last_utf8(chat_input);
-                    else if(!e.key.repeat && (key==SDLK_RETURN || key==SDLK_KP_ENTER || key==SDLK_ESCAPE)) {
-                        if(key!=SDLK_ESCAPE && valid_chat(chat_input) && !network.send_chat(chat_input))chat_notice=i18n.str("chat.unavailable");
+                    const bool ctrl_held=(e.key.keysym.mod & (KMOD_CTRL | KMOD_GUI)) != 0;
+                    if(key==SDLK_BACKSPACE) {
+                        if(ctrl_held) erase_last_word_utf8(chat_input);
+                        else erase_last_utf8(chat_input);
+                    } else if(ctrl_held && key==SDLK_v) {
+                        auto candidate=chat_input+read_clipboard_clean();
+                        if(candidate.size()>social_chat_bytes) candidate.resize(social_chat_bytes);
+                        if(valid_chat(candidate) || candidate.find_first_not_of(' ')==std::string::npos) chat_input=std::move(candidate);
+                    } else if(ctrl_held && key==SDLK_c) {
+                        if(!chat_input.empty()) SDL_SetClipboardText(chat_input.c_str());
+                    } else if(key==SDLK_UP && !chat_sent_history.empty()) {
+                        if(chat_history_cursor<0) {
+                            chat_draft_backup=chat_input;
+                            chat_history_cursor=static_cast<int>(chat_sent_history.size())-1;
+                        } else if(chat_history_cursor>0) {
+                            --chat_history_cursor;
+                        }
+                        chat_input=chat_sent_history[static_cast<std::size_t>(chat_history_cursor)];
+                    } else if(key==SDLK_DOWN && chat_history_cursor>=0) {
+                        if(chat_history_cursor+1<static_cast<int>(chat_sent_history.size())) {
+                            ++chat_history_cursor;
+                            chat_input=chat_sent_history[static_cast<std::size_t>(chat_history_cursor)];
+                        } else {
+                            chat_history_cursor=-1;
+                            chat_input=chat_draft_backup;
+                        }
+                    } else if(!e.key.repeat && (key==SDLK_RETURN || key==SDLK_KP_ENTER || key==SDLK_ESCAPE)) {
+                        if(key!=SDLK_ESCAPE && valid_chat(chat_input)) {
+                            if(!network.send_chat(chat_input)) chat_notice=i18n.str("chat.unavailable");
+                            if(chat_sent_history.empty() || chat_sent_history.back()!=chat_input) {
+                                if(chat_sent_history.size()>=32) chat_sent_history.erase(chat_sent_history.begin());
+                                chat_sent_history.push_back(chat_input);
+                            }
+                        }
+                        chat_history_cursor=-1;
                         chat_input.clear();chat_active=false;SDL_StopTextInput();SDL_SetRelativeMouseMode(SDL_TRUE);
                     }
                 }
@@ -1546,6 +1617,7 @@ int main(int argc, char** argv) {
                                 hotbar_slots[static_cast<std::size_t>(target_slot)]=static_cast<Voxel>(idx+1);
                                 hotbar_slot=target_slot;
                                 hotbar_label_timer=2.2;
+                                save_config();
                                 audio_engine.play_ui(WorldSoundEffect::ui_pick_block, 0.72f);
                             }
                         }
@@ -1558,6 +1630,7 @@ int main(int argc, char** argv) {
                         if(col>=0 && col<9 && row>=0 && row<7 && ((cx-246)%52)<46 && ((cy-78)%44)<40 && idx>=0 && idx<int(max_material)) {
                             hotbar_slots[static_cast<std::size_t>(hotbar_slot)]=static_cast<Voxel>(idx+1);
                             hotbar_label_timer=2.2;
+                            save_config();
                             catalog_open=false;
                             audio_engine.play_ui(WorldSoundEffect::ui_pick_block, 0.72f);
                             SDL_SetRelativeMouseMode(SDL_TRUE);
@@ -1816,6 +1889,7 @@ int main(int argc, char** argv) {
                                 if(existing >= 0) hotbar_slot = existing;
                                 else hotbar_slots[std::size_t(hotbar_slot)] = picked;
                                 hotbar_label_timer = 2.2;
+                                save_config();
                                 audio_engine.play_ui(WorldSoundEffect::ui_pick_block, 0.72f);
                             }
                         } else if(do_attack) {
@@ -1944,6 +2018,28 @@ int main(int argc, char** argv) {
             PlayerMoveInput idle_mv{};
             step_player_movement(player, idle_mv, dt, solid_query, water_query);
         }
+        // Carry player horizontally along moving / floating 6-DOF bodies underfoot (platform friction):
+        if(!paused && !loading && !player.flying && dt > 1e-4 && std::abs(player.velocity_y) < 0.25 && !player_nearby_entities.empty()) {
+            const double cdt = std::min(dt, 0.05);
+            const Vec3 under_foot{
+                static_cast<std::int64_t>(std::floor(player.feet.x)),
+                static_cast<std::int64_t>(std::floor(player.feet.y - 0.12)),
+                static_cast<std::int64_t>(std::floor(player.feet.z))
+            };
+            for(const EntityReplica* ent : player_nearby_entities) {
+                if(!ent || !ent->pose6d() || !ent->intersects_cell(under_foot)) continue;
+                const auto& p6 = *ent->pose6d();
+                const Vec3d arm{player.feet.x - p6.com_pos.x, player.feet.y - p6.com_pos.y, player.feet.z - p6.com_pos.z};
+                const Vec3d v_sup = p6.lin_vel + p6.ang_vel.cross(arm);
+                const double dx_c = std::clamp(v_sup.x * cdt, -6.0, 6.0);
+                const double dz_c = std::clamp(v_sup.z * cdt, -6.0, 6.0);
+                if(std::abs(dx_c) + std::abs(dz_c) > 1e-5) {
+                    const Point cand{player.feet.x + dx_c, player.feet.y, player.feet.z + dz_c};
+                    if(!player_collides(cand, solid_query)) player.feet = cand;
+                }
+                break;
+            }
+        }
         if(dt>1e-4 && !paused && !loading) {
             const double inv_dt=1.0/std::max(dt,0.002);
             local_vx=std::clamp((player.feet.x-prev_feet.x)*inv_dt,-350.0,350.0);
@@ -2041,13 +2137,7 @@ int main(int argc, char** argv) {
         const int native_dist=effective_distance(settings.distance);
         const int total_dist=effective_total_distance(settings);
         auto render_start=Clock::now();GLSceneTiming gl_timing{};
-        if(gl_scene && (!loading || have_spawn)) {
-            int out_w=0,out_h=0;
-            SDL_GetRendererOutputSize(renderer,&out_w,&out_h);
-            if(out_w>0 && out_h>0 && std::int64_t(out_w)*540!=std::int64_t(out_h)*960) {
-                SDL_SetRenderDrawColor(renderer,0,0,0,255); SDL_RenderClear(renderer);
-            }
-        } else {
+        if(!(gl_scene && (!loading || have_spawn))) {
             SDL_SetRenderDrawColor(renderer,0,0,0,255); SDL_RenderClear(renderer);
         }
         if(gl_scene && (!loading || have_spawn)) {

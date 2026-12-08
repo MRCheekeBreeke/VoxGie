@@ -99,6 +99,8 @@ struct GraphicsSettings {
     int audio_world_pct = 100;       // 0..125%
     int audio_ambience_pct = 85;     // 0..125%
     int audio_ui_pct = 80;           // 0..125%
+    int hotbar_slot = 5;             // 0..8
+    std::array<std::uint8_t, 9> hotbar = {1, 3, 7, 8, 4, 22, 23, 24, 25};
     std::array<std::int32_t, control_action_count> controls = default_control_bindings;
 
     std::int32_t binding(ControlAction a) const noexcept {

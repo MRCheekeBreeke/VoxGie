@@ -72,7 +72,7 @@ constexpr bool is_solid_material(Voxel v) noexcept {
     return v!=air && v<=max_material && v!=water;
 }
 inline constexpr Voxel water_base = 0x40; // eight stored values encode 1..8 units
-inline constexpr std::uint64_t max_water_units = 65536;
+inline constexpr std::uint64_t max_water_units = 524288;
 constexpr bool is_water(Voxel v) noexcept {return v>=water_base && v<water_base+8;}
 constexpr unsigned water_amount(Voxel v) noexcept {return is_water(v)?unsigned(v-water_base)+1:0;}
 constexpr Voxel make_water(unsigned amount) noexcept {return static_cast<Voxel>(water_base+amount-1);}

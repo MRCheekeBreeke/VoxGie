@@ -1665,6 +1665,7 @@ Voxel eval_solid_stratum(const EarthColumn& col, std::int64_t x, std::int64_t y,
 }
 
 Voxel overlay_tree_voxel(Voxel existing, Voxel add) noexcept {
+    if (existing == water || existing == ice || existing == obsidian) return existing;
     return (is_foliage(add) && existing != air) ? existing : add;
 }
 

@@ -51,6 +51,10 @@ GraphicsSettings load_settings(const std::filesystem::path& path) {
         else if (key=="audio_world" && value>=0 && value<=125) s.audio_world_pct=value;
         else if (key=="audio_ambience" && value>=0 && value<=125) s.audio_ambience_pct=value;
         else if (key=="audio_ui" && value>=0 && value<=125) s.audio_ui_pct=value;
+        else if (key=="hotbar_slot" && value>=0 && value<9) s.hotbar_slot=value;
+        else if (key.size()==8 && key.starts_with("hotbar_") && key[7]>='0' && key[7]<='8') {
+            if (value>=1 && value<=63) s.hotbar[static_cast<std::size_t>(key[7]-'0')]=static_cast<std::uint8_t>(value);
+        }
         else {
             for(std::size_t ai=0;ai<control_action_count;++ai) {
                 if(key==control_action_keys[ai]) {
@@ -85,7 +89,12 @@ bool save_settings(const std::filesystem::path& path, const GraphicsSettings& s,
             << "\naudio_music " << std::clamp(s.audio_music_pct,0,125)
             << "\naudio_world " << std::clamp(s.audio_world_pct,0,125)
             << "\naudio_ambience " << std::clamp(s.audio_ambience_pct,0,125)
-            << "\naudio_ui " << std::clamp(s.audio_ui_pct,0,125) << '\n';
+            << "\naudio_ui " << std::clamp(s.audio_ui_pct,0,125)
+            << "\nhotbar_slot " << std::clamp(s.hotbar_slot,0,8) << '\n';
+        for(std::size_t hi=0;hi<9;++hi) {
+            const int hv = (s.hotbar[hi]>=1 && s.hotbar[hi]<=63) ? int(s.hotbar[hi]) : 1;
+            out << "hotbar_" << hi << ' ' << hv << '\n';
+        }
         for(std::size_t ai=0;ai<control_action_count;++ai) {
             out << control_action_keys[ai] << ' ' << s.controls[ai] << '\n';
         }

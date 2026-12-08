@@ -1396,15 +1396,15 @@ bool step_rigid6d_simulation(
             if (iter >= 2 && max_delta < 1e-4) break;
         }
 
-        // Accumulate total normal impulse & O(1) hard-contact flag per body
+        // Accumulate total normal impulse & O(1) hard-contact count per body
         std::fill(body_hard_contact.begin(), body_hard_contact.end(), 0u);
         for (const auto& c : contacts) {
             if (c.jn > 0.0) {
                 best_impacts[c.a].normal_impulse += c.jn;
                 if (c.b >= 0) best_impacts[c.b].normal_impulse += c.jn;
                 if (!c.soft_canopy_contact) {
-                    body_hard_contact[static_cast<std::size_t>(c.a)] = 1u;
-                    if (c.b >= 0) body_hard_contact[static_cast<std::size_t>(c.b)] = 1u;
+                    if (body_hard_contact[static_cast<std::size_t>(c.a)] < 250u) ++body_hard_contact[static_cast<std::size_t>(c.a)];
+                    if (c.b >= 0 && body_hard_contact[static_cast<std::size_t>(c.b)] < 250u) ++body_hard_contact[static_cast<std::size_t>(c.b)];
                 }
             }
         }
@@ -1414,13 +1414,18 @@ bool step_rigid6d_simulation(
             auto& st = *bodies[i].state;
             if (st.sleeping) continue;
 
-            if (body_hard_contact[i] != 0u) {
-                st.ang_vel *= std::max(0.0, 1.0 - 1.35 * sub_dt);
-                st.lin_vel *= std::max(0.0, 1.0 - 0.45 * sub_dt);
-                // Extra stiction damping when creeping slowly on solid ground so bodies settle cleanly
-                const double r_eff = std::max(1.0, bodies[i].collider->mass.bounding_radius * 0.25);
-                if (st.lin_vel.norm_sq() < 3.24 && (st.ang_vel.norm() * r_eff) < 0.55) {
-                    const double stic = std::max(0.0, 1.0 - 4.5 * sub_dt);
+            const unsigned hc = body_hard_contact[i];
+            if (hc != 0u) {
+                const double multi_support = (hc >= 3u) ? 1.55 : 1.0;
+                st.ang_vel *= std::max(0.0, 1.0 - 1.35 * multi_support * sub_dt);
+                st.lin_vel *= std::max(0.0, 1.0 - 0.45 * multi_support * sub_dt);
+                // Extra stiction damping when creeping slowly on stepped ground so thin branches settle cleanly
+                const double r_eff = std::clamp(bodies[i].collider->mass.bounding_radius * 0.22, 1.0, 3.5);
+                const double ang_tip = st.ang_vel.norm() * r_eff;
+                const double lin_thr = (hc >= 3u) ? 5.2 : 3.24;
+                const double ang_thr = (hc >= 3u) ? 1.05 : 0.55;
+                if (st.lin_vel.norm_sq() < lin_thr && ang_tip < ang_thr) {
+                    const double stic = std::max(0.0, 1.0 - ((hc >= 3u) ? 6.5 : 4.5) * sub_dt);
                     st.lin_vel *= stic;
                     st.ang_vel *= stic;
                 }
