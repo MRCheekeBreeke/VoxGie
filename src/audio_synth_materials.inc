@@ -1,247 +1,428 @@
-// Included inside src/audio.cpp — physical acoustic synthesis of all 14 material families
-// across 10 interaction actions (multi-variation 48 kHz 32-bit float studio bank).
+// Included inside src/audio.cpp — studio Foley & wave-domain micro-transient physical
+// synthesis for all 14 acoustic material families across 10 gameplay actions (48 kHz).
+//
+// Design principle: ZERO sine-wave pebble/grass "xylophone" chirps and ZERO smooth
+// white-noise sweeps. Every material uses its own true physical contact/fracture mechanism:
+// broadband Friedlander shocklets, Velvet/Hawkes crackle cascades, 3D Hadamard solid-body
+// waveguides, damped orthotropic modes, shear dilatancy, and real boot-sole Foley mechanics.
 
 namespace {
 
-struct MaterialModalRecipe {
-    float contact_ms;          // Hertzian impact contact time (hard rock ~0.6 ms .. soft turf ~5.5 ms)
-    float body_low_hz;         // Primary structural/ground bass resonance
-    float mode_base_hz;        // Fundamental plate/beam/crystal modal cluster frequency
-    float inharmonicity;       // Modal spread factor (Euler-Bernoulli / Kirchhoff plate)
-    float mode_t60;            // Base 60 dB decay time of lowest mode
-    float hf_damping_exp;      // Viscoelastic frequency-dependent damping exponent
-    float modal_mix;           // Weight of modal resonance body
-    float grain_mix;           // Weight of stochastic micro-fracture / friction grains
-    float grain_low_hz;        // Bandpass/formant lower region for surface particles
-    float grain_high_hz;       // Bandpass/formant upper region for surface particles
-    float grain_q;             // Particle resonance Q
-    float grain_density;       // Micro-impacts per second during shear/fracture
-    float restitution;         // Bouncing fragment coefficient of restitution (0.35 .. 0.74)
-};
+// Helper: synthesize realistic tumbling/bouncing solid debris chip (rock chunk, wood splinter,
+// slate tile shard, ice cube, or glass shard) using a 3D SolidBodyWaveguide + broadband impacts.
+void add_physical_debris_piece(std::vector<float>& out,
+                               std::size_t start_idx,
+                               float amplitude,
+                               AcousticMaterial fam,
+                               float size_scale, // 0.5 = tiny chip, 1.0 = medium chunk, 1.8 = heavy cobble
+                               dsp::Rng& rng) {
+    if (start_idx >= out.size() || amplitude <= 0.002f) return;
 
-MaterialModalRecipe get_material_recipe(AcousticMaterial fam) noexcept {
+    float wg_ms = 1.4f * size_scale;
+    float t60_ms = 14.0f * size_scale;
+    float damp_hz = 4200.0f;
+    float restitution = 0.45f;
+    float contact_ms = 0.45f * size_scale;
+
     switch (fam) {
-        case AcousticMaterial::turf:
-            return {4.8f, 68.0f, 138.0f, 1.52f, 0.055f, 1.15f, 0.52f, 0.75f, 1900.0f, 6800.0f, 1.3f, 2400.0f, 0.32f};
-        case AcousticMaterial::soil:
-            return {4.2f, 64.0f, 126.0f, 1.48f, 0.050f, 1.20f, 0.56f, 0.68f, 520.0f, 3200.0f, 1.1f, 1900.0f, 0.34f};
-        case AcousticMaterial::sand:
-            return {5.4f, 78.0f, 165.0f, 1.42f, 0.042f, 1.35f, 0.36f, 0.92f, 2100.0f, 8400.0f, 1.4f, 4600.0f, 0.25f};
-        case AcousticMaterial::gravel:
-            return {1.4f, 88.0f, 420.0f, 1.66f, 0.048f, 0.95f, 0.58f, 0.95f, 950.0f, 5400.0f, 3.2f, 1150.0f, 0.52f};
         case AcousticMaterial::stone:
-            return {0.72f, 84.0f, 310.0f, 1.71f, 0.075f, 0.88f, 0.82f, 0.52f, 1100.0f, 5600.0f, 2.4f, 1300.0f, 0.60f};
+            wg_ms = 1.6f * size_scale; t60_ms = 13.0f * size_scale; damp_hz = 3800.0f; restitution = 0.50f; contact_ms = 0.38f; break;
+        case AcousticMaterial::gravel:
+            wg_ms = 1.1f * size_scale; t60_ms = 8.5f * size_scale;  damp_hz = 4400.0f; restitution = 0.44f; contact_ms = 0.34f; break;
         case AcousticMaterial::slate_ceramic:
-            return {0.62f, 96.0f, 490.0f, 1.78f, 0.135f, 0.78f, 0.90f, 0.56f, 1450.0f, 6600.0f, 3.8f, 1250.0f, 0.66f};
-        case AcousticMaterial::wet_mud:
-            return {5.8f, 58.0f, 118.0f, 1.40f, 0.062f, 1.25f, 0.54f, 0.78f, 380.0f, 2600.0f, 2.6f, 950.0f, 0.22f};
-        case AcousticMaterial::wood_bark:
-            return {1.55f, 76.0f, 185.0f, 1.63f, 0.105f, 0.92f, 0.84f, 0.58f, 780.0f, 4200.0f, 2.2f, 1100.0f, 0.48f};
+            wg_ms = 1.5f * size_scale; t60_ms = 22.0f * size_scale; damp_hz = 5400.0f; restitution = 0.56f; contact_ms = 0.32f; break;
         case AcousticMaterial::wood_timber:
-            return {1.15f, 86.0f, 235.0f, 1.68f, 0.145f, 0.84f, 0.92f, 0.44f, 850.0f, 4600.0f, 2.5f, 980.0f, 0.54f};
-        case AcousticMaterial::foliage:
-            return {3.8f, 72.0f, 210.0f, 1.54f, 0.045f, 1.18f, 0.28f, 0.98f, 1650.0f, 7800.0f, 1.6f, 3200.0f, 0.30f};
-        case AcousticMaterial::snow:
-            return {4.4f, 74.0f, 260.0f, 1.58f, 0.048f, 1.10f, 0.38f, 0.96f, 1120.0f, 4100.0f, 4.4f, 3600.0f, 0.26f};
+        case AcousticMaterial::wood_bark:
+            wg_ms = 2.4f * size_scale; t60_ms = 24.0f * size_scale; damp_hz = 2700.0f; restitution = 0.42f; contact_ms = 0.65f; break;
         case AcousticMaterial::ice:
-            return {0.58f, 92.0f, 540.0f, 1.81f, 0.240f, 0.68f, 0.95f, 0.68f, 1800.0f, 7900.0f, 5.2f, 1500.0f, 0.68f};
+            wg_ms = 1.3f * size_scale; t60_ms = 20.0f * size_scale; damp_hz = 6800.0f; restitution = 0.55f; contact_ms = 0.28f; break;
         case AcousticMaterial::glass_lamp:
-            return {0.46f, 135.0f, 820.0f, 1.86f, 0.340f, 0.58f, 0.98f, 0.62f, 2400.0f, 9800.0f, 7.5f, 1400.0f, 0.74f};
-        case AcousticMaterial::water_liquid:
+            wg_ms = 0.95f * size_scale; t60_ms = 34.0f * size_scale; damp_hz = 9600.0f; restitution = 0.64f; contact_ms = 0.20f; break;
         default:
-            return {3.2f, 65.0f, 220.0f, 1.50f, 0.080f, 1.00f, 0.45f, 0.80f, 450.0f, 4200.0f, 2.0f, 1800.0f, 0.30f};
+            wg_ms = 1.8f * size_scale; t60_ms = 9.0f * size_scale;  damp_hz = 1900.0f; restitution = 0.28f; contact_ms = 1.10f; break;
+    }
+
+    dsp::SolidBodyWaveguide body;
+    body.configure(wg_ms, t60_ms, damp_hz, rng);
+
+    // Optional ultra-short inharmonic crystal/shard modes ONLY for real glass/slate/ice shards
+    dsp::ModalBank shard_modes;
+    bool use_modes = false;
+    if (fam == AcousticMaterial::glass_lamp) {
+        use_modes = true;
+        const float f0 = rng.range(2400.0f, 5800.0f) / std::max(0.55f, size_scale);
+        shard_modes.add_mode(f0, 0.032f * size_scale, 0.55f);
+        shard_modes.add_mode(f0 * rng.range(1.47f, 1.83f), 0.021f * size_scale, 0.38f);
+        shard_modes.add_mode(std::min(16500.0f, f0 * rng.range(2.35f, 3.10f)), 0.014f * size_scale, 0.24f);
+    } else if (fam == AcousticMaterial::ice || fam == AcousticMaterial::slate_ceramic) {
+        use_modes = true;
+        const float f0 = rng.range(1350.0f, 3200.0f) / std::max(0.6f, size_scale);
+        shard_modes.add_mode(f0, 0.018f * size_scale, 0.38f);
+        shard_modes.add_mode(f0 * rng.range(1.52f, 2.05f), 0.011f * size_scale, 0.24f);
+    }
+
+    const std::size_t max_rem = out.size() - start_idx;
+    const std::size_t render_len = std::min<std::size_t>(
+        max_rem, static_cast<std::size_t>(0.42f * dsp::kSampleRate));
+    std::vector<float> exc(render_len, 0.0f);
+
+    float dt = rng.range(0.032f, 0.095f) * std::sqrt(size_scale);
+    float b_amp = amplitude;
+    std::size_t off = 0;
+    const int max_bounces = (restitution > 0.52f) ? 5 : 3;
+    for (int b = 0; b < max_bounces; ++b) {
+        if (off >= render_len || b_amp < 0.006f) break;
+        dsp::add_friedlander_shocklet(exc, off, contact_ms * rng.range(0.75f, 1.25f), b_amp, rng, 0.35f);
+        off += static_cast<std::size_t>(dt * dsp::kSampleRate);
+        dt *= restitution * rng.range(0.80f, 1.08f);
+        b_amp *= restitution * rng.range(0.68f, 0.90f);
+    }
+
+    dsp::OnePoleHP hp;
+    hp.set_cutoff(fam == AcousticMaterial::glass_lamp ? 650.0f : 165.0f);
+    const std::size_t active_end = std::min<std::size_t>(
+        render_len, off + static_cast<std::size_t>(0.09f * dsp::kSampleRate));
+    for (std::size_t i = 0; i < active_end; ++i) {
+        float y = body.tick(exc[i]);
+        if (use_modes) y = y * 0.68f + shard_modes.tick(exc[i]) * 0.42f;
+        out[start_idx + i] += hp.tick(y);
     }
 }
 
-// Populate realistic 3D orthotropic/plate/cavity modes with deterministic micro-irregularity
-// so every synthesized variation sounds like a distinct physical specimen!
-void populate_material_modes(dsp::ModalBank& bank,
-                             const MaterialModalRecipe& rec,
-                             AcousticMaterial fam,
-                             float size_pitch,
-                             dsp::Rng& rng) {
-    bank.clear();
-    // Sub-bass & low structural foundation modes (ground coupling / trunk cavity)
-    bank.add_mode(rec.body_low_hz * rng.range(0.94f, 1.06f), rec.mode_t60 * 1.15f, 0.92f);
-    bank.add_mode(rec.body_low_hz * rng.range(1.62f, 1.86f), rec.mode_t60 * 0.92f, 0.64f);
-
-    // Irrational Kirchhoff plate / Euler-Bernoulli beam modal ratios (never harmonic 1,2,3,4!)
-    static constexpr std::array<float, 12> kPlateRatios = {
-        1.000f, 1.378f, 1.893f, 2.417f, 2.986f, 3.671f,
-        4.392f, 5.218f, 6.185f, 7.340f, 8.690f, 10.24f
-    };
-    static constexpr std::array<float, 12> kWoodBeamRatios = {
-        1.000f, 1.514f, 2.182f, 2.756f, 3.541f, 4.410f,
-        5.404f, 6.520f, 7.810f, 9.150f, 10.70f, 12.40f
-    };
-    const auto& ratios = (fam == AcousticMaterial::wood_bark || fam == AcousticMaterial::wood_timber)
-        ? kWoodBeamRatios
-        : kPlateRatios;
-
-    const float f_base = rec.mode_base_hz * size_pitch * rng.range(0.93f, 1.08f);
-    for (std::size_t m = 0; m < ratios.size(); ++m) {
-        const float stretched = std::pow(ratios[m], 0.85f + 0.15f * (rec.inharmonicity - 1.4f));
-        const float freq = f_base * stretched * rng.range(0.972f, 1.028f);
-        if (freq > 18500.0f) break;
-        const float rel_f = std::max(1.0f, freq / f_base);
-        const float t60 = rec.mode_t60 / std::pow(rel_f, rec.hf_damping_exp);
-        const float amp = (1.0f / std::pow(static_cast<float>(m + 1), 0.58f)) * rng.range(0.72f, 1.22f);
-        bank.add_mode(freq, t60, amp);
-    }
-}
-
-// Synthesize stochastic granular friction / micro-fracture texture for surface interaction
-// (quartz sand shear, snow stick-slip crystal squeak, gravel pebble clatter, foliage rustle,
-// wet mud suction bubbles, wood splinter snaps, ice Lamb-wave micro-cracks).
-void add_surface_granular_layer(std::vector<float>& out,
-                                std::size_t start_idx,
-                                float duration_sec,
-                                float amplitude,
-                                AcousticMaterial fam,
-                                const MaterialModalRecipe& rec,
-                                float intensity,
-                                dsp::Rng& rng) {
-    if (start_idx >= out.size() || duration_sec <= 0.002f || amplitude <= 0.0f) return;
+// 1) TURF (grass, moss): fibrous grass-blade crackle + dry stem snaps + dense root-mat thud
+void synth_turf_texture(std::vector<float>& out,
+                        std::size_t start_idx,
+                        float dur_sec,
+                        float amp,
+                        bool tearing_roots,
+                        dsp::Rng& rng) {
+    if (start_idx >= out.size() || dur_sec <= 0.005f) return;
     const std::size_t len = std::min<std::size_t>(
-        out.size() - start_idx,
-        static_cast<std::size_t>(duration_sec * dsp::kSampleRate));
-    if (len < 16) return;
+        out.size() - start_idx, static_cast<std::size_t>(dur_sec * dsp::kSampleRate));
 
-    // 1) Continuous turbulent shear / friction bed (sand, foliage, turf grass blades, snow compression)
+    // Earthy sod compression cushion underneath grass blades
+    dsp::BrownNoise earth_brown;
+    dsp::Biquad sod_lp;
+    sod_lp.set_lowpass(175.0f, 0.85f);
+
+    // Fibrous blade friction + dry stalk micro-snaps (VelvetCrackle -> organic leaf formants)
+    dsp::VelvetCrackle blades_hi, stalks_mid;
     dsp::PinkNoise pink;
-    dsp::Biquad bp1, bp2;
-    bp1.set_bandpass(rec.grain_low_hz * rng.range(0.9f, 1.12f), rec.grain_q);
-    bp2.set_bandpass(rec.grain_high_hz * rng.range(0.88f, 1.12f), rec.grain_q * 0.85f);
+    dsp::Biquad leaf_f1, leaf_f2;
+    leaf_f1.set_bandpass(rng.range(1450.0f, 2250.0f), 1.15f);
+    leaf_f2.set_bandpass(rng.range(3800.0f, 6400.0f), 1.05f);
 
-    // Snow crystal squeak formant resonators (~1180 Hz & ~3050 Hz stick-slip ice-needle modes!)
-    dsp::Biquad snow_sq1, snow_sq2;
-    if (fam == AcousticMaterial::snow) {
-        snow_sq1.set_bandpass(rng.range(1060.0f, 1340.0f), 6.2f);
-        snow_sq2.set_bandpass(rng.range(2650.0f, 3550.0f), 5.0f);
-    }
+    // Irregular envelope modulation so blade rustling feels organic and clumpy, never flat hiss!
+    dsp::OnePoleLP clump_mod;
+    clump_mod.set_cutoff(28.0f);
 
-    const float shear_weight =
-        (fam == AcousticMaterial::sand || fam == AcousticMaterial::foliage || fam == AcousticMaterial::turf)
-            ? 0.58f
-            : (fam == AcousticMaterial::snow ? 0.42f : 0.24f);
+    dsp::OnePoleLP air_tame;
+    air_tame.set_cutoff(7200.0f);
 
     for (std::size_t i = 0; i < len; ++i) {
         const float u = static_cast<float>(i) / static_cast<float>(len);
-        // Asymmetric natural shear envelope: quick pressure buildup, organic decay
-        const float env = std::sin(dsp::kPi * std::pow(u, 0.62f)) * std::exp(-2.1f * u);
-        const float n = pink.tick(rng);
-        float s = (bp1.tick(n) * 0.65f + bp2.tick(rng.bipolar()) * 0.35f) * shear_weight;
-        if (fam == AcousticMaterial::snow) {
-            // Stick-slip bursts modulated at ~55..110 Hz as sole compresses snowpack
-            const float slip_mod = 0.5f + 0.5f * std::sin(u * dsp::kTwoPi * rng.range(4.5f, 9.5f));
-            const float crisp = rng.bipolar() * slip_mod;
-            s += (snow_sq1.tick(crisp) * 0.85f + snow_sq2.tick(crisp) * 0.65f);
-        }
-        out[start_idx + i] += amplitude * env * s;
+        const float macro_env = std::pow(std::sin(dsp::kPi * std::min(1.0f, std::pow(u, 0.68f))), 1.2f) *
+                                std::exp(-1.9f * u);
+        const float clump = std::clamp(0.55f + 0.85f * clump_mod.tick(rng.bipolar() * 2.2f), 0.08f, 1.65f);
+        const float env = macro_env * clump;
+
+        const float sod = sod_lp.tick(earth_brown.tick(rng)) * std::exp(-9.5f * u) * 0.28f;
+        const float cr_hi = blades_hi.tick(rng, 2200.0f + 4200.0f * env, 1.55f, 0.55f);
+        const float cr_mid = stalks_mid.tick(rng, 650.0f + 1400.0f * env, 1.75f, 0.85f);
+        const float rustle = leaf_f1.tick(cr_mid * 0.82f + pink.tick(rng) * 0.18f) * 0.85f +
+                             leaf_f2.tick(cr_hi * 0.88f) * 0.55f;
+        out[start_idx + i] += amp * (sod + env * air_tame.tick(rustle));
     }
 
-    // 2) Discrete micro-particle collisions (pebbles, splinters, twigs, crystal facets, mud bubbles!)
-    const float expected_events = std::clamp(
-        rec.grain_density * duration_sec * (0.45f + 0.55f * intensity), 6.0f, 420.0f);
-    const std::size_t num_grains = static_cast<std::size_t>(expected_events);
-
-    if (fam == AcousticMaterial::wet_mud || fam == AcousticMaterial::water_liquid) {
-        // Viscous clay/silt suction & trapped air bubbles!
-        const std::size_t bubbles = std::clamp<std::size_t>(num_grains / 6, 5, 28);
-        for (std::size_t b = 0; b < bubbles; ++b) {
-            const float u = std::pow(rng.uniform01(), 1.25f);
-            const std::size_t pos = start_idx + static_cast<std::size_t>(u * static_cast<float>(len));
-            const float r_mm = (fam == AcousticMaterial::wet_mud)
-                ? rng.range(0.7f, 3.6f)
-                : rng.range(0.6f, 6.5f);
-            const float b_amp = amplitude * (0.14f + 0.26f * rng.fracture_amp(1.4f));
-            dsp::render_minnaert_bubble(out, pos, r_mm, b_amp, rng.range(0.18f, 0.55f), rng);
-        }
+    // Crisp dry grass-stem / root-fiber snaps filtered through natural organic stem damping
+    std::vector<float> stem_buf(len, 0.0f);
+    const int snaps = tearing_roots ? 26 : 9;
+    for (int s = 0; s < snaps; ++s) {
+        const float u = std::pow(rng.uniform01(), tearing_roots ? 0.95f : 1.25f);
+        const std::size_t pos = static_cast<std::size_t>(u * static_cast<float>(len * 4 / 5));
+        const float tau_ms = tearing_roots ? rng.range(0.24f, 0.85f) : rng.range(0.16f, 0.45f);
+        const float s_amp = amp * rng.fracture_amp(1.75f) * (tearing_roots ? 0.42f : 0.20f);
+        dsp::add_friedlander_shocklet(stem_buf, pos, tau_ms, s_amp, rng, 0.42f);
     }
-
-    for (std::size_t g = 0; g < num_grains; ++g) {
-        const float u = std::pow(rng.uniform01(), 1.35f); // Denser at initial impact, tapering naturally
-        const std::size_t pos = start_idx + static_cast<std::size_t>(u * static_cast<float>(len - 8));
-        const float g_amp = amplitude * rng.fracture_amp(1.75f) * (1.0f - 0.55f * u) * 0.36f;
-        if (g_amp < 1e-4f) continue;
-
-        // Each grain/pebble/twig is a tiny damped 2-mode micro-resonator!
-        const float f1 = rng.range(rec.grain_low_hz, rec.grain_high_hz);
-        const float f2 = std::min(19000.0f, f1 * rng.range(1.42f, 2.35f));
-        const float q = rec.grain_q * rng.range(0.8f, 1.45f);
-        const float decay = dsp::kPi * f1 / std::max(1.2f, q * 2.2f);
-        const std::size_t g_len = std::min<std::size_t>(
-            out.size() - pos,
-            std::clamp<std::size_t>(static_cast<std::size_t>((4.2f / decay) * dsp::kSampleRate), 12, 960));
-        float ph1 = rng.range(0.0f, dsp::kTwoPi);
-        float ph2 = rng.range(0.0f, dsp::kTwoPi);
-        const float w1 = dsp::kTwoPi * f1 * dsp::kInvSampleRate;
-        const float w2 = dsp::kTwoPi * f2 * dsp::kInvSampleRate;
-        for (std::size_t k = 0; k < g_len; ++k) {
-            const float t = static_cast<float>(k) * dsp::kInvSampleRate;
-            const float att = (k < 6) ? (static_cast<float>(k) / 6.0f) : 1.0f;
-            const float e = att * std::exp(-decay * t);
-            ph1 += w1;
-            ph2 += w2;
-            out[pos + k] += g_amp * e * (0.72f * std::sin(ph1) + 0.28f * std::sin(ph2));
-        }
-    }
+    dsp::OnePoleLP stem_lp;
+    stem_lp.set_cutoff(5800.0f);
+    for (std::size_t i = 0; i < len; ++i) out[start_idx + i] += stem_lp.tick(stem_buf[i]);
 }
 
-// Dispersive Lamb-wave ice fracture chirp (in solid ice sheets, high frequencies propagate
-// faster than low frequencies, creating the unmistakable organic "pew/zing-crack" of real lake ice!).
-void add_ice_lamb_fracture_chirp(std::vector<float>& out,
-                                 std::size_t start_idx,
-                                 float duration_sec,
-                                 float amplitude,
-                                 dsp::Rng& rng) {
-    if (start_idx >= out.size() || amplitude <= 0.0f) return;
+// 2) SOIL (dirt, podzol, peat): dry crumbly earth clods + gritty sand-silt particles
+void synth_soil_texture(std::vector<float>& out,
+                        std::size_t start_idx,
+                        float dur_sec,
+                        float amp,
+                        dsp::Rng& rng) {
+    if (start_idx >= out.size() || dur_sec <= 0.005f) return;
     const std::size_t len = std::min<std::size_t>(
-        out.size() - start_idx,
-        static_cast<std::size_t>(duration_sec * dsp::kSampleRate));
-    const float f_hi = rng.range(3400.0f, 5600.0f);
-    const float f_lo = rng.range(185.0f, 340.0f);
-    float phase = rng.range(0.0f, dsp::kTwoPi);
+        out.size() - start_idx, static_cast<std::size_t>(dur_sec * dsp::kSampleRate));
+
+    dsp::SolidBodyWaveguide clod_body;
+    clod_body.configure(2.4f, 8.5f, 1350.0f, rng);
+    dsp::VelvetCrackle grit_crackle;
+    dsp::PinkNoise pink;
+    dsp::Biquad grit_bp, body_bp;
+    body_bp.set_bandpass(rng.range(210.0f, 390.0f), 0.90f);
+    grit_bp.set_bandpass(rng.range(920.0f, 1750.0f), 1.05f);
+
     for (std::size_t i = 0; i < len; ++i) {
-        const float u = static_cast<float>(i) / static_cast<float>(std::max<std::size_t>(1, len));
-        const float env = std::sin(dsp::kPi * std::min(1.0f, u * 8.0f)) * std::exp(-4.2f * u);
-        const float f = f_lo + (f_hi - f_lo) * std::exp(-5.8f * u);
-        phase += dsp::kTwoPi * f * dsp::kInvSampleRate;
-        out[start_idx + i] += amplitude * env * (0.75f * std::sin(phase) + 0.25f * std::sin(phase * 2.13f));
+        const float u = static_cast<float>(i) / static_cast<float>(len);
+        const float env = std::sin(dsp::kPi * std::min(1.0f, std::pow(u, 0.58f))) * std::exp(-2.6f * u);
+        const float clod_imp = grit_crackle.tick(rng, 750.0f + 2200.0f * env, 1.65f);
+        const float p = pink.tick(rng);
+        const float crumble = clod_body.tick(clod_imp * 0.65f + body_bp.tick(p) * 0.38f);
+        const float grit = grit_bp.tick(clod_imp * 0.65f + p * 0.25f);
+        out[start_idx + i] += amp * env * (crumble * 0.78f + grit * 0.42f);
+    }
+
+    // Discrete crumbling dirt clods filtered through earthy damping (no harsh >7 kHz click!)
+    std::vector<float> clod_shocks(len, 0.0f);
+    const int pebbles = 10;
+    for (int p = 0; p < pebbles; ++p) {
+        const std::size_t pos = static_cast<std::size_t>(
+            std::pow(rng.uniform01(), 1.3f) * static_cast<float>(len * 4 / 5));
+        dsp::add_friedlander_shocklet(clod_shocks, pos, rng.range(0.45f, 1.35f),
+                                      amp * rng.fracture_amp(1.8f) * 0.36f, rng, 0.45f);
+    }
+    dsp::Biquad soil_lp;
+    soil_lp.set_lowpass(2450.0f, 0.707f);
+    for (std::size_t i = 0; i < len; ++i) out[start_idx + i] += soil_lp.tick(clod_shocks[i]);
+}
+
+// 3) SAND (quartz sand): authentic shear dilatancy crunch ("khrrsh") + dry trickling grains
+void synth_sand_texture(std::vector<float>& out,
+                        std::size_t start_idx,
+                        float dur_sec,
+                        float amp,
+                        dsp::Rng& rng) {
+    if (start_idx >= out.size() || dur_sec <= 0.005f) return;
+    const std::size_t len = std::min<std::size_t>(
+        out.size() - start_idx, static_cast<std::size_t>(dur_sec * dsp::kSampleRate));
+
+    dsp::VelvetCrackle quartz_slip, fine_trickle;
+    dsp::PinkNoise pink;
+    dsp::BrownNoise sand_pack;
+    dsp::Biquad shear_lo, shear_hi, pack_lp, sand_air_lp;
+    pack_lp.set_lowpass(210.0f, 0.85f);
+    sand_air_lp.set_lowpass(4400.0f, 0.707f);
+    dsp::OnePoleLP press_mod;
+    press_mod.set_cutoff(22.0f);
+
+    const float f_start_lo = rng.range(1350.0f, 1850.0f);
+    const float f_end_lo   = rng.range(680.0f, 960.0f);
+    const float f_start_hi = rng.range(3100.0f, 4200.0f);
+    const float f_end_hi   = rng.range(1850.0f, 2550.0f);
+
+    for (std::size_t i = 0; i < len; ++i) {
+        const float u = static_cast<float>(i) / static_cast<float>(len);
+        const float sink_env = std::sin(dsp::kPi * std::min(1.0f, u * 1.9f)) * std::exp(-2.0f * u);
+        const float trickle_env = std::sin(dsp::kPi * u) * std::exp(-1.4f * u) * 0.28f;
+        const float jitter = std::clamp(0.68f + 0.65f * press_mod.tick(rng.bipolar() * 2.0f), 0.2f, 1.5f);
+
+        if ((i & 31u) == 0u) {
+            const float c1 = f_end_lo + (f_start_lo - f_end_lo) * std::exp(-2.8f * u);
+            const float c2 = f_end_hi + (f_start_hi - f_end_hi) * std::exp(-2.2f * u);
+            shear_lo.set_bandpass(c1, 1.25f);
+            shear_hi.set_bandpass(c2, 1.15f);
+        }
+
+        const float q_imp = quartz_slip.tick(rng, 3800.0f + 9500.0f * sink_env, 1.45f, 0.65f);
+        const float t_imp = fine_trickle.tick(rng, 1800.0f + 3200.0f * trickle_env, 1.85f, 0.45f);
+        const float crunch = shear_lo.tick(q_imp * 0.78f + pink.tick(rng) * 0.22f) * 0.82f +
+                             shear_hi.tick(q_imp * 0.65f + t_imp * 0.45f) * 0.44f;
+        const float cushion = pack_lp.tick(sand_pack.tick(rng)) * sink_env * 0.22f;
+        out[start_idx + i] += amp * (cushion + sand_air_lp.tick(sink_env * jitter * crunch + trickle_env * shear_hi.tick(t_imp)));
     }
 }
 
-// Synthesize a single bouncing fragment / splinter / glass shard / rock chip with physical
-// restitution bounce timing (t_{k+1} = t_k + dt_0 * e^k)!
-void add_bouncing_fragment(std::vector<float>& out,
-                           std::size_t first_hit_idx,
-                           float amplitude,
-                           AcousticMaterial fam,
-                           const MaterialModalRecipe& rec,
-                           dsp::Rng& rng) {
-    if (first_hit_idx >= out.size() || amplitude <= 0.0f) return;
-    dsp::ModalBank shard_modes;
-    populate_material_modes(shard_modes, rec, fam, rng.range(1.65f, 3.10f), rng);
+// 4) GRAVEL (loose river cobbles & angular crushed stone): dry multi-stone clatter & grit grind
+void synth_gravel_texture(std::vector<float>& out,
+                          std::size_t start_idx,
+                          float dur_sec,
+                          float amp,
+                          float intensity,
+                          dsp::Rng& rng) {
+    if (start_idx >= out.size() || dur_sec <= 0.005f) return;
+    const std::size_t len = std::min<std::size_t>(
+        out.size() - start_idx, static_cast<std::size_t>(dur_sec * dsp::kSampleRate));
 
-    std::vector<float> force(out.size() - first_hit_idx, 0.0f);
-    float dt_sec = rng.range(0.042f, 0.115f);
-    float bounce_amp = amplitude;
-    std::size_t cur_off = 0;
-    const int bounces = (rec.restitution > 0.55f) ? 5 : 3;
-    for (int b = 0; b < bounces; ++b) {
-        if (cur_off >= force.size() || bounce_amp < 0.008f) break;
-        dsp::add_hertz_contact_pulse(
-            force, cur_off, std::max(0.35f, rec.contact_ms * 0.55f),
-            bounce_amp, 0.45f, rng);
-        cur_off += static_cast<std::size_t>(dt_sec * dsp::kSampleRate);
-        dt_sec *= rec.restitution * rng.range(0.86f, 1.05f);
-        bounce_amp *= rec.restitution * rng.range(0.75f, 0.94f);
+    // Three distinct dry rock-body waveguides (coarse cobbles, medium gravel, sharp chips)
+    dsp::SolidBodyWaveguide cobble_wg, pebble_wg, chip_wg;
+    cobble_wg.configure(2.3f, 11.5f, 2600.0f, rng);
+    pebble_wg.configure(1.35f, 7.8f, 3900.0f, rng);
+    chip_wg.configure(0.75f, 5.2f, 5800.0f, rng);
+
+    std::vector<float> ex_c(len, 0.0f), ex_p(len, 0.0f), ex_s(len, 0.0f);
+    const int n_stones = static_cast<int>(std::clamp(22.0f * intensity * (dur_sec / 0.14f), 12.0f, 85.0f));
+    for (int k = 0; k < n_stones; ++k) {
+        // Two natural clusters during footfall/impact: initial strike + secondary slip
+        const bool second_cluster = (rng.uniform01() > 0.56f);
+        const float u_base = second_cluster ? rng.range(0.24f, 0.78f) : std::pow(rng.uniform01(), 1.6f) * 0.36f;
+        const std::size_t pos = std::min<std::size_t>(
+            len - 2, static_cast<std::size_t>(u_base * static_cast<float>(len)));
+        const float stone_amp = amp * (0.28f + 0.72f * rng.fracture_amp(1.55f)) * (1.0f - 0.38f * u_base);
+        const int bucket = static_cast<int>(rng.next_u64() % 3ULL);
+        if (bucket == 0) {
+            dsp::add_friedlander_shocklet(ex_c, pos, rng.range(0.32f, 0.72f), stone_amp, rng, 0.40f);
+        } else if (bucket == 1) {
+            dsp::add_friedlander_shocklet(ex_p, pos, rng.range(0.18f, 0.42f), stone_amp * 0.92f, rng, 0.35f);
+        } else {
+            dsp::add_friedlander_shocklet(ex_s, pos, rng.range(0.09f, 0.24f), stone_amp * 0.82f, rng, 0.30f);
+        }
     }
 
-    const std::size_t render_len = std::min<std::size_t>(
-        force.size(), cur_off + static_cast<std::size_t>(0.22f * dsp::kSampleRate));
-    for (std::size_t i = 0; i < render_len; ++i) {
-        out[first_hit_idx + i] += shard_modes.tick(force[i]) * rec.modal_mix * 0.55f;
+    // Dry rock-dust grinding between sliding stone facets
+    dsp::VelvetCrackle dust_grind;
+    dsp::Biquad grind_bp;
+    grind_bp.set_bandpass(rng.range(1550.0f, 2650.0f), 1.25f);
+    dsp::OnePoleHP hp;
+    hp.set_cutoff(130.0f);
+
+    for (std::size_t i = 0; i < len; ++i) {
+        const float u = static_cast<float>(i) / static_cast<float>(len);
+        const float grind_env = std::sin(dsp::kPi * std::min(1.0f, u * 1.8f)) * std::exp(-2.5f * u);
+        const float g = grind_bp.tick(dust_grind.tick(rng, 2600.0f + 5000.0f * grind_env, 1.6f)) * grind_env * 0.32f * amp;
+        const float stones = cobble_wg.tick(ex_c[i]) * 0.75f +
+                             pebble_wg.tick(ex_p[i]) * 0.72f +
+                             chip_wg.tick(ex_s[i]) * 0.62f;
+        out[start_idx + i] += hp.tick(stones) + g;
+    }
+}
+
+// 5) SNOW (crisp frost snowpack): realistic porous ice-sinter collapse crunch (ZERO sine LFO!)
+void synth_snow_texture(std::vector<float>& out,
+                        std::size_t start_idx,
+                        float dur_sec,
+                        float amp,
+                        dsp::Rng& rng) {
+    if (start_idx >= out.size() || dur_sec <= 0.005f) return;
+    const std::size_t len = std::min<std::size_t>(
+        out.size() - start_idx, static_cast<std::size_t>(dur_sec * dsp::kSampleRate));
+
+    dsp::VelvetCrackle sinter_bonds;
+    dsp::PinkNoise pink;
+    dsp::BrownNoise pack_thud;
+    dsp::Biquad pore_f1, pore_f2, pack_lp;
+    pack_lp.set_lowpass(185.0f, 0.9f);
+
+    // Natural irregular stick-slip compaction bursts as snowpack yields in micro-layers
+    dsp::OnePoleLP yield_mod;
+    yield_mod.set_cutoff(34.0f);
+
+    const float f1_base = rng.range(840.0f, 1180.0f);
+    const float f2_base = rng.range(1720.0f, 2480.0f);
+
+    for (std::size_t i = 0; i < len; ++i) {
+        const float u = static_cast<float>(i) / static_cast<float>(len);
+        // Firm initial snow-crust yield + decelerating compaction crunch
+        const float compact_env = std::sin(dsp::kPi * std::min(1.0f, std::pow(u, 0.52f))) * std::exp(-2.3f * u);
+        const float yield_burst = std::clamp(0.45f + 0.95f * yield_mod.tick(rng.bipolar() * 2.5f), 0.05f, 1.75f);
+        const float env = compact_env * yield_burst;
+
+        if ((i & 31u) == 0u) {
+            // As snow compresses denser under the boot, pore resonances shift slightly upward
+            const float densify = 1.0f + 0.22f * (1.0f - std::exp(-4.0f * u));
+            pore_f1.set_bandpass(f1_base * densify, 2.35f);
+            pore_f2.set_bandpass(f2_base * densify, 1.95f);
+        }
+
+        const float snaps = sinter_bonds.tick(rng, 3200.0f + 8500.0f * env, 1.45f, 0.55f);
+        const float ex = snaps * 0.85f + pink.tick(rng) * 0.15f;
+        const float creak = pore_f1.tick(ex) * 0.92f + pore_f2.tick(ex) * 0.78f;
+        const float thud = pack_lp.tick(pack_thud.tick(rng)) * std::exp(-11.0f * u) * 0.14f;
+        out[start_idx + i] += amp * (env * creak + thud);
+    }
+}
+
+// 6) WET MUD / CLAY (clay, silt): viscous squelch + capillary suction peel (no cartoon bloops!)
+void synth_wet_mud_texture(std::vector<float>& out,
+                           std::size_t start_idx,
+                           float dur_sec,
+                           float amp,
+                           dsp::Rng& rng) {
+    if (start_idx >= out.size() || dur_sec <= 0.005f) return;
+    const std::size_t len = std::min<std::size_t>(
+        out.size() - start_idx, static_cast<std::size_t>(dur_sec * dsp::kSampleRate));
+
+    dsp::VelvetCrackle film_bridges;
+    dsp::PinkNoise pink;
+    dsp::Biquad slap_lp, peel_bp;
+    slap_lp.set_lowpass(240.0f, 1.05f);
+
+    for (std::size_t i = 0; i < len; ++i) {
+        const float u = static_cast<float>(i) / static_cast<float>(len);
+        // Phase A (u < 0.35): wet heavy slap; Phase B (u >= 0.30): sticky capillary suction release
+        const float slap_env = std::sin(dsp::kPi * std::min(1.0f, u * 4.2f)) * std::exp(-6.5f * u);
+        const float peel_u = std::clamp((u - 0.24f) / 0.76f, 0.0f, 1.0f);
+        const float peel_env = (u > 0.24f)
+            ? (std::sin(dsp::kPi * std::pow(peel_u, 0.75f)) * std::exp(-2.4f * peel_u))
+            : 0.0f;
+
+        if ((i & 31u) == 0u) {
+            peel_bp.set_bandpass(620.0f + 1050.0f * peel_u, 1.85f);
+        }
+        const float bridges = film_bridges.tick(rng, 550.0f + 2400.0f * (slap_env + peel_env), 1.55f);
+        const float wet = slap_lp.tick(pink.tick(rng)) * slap_env * 0.82f +
+                          peel_bp.tick(bridges * 0.80f + pink.tick(rng) * 0.25f) * (slap_env * 0.45f + peel_env * 0.78f);
+        out[start_idx + i] += amp * wet;
+    }
+
+    // 4..7 heavily damped viscous mud micro-bubbles (Q = 3.2 -> crisp wet squelch, zero whistle!)
+    const int n_bub = 5;
+    for (int b = 0; b < n_bub; ++b) {
+        const std::size_t pos = start_idx + static_cast<std::size_t>(
+            rng.range(0.18f, 0.78f) * static_cast<float>(len));
+        dsp::render_minnaert_bubble(out, pos, rng.range(1.1f, 3.8f), amp * rng.range(0.10f, 0.22f),
+                                    0.08f, rng, 3.2f);
+    }
+}
+
+// 7) FOLIAGE (broadleaf leaves & conifer needles): clumpy multi-leaf rustle + dry twig snaps
+void synth_foliage_texture(std::vector<float>& out,
+                           std::size_t start_idx,
+                           float dur_sec,
+                           float amp,
+                           bool heavy_branch,
+                           dsp::Rng& rng) {
+    if (start_idx >= out.size() || dur_sec <= 0.005f) return;
+    const std::size_t len = std::min<std::size_t>(
+        out.size() - start_idx, static_cast<std::size_t>(dur_sec * dsp::kSampleRate));
+
+    dsp::VelvetCrackle leaf_collisions;
+    dsp::PinkNoise pink;
+    dsp::Biquad body_bp, crisp_bp;
+    body_bp.set_bandpass(rng.range(1150.0f, 1950.0f), 1.05f);
+    crisp_bp.set_bandpass(rng.range(3600.0f, 6800.0f), 0.95f);
+    dsp::AllpassDiffuser<128> canopy_scatter;
+    canopy_scatter.configure(static_cast<std::size_t>(rng.range(29.0f, 73.0f)), 0.48f);
+    dsp::OnePoleLP flutter_mod;
+    flutter_mod.set_cutoff(32.0f);
+
+    for (std::size_t i = 0; i < len; ++i) {
+        const float u = static_cast<float>(i) / static_cast<float>(len);
+        const float env = std::sin(dsp::kPi * std::min(1.0f, std::pow(u, 0.55f))) * std::exp(-2.1f * u);
+        const float flutter = std::clamp(0.50f + 0.90f * flutter_mod.tick(rng.bipolar() * 2.4f), 0.1f, 1.7f);
+        const float lc = leaf_collisions.tick(rng, 2400.0f + 5600.0f * env, 1.55f);
+        const float raw = body_bp.tick(lc * 0.72f + pink.tick(rng) * 0.25f) * 0.58f +
+                          crisp_bp.tick(lc * 0.80f + rng.bipolar() * 0.15f) * 0.52f;
+        out[start_idx + i] += amp * env * flutter * canopy_scatter.tick(raw);
+    }
+
+    // Snapping dry twigs inside the foliage!
+    const int twigs = heavy_branch ? 14 : 5;
+    dsp::SolidBodyWaveguide twig_wg;
+    twig_wg.configure(1.2f, 9.0f, 3400.0f, rng);
+    std::vector<float> twig_exc(len, 0.0f);
+    for (int t = 0; t < twigs; ++t) {
+        const std::size_t pos = static_cast<std::size_t>(
+            std::pow(rng.uniform01(), 1.2f) * static_cast<float>(len * 3 / 4));
+        dsp::add_friedlander_shocklet(twig_exc, pos, rng.range(0.12f, 0.45f),
+                                      amp * rng.range(0.18f, 0.45f), rng, 0.35f);
+    }
+    for (std::size_t i = 0; i < len; ++i) {
+        out[start_idx + i] += twig_wg.tick(twig_exc[i]) * 0.65f;
     }
 }
 
@@ -249,31 +430,38 @@ AudioClip synthesize_material_variation(AcousticMaterial fam,
                                         MaterialSoundAction action,
                                         std::uint64_t seed) {
     dsp::Rng rng(seed);
-    const MaterialModalRecipe rec = get_material_recipe(fam);
+    const bool right_foot = ((seed >> 7) & 1ULL) != 0ULL;
 
-    // Special pure-hydrodynamic path for water_liquid material actions!
+    // Pure hydrodynamic block interaction for water_liquid
     if (fam == AcousticMaterial::water_liquid) {
         const float dur = (action == MaterialSoundAction::block_break || action == MaterialSoundAction::land_heavy)
-            ? 0.72f : 0.44f;
+            ? 0.78f : 0.48f;
         std::vector<float> buf(static_cast<std::size_t>(dur * dsp::kSampleRate), 0.0f);
         dsp::PinkNoise pink;
-        dsp::Biquad splash_bp, thump_lp;
-        splash_bp.set_bandpass(rng.range(680.0f, 1350.0f), 0.9f);
-        thump_lp.set_lowpass(145.0f, 0.85f);
+        dsp::BrownNoise brown;
+        dsp::VelvetCrackle spray_drops;
+        dsp::Biquad slosh_bp, spray_bp, plunge_lp;
+        slosh_bp.set_bandpass(rng.range(480.0f, 920.0f), 0.85f);
+        spray_bp.set_bandpass(rng.range(2200.0f, 4400.0f), 0.80f);
+        plunge_lp.set_lowpass(155.0f, 0.90f);
+
         for (std::size_t i = 0; i < buf.size(); ++i) {
             const float t = static_cast<float>(i) * dsp::kInvSampleRate;
-            const float env = std::sin(dsp::kPi * std::min(1.0f, t * 28.0f)) * std::exp(-6.5f * t);
-            const float thump = thump_lp.tick(rng.bipolar()) * std::exp(-18.0f * t) * 0.85f;
-            buf[i] += env * splash_bp.tick(pink.tick(rng)) * 0.65f + thump;
+            const float slap = std::sin(dsp::kPi * std::min(1.0f, t * 42.0f)) * std::exp(-9.5f * t);
+            const float tail = std::sin(dsp::kPi * std::min(1.0f, t * 12.0f)) * std::exp(-4.2f * t);
+            const float drops = spray_drops.tick(rng, 900.0f + 3500.0f * tail, 1.55f, 0.6f);
+            buf[i] += plunge_lp.tick(brown.tick(rng)) * std::exp(-16.0f * t) * 0.28f
+                    + slosh_bp.tick(pink.tick(rng)) * slap * 0.85f
+                    + spray_bp.tick(drops * 0.82f + pink.tick(rng) * 0.18f) * tail * 0.75f;
         }
-        const int nb = (action == MaterialSoundAction::footstep_sneak) ? 8 : 22;
+        dsp::add_friedlander_shocklet(buf, 36, rng.range(0.35f, 0.75f), 0.55f, rng, -0.35f);
+        const int nb = (action == MaterialSoundAction::footstep_sneak) ? 4 : 9;
         for (int b = 0; b < nb; ++b) {
             const std::size_t pos = static_cast<std::size_t>(
-                std::pow(rng.uniform01(), 1.4f) * static_cast<float>(buf.size() * 3 / 4));
-            dsp::render_minnaert_bubble(
-                buf, pos, rng.range(0.65f, 7.5f), rng.range(0.08f, 0.28f), rng.range(0.22f, 0.65f), rng);
+                rng.range(0.025f, dur * 0.65f) * dsp::kSampleRate);
+            dsp::render_minnaert_bubble(buf, pos, rng.range(1.2f, 7.5f), rng.range(0.07f, 0.19f), 0.08f, rng);
         }
-        dsp::finalize_mono_clip(buf, 0.84f);
+        dsp::finalize_mono_clip(buf, 0.82f);
         AudioClip clip;
         clip.samples = std::move(buf);
         clip.channels = 1;
@@ -281,188 +469,385 @@ AudioClip synthesize_material_variation(AcousticMaterial fam,
     }
 
     float duration_sec = 0.30f;
-    float target_peak = 0.82f;
+    float target_peak = 0.80f;
     switch (action) {
-        case MaterialSoundAction::footstep_sneak:  duration_sec = 0.24f; target_peak = 0.56f; break;
-        case MaterialSoundAction::footstep_walk:   duration_sec = 0.30f; target_peak = 0.78f; break;
-        case MaterialSoundAction::footstep_sprint: duration_sec = 0.34f; target_peak = 0.88f; break;
-        case MaterialSoundAction::jump_takeoff:    duration_sec = 0.30f; target_peak = 0.82f; break;
-        case MaterialSoundAction::land_light:      duration_sec = 0.36f; target_peak = 0.84f; break;
-        case MaterialSoundAction::land_heavy:      duration_sec = 0.58f; target_peak = 0.94f; break;
-        case MaterialSoundAction::dig_hit:         duration_sec = 0.36f; target_peak = 0.86f; break;
-        case MaterialSoundAction::block_break:     duration_sec = 0.76f; target_peak = 0.94f; break;
-        case MaterialSoundAction::block_place:     duration_sec = 0.34f; target_peak = 0.84f; break;
-        case MaterialSoundAction::debris_cascade:  duration_sec = 1.05f; target_peak = 0.90f; break;
+        case MaterialSoundAction::footstep_sneak:  duration_sec = 0.25f; target_peak = 0.50f; break;
+        case MaterialSoundAction::footstep_walk:   duration_sec = 0.31f; target_peak = 0.74f; break;
+        case MaterialSoundAction::footstep_sprint: duration_sec = 0.35f; target_peak = 0.86f; break;
+        case MaterialSoundAction::jump_takeoff:    duration_sec = 0.30f; target_peak = 0.78f; break;
+        case MaterialSoundAction::land_light:      duration_sec = 0.38f; target_peak = 0.82f; break;
+        case MaterialSoundAction::land_heavy:      duration_sec = 0.62f; target_peak = 0.93f; break;
+        case MaterialSoundAction::dig_hit:         duration_sec = 0.38f; target_peak = 0.85f; break;
+        case MaterialSoundAction::block_break:     duration_sec = 0.82f; target_peak = 0.94f; break;
+        case MaterialSoundAction::block_place:     duration_sec = 0.34f; target_peak = 0.82f; break;
+        case MaterialSoundAction::debris_cascade:  duration_sec = 1.15f; target_peak = 0.90f; break;
         default: break;
-    }
-    if (fam == AcousticMaterial::glass_lamp || fam == AcousticMaterial::ice) {
-        duration_sec += 0.16f; // Let natural crystal/glass modal tail ring out cleanly!
     }
 
     const std::size_t n_samples = static_cast<std::size_t>(duration_sec * dsp::kSampleRate);
     std::vector<float> out(n_samples, 0.0f);
-    std::vector<float> modal_force(n_samples, 0.0f);
 
-    dsp::ModalBank primary_modes;
-    const float pitch_mod =
-        (action == MaterialSoundAction::block_place) ? 0.82f :
-        (action == MaterialSoundAction::land_heavy)  ? 0.78f :
-        (action == MaterialSoundAction::dig_hit)     ? 1.12f : 1.00f;
-    populate_material_modes(primary_modes, rec, fam, pitch_mod, rng);
+    // Physical hardness [0..1] governs boot-sole transient snap vs soft ground cushion
+    float hardness = 0.5f;
+    switch (fam) {
+        case AcousticMaterial::turf:          hardness = 0.22f; break;
+        case AcousticMaterial::soil:          hardness = 0.34f; break;
+        case AcousticMaterial::sand:          hardness = 0.18f; break;
+        case AcousticMaterial::gravel:        hardness = 0.58f; break;
+        case AcousticMaterial::stone:         hardness = 0.88f; break;
+        case AcousticMaterial::slate_ceramic: hardness = 0.92f; break;
+        case AcousticMaterial::wet_mud:       hardness = 0.16f; break;
+        case AcousticMaterial::wood_bark:     hardness = 0.62f; break;
+        case AcousticMaterial::wood_timber:   hardness = 0.74f; break;
+        case AcousticMaterial::foliage:       hardness = 0.15f; break;
+        case AcousticMaterial::snow:          hardness = 0.20f; break;
+        case AcousticMaterial::ice:           hardness = 0.93f; break;
+        case AcousticMaterial::glass_lamp:    hardness = 0.96f; break;
+        default: break;
+    }
+
+    // Helper lambda to layer surface granular/porous material response over an event window
+    auto add_material_surface = [&](std::size_t t_start, float dur, float gain, float intensity, bool fracture_mode) {
+        switch (fam) {
+            case AcousticMaterial::turf:
+                synth_turf_texture(out, t_start, dur, gain, fracture_mode, rng);
+                break;
+            case AcousticMaterial::soil:
+                synth_soil_texture(out, t_start, dur, gain, rng);
+                break;
+            case AcousticMaterial::sand:
+                synth_sand_texture(out, t_start, dur, gain, rng);
+                break;
+            case AcousticMaterial::gravel:
+                synth_gravel_texture(out, t_start, dur, gain, intensity, rng);
+                break;
+            case AcousticMaterial::snow:
+                synth_snow_texture(out, t_start, dur, gain, rng);
+                break;
+            case AcousticMaterial::wet_mud:
+                synth_wet_mud_texture(out, t_start, dur, gain, rng);
+                break;
+            case AcousticMaterial::foliage:
+                synth_foliage_texture(out, t_start, dur, gain, fracture_mode, rng);
+                break;
+            case AcousticMaterial::stone:
+            case AcousticMaterial::slate_ceramic: {
+                // Crisp mineral scuff/spall grit + dense rock slab waveguide!
+                dsp::SolidBodyWaveguide slab_wg;
+                const bool is_slate = (fam == AcousticMaterial::slate_ceramic);
+                slab_wg.configure(is_slate ? 1.8f : 2.3f,
+                                  fracture_mode ? (is_slate ? 30.0f : 20.0f) : (is_slate ? 16.0f : 10.0f),
+                                  is_slate ? 6200.0f : 4800.0f, rng);
+                const std::size_t slen = std::min<std::size_t>(
+                    out.size() - std::min(out.size(), t_start),
+                    static_cast<std::size_t>(dur * dsp::kSampleRate));
+                std::vector<float> exc(slen, 0.0f);
+                dsp::add_hertz_contact_pulse(exc, 0, is_slate ? 0.42f : 0.52f, gain * 0.82f, 0.60f, rng);
+
+                // Crisp boot-sole / pickaxe mineral grit scrape (1.8..5.2 kHz)
+                dsp::VelvetCrackle rock_grit;
+                dsp::Biquad grit_bp;
+                grit_bp.set_bandpass(rng.range(2100.0f, 3800.0f), 1.20f);
+                const int grit_n = fracture_mode ? 24 : 10;
+                for (int g = 0; g < grit_n; ++g) {
+                    const std::size_t gp = static_cast<std::size_t>(
+                        std::pow(rng.uniform01(), 1.5f) * static_cast<float>(slen * 3 / 4));
+                    dsp::add_friedlander_shocklet(exc, gp, rng.range(0.07f, 0.24f),
+                                                  gain * rng.fracture_amp(1.65f) * 0.42f, rng, 0.35f);
+                }
+                for (std::size_t i = 0; i < slen; ++i) {
+                    const float u = static_cast<float>(i) / static_cast<float>(slen);
+                    const float sc_env = std::sin(dsp::kPi * std::min(1.0f, u * 2.6f)) * std::exp(-3.4f * u);
+                    const float scuff = grit_bp.tick(rock_grit.tick(rng, 2400.0f + 4500.0f * sc_env, 1.55f, 0.45f)) *
+                                        sc_env * 0.36f * gain;
+                    out[t_start + i] += slab_wg.tick(exc[i]) * 0.82f + scuff;
+                }
+                break;
+            }
+            case AcousticMaterial::wood_timber:
+            case AcousticMaterial::wood_bark: {
+                const bool bark = (fam == AcousticMaterial::wood_bark);
+                dsp::SolidBodyWaveguide plank_wg;
+                plank_wg.configure(bark ? 3.4f : 2.8f,
+                                   bark ? 24.0f : 38.0f,
+                                   bark ? 3400.0f : 4400.0f, rng);
+                dsp::ModalBank wood_modes;
+                const float f0 = (bark ? rng.range(115.0f, 158.0f) : rng.range(148.0f, 210.0f)) *
+                                 (right_foot ? 1.03f : 0.97f);
+                wood_modes.add_mode(f0, bark ? 0.024f : 0.036f, 0.36f);
+                wood_modes.add_mode(f0 * rng.range(1.56f, 1.78f), bark ? 0.018f : 0.026f, 0.28f);
+                wood_modes.add_mode(f0 * rng.range(2.42f, 2.85f), 0.014f, 0.20f);
+
+                const std::size_t wlen = std::min<std::size_t>(
+                    out.size() - std::min(out.size(), t_start),
+                    static_cast<std::size_t>(dur * dsp::kSampleRate));
+                std::vector<float> exc(wlen, 0.0f);
+                dsp::add_hertz_contact_pulse(exc, 0, bark ? 0.95f : 0.65f, gain * 0.88f, 0.48f, rng);
+
+                // Crisp dry bark flake / wood splinter snap layer (1.4..5.5 kHz)!
+                dsp::VelvetCrackle splinter_crackle;
+                dsp::Biquad splinter_bp;
+                splinter_bp.set_bandpass(bark ? rng.range(1450.0f, 2650.0f) : rng.range(1850.0f, 3400.0f), 1.15f);
+                const int fibers = fracture_mode ? 30 : (bark ? 12 : 4);
+                for (int f = 0; f < fibers; ++f) {
+                    const std::size_t fp = static_cast<std::size_t>(
+                        std::pow(rng.uniform01(), fracture_mode ? 0.95f : 1.4f) * static_cast<float>(wlen * 3 / 4));
+                    const float f_amp = gain * rng.fracture_amp(1.5f) * (fracture_mode ? 0.62f : 0.25f);
+                    dsp::add_friedlander_shocklet(exc, fp, rng.range(0.12f, 0.48f), f_amp, rng, 0.38f);
+                }
+
+                const bool do_creak = (!bark && !fracture_mode && rng.uniform01() < 0.35f);
+                dsp::Biquad creak_bp;
+                creak_bp.set_bandpass(rng.range(520.0f, 880.0f), 2.8f);
+                dsp::VelvetCrackle stick_slip;
+
+                for (std::size_t i = 0; i < wlen; ++i) {
+                    const float u = static_cast<float>(i) / static_cast<float>(wlen);
+                    const float sp_env = std::sin(dsp::kPi * std::min(1.0f, u * 2.8f)) * std::exp(-3.2f * u);
+                    const float crisp = splinter_bp.tick(
+                        splinter_crackle.tick(rng, fracture_mode ? 4200.0f : (bark ? 2200.0f : 900.0f), 1.55f, 0.55f)) *
+                        sp_env * (fracture_mode ? 0.68f : (bark ? 0.38f : 0.24f)) * gain;
+                    float y = plank_wg.tick(exc[i]) * 0.78f + wood_modes.tick(exc[i]) * 0.32f + crisp;
+                    if (do_creak && i > 400 && i < wlen * 2 / 3) {
+                        const float cu = static_cast<float>(i - 400) / static_cast<float>(wlen * 2 / 3);
+                        const float c_env = std::sin(dsp::kPi * cu) * 0.14f * gain;
+                        y += creak_bp.tick(stick_slip.tick(rng, 140.0f + 180.0f * cu, 1.3f, 0.3f)) * c_env;
+                    }
+                    out[t_start + i] += y;
+                }
+                break;
+            }
+            case AcousticMaterial::ice: {
+                // Crisp solid glacial/lake ice: surface frost crunch & crystalline fracture
+                // (ZERO cartoon sci-fi laser chirps!)
+                dsp::SolidBodyWaveguide ice_wg;
+                ice_wg.configure(1.65f, fracture_mode ? 30.0f : 18.0f, 8400.0f, rng);
+                const std::size_t ilen = std::min<std::size_t>(
+                    out.size() - std::min(out.size(), t_start),
+                    static_cast<std::size_t>(dur * dsp::kSampleRate));
+                std::vector<float> exc(ilen, 0.0f);
+                dsp::add_hertz_contact_pulse(exc, 0, 0.32f, gain * 0.85f, 0.60f, rng);
+
+                // Frost rime skate/scrape crunch + sparkling fine ice-powder spray (4.2..9.8 kHz)
+                dsp::VelvetCrackle frost_crackle, rime_spray;
+                dsp::Biquad frost_bp, rime_hi_bp;
+                frost_bp.set_bandpass(rng.range(2600.0f, 4400.0f), 1.35f);
+                rime_hi_bp.set_bandpass(rng.range(5400.0f, 9200.0f), 1.15f);
+                const int cracks = fracture_mode ? 28 : 10;
+                for (int c = 0; c < cracks; ++c) {
+                    const std::size_t cp = static_cast<std::size_t>(
+                        std::pow(rng.uniform01(), 1.25f) * static_cast<float>(ilen * 3 / 4));
+                    const float c_amp = gain * rng.fracture_amp(1.45f) * (fracture_mode ? 0.65f : 0.30f);
+                    dsp::add_friedlander_shocklet(exc, cp, rng.range(0.05f, 0.20f), c_amp, rng, 0.40f);
+                    // Direct high-frequency crystalline cleavage micro-snap into air!
+                    dsp::add_friedlander_shocklet(out, t_start + cp, rng.range(0.045f, 0.14f), c_amp * 0.52f, rng, 0.35f);
+                }
+                for (std::size_t i = 0; i < ilen; ++i) {
+                    const float u = static_cast<float>(i) / static_cast<float>(ilen);
+                    const float scrape_env = std::sin(dsp::kPi * std::min(1.0f, u * 2.6f)) * std::exp(-3.1f * u);
+                    const float cr1 = frost_crackle.tick(rng, 3400.0f + 5500.0f * scrape_env, 1.5f);
+                    const float cr2 = rime_spray.tick(rng, 4200.0f + 7500.0f * scrape_env, 1.45f);
+                    const float frost = (frost_bp.tick(cr1) * 0.38f + rime_hi_bp.tick(cr2) * 0.44f) * scrape_env * gain;
+                    out[t_start + i] += ice_wg.tick(exc[i]) * 0.78f + frost;
+                }
+                break;
+            }
+            case AcousticMaterial::glass_lamp: {
+                // Thick structural glass block: tight solid tap on step/place, crisp shatter on break!
+                dsp::SolidBodyWaveguide glass_wg;
+                glass_wg.configure(1.35f, fracture_mode ? 42.0f : 24.0f, 8800.0f, rng);
+                dsp::ModalBank glass_modes;
+                const float f0 = rng.range(920.0f, 1340.0f);
+                glass_modes.add_mode(f0, fracture_mode ? 0.055f : 0.032f, 0.44f);
+                glass_modes.add_mode(f0 * 1.74f, fracture_mode ? 0.038f : 0.022f, 0.32f);
+                glass_modes.add_mode(f0 * 2.89f, 0.018f, 0.22f);
+
+                const std::size_t glen = std::min<std::size_t>(
+                    out.size() - std::min(out.size(), t_start),
+                    static_cast<std::size_t>(dur * dsp::kSampleRate));
+                std::vector<float> exc(glen, 0.0f);
+                dsp::add_hertz_contact_pulse(exc, 0, 0.36f, gain * 0.90f, 0.45f, rng);
+                if (fracture_mode) {
+                    for (int c = 0; c < 18; ++c) {
+                        const std::size_t cp = static_cast<std::size_t>(
+                            std::pow(rng.uniform01(), 1.4f) * static_cast<float>(glen / 2));
+                        dsp::add_friedlander_shocklet(exc, cp, rng.range(0.05f, 0.18f),
+                                                      gain * rng.range(0.25f, 0.65f), rng, 0.35f);
+                    }
+                }
+                for (std::size_t i = 0; i < glen; ++i) {
+                    out[t_start + i] += glass_wg.tick(exc[i]) * 0.72f + glass_modes.tick(exc[i]) * 0.38f;
+                }
+                break;
+            }
+            default: break;
+        }
+    };
 
     if (action == MaterialSoundAction::footstep_walk ||
         action == MaterialSoundAction::footstep_sprint ||
         action == MaterialSoundAction::footstep_sneak) {
-        // Biomechanical two-phase footfall: Heel Strike -> Weight Roll -> Toe Shear!
         const bool sprint = (action == MaterialSoundAction::footstep_sprint);
         const bool sneak  = (action == MaterialSoundAction::footstep_sneak);
-        const float force_scale = sprint ? 1.25f : (sneak ? 0.52f : 0.92f);
-        const float heel_ms = rec.contact_ms * (sprint ? 0.82f : (sneak ? 1.45f : 1.05f));
+        const float w_gain = sprint ? 1.22f : (sneak ? 0.48f : 0.88f);
 
-        // Phase 1: Heel impact at t = 1..3 ms
-        const std::size_t t_heel = static_cast<std::size_t>(rng.range(0.001f, 0.003f) * dsp::kSampleRate);
-        dsp::add_hertz_contact_pulse(modal_force, t_heel, heel_ms, force_scale, 0.38f, rng);
+        const std::size_t t_heel = static_cast<std::size_t>(rng.range(0.0015f, 0.0040f) * dsp::kSampleRate);
+        const float roll_sec = sprint ? rng.range(0.024f, 0.040f)
+                             : sneak  ? rng.range(0.052f, 0.082f)
+                                      : rng.range(0.036f, 0.060f);
+        const std::size_t t_toe = t_heel + static_cast<std::size_t>(roll_sec * dsp::kSampleRate);
 
-        // Phase 2: Sole roll & forefoot push-off at t = 24..58 ms
-        const float roll_delay = sprint ? rng.range(0.018f, 0.032f)
-                               : sneak  ? rng.range(0.042f, 0.068f)
-                                        : rng.range(0.026f, 0.048f);
-        const std::size_t t_toe = static_cast<std::size_t>(roll_delay * dsp::kSampleRate);
-        dsp::add_hertz_contact_pulse(modal_force, t_toe, heel_ms * 1.25f, force_scale * 0.62f, 0.52f, rng);
+        // 1) Authentic footwear heel/sole thud + subtle leather/trouser foley
+        dsp::add_footwear_foley_base(out, t_heel, t_toe, w_gain, hardness, right_foot, rng);
 
-        // Surface granular shear across heel-to-toe contact window
-        const float shear_dur = sprint ? rng.range(0.095f, 0.145f)
-                              : sneak  ? rng.range(0.110f, 0.165f)
-                                       : rng.range(0.085f, 0.135f);
-        add_surface_granular_layer(
-            out, t_heel, shear_dur, rec.grain_mix * force_scale, fam, rec, sprint ? 1.0f : 0.6f, rng);
+        // 2) Heel strike + weight roll + toe push-off on the specific ground material
+        const float heel_dur = sprint ? rng.range(0.065f, 0.095f) : rng.range(0.075f, 0.115f);
+        const float toe_dur  = sprint ? rng.range(0.075f, 0.115f) : rng.range(0.065f, 0.105f);
+        add_material_surface(t_heel, heel_dur, w_gain * 0.88f, sprint ? 1.15f : 0.75f, false);
+        add_material_surface(t_toe,  toe_dur,  w_gain * 0.62f, sprint ? 1.25f : 0.65f, false);
 
-        // Sprint kicks up 1..2 tiny loose pebbles/twigs behind the boot!
+        // Sprint kicks loose 1..3 realistic small pebbles/twigs/ice chips
         if (sprint && (fam == AcousticMaterial::gravel || fam == AcousticMaterial::stone ||
-                       fam == AcousticMaterial::foliage || fam == AcousticMaterial::soil)) {
-            add_bouncing_fragment(
-                out, t_toe + static_cast<std::size_t>(0.035f * dsp::kSampleRate),
-                0.28f, fam, rec, rng);
+                       fam == AcousticMaterial::ice || fam == AcousticMaterial::wood_bark)) {
+            add_physical_debris_piece(
+                out, t_toe + static_cast<std::size_t>(0.028f * dsp::kSampleRate),
+                0.26f, fam, rng.range(0.45f, 0.75f), rng);
         }
     } else if (action == MaterialSoundAction::jump_takeoff) {
-        // Quick forefoot compression + brisk push-off scuff
         const std::size_t t0 = static_cast<std::size_t>(0.002f * dsp::kSampleRate);
-        const std::size_t t1 = static_cast<std::size_t>(rng.range(0.018f, 0.030f) * dsp::kSampleRate);
-        dsp::add_hertz_contact_pulse(modal_force, t0, rec.contact_ms * 1.1f, 0.75f, 0.35f, rng);
-        dsp::add_hertz_contact_pulse(modal_force, t1, rec.contact_ms * 0.85f, 1.05f, 0.55f, rng);
-        add_surface_granular_layer(out, t0, rng.range(0.09f, 0.14f), rec.grain_mix * 0.95f, fam, rec, 0.85f, rng);
+        const std::size_t t1 = static_cast<std::size_t>(rng.range(0.020f, 0.036f) * dsp::kSampleRate);
+        dsp::add_footwear_foley_base(out, t0, t1, 1.05f, hardness, right_foot, rng);
+        add_material_surface(t0, 0.065f, 0.72f, 0.85f, false);
+        add_material_surface(t1, 0.110f, 1.02f, 1.15f, false);
     } else if (action == MaterialSoundAction::land_light || action == MaterialSoundAction::land_heavy) {
-        // Two-boot staggered landing impact (left boot + right boot 14..34 ms apart!) + deep ground thud!
         const bool heavy = (action == MaterialSoundAction::land_heavy);
-        const float f_amp = heavy ? 1.45f : 0.95f;
-        const std::size_t boot1 = static_cast<std::size_t>(0.002f * dsp::kSampleRate);
-        const std::size_t boot2 = static_cast<std::size_t>(rng.range(0.014f, 0.034f) * dsp::kSampleRate);
-        dsp::add_hertz_contact_pulse(modal_force, boot1, rec.contact_ms * 0.90f, f_amp, 0.48f, rng);
-        dsp::add_hertz_contact_pulse(modal_force, boot2, rec.contact_ms * 1.05f, f_amp * 0.86f, 0.52f, rng);
-        add_surface_granular_layer(
-            out, boot1, heavy ? 0.24f : 0.14f, rec.grain_mix * f_amp, fam, rec, heavy ? 1.2f : 0.75f, rng);
+        const float g = heavy ? 1.38f : 0.94f;
+        const std::size_t b1 = static_cast<std::size_t>(0.002f * dsp::kSampleRate);
+        const std::size_t b2 = static_cast<std::size_t>(rng.range(0.018f, 0.042f) * dsp::kSampleRate);
+        dsp::add_footwear_foley_base(out, b1, b1 + 700, g, hardness, false, rng);
+        dsp::add_footwear_foley_base(out, b2, b2 + 800, g * 0.88f, hardness, true, rng);
+        add_material_surface(b1, heavy ? 0.16f : 0.11f, g * 0.95f, heavy ? 1.35f : 0.90f, heavy);
+        add_material_surface(b2, heavy ? 0.20f : 0.12f, g * 0.82f, heavy ? 1.20f : 0.80f, false);
 
         if (heavy) {
-            // Sub-bass seismic ground compression + scattered debris on hard landing!
-            for (std::size_t i = 0; i < std::min<std::size_t>(n_samples, 9600); ++i) {
+            // Short damped ground-compression punch (decays in 35 ms — punchy weight, zero boom!)
+            dsp::BrownNoise earth;
+            dsp::Biquad punch_lp;
+            punch_lp.set_lowpass(105.0f, 0.95f);
+            for (std::size_t i = 0; i < std::min<std::size_t>(n_samples, 4800); ++i) {
                 const float t = static_cast<float>(i) * dsp::kInvSampleRate;
-                const float sub_f = 58.0f + 42.0f * std::exp(-28.0f * t);
-                out[i] += 0.42f * std::exp(-16.0f * t) * std::sin(dsp::kTwoPi * sub_f * t);
+                out[i] += punch_lp.tick(earth.tick(rng)) * std::exp(-34.0f * t) * 0.75f;
             }
             for (int d = 0; d < 3; ++d) {
-                add_bouncing_fragment(
-                    out, boot2 + static_cast<std::size_t>(rng.range(0.02f, 0.09f) * dsp::kSampleRate),
-                    0.32f, fam, rec, rng);
+                add_physical_debris_piece(
+                    out, b2 + static_cast<std::size_t>(rng.range(0.02f, 0.09f) * dsp::kSampleRate),
+                    0.28f, fam, rng.range(0.5f, 0.9f), rng);
             }
         }
     } else if (action == MaterialSoundAction::dig_hit) {
-        // Crisp tool/hand strike + surface spall chip!
+        // Tool/hand strike: crisp mineral/crystal snap on hard blocks, damped thud on soft soils!
         const std::size_t t0 = static_cast<std::size_t>(0.0015f * dsp::kSampleRate);
-        dsp::add_hertz_contact_pulse(modal_force, t0, std::max(0.42f, rec.contact_ms * 0.68f), 1.25f, 0.58f, rng);
-        add_surface_granular_layer(out, t0, rng.range(0.055f, 0.095f), rec.grain_mix * 0.82f, fam, rec, 0.85f, rng);
-        if (fam == AcousticMaterial::ice) {
-            add_ice_lamb_fracture_chirp(out, t0 + 120, 0.11f, 0.30f, rng);
-        }
-        add_bouncing_fragment(
-            out, t0 + static_cast<std::size_t>(rng.range(0.025f, 0.065f) * dsp::kSampleRate),
-            0.26f, fam, rec, rng);
-    } else if (action == MaterialSoundAction::block_break) {
-        // Three-stage physical fracture:
-        //   1) Pre-crack tension micro-snaps (0..28 ms)
-        //   2) Catastrophic structural core split (28..52 ms)
-        //   3) Cascading bouncing fragments / splinters / shards / clods (50..650 ms)!
-        const std::size_t pre_snaps = 5;
-        for (std::size_t s = 0; s < pre_snaps; ++s) {
-            const float frac = static_cast<float>(s) / static_cast<float>(pre_snaps);
-            const std::size_t ts = static_cast<std::size_t>((0.002f + frac * 0.024f) * dsp::kSampleRate);
-            dsp::add_hertz_contact_pulse(
-                modal_force, ts, std::max(0.38f, rec.contact_ms * 0.5f),
-                0.22f + 0.35f * frac, 0.65f, rng);
-        }
-        const std::size_t t_main = static_cast<std::size_t>(rng.range(0.024f, 0.036f) * dsp::kSampleRate);
-        dsp::add_hertz_contact_pulse(modal_force, t_main, rec.contact_ms * 0.85f, 1.48f, 0.72f, rng);
-        dsp::add_hertz_contact_pulse(
-            modal_force, t_main + static_cast<std::size_t>(rng.range(0.012f, 0.026f) * dsp::kSampleRate),
-            rec.contact_ms * 1.15f, 0.92f, 0.62f, rng);
-
-        add_surface_granular_layer(out, 0, rng.range(0.24f, 0.38f), rec.grain_mix * 1.15f, fam, rec, 1.25f, rng);
-
-        if (fam == AcousticMaterial::ice) {
-            add_ice_lamb_fracture_chirp(out, t_main, 0.18f, 0.48f, rng);
-        }
-
-        const int num_shards = (fam == AcousticMaterial::glass_lamp || fam == AcousticMaterial::ice ||
-                                fam == AcousticMaterial::slate_ceramic || fam == AcousticMaterial::gravel)
-            ? 8 : 5;
-        for (int sh = 0; sh < num_shards; ++sh) {
-            const std::size_t sh_start = t_main + static_cast<std::size_t>(
-                rng.range(0.018f, 0.165f) * dsp::kSampleRate);
-            add_bouncing_fragment(out, sh_start, rng.range(0.22f, 0.48f), fam, rec, rng);
-        }
-    } else if (action == MaterialSoundAction::block_place) {
-        // Satisfying tactile seating: brief air-gap squeeze + damped solid seating thump + edge lock!
-        const std::size_t t_air = static_cast<std::size_t>(0.001f * dsp::kSampleRate);
-        const std::size_t t_seat = static_cast<std::size_t>(rng.range(0.012f, 0.022f) * dsp::kSampleRate);
-        const std::size_t t_lock = t_seat + static_cast<std::size_t>(rng.range(0.014f, 0.028f) * dsp::kSampleRate);
-
-        // Air squeeze puff before contact
-        dsp::PinkNoise air_pink;
-        dsp::Biquad air_bp;
-        air_bp.set_bandpass(rng.range(520.0f, 920.0f), 1.4f);
-        for (std::size_t i = t_air; i < std::min(n_samples, t_seat + 480); ++i) {
-            const float u = static_cast<float>(i - t_air) / static_cast<float>(std::max<std::size_t>(1, t_seat + 480 - t_air));
-            out[i] += 0.22f * std::sin(dsp::kPi * u) * air_bp.tick(air_pink.tick(rng));
-        }
-
-        dsp::add_hertz_contact_pulse(modal_force, t_seat, rec.contact_ms * 1.18f, 1.22f, 0.35f, rng);
-        dsp::add_hertz_contact_pulse(modal_force, t_lock, rec.contact_ms * 0.72f, 0.48f, 0.30f, rng);
-        add_surface_granular_layer(out, t_seat, rng.range(0.055f, 0.095f), rec.grain_mix * 0.58f, fam, rec, 0.65f, rng);
-    } else if (action == MaterialSoundAction::debris_cascade) {
-        // Large R2..R10 brush excavation / avalanche tail: seismic rumble + 14 cascading impacts!
-        dsp::PinkNoise rumble_pink;
-        dsp::Biquad rumble_lp;
-        rumble_lp.set_lowpass(135.0f, 0.9f);
-        for (std::size_t i = 0; i < n_samples; ++i) {
-            const float u = static_cast<float>(i) / static_cast<float>(n_samples);
-            const float env = std::sin(dsp::kPi * std::min(1.0f, u * 4.5f)) * std::exp(-3.1f * u);
-            out[i] += 0.55f * env * rumble_lp.tick(rumble_pink.tick(rng));
-        }
-        add_surface_granular_layer(out, 0, duration_sec * 0.85f, rec.grain_mix * 1.1f, fam, rec, 1.3f, rng);
-        for (int k = 0; k < 12; ++k) {
-            const std::size_t t_hit = static_cast<std::size_t>(
-                std::pow(rng.uniform01(), 1.3f) * duration_sec * 0.62f * dsp::kSampleRate);
-            dsp::add_hertz_contact_pulse(
-                modal_force, t_hit, rec.contact_ms * rng.range(0.8f, 1.4f),
-                rng.range(0.28f, 0.72f), 0.55f, rng);
-            if ((k & 1) == 0) {
-                add_bouncing_fragment(out, t_hit + 400, rng.range(0.18f, 0.36f), fam, rec, rng);
+        if (hardness > 0.50f) {
+            dsp::add_friedlander_shocklet(out, t0, std::clamp(0.55f - 0.42f * hardness, 0.08f, 0.45f),
+                                          0.62f, rng, 0.40f);
+        } else {
+            // Soft shovel/hand thud into earth, turf, sand, mud, or snow
+            float ph = 0.0f;
+            for (std::size_t k = 0; k < 1400 && (t0 + k) < n_samples; ++k) {
+                const float t = static_cast<float>(k) * dsp::kInvSampleRate;
+                ph += dsp::kTwoPi * (92.0f + 55.0f * std::exp(-180.0f * t)) * dsp::kInvSampleRate;
+                out[t0 + k] += 0.32f * std::exp(-95.0f * t) * std::sin(ph);
             }
         }
-    }
+        add_material_surface(t0, rng.range(0.105f, 0.155f), 1.18f, 1.20f, true);
+        if (hardness > 0.45f) {
+            const int chips = (fam == AcousticMaterial::glass_lamp || fam == AcousticMaterial::ice) ? 2 : 1;
+            for (int c = 0; c < chips; ++c) {
+                add_physical_debris_piece(
+                    out, t0 + static_cast<std::size_t>(rng.range(0.022f, 0.068f) * dsp::kSampleRate),
+                    0.30f, fam, rng.range(0.45f, 0.80f), rng);
+            }
+        }
+    } else if (action == MaterialSoundAction::block_break) {
+        // Authentic multi-stage structural fracture:
+        //   1) Pre-split tension crackle (0..22 ms)
+        //   2) Core structural cleavage / burst (22..45 ms)
+        //   3) Cascading tumbling chunks, splinters, clods, or glass shards!
+        const std::size_t t_core = static_cast<std::size_t>(rng.range(0.018f, 0.032f) * dsp::kSampleRate);
+        for (int p = 0; p < 5; ++p) {
+            const std::size_t tp = static_cast<std::size_t>(
+                (0.0015f + (static_cast<float>(p) / 5.0f) * 0.018f) * dsp::kSampleRate);
+            dsp::add_friedlander_shocklet(out, tp, rng.range(0.12f, 0.42f), 0.22f + 0.07f * float(p), rng, 0.35f);
+        }
 
-    // Render the excited 3D modal resonator bank into the output buffer
-    for (std::size_t i = 0; i < n_samples; ++i) {
-        out[i] += primary_modes.tick(modal_force[i]) * rec.modal_mix;
+        // Heavy core split impact
+        dsp::add_friedlander_shocklet(out, t_core, std::clamp(1.4f - 1.0f * hardness, 0.18f, 1.4f),
+                                      0.95f, rng, 0.45f);
+        add_material_surface(0, rng.range(0.28f, 0.42f), 1.25f, 1.45f, true);
+
+        // Low-mid structural mass collapse punch (omitted for brittle glass/ice so shards sparkle cleanly!)
+        if (fam != AcousticMaterial::glass_lamp && fam != AcousticMaterial::ice) {
+            dsp::BrownNoise mass_brown;
+            dsp::Biquad mass_lp;
+            mass_lp.set_lowpass(165.0f, 0.85f);
+            for (std::size_t i = t_core; i < std::min<std::size_t>(n_samples, t_core + 7200); ++i) {
+                const float t = static_cast<float>(i - t_core) * dsp::kInvSampleRate;
+                out[i] += mass_lp.tick(mass_brown.tick(rng)) * std::exp(-22.0f * t) * 0.24f;
+            }
+        }
+
+        // Cascading physical fragments
+        const int n_pieces = (fam == AcousticMaterial::glass_lamp) ? 18
+                           : (fam == AcousticMaterial::ice || fam == AcousticMaterial::slate_ceramic) ? 11
+                           : (fam == AcousticMaterial::sand || fam == AcousticMaterial::snow) ? 3 : 8;
+        for (int sh = 0; sh < n_pieces; ++sh) {
+            const float u = std::pow(rng.uniform01(), 1.35f);
+            const std::size_t sh_pos = t_core + static_cast<std::size_t>(u * 0.24f * dsp::kSampleRate);
+            const float sz = (sh < 2) ? rng.range(1.05f, 1.55f) : rng.range(0.38f, 0.95f);
+            add_physical_debris_piece(out, sh_pos, rng.range(0.20f, 0.46f), fam, sz, rng);
+        }
+    } else if (action == MaterialSoundAction::block_place) {
+        // Crisp, solid, tactile masonry/carpentry placement:
+        // brief air-displacement puff -> firm damped seating thud -> micro-settle lock!
+        const std::size_t t_seat = static_cast<std::size_t>(rng.range(0.010f, 0.018f) * dsp::kSampleRate);
+        const std::size_t t_lock = t_seat + static_cast<std::size_t>(rng.range(0.016f, 0.030f) * dsp::kSampleRate);
+
+        dsp::PinkNoise air_pink;
+        dsp::Biquad air_bp;
+        air_bp.set_bandpass(rng.range(380.0f, 680.0f), 1.1f);
+        for (std::size_t i = 0; i < std::min<std::size_t>(n_samples, t_seat + 360); ++i) {
+            const float u = static_cast<float>(i) / static_cast<float>(t_seat + 360);
+            out[i] += 0.16f * std::sin(dsp::kPi * u) * air_bp.tick(air_pink.tick(rng));
+        }
+
+        // Solid seating thump
+        const float f_thud = 72.0f + 52.0f * hardness;
+        float ph = 0.0f;
+        for (std::size_t k = 0; k < 2200 && (t_seat + k) < n_samples; ++k) {
+            const float t = static_cast<float>(k) * dsp::kInvSampleRate;
+            ph += dsp::kTwoPi * (f_thud * (1.0f + 0.45f * std::exp(-180.0f * t))) * dsp::kInvSampleRate;
+            out[t_seat + k] += 0.48f * std::exp(-72.0f * t) * std::sin(ph);
+        }
+        dsp::add_friedlander_shocklet(out, t_seat, std::clamp(1.1f - 0.8f * hardness, 0.18f, 1.1f),
+                                      0.55f, rng, 0.40f);
+        add_material_surface(t_seat, 0.095f, 0.92f, 0.85f, false);
+        add_material_surface(t_lock, 0.060f, 0.42f, 0.55f, false);
+    } else if (action == MaterialSoundAction::debris_cascade) {
+        // Heavy R2..R10 brush excavation / rockslide avalanche!
+        dsp::BrownNoise earth_rumble;
+        dsp::Biquad rumble_lp;
+        rumble_lp.set_lowpass(128.0f, 0.88f);
+        for (std::size_t i = 0; i < n_samples; ++i) {
+            const float u = static_cast<float>(i) / static_cast<float>(n_samples);
+            const float env = std::sin(dsp::kPi * std::min(1.0f, u * 4.8f)) * std::exp(-2.8f * u);
+            out[i] += 0.68f * env * rumble_lp.tick(earth_rumble.tick(rng));
+        }
+        add_material_surface(0, duration_sec * 0.88f, 1.15f, 1.55f, true);
+        for (int k = 0; k < 16; ++k) {
+            const std::size_t pos = static_cast<std::size_t>(
+                std::pow(rng.uniform01(), 1.25f) * duration_sec * 0.68f * dsp::kSampleRate);
+            add_physical_debris_piece(out, pos, rng.range(0.22f, 0.52f), fam, rng.range(0.65f, 1.75f), rng);
+        }
     }
 
     dsp::finalize_mono_clip(out, target_peak);

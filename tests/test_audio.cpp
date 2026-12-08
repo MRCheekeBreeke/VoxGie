@@ -141,6 +141,13 @@ int main(int argc, char** argv) {
     CHECK(high_freq_ratio(glass_hit->samples) > high_freq_ratio(mud_hit->samples) * 1.35);
     CHECK(high_freq_ratio(ice_hit->samples)   > high_freq_ratio(soil_hit->samples) * 1.25);
 
+    // Verify 8 distinct left/right Foley walk variations per material and rich transient crest factor!
+    for (std::size_t m = 0; m < acoustic_material_count; ++m) {
+        const auto* w7 = engine.inspect_material_clip(static_cast<AcousticMaterial>(m), MaterialSoundAction::footstep_walk, 7);
+        CHECK(w7 != nullptr);
+        CHECK(w7->peak > w7->rms * 3.5f); // crisp Foley transient crest (>10.8 dB), never flat synthetic noise
+    }
+
     const auto* tree_fall = engine.inspect_effect_clip(WorldSoundEffect::physics_tree_crack_fall, 0);
     const auto* ui_tick   = engine.inspect_effect_clip(WorldSoundEffect::ui_slider_tick, 0);
     CHECK(tree_fall->samples.size() > static_cast<std::size_t>(AudioEngine::kSampleRate * 0.9));

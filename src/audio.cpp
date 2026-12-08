@@ -235,17 +235,17 @@ namespace {
 
 constexpr std::size_t variations_for_material_action(MaterialSoundAction act) noexcept {
     switch (act) {
-        case MaterialSoundAction::footstep_walk:   return 5;
-        case MaterialSoundAction::footstep_sprint: return 4;
-        case MaterialSoundAction::footstep_sneak:  return 4;
-        case MaterialSoundAction::jump_takeoff:    return 3;
-        case MaterialSoundAction::land_light:      return 3;
-        case MaterialSoundAction::land_heavy:      return 3;
-        case MaterialSoundAction::dig_hit:         return 4;
-        case MaterialSoundAction::block_break:     return 4;
-        case MaterialSoundAction::block_place:     return 4;
-        case MaterialSoundAction::debris_cascade:  return 3;
-        default:                                   return 3;
+        case MaterialSoundAction::footstep_walk:   return 8;
+        case MaterialSoundAction::footstep_sprint: return 6;
+        case MaterialSoundAction::footstep_sneak:  return 6;
+        case MaterialSoundAction::jump_takeoff:    return 4;
+        case MaterialSoundAction::land_light:      return 4;
+        case MaterialSoundAction::land_heavy:      return 4;
+        case MaterialSoundAction::dig_hit:         return 6;
+        case MaterialSoundAction::block_break:     return 5;
+        case MaterialSoundAction::block_place:     return 5;
+        case MaterialSoundAction::debris_cascade:  return 4;
+        default:                                   return 4;
     }
 }
 
@@ -462,11 +462,13 @@ struct AudioEngine::Impl {
                 const auto n_var = variations_for_material_action(static_cast<MaterialSoundAction>(act));
                 bank->material_clips[m][act].resize(n_var);
                 for (std::size_t v = 0; v < n_var; ++v) {
-                    const std::uint64_t seed =
+                    const std::uint64_t raw_seed =
                         0x9E3779B97F4A7C15ULL ^
                         (std::uint64_t(m + 1) * 0xBF58476D1CE4E5B9ULL) ^
                         (std::uint64_t(act + 1) * 0x94D049BB133111EBULL) ^
                         (std::uint64_t(v + 1) * 0xD6E8FEB86659FD93ULL);
+                    // Encode deterministic left/right foot parity into bit 7 for natural gait alternation
+                    const std::uint64_t seed = (raw_seed & ~(1ULL << 7)) | ((std::uint64_t(v) & 1ULL) << 7);
                     jobs.push_back({true, m, act, v, seed});
                 }
             }
@@ -693,11 +695,22 @@ void AudioEngine::play_material_action(AcousticMaterial family,
         std::lock_guard lock(impl_->cmd_mutex_);
         if (vars.size() > 1) {
             const std::size_t prev = impl_->last_mat_var_[m_idx][a_idx] % vars.size();
-            const std::size_t step = 1 + static_cast<std::size_t>(impl_->trigger_rng_.next_u64() % (vars.size() - 1));
-            pick = (prev + step) % vars.size();
+            const bool is_gait = (action == MaterialSoundAction::footstep_walk ||
+                                  action == MaterialSoundAction::footstep_sprint ||
+                                  action == MaterialSoundAction::footstep_sneak);
+            if (is_gait && vars.size() >= 4 && (vars.size() % 2 == 0)) {
+                // Alternate left/right foot parity (even <-> odd) while varying among that foot's clips!
+                const std::size_t half = vars.size() / 2;
+                const std::size_t next_parity = 1u - (prev & 1u);
+                const std::size_t k = static_cast<std::size_t>(impl_->trigger_rng_.next_u64() % half);
+                pick = k * 2 + next_parity;
+            } else {
+                const std::size_t step = 1 + static_cast<std::size_t>(impl_->trigger_rng_.next_u64() % (vars.size() - 1));
+                pick = (prev + step) % vars.size();
+            }
             impl_->last_mat_var_[m_idx][a_idx] = static_cast<std::uint8_t>(pick);
         }
-        micro_pitch = impl_->trigger_rng_.range(0.955f, 1.045f);
+        micro_pitch = impl_->trigger_rng_.range(0.965f, 1.035f);
         micro_gain  = impl_->trigger_rng_.range(0.92f, 1.06f);
     }
 
@@ -822,22 +835,22 @@ void AudioEngine::mix_stereo(float* out_interleaved_lr, std::size_t frames) noex
     // Update FDN stereo environmental reverb parameters from surrounding voxel geometry
     switch (env.reverb) {
         case ReverbPreset::open_air:
-            impl_->fdn_reverb_.set_preset_target(0.28f, 4200.0f, 0.72f, 0.055f + 0.05f * env.cave_enclosure);
+            impl_->fdn_reverb_.set_preset_target(0.22f, 4400.0f, 0.68f, 0.024f + 0.05f * env.cave_enclosure);
             break;
         case ReverbPreset::forest:
-            impl_->fdn_reverb_.set_preset_target(0.58f, 3100.0f, 0.85f, 0.13f);
+            impl_->fdn_reverb_.set_preset_target(0.54f, 3000.0f, 0.84f, 0.11f);
             break;
         case ReverbPreset::canyon_valley:
-            impl_->fdn_reverb_.set_preset_target(1.25f, 3600.0f, 1.22f, 0.18f);
+            impl_->fdn_reverb_.set_preset_target(1.20f, 3400.0f, 1.20f, 0.16f);
             break;
         case ReverbPreset::stone_cavern:
-            impl_->fdn_reverb_.set_preset_target(1.85f, 2650.0f, 1.15f, 0.34f);
+            impl_->fdn_reverb_.set_preset_target(1.75f, 2500.0f, 1.12f, 0.32f);
             break;
         case ReverbPreset::ice_cavern:
-            impl_->fdn_reverb_.set_preset_target(2.35f, 7800.0f, 1.18f, 0.40f);
+            impl_->fdn_reverb_.set_preset_target(2.15f, 6800.0f, 1.15f, 0.36f);
             break;
         case ReverbPreset::underwater:
-            impl_->fdn_reverb_.set_preset_target(0.95f, 680.0f, 0.92f, 0.28f);
+            impl_->fdn_reverb_.set_preset_target(0.85f, 580.0f, 0.90f, 0.24f);
             break;
     }
 
