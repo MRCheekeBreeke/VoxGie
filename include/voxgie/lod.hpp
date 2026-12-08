@@ -139,7 +139,7 @@ public:
         std::vector<Vertex> vertices;
         std::exception_ptr error;
     };
-    static constexpr std::size_t limit = 512;
+    static constexpr std::size_t limit = 768;
 private:
     struct Job {
         LodCell cell{};

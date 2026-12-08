@@ -188,6 +188,28 @@ BodyCollider6D BodyCollider6D::build(const VoxelBody::Cells& cells) {
     col.mass = MassProps6D::compute(cells);
     if (cells.empty()) return col;
 
+    // Build dense O(1) local voxel table when local bounding box fits in <= 524,288 cells
+    const std::int64_t gxmin = static_cast<std::int64_t>(std::floor(col.mass.local_min.x));
+    const std::int64_t gymin = static_cast<std::int64_t>(std::floor(col.mass.local_min.y));
+    const std::int64_t gzmin = static_cast<std::int64_t>(std::floor(col.mass.local_min.z));
+    const std::int64_t gsx = static_cast<std::int64_t>(std::ceil(col.mass.local_max.x)) - gxmin;
+    const std::int64_t gsy = static_cast<std::int64_t>(std::ceil(col.mass.local_max.y)) - gymin;
+    const std::int64_t gsz = static_cast<std::int64_t>(std::ceil(col.mass.local_max.z)) - gzmin;
+    if (gsx > 0 && gsy > 0 && gsz > 0 && gsx <= 512 && gsy <= 512 && gsz <= 512 &&
+        static_cast<std::uint64_t>(gsx) * static_cast<std::uint64_t>(gsy) * static_cast<std::uint64_t>(gsz) <= 524288ull) {
+        col.grid_min = {gxmin, gymin, gzmin};
+        col.grid_sx = static_cast<int>(gsx);
+        col.grid_sy = static_cast<int>(gsy);
+        col.grid_sz = static_cast<int>(gsz);
+        col.dense_voxels.assign(static_cast<std::size_t>(gsx * gsy * gsz), air);
+        for (const auto& [p, raw_mat] : cells) {
+            const std::size_t idx = (static_cast<std::size_t>(p.y - gymin) * static_cast<std::size_t>(gsz) +
+                                     static_cast<std::size_t>(p.z - gzmin)) * static_cast<std::size_t>(gsx) +
+                                    static_cast<std::size_t>(p.x - gxmin);
+            col.dense_voxels[idx] = raw_mat;
+        }
+    }
+
     static constexpr std::array<Vec3, 6> kDirs = {
         Vec3{1, 0, 0}, Vec3{-1, 0, 0}, Vec3{0, 1, 0}, Vec3{0, -1, 0}, Vec3{0, 0, 1}, Vec3{0, 0, -1}
     };
@@ -216,10 +238,10 @@ BodyCollider6D BodyCollider6D::build(const VoxelBody::Cells& cells) {
         int adj = 0;
         int solid_adj = 0;
         for (const auto& d : kDirs) {
-            auto it = cells.find({p.x + d.x, p.y + d.y, p.z + d.z});
-            if (it != cells.end()) {
+            const Voxel nb_v = col.voxel_at({p.x + d.x, p.y + d.y, p.z + d.z}, &cells);
+            if (nb_v != air) {
                 ++adj;
-                if (!is_soft_shell_mat(material_of(it->second))) ++solid_adj;
+                if (!is_soft_shell_mat(material_of(nb_v))) ++solid_adj;
             }
         }
         if (adj < 6) {
@@ -328,24 +350,44 @@ BodyCollider6D BodyCollider6D::build(const VoxelBody::Cells& cells) {
     col.proxies.reserve(std::min<std::size_t>(256, col.surface_count));
     sample_hull_set(solid_surface, solid_budget);
     sample_hull_set(soft_surface, soft_budget);
+    std::sort(col.proxies.begin(), col.proxies.end(), [](const HullProxy6D& a, const HullProxy6D& b) {
+        if (a.soft_canopy() != b.soft_canopy()) return !a.soft_canopy();
+        if (a.cell.y != b.cell.y) return a.cell.y < b.cell.y;
+        if (a.cell.z != b.cell.z) return a.cell.z < b.cell.z;
+        return a.cell.x < b.cell.x;
+    });
     return col;
 }
 
-std::vector<Vec3> compute_occupied_cells_6d(const VoxelBody::Cells& cells, const RigidState6D& state) {
+std::vector<Vec3> compute_occupied_cells_6d(
+    const VoxelBody::Cells& cells,
+    const RigidState6D& state,
+    const BodyCollider6D* collider)
+{
     if (cells.empty()) return {};
     const Mat3d rot = state.orient.to_mat3();
 
-    // Compute tight world-space integer bounding box from local bounds
-    std::int64_t lmin_x = std::numeric_limits<std::int64_t>::max();
-    std::int64_t lmin_y = std::numeric_limits<std::int64_t>::max();
-    std::int64_t lmin_z = std::numeric_limits<std::int64_t>::max();
-    std::int64_t lmax_x = std::numeric_limits<std::int64_t>::min();
-    std::int64_t lmax_y = std::numeric_limits<std::int64_t>::min();
-    std::int64_t lmax_z = std::numeric_limits<std::int64_t>::min();
-    for (const auto& [p, _] : cells) {
-        lmin_x = std::min(lmin_x, p.x); lmax_x = std::max(lmax_x, p.x + 1);
-        lmin_y = std::min(lmin_y, p.y); lmax_y = std::max(lmax_y, p.y + 1);
-        lmin_z = std::min(lmin_z, p.z); lmax_z = std::max(lmax_z, p.z + 1);
+    std::int64_t lmin_x = 0, lmin_y = 0, lmin_z = 0;
+    std::int64_t lmax_x = 0, lmax_y = 0, lmax_z = 0;
+    if (collider) {
+        lmin_x = static_cast<std::int64_t>(std::floor(collider->mass.local_min.x));
+        lmin_y = static_cast<std::int64_t>(std::floor(collider->mass.local_min.y));
+        lmin_z = static_cast<std::int64_t>(std::floor(collider->mass.local_min.z));
+        lmax_x = static_cast<std::int64_t>(std::ceil(collider->mass.local_max.x));
+        lmax_y = static_cast<std::int64_t>(std::ceil(collider->mass.local_max.y));
+        lmax_z = static_cast<std::int64_t>(std::ceil(collider->mass.local_max.z));
+    } else {
+        lmin_x = std::numeric_limits<std::int64_t>::max();
+        lmin_y = std::numeric_limits<std::int64_t>::max();
+        lmin_z = std::numeric_limits<std::int64_t>::max();
+        lmax_x = std::numeric_limits<std::int64_t>::min();
+        lmax_y = std::numeric_limits<std::int64_t>::min();
+        lmax_z = std::numeric_limits<std::int64_t>::min();
+        for (const auto& [p, _] : cells) {
+            lmin_x = std::min(lmin_x, p.x); lmax_x = std::max(lmax_x, p.x + 1);
+            lmin_y = std::min(lmin_y, p.y); lmax_y = std::max(lmax_y, p.y + 1);
+            lmin_z = std::min(lmin_z, p.z); lmax_z = std::max(lmax_z, p.z + 1);
+        }
     }
 
     double wmin_xd = std::numeric_limits<double>::infinity();
@@ -377,7 +419,7 @@ std::vector<Vec3> compute_occupied_cells_6d(const VoxelBody::Cells& cells, const
     const std::int64_t sy = static_cast<std::int64_t>(std::ceil(wmax_yd)) - by0 + 2;
     const std::int64_t sz = static_cast<std::int64_t>(std::ceil(wmax_zd)) - bz0 + 2;
 
-    // Precompute the 8 rotated octant offsets once per body instead of per voxel!
+    // Precompute the 8 rotated octant offsets once per body instead of per voxel
     Vec3d oct_offsets[8];
     int oi = 0;
     for (double ox : {-0.32, 0.32})
@@ -385,12 +427,26 @@ std::vector<Vec3> compute_occupied_cells_6d(const VoxelBody::Cells& cells, const
             for (double oz : {-0.32, 0.32})
                 oct_offsets[oi++] = rot.mul({ox, oy, oz});
 
-    // Zero-allocation flat bit/byte grid path whenever the oriented AABB volume <= 1M cells
+    // Zero-allocation generation-stamped flat grid path whenever oriented AABB volume <= 1M cells
     if (sx > 0 && sy > 0 && sz > 0 && sx <= 256 && sy <= 256 && sz <= 256 &&
         static_cast<std::uint64_t>(sx) * static_cast<std::uint64_t>(sy) * static_cast<std::uint64_t>(sz) <= 1048576ull) {
         const std::size_t stride_y = static_cast<std::size_t>(sx);
         const std::size_t stride_z = static_cast<std::size_t>(sx) * static_cast<std::size_t>(sy);
-        std::vector<std::uint8_t> grid(stride_z * static_cast<std::size_t>(sz), 0u);
+        const std::size_t needed = stride_z * static_cast<std::size_t>(sz);
+
+        thread_local std::vector<std::uint32_t> tls_stamp_grid;
+        thread_local std::uint32_t tls_stamp_gen = 1u;
+        if (tls_stamp_grid.size() < needed) {
+            tls_stamp_grid.resize(needed, 0u);
+        }
+        ++tls_stamp_gen;
+        if (tls_stamp_gen == 0u) {
+            std::fill(tls_stamp_grid.begin(), tls_stamp_grid.end(), 0u);
+            tls_stamp_gen = 1u;
+        }
+        const std::uint32_t cur_gen = tls_stamp_gen;
+        std::uint32_t* const stamp_ptr = tls_stamp_grid.data();
+
         std::vector<Vec3> out;
         out.reserve(cells.size() * 2 + 16);
 
@@ -407,19 +463,34 @@ std::vector<Vec3> compute_occupied_cells_6d(const VoxelBody::Cells& cells, const
                 const std::size_t flat = static_cast<std::size_t>(gx) +
                                          static_cast<std::size_t>(gy) * stride_y +
                                          static_cast<std::size_t>(gz) * stride_z;
-                if (!grid[flat]) {
-                    grid[flat] = 1u;
+                if (stamp_ptr[flat] != cur_gen) {
+                    stamp_ptr[flat] = cur_gen;
                     if (valid_voxel_position(cell)) out.push_back(cell);
                 }
             }
         };
 
+        if (collider) {
+            for (const Vec3& p : collider->interior_cells) {
+                const Vec3d center_local{double(p.x) + 0.5, double(p.y) + 0.5, double(p.z) + 0.5};
+                const Vec3d cw = state.com_pos + rot.mul(center_local - state.local_com);
+                mark_world(cw);
+                mark_world(cw + oct_offsets[0]);
+                mark_world(cw + oct_offsets[7]);
+            }
+            for (const Vec3& p : collider->boundary_cells) {
+                const Vec3d center_local{double(p.x) + 0.5, double(p.y) + 0.5, double(p.z) + 0.5};
+                const Vec3d cw = state.com_pos + rot.mul(center_local - state.local_com);
+                mark_world(cw);
+                for (int k = 0; k < 8; ++k) mark_world(cw + oct_offsets[k]);
+            }
+            return out;
+        }
+
         for (const auto& [p, _] : cells) {
             const Vec3d center_local{double(p.x) + 0.5, double(p.y) + 0.5, double(p.z) + 0.5};
             const Vec3d cw = state.com_pos + rot.mul(center_local - state.local_com);
             mark_world(cw);
-            // Interior voxels whose 6 faces are enclosed only need center + 2 diagonal probes;
-            // boundary voxels check all 8 octants for watertight occupancy.
             const bool enclosed = cells.contains({p.x + 1, p.y, p.z}) && cells.contains({p.x - 1, p.y, p.z}) &&
                                   cells.contains({p.x, p.y + 1, p.z}) && cells.contains({p.x, p.y - 1, p.z}) &&
                                   cells.contains({p.x, p.y, p.z + 1}) && cells.contains({p.x, p.y, p.z - 1});
@@ -462,8 +533,15 @@ constexpr bool is_solid_terrain_voxel(Voxel v) noexcept {
     return v != air && v != water && !is_water(v);
 }
 
+constexpr bool is_wood_or_bark(Voxel v) noexcept {
+    return v == oak_bark || v == oak_wood || v == spruce_bark || v == spruce_wood ||
+           v == pine_bark || v == pine_wood || v == birch_bark || v == birch_wood ||
+           v == maple_bark || v == maple_wood;
+}
+
 constexpr bool is_soft_crushable_voxel(Voxel v) noexcept {
     const Voxel m = material_of(v);
+    if (is_grain(v) && (is_foliage(m) || is_wood_or_bark(m) || m == snow || m == moss)) return true;
     return is_foliage(m) || m == snow || m == moss ||
            m == red_lamp || m == green_lamp || m == blue_lamp;
 }
@@ -564,7 +642,6 @@ bool step_rigid6d_simulation(
 {
     if (bodies.empty() || !std::isfinite(dt) || dt <= 0.0) return false;
     const double clamped_dt = std::min(dt, 0.05);
-    const int num_substeps = std::clamp(static_cast<int>(std::ceil(clamped_dt / 0.00625)), 3, 8);
     constexpr int kVelocityIters = 10;
     constexpr int kPositionIters = 3;
     constexpr double kGravity = 98.0; // voxels / s^2 (9.8 m/s^2 at 10 vox/m)
@@ -572,18 +649,40 @@ bool step_rigid6d_simulation(
     constexpr double kSlop = 0.012;
     constexpr double kBaumgarte = 0.20;
 
-    const double sub_dt = clamped_dt / double(num_substeps);
     const std::size_t nb = bodies.size();
 
-    // Fast cached terrain sampler across all substeps of this tick
-    std::unordered_map<Vec3, Voxel, Vec3Hash> terrain_cache;
-    terrain_cache.reserve(2048);
+    // Zero-allocation 2-way set-associative terrain probe cache across all substeps of this tick
+    struct TerrainProbeSlot {
+        Vec3 key{};
+        std::uint32_t gen = 0u;
+        Voxel val = air;
+    };
+    static constexpr std::size_t kTerrainSets = 4096u; // 8192 total entries (~256 KB in TLS)
+    thread_local std::array<TerrainProbeSlot, kTerrainSets * 2u> tls_terrain_cache{};
+    thread_local std::uint32_t tls_terrain_gen = 1u;
+    ++tls_terrain_gen;
+    if (tls_terrain_gen == 0u) {
+        for (auto& slot : tls_terrain_cache) slot.gen = 0u;
+        tls_terrain_gen = 1u;
+    }
+    const std::uint32_t cur_tgen = tls_terrain_gen;
+
     auto get_terrain = [&](Vec3 p) -> Voxel {
         if (!valid_voxel_position(p)) return stone;
-        auto it = terrain_cache.find(p);
-        if (it != terrain_cache.end()) return it->second;
+        const std::uint64_t h =
+            static_cast<std::uint64_t>(p.x) * 0x9E3779B97F4A7C15ull ^
+            static_cast<std::uint64_t>(p.y) * 0xBF58476D1CE4E5B9ull ^
+            static_cast<std::uint64_t>(p.z) * 0x94D049BB133111EBull;
+        const std::size_t base = static_cast<std::size_t>((h ^ (h >> 29)) & (kTerrainSets - 1u)) * 2u;
+        auto& s0 = tls_terrain_cache[base];
+        if (s0.gen == cur_tgen && s0.key == p) return s0.val;
+        auto& s1 = tls_terrain_cache[base + 1u];
+        if (s1.gen == cur_tgen && s1.key == p) return s1.val;
         const Voxel v = sample_terrain(p);
-        terrain_cache.emplace(p, v);
+        s1 = s0;
+        s0.key = p;
+        s0.gen = cur_tgen;
+        s0.val = v;
         return v;
     };
     auto solid_terrain = [&](Vec3 p) -> bool {
@@ -700,9 +799,40 @@ bool step_rigid6d_simulation(
         }
     }
 
-    std::vector<Mat3d> rot_mats(nb);
-    std::vector<Mat3d> world_inv_i(nb);
-    std::vector<Vec3d> aabb_min(nb), aabb_max(nb);
+    bool any_awake_init = false;
+    double max_surf_spd = 0.0;
+    for (std::size_t i = 0; i < nb; ++i) {
+        const auto& st = *bodies[i].state;
+        if (!st.sleeping) {
+            any_awake_init = true;
+            const double spd = st.lin_vel.norm() + st.ang_vel.norm() * bodies[i].collider->mass.bounding_radius;
+            if (spd > max_surf_spd) max_surf_spd = spd;
+        }
+    }
+    if (!any_awake_init) {
+        if (out_impacts) out_impacts->clear();
+        return false;
+    }
+
+    const int num_substeps = std::clamp(static_cast<int>(std::ceil(clamped_dt / 0.00625)), 3, 8);
+    const double sub_dt = clamped_dt / double(num_substeps);
+
+    thread_local std::vector<Mat3d> rot_mats;
+    thread_local std::vector<Mat3d> world_inv_i;
+    thread_local std::vector<Vec3d> aabb_min, aabb_max;
+    thread_local std::vector<ContactConstraint6D> contacts;
+    thread_local std::vector<ContactConstraint6D> body_world_hard;
+    thread_local std::vector<ContactConstraint6D> body_world_soft;
+    thread_local std::vector<ContactConstraint6D> pair_raw;
+    rot_mats.resize(nb);
+    world_inv_i.resize(nb);
+    aabb_min.resize(nb);
+    aabb_max.resize(nb);
+    contacts.clear();
+    if (contacts.capacity() < nb * 12) contacts.reserve(nb * 12);
+    if (body_world_hard.capacity() < 128) body_world_hard.reserve(128);
+    if (body_world_soft.capacity() < 64) body_world_soft.reserve(64);
+    if (pair_raw.capacity() < 128) pair_raw.reserve(128);
 
     for (int sub = 0; sub < num_substeps; ++sub) {
         bool any_awake = false;
@@ -772,12 +902,9 @@ bool step_rigid6d_simulation(
             aabb_max[i] = {st.com_pos.x + r, st.com_pos.y + r, st.com_pos.z + r};
         }
 
-        std::vector<ContactConstraint6D> contacts;
-        contacts.reserve(nb * 12);
+        contacts.clear();
 
         // 1. Body vs Voxel World narrowphase (with internal-edge seam filtering & soft canopy crush)
-        std::vector<ContactConstraint6D> body_world_hard;
-        std::vector<ContactConstraint6D> body_world_soft;
         for (std::size_t i = 0; i < nb; ++i) {
             auto& st = *bodies[i].state;
             if (st.sleeping) continue;
@@ -805,6 +932,16 @@ bool step_rigid6d_simulation(
                             const Vec3 tcell{cx, cy, cz};
                             const Voxel tv = get_terrain(tcell);
                             if (!is_solid_terrain_voxel(tv)) continue;
+                            if (is_grain(tv)) {
+                                const Voxel tm = material_of(tv);
+                                // Airborne falling grains of ANY material and settled organic/wood-chip/leaf
+                                // grains never block or bounce 6-DOF bodies; settled mineral ground grains
+                                // resting on solid support cushion impacts inelastically (zero restitution).
+                                if (is_foliage(tm) || is_wood_or_bark(tm) || tm == snow || tm == moss ||
+                                    !is_solid_terrain_voxel(get_terrain({cx, cy - 1, cz}))) {
+                                    continue;
+                                }
+                            }
 
                             const bool tv_soft = is_soft_crushable_voxel(tv);
                             const bool contact_soft = pr.soft_canopy() || tv_soft;
@@ -890,7 +1027,7 @@ bool step_rigid6d_simulation(
                                 best_cell_contact.normal = n;
                                 best_cell_contact.depth = depth;
                                 best_cell_contact.friction = contact_soft ? 0.22 : std::sqrt(mu_a * mu_b);
-                                best_cell_contact.restitution = contact_soft ? 0.0 : std::max(e_a, e_b);
+                                best_cell_contact.restitution = (contact_soft || is_grain(tv)) ? 0.0 : std::max(e_a, e_b);
                                 best_cell_contact.soft_canopy_contact = contact_soft;
                                 best_cell_contact.max_jn = contact_soft
                                     ? (0.42 * kGravity * sub_dt)
@@ -932,8 +1069,7 @@ bool step_rigid6d_simulation(
             contacts.insert(contacts.end(), body_world_soft.begin(), body_world_soft.end());
         }
 
-        // 2. Body vs Body 3D narrowphase (exact hull proxies vs rotated local voxel hash maps)
-        std::vector<ContactConstraint6D> pair_raw;
+        // 2. Body vs Body 3D narrowphase (exact hull proxies vs rotated local dense voxel grids)
         for (std::size_t i = 0; i < nb; ++i) {
             for (std::size_t j = i + 1; j < nb; ++j) {
                 if (bodies[i].state->sleeping && bodies[j].state->sleeping) continue;
@@ -950,12 +1086,13 @@ bool step_rigid6d_simulation(
                     const auto& st_p = *bodies[probe_idx].state;
                     const auto& st_g = *bodies[grid_idx].state;
                     const auto& col_p = *bodies[probe_idx].collider;
+                    const auto& col_g = *bodies[grid_idx].collider;
                     const auto& cells_g = *bodies[grid_idx].cells;
 
                     for (const auto& pr : col_p.proxies) {
                         const Vec3d wp = st_p.com_pos + rot_mats[probe_idx].mul(pr.local_offset);
                         const Vec3d lg = st_g.local_com + rot_mats[grid_idx].mul_transpose(wp - st_g.com_pos);
-                        const auto& gm = bodies[grid_idx].collider->mass;
+                        const auto& gm = col_g.mass;
                         if (lg.x < gm.local_min.x - kProxyRadius || lg.x > gm.local_max.x + kProxyRadius ||
                             lg.y < gm.local_min.y - kProxyRadius || lg.y > gm.local_max.y + kProxyRadius ||
                             lg.z < gm.local_min.z - kProxyRadius || lg.z > gm.local_max.z + kProxyRadius) {
@@ -972,8 +1109,8 @@ bool step_rigid6d_simulation(
                         for (std::int64_t cz = lz0; cz <= lz1; ++cz) {
                             for (std::int64_t cy = ly0; cy <= ly1; ++cy) {
                                 for (std::int64_t cx = lx0; cx <= lx1; ++cx) {
-                                    auto git = cells_g.find({cx, cy, cz});
-                                    if (git == cells_g.end()) continue;
+                                    const Voxel gmat = col_g.voxel_at({cx, cy, cz}, &cells_g);
+                                    if (gmat == air) continue;
 
                                     const Vec3d closest_l{
                                         std::clamp(lg.x, double(cx), double(cx + 1)),
@@ -994,7 +1131,7 @@ bool step_rigid6d_simulation(
                                         depth = kProxyRadius;
                                     }
 
-                                    const bool soft_pair = pr.soft_canopy() || is_soft_crushable_voxel(git->second);
+                                    const bool soft_pair = pr.soft_canopy() || is_soft_crushable_voxel(gmat);
                                     record_stressed(probe_idx, pr.cell);
                                     record_stressed(grid_idx, {cx, cy, cz});
 
@@ -1004,7 +1141,7 @@ bool step_rigid6d_simulation(
 
                                     double mu_a = 0.58, e_a = 0.16, mu_b = 0.58, e_b = 0.16;
                                     material_surface_props(pr.material, mu_a, e_a);
-                                    material_surface_props(git->second, mu_b, e_b);
+                                    material_surface_props(gmat, mu_b, e_b);
 
                                     ContactConstraint6D c{};
                                     c.a = static_cast<int>(i);
@@ -1131,13 +1268,17 @@ bool step_rigid6d_simulation(
                 const Vec3d va_at = sa.lin_vel + sa.ang_vel.cross(ra);
                 const double vn = (va_at - vb_at).dot(c.normal);
                 const double bounce = (vn < -9.0) ? (-c.restitution * vn) : 0.0;
-                const double baumgarte = (kBaumgarte / sub_dt) * std::max(0.0, c.depth - kSlop);
+                // Cap velocity-level Baumgarte bias so voxel step edges and tree stumps
+                // never inject violent upward/lateral velocity spikes into tipping bodies;
+                // deep overlap is resolved inertia-free in the position projection pass below.
+                const double baumgarte = std::min(2.2, (kBaumgarte / sub_dt) * std::max(0.0, c.depth - kSlop));
                 c.bias = std::max(bounce, baumgarte);
             }
         }
 
         // 4. Projected Gauss-Seidel (Sequential Impulse) solver with isotropic 2D Coulomb friction cone
-        for (int iter = 0; iter < kVelocityIters; ++iter) {
+        for (int iter = 0; iter < kVelocityIters && !contacts.empty(); ++iter) {
+            double max_delta = 0.0;
             for (auto& c : contacts) {
                 auto& sa = *bodies[c.a].state;
                 const double inv_ma = bodies[c.a].collider->mass.inv_mass;
@@ -1169,7 +1310,9 @@ bool step_rigid6d_simulation(
                 const double new_jn = std::clamp(c.jn + djn, 0.0, c.max_jn);
                 djn = new_jn - c.jn;
                 c.jn = new_jn;
-                if (std::abs(djn) > 1e-12) {
+                const double adn = std::abs(djn);
+                if (adn > max_delta) max_delta = adn;
+                if (adn > 1e-12) {
                     apply_impulse(c.normal * djn);
                 }
 
@@ -1190,10 +1333,13 @@ bool step_rigid6d_simulation(
                 const double djt2 = next_jt2 - c.jt2;
                 c.jt1 = next_jt1;
                 c.jt2 = next_jt2;
-                if (std::abs(djt1) > 1e-12 || std::abs(djt2) > 1e-12) {
+                const double adt = std::max(std::abs(djt1), std::abs(djt2));
+                if (adt > max_delta) max_delta = adt;
+                if (adt > 1e-12) {
                     apply_impulse(c.t1 * djt1 + c.t2 * djt2);
                 }
             }
+            if (iter >= 2 && max_delta < 1e-4) break;
         }
 
         // Accumulate total normal impulse per body for static-weight limb snapping & foliage crush

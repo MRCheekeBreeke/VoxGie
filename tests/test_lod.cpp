@@ -210,23 +210,31 @@ int main(int argc, char** argv) {
         }
         CHECK(seam_skirt_quads > 50);
 
-        // High-altitude flight (centre.y = +30 chunks = +480 voxels): LOD rings 1..max_level
-        // must still retain the surface/canopy Y band [-8, +16) chunks so ground terrain never cuts out,
-        // and border_mask must populate both inner (bits 0..5) and outer (bits 6..11) seam flags.
+        // High-altitude flight (centre.y = +30 chunks = +480 voxels): true 3D cubic LOD shells
+        // bound B_0 to the streamed native cube [22, 38) on Y so ground directly beneath the flying
+        // player ({4, 0, -6}) is seamlessly covered by 3D LOD 2 instead of an unstreamed vertical hole!
         const auto flight_layout = LodLayout::compute({4, 30, -6}, 8, 512);
         CHECK(flight_layout.enabled && flight_layout.max_level >= 3);
-        for (int lvl = 1; lvl <= flight_layout.max_level; ++lvl) {
-            CHECK(flight_layout.boxes[lvl].y0 <= -8);
-            CHECK(flight_layout.boxes[lvl].y1 >= 16);
-        }
+        CHECK(flight_layout.boxes[0].y0 >= 22 && flight_layout.boxes[0].y1 <= 39);
+        CHECK(!flight_layout.boxes[0].contains_chunk({4, 0, -6}));
+        const int ground_under_player_lvl = flight_layout.level_for_chunk({4, 0, -6});
+        CHECK(ground_under_player_lvl >= 1 && ground_under_player_lvl <= 3);
+        CHECK(flight_layout.boxes[3].y0 <= -8 && flight_layout.boxes[3].y1 >= 16);
+
         const auto flight_targets = build_lod_targets(flight_layout, TerrainVersion::biomes);
-        bool saw_inner_mask = false, saw_outer_mask = false, saw_ground_ring1 = false;
+        bool saw_inner_mask = false, saw_outer_mask = false, saw_y_seam = false, saw_ground_under_player = false;
+        const std::int64_t g_under = std::int64_t{1} << ground_under_player_lvl;
+        const LodCell expected_under{
+            ground_under_player_lvl,
+            {fdiv_i64(4, g_under), fdiv_i64(0, g_under), fdiv_i64(-6, g_under)}
+        };
         for (const auto& t : flight_targets) {
             if ((t.border_mask & 0x003Fu) != 0) saw_inner_mask = true;
             if ((t.border_mask & 0x0FC0u) != 0) saw_outer_mask = true;
-            if (t.cell.level == 1 && t.cell.coord.y == 0) saw_ground_ring1 = true;
+            if ((t.border_mask & ((1u << 2) | (1u << 3) | (1u << 8) | (1u << 9))) != 0) saw_y_seam = true;
+            if (t.cell == expected_under) saw_ground_under_player = true;
         }
-        CHECK(saw_inner_mask && saw_outer_mask && saw_ground_ring1);
+        CHECK(saw_inner_mask && saw_outer_mask && saw_y_seam && saw_ground_under_player);
 
         // Watertight inner-seam height test: along x = 32 (LOD 1 cell {1, ly, cz} with -X inner border bit 0),
         // the quantized LOD 1 boundary top must never dip below either adjacent LOD 0 column at x = 31.
@@ -390,16 +398,36 @@ int main(int argc, char** argv) {
         CHECK(saw_new_strata_lod);
         CHECK(saw_far_canopy_l7);
 
-        // Verify early-out on deep stone & high sky cells and cached column determinism:
-        CHECK(build_lod_mesh(TerrainVersion::biomes, 2, {0, -40, 0}, 0, nullptr).empty());
-        CHECK(build_lod_mesh(TerrainVersion::biomes, 2, {0, 40, 0}, 0, nullptr).empty());
-        CHECK(build_lod_mesh(TerrainVersion::realistic, 2, {0, -80, 0}, 0, nullptr, 12345ULL).empty());
-        CHECK(build_lod_mesh(TerrainVersion::realistic, 2, {0, 1600, 0}, 0, nullptr, 12345ULL).empty());
+        // Verify early-out on deep stone & high sky cells (even across 3D +-Y border seams!) and cached determinism:
+        CHECK(build_lod_mesh(TerrainVersion::biomes, 2, {0, -40, 0}, 0x0FFFu, nullptr).empty());
+        CHECK(build_lod_mesh(TerrainVersion::biomes, 2, {0, 40, 0}, 0x0FFFu, nullptr).empty());
+        CHECK(build_lod_mesh(TerrainVersion::realistic, 2, {0, -80, 0}, 0x0FFFu, nullptr, 12345ULL).empty());
+        CHECK(build_lod_mesh(TerrainVersion::realistic, 2, {0, 1600, 0}, 0x0FFFu, nullptr, 12345ULL).empty());
         const auto m_first = build_lod_mesh(TerrainVersion::realistic, 2, {1, 0, -1}, 0x0CF3u, nullptr, 12345ULL);
         const auto m_second = build_lod_mesh(TerrainVersion::realistic, 2, {1, 0, -1}, 0x0CF3u, nullptr, 12345ULL);
         CHECK(m_first.size() == m_second.size());
+
+        // Far-coordinate 3D LOD regression test (karst mountain range at CHUNK (-1119, 125, 1896)):
+        // ground directly below high-flying player must be covered by 3D LOD, and target generation stays fast & compact.
+        constexpr std::uint64_t karst_seed = 11937198738449793974ULL;
+        const auto far_layout = LodLayout::compute({-1119, 125, 1896}, 12, 2048);
+        CHECK(far_layout.enabled && far_layout.max_level == 6);
+        const int h_karst = terrain_ground_height(TerrainVersion::realistic, -1119 * 16 + 8, 1896 * 16 + 8, karst_seed);
+        const std::int64_t cy_karst = fdiv_i64(h_karst, 16);
+        CHECK(!far_layout.boxes[0].contains_chunk({-1119, cy_karst, 1896}));
+        CHECK(far_layout.level_for_chunk({-1119, cy_karst, 1896}) >= 1);
+        const auto far_targets = build_lod_targets(far_layout, TerrainVersion::realistic, nullptr, karst_seed);
+        CHECK(!far_targets.empty() && far_targets.size() < 40000);
+        // Sorted by full 3D distance non-decreasing within every LOD shell:
+        for (std::size_t i = 1; i < far_targets.size(); ++i) {
+            if (far_targets[i].cell.level == far_targets[i - 1].cell.level) {
+                CHECK(far_targets[i].approx_horiz_dist + 1e-3f >= far_targets[i - 1].approx_horiz_dist);
+            } else {
+                CHECK(far_targets[i].cell.level > far_targets[i - 1].cell.level);
+            }
+        }
     }
 
-    std::cout << "LOD clipmap layout (including X2 L7), tree summaries, meshes, skirts, edits and worker verified\n";
+    std::cout << "3D LOD octree layout (including X2 L7), tree summaries, meshes, skirts, edits and worker verified\n";
     return 0;
 }

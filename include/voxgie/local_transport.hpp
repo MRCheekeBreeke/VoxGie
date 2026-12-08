@@ -83,6 +83,10 @@ public:
         std::unique_lock lock(mutex_);
         changed_.wait_for(lock,duration,[&]{return pending_ || closed_;});
     }
+    bool has_pending() {
+        std::lock_guard lock(mutex_);
+        return !closed_ && pending_;
+    }
     void close() {
         std::lock_guard lock(mutex_);closed_=true;changed_.notify_all();
     }

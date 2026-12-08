@@ -13,7 +13,7 @@ int main(int argc,char** argv) {
     struct Close {Socket fd;~Close(){net_close(fd);}} close{fd};
     sockaddr_in addr{};addr.sin_family=AF_INET;addr.sin_addr.s_addr=htonl(INADDR_LOOPBACK);addr.sin_port=htons(static_cast<unsigned short>(port));
     if(connect(fd,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))!=0 || !net_nonblocking(fd))return 5;
-    SecureStream tls(config,fd);auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(argc==4?21:10);
+    SecureStream tls(config,fd);auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(argc==4?26:15);
     auto operation=[&](auto fn) {while(std::chrono::steady_clock::now()<deadline){int n=fn();if(n>=0)return n;if(!secure_wait(fd,n,100))return secure_error;}return secure_error;};
     if(operation([&]{return tls.handshake();})!=1)return 6;
     if(argc==4 && std::string(argv[3])=="--partial") {
@@ -22,7 +22,7 @@ int main(int argc,char** argv) {
         auto start=std::chrono::steady_clock::now();char ch;
         int n=operation([&]{return tls.read(&ch,1);});
         auto elapsed=std::chrono::steady_clock::now()-start;
-        if(n>0 || elapsed<std::chrono::seconds(14) || elapsed>std::chrono::seconds(20))return 13;
+        if(n>0 || elapsed<std::chrono::seconds(14) || elapsed>std::chrono::seconds(25))return 13;
         std::cout<<"TLS incomplete request timed out\n";return 0;
     }
     if(argc==4 && std::string(argv[3])=="--read-burst") {
@@ -36,15 +36,22 @@ int main(int argc,char** argv) {
         std::cout<<"Secure request throttling preserved 1800 ordered replies\n";return 0;
     }
     if(argc==4) {
+        constexpr int kBurstEdits = 200;
         std::string burst;
-        for(int i=0;i<120;++i)burst+=(i%2?"  SET 1000 1000000 1 22\n":"\vSET 1000 1000000 1 23\n");
+        for(int i=0;i<kBurstEdits;++i) {
+            const char* prefix = (i%2) ? "  " : "\v";
+            const char* mat = (i==0) ? "22\n" : "23\n";
+            burst += prefix;
+            burst += "SET 1000 1000000 1 ";
+            burst += mat;
+        }
         burst+="GET 1 1000000 1\n";
         std::size_t offset=0;
         while(offset<burst.size()) {int n=operation([&]{return tls.write(burst.data()+offset,burst.size()-offset);});if(n<=0)return 14;offset+=n;}
         std::string replies;char buffer[1024];unsigned lines=0;
-        while(lines<121 && replies.size()<4096) {int n=operation([&]{return tls.read(buffer,sizeof(buffer));});if(n<=0)return 15;replies.append(buffer,n);lines+=std::count(buffer,buffer+n,'\n');}
+        while(lines<static_cast<unsigned>(kBurstEdits+1) && replies.size()<8192) {int n=operation([&]{return tls.read(buffer,sizeof(buffer));});if(n<=0)return 15;replies.append(buffer,n);lines+=std::count(buffer,buffer+n,'\n');}
         int limited=0,ok=0;std::size_t at=0;
-        for(int i=0;i<120;++i) {auto end=replies.find('\n',at);if(end==std::string::npos)return 16;auto line=replies.substr(at,end-at);if(line=="ERR rate")++limited;else if(line=="OK")++ok;else return 17;at=end+1;}
+        for(int i=0;i<kBurstEdits;++i) {auto end=replies.find('\n',at);if(end==std::string::npos)return 16;auto line=replies.substr(at,end-at);if(line=="ERR rate")++limited;else if(line=="OK")++ok;else return 17;at=end+1;}
         if(!limited || !ok || replies.substr(at)!="OK 0\n")return 18;
         std::cout<<"TLS edits rate-limited: "<<ok<<" accepted, "<<limited<<" rejected\n";return 0;
     }

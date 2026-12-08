@@ -28,7 +28,9 @@ GraphicsSettings load_settings(const std::filesystem::path& path) {
             else if(raw.size()<=64 && raw!="." && raw!=".." && raw.find_first_of("/\\:")==std::string::npos) s.resource_pack=raw;
             continue;
         }
-        int value=0;std::istringstream number(raw);if(!(number>>value) || !number.eof())continue;
+        long long value_ll=0;std::istringstream number(raw);if(!(number>>value_ll) || !number.eof())continue;
+        if(value_ll<-2147483647LL || value_ll>2147483647LL)continue;
+        const int value=static_cast<int>(value_ll);
         if (key=="distance" && valid_distance(value)) { s.distance=value; saw_distance=true; }
         else if (key=="total_distance" && valid_total_distance(value)) { s.total_distance=value; saw_total_distance=true; }
         else if (key=="lod_distant_x2" && (value==0 || value==1)) s.lod_distant_x2=value!=0;
@@ -43,6 +45,19 @@ GraphicsSettings load_settings(const std::filesystem::path& path) {
 #endif
         }
         else if (key=="opengl_present" && (value==0 || value==1)) s.opengl_present=value!=0;
+        else if (key=="mouse_sensitivity" && value>=15 && value<=300) s.mouse_sensitivity_pct=value;
+        else if (key=="audio_master" && value>=0 && value<=125) s.audio_master_pct=value;
+        else if (key=="audio_world" && value>=0 && value<=125) s.audio_world_pct=value;
+        else if (key=="audio_ambience" && value>=0 && value<=125) s.audio_ambience_pct=value;
+        else if (key=="audio_ui" && value>=0 && value<=125) s.audio_ui_pct=value;
+        else {
+            for(std::size_t ai=0;ai<control_action_count;++ai) {
+                if(key==control_action_keys[ai]) {
+                    if(value>=-8 && value!=0) s.controls[ai]=static_cast<std::int32_t>(value);
+                    break;
+                }
+            }
+        }
     }
     if(saw_distance && !saw_total_distance) s.total_distance=s.distance;
     return s;
@@ -64,7 +79,14 @@ bool save_settings(const std::filesystem::path& path, const GraphicsSettings& s,
 #else
             << 1
 #endif
-            << '\n';
+            << "\nmouse_sensitivity " << std::clamp(s.mouse_sensitivity_pct,15,300)
+            << "\naudio_master " << std::clamp(s.audio_master_pct,0,125)
+            << "\naudio_world " << std::clamp(s.audio_world_pct,0,125)
+            << "\naudio_ambience " << std::clamp(s.audio_ambience_pct,0,125)
+            << "\naudio_ui " << std::clamp(s.audio_ui_pct,0,125) << '\n';
+        for(std::size_t ai=0;ai<control_action_count;++ai) {
+            out << control_action_keys[ai] << ' ' << s.controls[ai] << '\n';
+        }
         if(!s.language.empty() && valid_language_code(s.language))out << "language " << s.language << '\n';
         if(!s.resource_pack.empty() && s.resource_pack.find_first_of(" \t/\\:")==std::string::npos)out << "resource_pack " << s.resource_pack << '\n';
         if(!s.nickname.empty() && valid_nickname(s.nickname))out << "nickname_hex " << social_hex(s.nickname) << '\n';

@@ -153,10 +153,19 @@ with tempfile.TemporaryDirectory() as directory:
             assert saved_cell_total in (180, 181), saved_cell_total
 
             # Verify live `PLACE` cantilever overload over TCP: building an 11-voxel red_lamp (22) cantilever snaps!
-            for lx in range(199, 188, -1):
-                assert req(client_a, sa, f"PLACE {lx} 195 0 22") == "OK"
-            time.sleep(0.20)
+            # Send the 11 PLACE commands in a single pipelined write so all 11 blocks form one continuous
+            # cantilever in the same server loop iteration regardless of Windows TCP/scheduler quantum (~15 ms).
+            place_cmds = [f"PLACE {lx} 195 0 22\n" for lx in range(199, 188, -1)]
+            client_a.sendall("".join(place_cmds).encode())
+            for _ in place_cmds:
+                assert sa.readline() == b"OK\n"
+            snap_deadline = time.monotonic() + 3.0
+            while time.monotonic() < snap_deadline:
+                if req(client_a, sa, "GET 189 195 0") == "OK 0" and req(client_a, sa, "GET 195 195 0") == "OK 0":
+                    break
+                time.sleep(0.03)
             assert req(client_a, sa, "GET 189 195 0") == "OK 0"
+            assert req(client_a, sa, "GET 195 195 0") == "OK 0"
 
             # Legacy clients (< v12) must be rejected once +rigid6d-1 is active
             for legacy_hello in ("HELLO", "HELLO 9", "HELLO 10", "HELLO 11"):

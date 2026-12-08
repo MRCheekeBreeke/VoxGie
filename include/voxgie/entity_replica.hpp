@@ -53,20 +53,36 @@ public:
     double offset_y() const noexcept {return offset_y_;}
     Vec3 local_min() const noexcept {return min_;}
     Vec3 local_max() const noexcept {return max_;}
+    Vec3 world_min() const noexcept {return world_min_;}
+    Vec3 world_max() const noexcept {return world_max_;}
     const VoxelBody::Cells& cells() const noexcept {return *cells_;}
+    Voxel voxel_at(Vec3 local) const noexcept;
     // Conservative cell occupancy, covering both voxel rows for a fractional Y.
     bool intersects_cell(Vec3 world_cell) const noexcept;
     // Ray uses world coordinates and parametric distance: point=origin+t*dir.
     std::optional<EntityRayHit> trace(EntityPoint ray_origin,EntityPoint dir,double max_distance) const;
 private:
+    struct DenseLocalGrid {
+        Vec3 min{};
+        int sx=0, sy=0, sz=0;
+        std::vector<Voxel> voxels;
+    };
+    void build_dense_grid();
+    void update_world_bounds() noexcept;
+
     std::uint64_t id_=0,revision_=0;
     Vec3 origin_{},min_{},max_{};
+    Vec3 world_min_{},world_max_{};
     double offset_y_=0;
     std::optional<std::pair<Vec3,double>> initial_pose_;
     std::shared_ptr<const VoxelBody::Cells> cells_;
+    std::shared_ptr<const DenseLocalGrid> dense_grid_;
     std::optional<RotationPivot> rotation_;
     double angle_=0;
     std::shared_ptr<const std::unordered_set<Vec3,Vec3Hash>> rotated_occupancy_;
     std::optional<EntityPose6D> pose6d_;
+    Mat3d rot6d_{};
+    Vec3d half_local6d_{0.5,0.5,0.5};
+    Vec3d half_world6d_{0.5,0.5,0.5};
 };
 }

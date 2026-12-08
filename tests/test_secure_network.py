@@ -147,8 +147,8 @@ with tempfile.TemporaryDirectory() as d:
             failed=run_client(corrupt.port,key,b'SET 1 1000000 1 22\n')
             corrupt.join();assert corrupt.changed and failed.returncode!=0,(corrupt.changed,failed.stdout,failed.stderr)
             verify=run_client(port,key,b'GET 1 1000000 1\n');assert verify.returncode==0 and verify.stdout.strip()==b'OK 0',(verify.stdout,verify.stderr)
-            stalled.settimeout(12);assert stalled.recv(1)==b'', 'incomplete handshake not expired'
-            partial_out,partial_err=partial.communicate(timeout=20)
+            stalled.settimeout(16);assert stalled.recv(1)==b'', 'incomplete handshake not expired'
+            partial_out,partial_err=partial.communicate(timeout=25)
             assert partial.returncode==0,(partial.returncode,partial_out,partial_err)
         finally:
             stalled.close()

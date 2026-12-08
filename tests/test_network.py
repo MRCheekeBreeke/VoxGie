@@ -72,8 +72,10 @@ with tempfile.TemporaryDirectory() as directory:
             assert request('STATE_ENTITY 1 2 3')=='ERR join'
         with socket.create_connection(('127.0.0.1', pn), timeout=2) as lamp:
             lamp.settimeout(3); f=lamp.makefile('rb')
-            lamp.sendall(b'PLACE 15 1000000 16 22\nPLACE 15 1000000 16 23\nPLACE 16 1000000 16 24\nPLACE 17 1000000 16 3\nGET 15 1000000 16\nGET 16 1000000 16\n')
-            assert [f.readline() for _ in range(6)] == [b'OK\n', b'ERR occupied\n', b'OK\n', b'ERR material\n', b'OK 22\n', b'OK 24\n']
+            lamp.sendall(b'PLACE 15 1000000 16 22\nPLACE 15 1000000 16 23\nPLACE 16 1000000 16 24\nPLACE 17 1000000 16 3\nPLACE 18 1000000 16 0\nPLACE 18 1000000 16 38\nGET 15 1000000 16\nGET 16 1000000 16\nGET 17 1000000 16\n')
+            assert [f.readline() for _ in range(9)] == [b'OK\n', b'ERR occupied\n', b'OK\n', b'OK\n', b'ERR material\n', b'ERR material\n', b'OK 22\n', b'OK 24\n', b'OK 3\n']
+            lamp.sendall(b'PLACE 40 1000000 40 35 2\nGET 42 1000000 40\nGET 43 1000000 40\nPLACE 40 1000000 40 35 11\n')
+            assert [f.readline() for _ in range(4)] == [b'OK\n', b'OK 35\n', b'OK 0\n', b'ERR radius\n']
         with socket.create_connection(('127.0.0.1', pn), timeout=2) as palette:
             palette.settimeout(3); f=palette.makefile('rb')
             for material in range(4,25):
@@ -81,8 +83,9 @@ with tempfile.TemporaryDirectory() as directory:
             palette.sendall(b'SET 0 -1000000 0 0\n'); assert f.readline()==b'OK\n'
         with socket.create_connection(('127.0.0.1', pn), timeout=2) as editor:
             editor.settimeout(3); f=editor.makefile('rb')
-            editor.sendall(b'BREAK 15 -100 15 2\nGET 17 -100 15\nGET 18 -100 15\nBREAK 0 0 0 6\n')
-            assert f.readline()==b'OK 33\n'; assert f.readline()==b'OK 0\n'; assert f.readline()==b'OK 3\n'; assert f.readline()==b'ERR radius\n'
+            editor.sendall(b'BREAK 15 -100 15 2\nGET 17 -100 15\nGET 18 -100 15\nBREAK 0 -200 0 10\nBREAK 0 0 0 11\n')
+            assert f.readline()==b'OK 33\n'; assert f.readline()==b'OK 0\n'; assert f.readline()==b'OK 3\n'
+            assert f.readline().startswith(b'OK '); assert f.readline()==b'ERR radius\n'
         with socket.create_connection(('127.0.0.1', pn), timeout=2) as bad:
             bad.settimeout(2); bad.sendall(b'x' * 257)
             assert bad.recv(1) == b''

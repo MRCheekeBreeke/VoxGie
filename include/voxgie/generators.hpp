@@ -56,6 +56,7 @@ inline constexpr int realistic_sky_top = 89600;
 EarthColumn sample_realistic_column(std::int64_t x, std::int64_t z, std::uint64_t seed = 0) noexcept;
 EarthColumn cached_realistic_column(std::int64_t x, std::int64_t z, std::uint64_t seed = 0) noexcept;
 EarthColumn sample_realistic_column_fast(std::int64_t x, std::int64_t z, std::uint64_t seed = 0) noexcept;
+EarthColumn sample_realistic_lod_cell(std::int64_t wx0, std::int64_t wz0, std::int64_t s, std::uint64_t seed = 0) noexcept;
 Biome sample_realistic_biome_3d(Vec3 pos, std::uint64_t seed = 0) noexcept;
 std::array<float, 3> realistic_grass_tint(std::int64_t x, std::int64_t z, std::uint64_t seed = 0) noexcept;
 Voxel sample_realistic_voxel(const EarthColumn& col, std::int64_t x, std::int64_t y, std::int64_t z,

@@ -11,6 +11,7 @@ namespace voxgie {
 class Scene {
 public:
     Scene(World& world,Storage& storage,bool physics_enabled=true);
+    ~Scene();
     std::string break_blocks(Vec3 centre,int radius,bool include_bodies=true);
     // Entity-local edit: id/revision guard against editing a stale or replaced
     // geometry while it moves. Does not damage terrain or other entities.
@@ -21,6 +22,7 @@ public:
     bool rigid6d_mode() const noexcept {return rigid6d_mode_;}
     void set_player_actors(std::vector<PlayerActor6D> actors);
     void notify_voxel_placed(Vec3 pos);
+    void notify_region_placed(Vec3 centre,int radius);
     void wake_region(Vec3 centre,int radius=2);
     bool tick(double dt,const std::function<bool(Vec3)>& external_blocked,bool angular_enabled=false,std::size_t max_angular_voxels=VoxelBody::max_rotating_voxels);
     bool step_player_footprint(double old_x,double old_y,double old_z,double new_x,double new_y,double new_z,bool& right_foot);
@@ -31,23 +33,27 @@ public:
     bool physics_enabled() const noexcept {return physics_enabled_;}
     bool has_bodies() const noexcept {return !bodies_.empty();}
     bool has_activity() const noexcept;
+    std::uint64_t entity_list_epoch() const noexcept {return entity_list_epoch_;}
     const std::vector<StoredBody>& bodies() const noexcept {return bodies_;}
     const BodyCollider6D& body_collider_6d(const StoredBody& b);
 private:
     World& world_;Storage& storage_;bool physics_enabled_;
     bool rigid6d_mode_=false;
+    std::uint64_t entity_list_epoch_=1;
     std::vector<StoredBody> bodies_;
     std::vector<PlayerActor6D> player_actors_;
     std::uint64_t next_id_=1;
     bool dirty_=false;
     std::size_t grain_cursor_=0,rotation_cursor_=0,load_cursor_=0;
-    std::unordered_map<std::uint64_t,std::uint64_t> next_topple_,next_load_check_;
+    std::unordered_map<std::uint64_t,std::uint64_t> next_topple_,next_load_check_,next_canopy_crush_;
     // Transient impacts wait their turn for the bounded structural solver.
     std::unordered_map<std::uint64_t,std::uint32_t> pending_impacts_;
     std::unordered_map<std::uint64_t,std::uint64_t> impact_energy_spent_;
     struct BodyDynamics {double omega=0.0;double tilted_vy=0.0;double tilted_fall_accum=0.0;};
     std::unordered_map<std::uint64_t,BodyDynamics> body_dynamics_;
+    struct GrainKinematics {float speed=0.0f;float accum=0.0f;};
     std::unordered_set<Vec3,Vec3Hash> active_grains_;
+    std::unordered_map<Vec3,GrainKinematics,Vec3Hash> grain_kinematics_;
     std::size_t last_grain_count_=0;
     bool grains_seeded_=false;
     std::unordered_set<Vec3,Vec3Hash> soil_slump_frontier_;

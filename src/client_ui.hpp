@@ -504,9 +504,9 @@ void draw_voxgie_hero(SDL_Renderer* r, int y, double t, std::string_view splash_
     text(r, tx, y, title, sc, {168, 246, shimmer, 255});
 
     // Version badge pill on the upper-left shoulder of the logo
-    rect(r, tx - 52, y + 4, 44, 15, {18, 42, 48, 225});
-    rect_outline(r, tx - 52, y + 4, 44, 15, {88, 172, 148, 195});
-    text_centered(r, tx - 52, 44, y + 8, "0.0.6", 1, {178, 238, 210, 255});
+    rect(r, tx - 58, y + 4, 50, 15, {18, 42, 48, 225});
+    rect_outline(r, tx - 58, y + 4, 50, 15, {88, 172, 148, 195});
+    text_centered(r, tx - 58, 50, y + 8, "0.0.7b", 1, {178, 238, 210, 255});
 
     // Classic voxel-sandbox tilted pulsing splash near the right side of the logo!
     if (show_splash && !splash_text.empty()) {
@@ -522,33 +522,23 @@ void draw_voxgie_hero(SDL_Renderer* r, int y, double t, std::string_view splash_
     }
 }
 
-// Refined high-contrast crosshair with 1px dark outline + subtle target brackets when aiming at a voxel
+// Compact, unobtrusive 9x9 crosshair with subtle 1px dark contrast shadow
 void draw_hud_crosshair(SDL_Renderer* r, bool has_target, bool is_entity_target) {
     const int cx = 480, cy = 270;
-    const SDL_Color arm_col = is_entity_target ? SDL_Color{255, 224, 118, 235}
-                            : has_target       ? SDL_Color{235, 255, 242, 235}
-                                               : SDL_Color{225, 238, 232, 195};
-    const SDL_Color out_col{6, 12, 16, 185};
-    // 4 crisp arms with 3px open center gap so the aimed voxel stays unobstructed
-    rect(r, cx - 9, cy - 2, 6, 4, out_col);
-    rect(r, cx + 3, cy - 2, 6, 4, out_col);
-    rect(r, cx - 2, cy - 9, 4, 6, out_col);
-    rect(r, cx - 2, cy + 3, 4, 6, out_col);
+    const SDL_Color arm_col = is_entity_target ? SDL_Color{255, 224, 118, 220}
+                            : has_target       ? SDL_Color{240, 255, 245, 215}
+                                               : SDL_Color{225, 238, 232, 180};
+    const SDL_Color out_col{6, 12, 16, 145};
+    rect(r, cx - 5, cy - 1, 4, 3, out_col);
+    rect(r, cx + 2, cy - 1, 4, 3, out_col);
+    rect(r, cx - 1, cy - 5, 3, 4, out_col);
+    rect(r, cx - 1, cy + 2, 3, 4, out_col);
 
-    rect(r, cx - 8, cy - 1, 5, 2, arm_col);
-    rect(r, cx + 3, cy - 1, 5, 2, arm_col);
-    rect(r, cx - 1, cy - 8, 2, 5, arm_col);
-    rect(r, cx - 1, cy + 3, 2, 5, arm_col);
-    rect(r, cx - 1, cy - 1, 2, 2, {255, 255, 255, 165});
-
-    if (has_target) {
-        const SDL_Color br = is_entity_target ? SDL_Color{255, 212, 98, 175} : SDL_Color{136, 238, 184, 150};
-        // Subtle 4-corner framing brackets
-        rect(r, cx - 12, cy - 12, 4, 1, br); rect(r, cx - 12, cy - 12, 1, 4, br);
-        rect(r, cx + 9,  cy - 12, 4, 1, br); rect(r, cx + 12, cy - 12, 1, 4, br);
-        rect(r, cx - 12, cy + 12, 4, 1, br); rect(r, cx - 12, cy + 9,  1, 4, br);
-        rect(r, cx + 9,  cy + 12, 4, 1, br); rect(r, cx + 12, cy + 9,  1, 4, br);
-    }
+    rect(r, cx - 4, cy, 3, 1, arm_col);
+    rect(r, cx + 2, cy, 3, 1, arm_col);
+    rect(r, cx, cy - 4, 1, 3, arm_col);
+    rect(r, cx, cy + 2, 1, 3, arm_col);
+    rect(r, cx, cy, 1, 1, {255, 255, 255, 190});
 }
 
 bool valid_world_title_input(std::string_view s) noexcept {

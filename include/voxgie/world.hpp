@@ -16,7 +16,8 @@ inline constexpr double voxel_meters = 0.10;
 // Horizontal & vertical 64-bit world domain: 2^39 chunks per axis (±2^42 voxels = ±439,804.65 km),
 // keeping 64-bit integer arithmetic and IEEE-754 53-bit double sub-voxel physics 100% exact.
 inline constexpr std::int64_t world_chunks = std::int64_t{1} << 39;
-inline constexpr std::size_t change_history_limit = 1024;
+inline constexpr std::size_t change_history_limit = 8192;
+inline constexpr int max_brush_radius = 10;
 inline constexpr std::int64_t coordinate_limit = world_chunks * chunk_edge / 2;
 inline constexpr std::int64_t vertical_coordinate_limit = std::int64_t{1} << 42;
 inline constexpr std::int64_t vertical_chunk_limit = vertical_coordinate_limit / chunk_edge;
@@ -151,6 +152,10 @@ public:
     // Conservative fixed support for intact deep generated terrain. This is
     // a temporary boundary condition, not a stress/strength model.
     bool is_ground_anchor(Vec3 p,Voxel current) const noexcept;
+    // Fast boundary check for an unedited chunk in 6-DOF mode: any intact natural
+    // terrain voxel up to the column ground height is supported by the planet below.
+    bool is_intact_ground_anchor(Vec3 p,Voxel current) const noexcept;
+    const Chunk& chunk_ref(Vec3 c) const;
     // Client view overlays separate simulated bodies without writing them into
     // terrain. Storage and simulation always use get()/chunk(), not this view.
     Voxel view_get(Vec3 p) const;
@@ -167,6 +172,7 @@ public:
     SkyOccluders compute_procedural_sky_layers(std::int64_t chunk_x,std::int64_t chunk_z) const;
     void store_sky_layers(std::int64_t chunk_x,std::int64_t chunk_z,const SkyOccluders& sky) const;
     void set_body_overlay(const std::unordered_map<Vec3,Voxel,Vec3Hash>& cells,const std::unordered_set<Vec3,Vec3Hash>& occupancy);
+    void set_body_overlay(std::unordered_map<Vec3,Voxel,Vec3Hash>&& cells,std::unordered_set<Vec3,Vec3Hash>&& occupancy);
     bool has_body_voxel(Vec3 p) const { return body_occupancy_.contains(p); }
     const std::unordered_set<Vec3,Vec3Hash>& grains() const noexcept {return grains_;}
     const std::unordered_set<Vec3,Vec3Hash>& waters() const noexcept {return waters_;}

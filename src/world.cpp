@@ -2097,6 +2097,41 @@ bool World::is_ground_anchor(Vec3 p,Voxel current) const noexcept {
     Voxel generated=terrain_==TerrainVersion::legacy?generated_voxel(p):ground(p.y,h);
     return current==generated;
 }
+bool World::is_intact_ground_anchor(Vec3 p,Voxel current) const noexcept {
+    if(!valid_voxel_position(p) || current==air || current==water || is_grain(current) || is_water(current))return false;
+    const Voxel mv=material_of(current);
+    if(is_foliage(mv) || mv==oak_bark || mv==oak_wood || mv==spruce_bark || mv==spruce_wood ||
+       mv==pine_bark || mv==pine_wood || mv==birch_bark || mv==birch_wood || mv==maple_bark || mv==maple_wood) {
+        return false;
+    }
+    if(terrain_==TerrainVersion::flat) {
+        return p.y<=flat_ground_y && current==sample_flat_voxel(p.y);
+    }
+    if(terrain_==TerrainVersion::islands) {
+        if(p.y>islands_max_world_y || p.y<islands_min_world_y)return false;
+        const auto col=sample_island_column(p.x,p.z,seed_);
+        if(sample_island_voxel(col,p.x,p.y,p.z,seed_)!=current)return false;
+        return (col.lower.valid() && p.y>=col.lower.bot_y && p.y<=col.lower.top_y) ||
+               (col.upper.valid() && p.y>=col.upper.bot_y && p.y<=col.upper.top_y);
+    }
+    if(terrain_==TerrainVersion::realistic) {
+        if(p.y>realistic_sky_top)return false;
+        const auto col=cached_realistic_column(p.x,p.z,seed_);
+        if(p.y>std::int64_t(col.ground_y))return false;
+        return current==sample_realistic_voxel(col,p.x,p.y,p.z,p.y==std::int64_t(col.ground_y),seed_);
+    }
+    const auto sky_top=(terrain_==TerrainVersion::biomes)?std::int64_t{464}:std::int64_t{160};
+    if(p.y>sky_top)return false;
+    if(terrain_==TerrainVersion::biomes) {
+        const auto col=sample_earth_column(TerrainVersion::biomes,p.x,p.z);
+        if(p.y>std::int64_t(col.ground_y))return false;
+        return current==sample_earth_voxel(col,p.x,p.y,p.z,p.y==std::int64_t(col.ground_y));
+    }
+    const auto h=terrain_==TerrainVersion::legacy?height(p.x,p.z):natural_height(p.x,p.z,seed_);
+    if(p.y>std::int64_t(h))return false;
+    Voxel generated=terrain_==TerrainVersion::legacy?generated_voxel(p):ground(p.y,h);
+    return current==generated;
+}
 Voxel World::get(Vec3 p) const {
     auto a = address_of(p);
     auto it = chunks_.find(a.chunk);
@@ -2450,10 +2485,19 @@ std::optional<std::array<std::int64_t,256>> World::sky_occluders(std::int64_t x,
     auto result=sky_layers(x,z);if(!result)return std::nullopt;return result->all;
 }
 void World::set_body_overlay(const std::unordered_map<Vec3,Voxel,Vec3Hash>& cells,const std::unordered_set<Vec3,Vec3Hash>& occupancy) {
+    auto cells_copy=cells;
+    auto occ_copy=occupancy;
+    set_body_overlay(std::move(cells_copy),std::move(occ_copy));
+}
+void World::set_body_overlay(std::unordered_map<Vec3,Voxel,Vec3Hash>&& cells,std::unordered_set<Vec3,Vec3Hash>&& occupancy) {
+    if(overlay_.empty() && cells.empty()) {
+        body_occupancy_=std::move(occupancy);
+        return;
+    }
     std::unordered_set<Vec3,Vec3Hash> dirty;
     for(auto [p,v]:overlay_) {auto it=cells.find(p);if(it==cells.end() || it->second!=v)dirty.insert(address_of(p).chunk);}
     for(auto [p,v]:cells) {auto it=overlay_.find(p);if(it==overlay_.end() || it->second!=v)dirty.insert(address_of(p).chunk);}
-    overlay_=cells;body_occupancy_=occupancy;overlay_chunks_.clear();overlay_columns_.clear();
+    overlay_=std::move(cells);body_occupancy_=std::move(occupancy);overlay_chunks_.clear();overlay_columns_.clear();
     for(auto [p,v]:overlay_) {auto a=address_of(p);overlay_chunks_[a.chunk].emplace_back(index(a.x,a.y,a.z),v);}
     for(const auto& [c,values]:overlay_chunks_) {(void)values;overlay_columns_[{c.x,0,c.z}].push_back(c.y);}
     for(auto c:dirty){++revisions_[c];record_change(c);}
@@ -2480,16 +2524,31 @@ bool World::load_chunk(Vec3 c, const Chunk& data) {
     if (!valid_chunk_position(c) || !can_modify(c) ||
         std::any_of(data.begin(), data.end(), [](Voxel v) { return !valid_stored_voxel(v); })) return false;
     auto old=chunks_.find(c);
-    auto pos=[&](std::size_t i) {return Vec3{c.x*16+std::int64_t(i%16),c.y*16+std::int64_t(i/256),c.z*16+std::int64_t((i/16)%16)};};
-    if(old!=chunks_.end())for(std::size_t i=0;i<chunk_volume;++i) {
-        auto v=old->second[i];if(is_grain(v))grains_.erase(pos(i));
-        if(is_water(v)){waters_.erase(pos(i));water_units_-=water_amount(v);}
-    }
-    if(old==chunks_.end())modified_columns_[{c.x,0,c.z}].push_back(c.y);
-    chunks_[c] = data;
-    for(std::size_t i=0;i<chunk_volume;++i) {
-        auto v=data[i];if(is_grain(v))grains_.insert(pos(i));
-        if(is_water(v)){waters_.insert(pos(i));water_units_+=water_amount(v);}
+    const std::int64_t bx=c.x*16, by=c.y*16, bz=c.z*16;
+    auto pos=[bx,by,bz](std::size_t i) noexcept {
+        return Vec3{bx+std::int64_t(i&15u),by+std::int64_t(i>>8),bz+std::int64_t((i>>4)&15u)};
+    };
+    if(old!=chunks_.end()) {
+        Chunk& dst=old->second;
+        for(std::size_t i=0;i<chunk_volume;++i) {
+            const Voxel ov=dst[i], nv=data[i];
+            if(ov==nv)continue;
+            const Vec3 p=pos(i);
+            if(is_grain(ov))grains_.erase(p);
+            if(is_water(ov)){waters_.erase(p);water_units_-=water_amount(ov);}
+            if(is_grain(nv))grains_.insert(p);
+            if(is_water(nv)){waters_.insert(p);water_units_+=water_amount(nv);}
+            dst[i]=nv;
+        }
+    } else {
+        modified_columns_[{c.x,0,c.z}].push_back(c.y);
+        chunks_.emplace(c,data);
+        for(std::size_t i=0;i<chunk_volume;++i) {
+            const Voxel nv=data[i];
+            if(nv==air)continue;
+            if(is_grain(nv))grains_.insert(pos(i));
+            else if(is_water(nv)){waters_.insert(pos(i));water_units_+=water_amount(nv);}
+        }
     }
     ++revisions_[c]; record_change(c);record_terrain_change(c);
     return true;
@@ -2522,7 +2581,7 @@ std::uint64_t World::revision(Vec3 c) const noexcept {
 Chunk World::generate_procedural_chunk(Vec3 c) const {
     return generate_chunk(c);
 }
-Chunk World::chunk(Vec3 c) const {
+const Chunk& World::chunk_ref(Vec3 c) const {
     auto it = chunks_.find(c);
     if (it != chunks_.end()) return it->second;
     constexpr std::size_t gen_cache_mask = 2047u;
@@ -2537,5 +2596,8 @@ Chunk World::chunk(Vec3 c) const {
     slot.coord = c;
     slot.valid = true;
     return slot.blocks;
+}
+Chunk World::chunk(Vec3 c) const {
+    return chunk_ref(c);
 }
 }
