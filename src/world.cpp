@@ -1113,7 +1113,8 @@ BiomeTreePlan plan_biome_tree(std::int64_t gx, std::int64_t gz,
         sample_foot_heights(x, z + 4, pz_gy, pz_wy);
         if (pz_wy > pz_gy || std::abs(pz_gy - nz_gy) > max_foot_diff) return out;
 
-        // Canopy cliff-clearance check in realistic mode: prevent wide crowns from growing right into sheer rock walls!
+        // Canopy cliff-clearance & solid cave-roof check in realistic mode:
+        // prevent wide crowns from growing into sheer rock walls AND never spawn floating trees over cave portals!
         if (is_real) {
             int cx_neg = 0, cx_pos = 0, cz_neg = 0, cz_pos = 0, dummy_w = 0;
             sample_foot_heights(x - 18, z, cx_neg, dummy_w);
@@ -1123,6 +1124,20 @@ BiomeTreePlan plan_biome_tree(std::int64_t gx, std::int64_t gz,
             const int max_wall_rise = 34;
             if (cx_neg - ground_y > max_wall_rise || cx_pos - ground_y > max_wall_rise ||
                 cz_neg - ground_y > max_wall_rise || cz_pos - ground_y > max_wall_rise) {
+                return out;
+            }
+            auto has_solid_terrain = [&](std::int64_t rx, int ry, std::int64_t rz) noexcept {
+                const auto rcol = cached_realistic_column(
+                    std::clamp(rx, -coordinate_limit, coordinate_limit - 1),
+                    std::clamp(rz, -coordinate_limit, coordinate_limit - 1), wseed);
+                return is_solid_material(sample_realistic_voxel(rcol, rx, ry, rz, false, wseed));
+            };
+            if (!has_solid_terrain(x, ground_y, z) ||
+                !has_solid_terrain(x, ground_y - 3, z) ||
+                !has_solid_terrain(x - 4, nx_gy, z) ||
+                !has_solid_terrain(x + 4, px_gy, z) ||
+                !has_solid_terrain(x, nz_gy, z - 4) ||
+                !has_solid_terrain(x, pz_gy, z + 4)) {
                 return out;
             }
         }
@@ -1211,14 +1226,14 @@ BiomeTreePlan plan_biome_tree(std::int64_t gx, std::int64_t gz,
 
         // Conditional leafless deadwood snags driven by climate, drought, volcanism, waterlogging & treeline stress:
         const unsigned dead_roll = unsigned((mix(choice ^ 0xDEAD5EEDULL) >> 16) % 1000u);
-        unsigned dead_permille = 35u; // ~3.5% natural ancient forest snags
+        unsigned dead_permille = 32u; // ~3.2% natural ancient forest snags
         if (biome == Biome::dead_forest) dead_permille = 880u;
         else if (biome == Biome::volcanic_wastes || biome == Biome::desert || biome == Biome::red_desert) dead_permille = 1000u;
         else if (biome == Biome::badlands) dead_permille = 560u;
-        else if (biome == Biome::tundra || (biome == Biome::alpine && ground_y > 8600)) dead_permille = 190u;
-        else if (biome == Biome::savanna || biome == Biome::steppe || biome == Biome::shrubland) dead_permille = 135u;
-        else if (biome == Biome::wetland || biome == Biome::willow_fen) dead_permille = 115u;
-        else if (biome == Biome::oasis || biome == Biome::cherry_blossom_grove) dead_permille = 15u;
+        else if (biome == Biome::tundra || (biome == Biome::alpine && ground_y > 8600)) dead_permille = 92u;
+        else if (biome == Biome::savanna || biome == Biome::steppe || biome == Biome::shrubland) dead_permille = 120u;
+        else if (biome == Biome::wetland || biome == Biome::willow_fen) dead_permille = 105u;
+        else if (biome == Biome::oasis || biome == Biome::cherry_blossom_grove) dead_permille = 12u;
         is_dead = (dead_roll < dead_permille);
     }
 
@@ -1358,6 +1373,11 @@ BiomeTreePlan plan_biome_tree(std::int64_t gx, std::int64_t gz,
     else if (species == 3 || species == 10) base_r *= 0.90;                 // spruce & larch
     if (trunks == 2) base_r *= 0.82;
     else if (trunks >= 3) base_r *= 0.72;
+    if (is_dead) {
+        // Ancient weathered snags have broken storm-snapped tops and sturdy flared root collars
+        h = std::max(14, int(std::llround(double(h) * (0.72 + 0.16 * trnd()))));
+        base_r = std::max(base_r * 1.15, 1.15);
+    }
     base_r = std::clamp(base_r, 0.80, 4.65);
 
     int crown_start = int(h * 0.38);
@@ -1742,9 +1762,20 @@ OrganicTree generate_biome_tree(std::int64_t gx, std::int64_t gz, std::uint64_t 
             tree.blocks.try_emplace(p, leaves);
         }
     };
+    auto weathered_snag_mat = [&](Vec3 p, bool is_core) noexcept -> Voxel {
+        if (!plan.dead) return is_core ? wood : bark;
+        if (is_core) return wood;
+        // Sun-bleached bark peeling streaks & shattered upper wood core give natural silver-ochre snag relief:
+        const std::uint64_t hsh = mix(static_cast<std::uint64_t>(p.x * 73856093LL) ^
+                                      static_cast<std::uint64_t>((p.y >> 2) * 19349663LL) ^
+                                      static_cast<std::uint64_t>(p.z * 83492791LL));
+        const bool upper_shatter = (p.y - base) > int(plan.height * 0.72);
+        if (upper_shatter ? ((hsh & 7u) < 5u) : ((hsh & 7u) < 3u)) return wood;
+        return bark;
+    };
     auto paint_disk = [&](Vec3 c, double r) {
         if (r < 0.95) {
-            put_wood(c, bark);
+            put_wood(c, weathered_snag_mat(c, false));
             return;
         }
         const int ir = int(std::ceil(r));
@@ -1755,7 +1786,8 @@ OrganicTree generate_biome_tree(std::int64_t gx, std::int64_t gz, std::uint64_t 
             for (int dx = -ir; dx <= ir; ++dx) {
                 const double d2 = double(dx * dx + dz * dz);
                 if (d2 > r2) continue;
-                put_wood({c.x + dx, c.y, c.z + dz}, (r >= 1.45 && d2 < core_r2) ? wood : bark);
+                const Vec3 wp{c.x + dx, c.y, c.z + dz};
+                put_wood(wp, weathered_snag_mat(wp, r >= 1.45 && d2 < core_r2));
             }
         }
     };
@@ -1922,6 +1954,14 @@ OrganicTree generate_biome_tree(std::int64_t gx, std::int64_t gz, std::uint64_t 
             return std::clamp<std::int64_t>(target_y, std::int64_t(gh - 6), std::int64_t(ground_y + 5));
         };
 
+        auto solid_root_ground = [&](std::int64_t rx, int gh, std::int64_t rz) noexcept {
+            if (version != TerrainVersion::realistic) return true;
+            const auto rcol = cached_realistic_column(
+                std::clamp(rx, -coordinate_limit, coordinate_limit - 1),
+                std::clamp(rz, -coordinate_limit, coordinate_limit - 1), wseed);
+            return is_solid_material(sample_realistic_voxel(rcol, rx, gh, rz, false, wseed));
+        };
+
         for (int ri = 0; ri < root_count; ++ri) {
             const double ang = root_ang0 + tau * (double(ri) / double(root_count)) + (rnd() - 0.5) * 0.48;
             const double ca = std::cos(ang), sa = std::sin(ang);
@@ -1948,6 +1988,10 @@ OrganicTree generate_biome_tree(std::int64_t gx, std::int64_t gz, std::uint64_t 
             const std::int64_t x1 = x + std::int64_t(std::llround(ca * d1));
             const std::int64_t z1 = z + std::int64_t(std::llround(sa * d1));
             const int gh1 = terrain_ground_height(version, x1, z1, wseed);
+            if (!solid_root_ground(x1, gh1, z1)) {
+                step_disk(cur, {x, ground_y - 2, z}, r_start);
+                continue;
+            }
             const std::int64_t y1 = clamp_soil_y(x1, z1, surface_exposed ? (gh1 + 1 + (plan.height >= 80 ? 1 : 0)) : gh1);
             step_disk(cur, {x1, y1, z1}, r_start);
             max_root_y = std::max(max_root_y, cur.y);
@@ -1958,6 +2002,10 @@ OrganicTree generate_biome_tree(std::int64_t gx, std::int64_t gz, std::uint64_t 
             const std::int64_t x2 = x + std::int64_t(std::llround(ca * d2 + cp * wiggle));
             const std::int64_t z2 = z + std::int64_t(std::llround(sa * d2 + sp * wiggle));
             const int gh2 = terrain_ground_height(version, x2, z2, wseed);
+            if (!solid_root_ground(x2, gh2, z2)) {
+                step_disk(cur, {x1, gh1 - 3, z1}, 0.70);
+                continue;
+            }
             const std::int64_t y2 = clamp_soil_y(x2, z2, surface_exposed ? (gh2 + (rnd() < 0.55 ? 1 : 0)) : (gh2 - 2));
             step_disk(cur, {x2, y2, z2}, std::max(0.70, r_start * 0.68));
             max_root_y = std::max(max_root_y, cur.y);
@@ -1967,6 +2015,10 @@ OrganicTree generate_biome_tree(std::int64_t gx, std::int64_t gz, std::uint64_t 
             const std::int64_t x3 = x + std::int64_t(std::llround(ca * total_len + cp * wiggle * 1.3));
             const std::int64_t z3 = z + std::int64_t(std::llround(sa * total_len + sp * wiggle * 1.3));
             const int gh3 = terrain_ground_height(version, x3, z3, wseed);
+            if (!solid_root_ground(x3, gh3, z3)) {
+                step_disk(cur, {x2, gh2 - 3, z2}, 0.70);
+                continue;
+            }
             const std::int64_t y3 = clamp_soil_y(x3, z3, gh3 - under_depth);
             step_disk(cur, {x3, y3, z3}, 0.70);
             max_root_y = std::max(max_root_y, cur.y);
@@ -2035,6 +2087,100 @@ OrganicTree generate_biome_tree(std::int64_t gx, std::int64_t gz, std::uint64_t 
                     const Vec3 st = bt.spine[std::size_t(sy)];
                     step_branch_line(st, {st.x + std::int64_t(std::llround(std::cos(sa) * slen)), st.y, st.z + std::int64_t(std::llround(std::sin(sa) * slen))}, 1);
                 }
+            }
+
+            if (plan.dead) {
+                // NATURAL WEATHERED CONIFER SNAG: irregular storm-snapped top, sparse asymmetric gnarled skeletal limbs,
+                // sun-bleached silver-ochre deadwood splinters & wide vertical spacing so AO stays crisp and bright!
+                const int snag_first = std::max(5, int(hk * 0.24));
+                const int snag_step = std::max(5, whorl_step * 2 - 1);
+                const double snag_span = std::clamp(hk * 0.22 + 2.2, 4.0, 17.5) * (tk == 0 ? 1.0 : 0.78);
+                double prev_ang = rnd() * tau;
+
+                for (int y = snag_first; y <= hk - 3; y += snag_step) {
+                    const double frac = std::clamp(double(hk - y) / double(std::max(1, hk - snag_first)), 0.0, 1.0);
+                    const Vec3 start = bt.spine[std::size_t(y)];
+                    const int limb_cnt = 1 + int(rnd() * (frac > 0.35 ? 2.6 : 1.8)); // 1..3 asymmetric limbs per node
+                    prev_ang += 2.15 + (rnd() - 0.5) * 0.75; // golden-angle spiral avoids uniform spokes
+
+                    for (int b = 0; b < limb_cnt; ++b) {
+                        const double a = prev_ang + b * (2.35 + (rnd() - 0.5) * 0.65);
+                        const double ca = std::cos(a), sa = std::sin(a);
+                        const double pa = a + 1.57079632679;
+                        const double cpa = std::cos(pa), spa = std::sin(pa);
+                        const bool broken_stub = (b == limb_cnt - 1 && limb_cnt >= 2 && rnd() < 0.48);
+                        const int len = broken_stub
+                            ? (2 + int(rnd() * 2.4))
+                            : std::max(3, int(std::llround(snag_span * (0.42 + 0.58 * std::pow(frac, 0.72)) * (0.76 + 0.36 * rnd()))));
+                        const int arch_up = (frac < 0.32) ? 1 : 0;
+                        const int droop = broken_stub ? 0 : std::max(1, len / 4);
+                        const double crook = (rnd() - 0.5) * (len * 0.28);
+
+                        const Vec3 mid = clamp_goal({
+                            start.x + std::int64_t(std::llround(ca * (len * 0.52) + cpa * (crook * 0.5))),
+                            start.y + arch_up - droop / 3,
+                            start.z + std::int64_t(std::llround(sa * (len * 0.52) + spa * (crook * 0.5)))
+                        });
+                        const Vec3 end = clamp_goal({
+                            start.x + std::int64_t(std::llround(ca * len + cpa * crook)),
+                            start.y + arch_up - droop,
+                            start.z + std::int64_t(std::llround(sa * len + spa * crook))
+                        });
+
+                        auto trace_snag_seg = [&](Vec3 s0, Vec3 s1, bool bleached_tip) {
+                            Vec3 c = s0;
+                            const int st = int(std::max({std::abs(s1.x - s0.x), std::abs(s1.y - s0.y), std::abs(s1.z - s0.z)}));
+                            for (int i = 1; i <= st; ++i) {
+                                const double f = double(i) / double(st);
+                                const Vec3 g{
+                                    s0.x + std::int64_t(std::llround(double(s1.x - s0.x) * f)),
+                                    s0.y + std::int64_t(std::llround(double(s1.y - s0.y) * f)),
+                                    s0.z + std::int64_t(std::llround(double(s1.z - s0.z) * f))
+                                };
+                                const Voxel m = (bleached_tip && i * 2 >= st) ? wood : weathered_snag_mat(g, false);
+                                while (c.x != g.x) { c.x += (c.x < g.x ? 1 : -1); put_wood(c, m); }
+                                while (c.y != g.y) { c.y += (c.y < g.y ? 1 : -1); put_wood(c, m); }
+                                while (c.z != g.z) { c.z += (c.z < g.z ? 1 : -1); put_wood(c, m); }
+                            }
+                        };
+
+                        trace_snag_seg(start, mid, broken_stub);
+                        if (!broken_stub) {
+                            trace_snag_seg(mid, end, true);
+                            if (len >= 5 && rnd() < 0.72) {
+                                const double fa = a + (rnd() < 0.5 ? 0.68 : -0.68);
+                                const int flen = std::max(2, len / 3);
+                                const Vec3 fork_end = clamp_goal({
+                                    mid.x + std::int64_t(std::llround(std::cos(fa) * flen)),
+                                    mid.y - (rnd() < 0.65 ? 1 : 0),
+                                    mid.z + std::int64_t(std::llround(std::sin(fa) * flen))
+                                });
+                                trace_snag_seg(mid, fork_end, true);
+                                tree.branch_levels = std::max(tree.branch_levels, 3);
+                            }
+                        }
+                        tree.branch_levels = std::max(tree.branch_levels, 2);
+                    }
+                }
+                // Storm-shattered jagged wood-splinter crown instead of an unnatural needle-straight spire!
+                const Vec3 apex = bt.spine.back();
+                const double split_a = rnd() * tau;
+                const int jag1 = 1 + int(rnd() * 2.0);
+                for (int sy = 0; sy <= jag1; ++sy) {
+                    put_wood(clamp_goal({
+                        apex.x + (sy == jag1 ? std::int64_t(std::llround(std::cos(split_a))) : 0),
+                        apex.y + sy,
+                        apex.z + (sy == jag1 ? std::int64_t(std::llround(std::sin(split_a))) : 0)
+                    }), wood);
+                }
+                if (bt.base_r >= 1.25) {
+                    put_wood(clamp_goal({
+                        apex.x - std::int64_t(std::llround(std::cos(split_a))),
+                        apex.y,
+                        apex.z - std::int64_t(std::llround(std::sin(split_a)))
+                    }), wood);
+                }
+                continue;
             }
 
             for (int y = first; y <= hk - 2; y += whorl_step) {
@@ -2502,6 +2648,10 @@ BushPlan plan_world_bush(std::int64_t bx, std::int64_t bz, std::uint64_t wseed, 
     if (wy_m > ny_m) return out;
     sample_realistic_heights_only(x + 2, z, wseed, ny_p, wy_p);
     if (wy_p > ny_p || std::abs(ny_p - ny_m) > 8) return out;
+    if (!is_solid_material(sample_realistic_voxel(col, x, col.ground_y, z, false, wseed)) ||
+        !is_solid_material(sample_realistic_voxel(col, x, col.ground_y - 2, z, false, wseed))) {
+        return out;
+    }
 
     const unsigned kind_roll = unsigned((mix(s ^ 0x55AA33CCULL) >> 12) % 100u);
     bool dead = false;

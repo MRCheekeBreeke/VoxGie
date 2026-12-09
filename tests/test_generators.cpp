@@ -517,6 +517,41 @@ int main() {
             CHECK(max_step_delta < 0.015f); // Smooth per-voxel gradient, never a sharp biome seam!
             CHECK(total_drift > 0.25f);     // Distinct regional color variation across 800 m!
         }
+
+        // Verify natural weathered deadwood conifer snags (mixed dead_bark + dead_wood, branching limbs)
+        // and guarantee trees never spawn floating above open cave portals!
+        {
+            constexpr std::uint64_t snag_seed = 6349226134030914243ULL;
+            bool verified_weathered_conifer_snag = false;
+            int checked_trees = 0;
+            for (std::int64_t gz = -24; gz <= 24; ++gz) {
+                for (std::int64_t gx = -24; gx <= 24; ++gx) {
+                    const auto td = describe_world_tree(TerrainVersion::realistic, gx, gz, snag_seed);
+                    if (!td.valid) continue;
+                    ++checked_trees;
+                    // Ground directly under every spawned tree trunk must be solid terrain (never cave air!):
+                    const auto tcol = cached_realistic_column(td.x, td.z, snag_seed);
+                    CHECK(is_solid_material(sample_realistic_voxel(tcol, td.x, td.base_y - 1, td.z, false, snag_seed)));
+                    if (td.dead && td.conical && !verified_weathered_conifer_snag) {
+                        const auto built = cached_world_tree(TerrainVersion::realistic, gx, gz, snag_seed);
+                        CHECK(built != nullptr && built->branch_levels >= 2);
+                        bool has_bark = false, has_bleached_wood = false;
+                        for (const auto& [ck, vec] : built->by_chunk) {
+                            (void)ck;
+                            for (const auto& [bi, mv] : vec) {
+                                (void)bi;
+                                if (mv == dead_bark) has_bark = true;
+                                if (mv == dead_wood) has_bleached_wood = true;
+                            }
+                        }
+                        CHECK(has_bark && has_bleached_wood);
+                        verified_weathered_conifer_snag = true;
+                    }
+                }
+            }
+            CHECK(checked_trees > 25);
+            CHECK(verified_weathered_conifer_snag);
+        }
     }
 
     std::cout << "All world generators, seeds, locked Custom preset, 3D biomes, caves, and Everest peaks verified\n";
