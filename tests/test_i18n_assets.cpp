@@ -3,6 +3,7 @@
 #include "voxgie/social.hpp"
 #include "voxgie/splashes.hpp"
 #include "voxgie/ui_glyphs.hpp"
+#include "voxgie/world_catalog.hpp"
 #include "../src/materials.hpp"
 #include <cstdint>
 #include <filesystem>
@@ -174,7 +175,9 @@ int main(int argc, char** argv) {
         loc.load(code, assets_dir);
         for (const char* ck : {"settings.clouds_off", "settings.clouds_fast", "settings.clouds_balanced", "settings.clouds_fancy",
                                "biome.dripstone_caverns", "biome.flooded_aquifers", "biome.obsidian_abyss",
-                               "biome.cloud_troposphere", "biome.stratosphere"}) {
+                               "biome.cloud_troposphere", "biome.stratosphere",
+                               "create.mode", "create.mode_creative", "create.mode_survival_alpha",
+                               "create.difficulty", "create.rules", "create.more_options", "create.done"}) {
             const std::string val = loc.str(ck);
             CHECK(!val.empty() && val != ck);
             for (std::size_t idx = 0; idx < val.size();) {
@@ -186,6 +189,20 @@ int main(int argc, char** argv) {
         const std::string sky1km_lbl = loc.biome_name(static_cast<std::uint8_t>(TerrainVersion::realistic), {0, 10200, 0}, 777777ULL);
         CHECK(!ground_lbl.empty() && !sky1km_lbl.empty() && ground_lbl != sky1km_lbl);
         CHECK(sky1km_lbl == loc.str("biome.cloud_troposphere"));
+    }
+
+    // 8. Verify WorldGameMode persistence in world.cfg (Survival [ALPHA] & Creative)
+    {
+        const auto wroot = std::filesystem::temp_directory_path() / "voxgie_world_mode_test";
+        std::error_code ec;
+        std::filesystem::remove_all(wroot, ec);
+        std::string err;
+        auto created = create_new_world(wroot, "Alpha Test", WorldGeneratorPreset::realistic, err, "12345", WorldGameMode::survival_alpha);
+        CHECK(created.has_value() && created->game_mode == WorldGameMode::survival_alpha);
+        touch_world_last_played(created->path, created->display_name);
+        const auto worlds = list_saved_worlds(wroot);
+        CHECK(worlds.size() == 1 && worlds[0].game_mode == WorldGameMode::survival_alpha);
+        std::filesystem::remove_all(wroot, ec);
     }
 
     std::cout << "All 6 languages, 33 3D biomes, 4 cloud modes, 12x12 CJK font, 63 PNG assets, splashes, and resourcepack overrides verified\n";

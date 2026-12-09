@@ -74,7 +74,8 @@ bool read_world_cfg(const std::filesystem::path& dir,
                     std::string& out_name,
                     std::uint64_t& out_created,
                     std::uint64_t& out_played,
-                    std::uint64_t* out_seed = nullptr) {
+                    std::uint64_t* out_seed = nullptr,
+                    WorldGameMode* out_mode = nullptr) {
     std::ifstream in(dir / "world.cfg");
     if (!in) return false;
     std::string line;
@@ -91,6 +92,8 @@ bool read_world_cfg(const std::filesystem::path& dir,
             try { out_played = std::stoull(val); } catch (...) {}
         } else if (key == "seed" && out_seed) {
             try { *out_seed = std::stoull(val); } catch (...) {}
+        } else if (key == "game_mode" && out_mode) {
+            *out_mode = (val == "survival_alpha" || val == "1") ? WorldGameMode::survival_alpha : WorldGameMode::creative;
         }
     }
     return true;
@@ -100,12 +103,14 @@ bool write_world_cfg(const std::filesystem::path& dir,
                      std::string_view name,
                      std::uint64_t created_utc,
                      std::uint64_t played_utc,
-                     std::uint64_t seed) {
+                     std::uint64_t seed,
+                     WorldGameMode mode) {
     std::ofstream out(dir / "world.cfg", std::ios::binary | std::ios::trunc);
     if (!out) return false;
     out << "name_hex " << social_hex(name) << "\n"
         << "created_utc " << created_utc << "\n"
-        << "last_played_utc " << played_utc << "\n";
+        << "last_played_utc " << played_utc << "\n"
+        << "game_mode " << (mode == WorldGameMode::survival_alpha ? "survival_alpha" : "creative") << "\n";
     if (seed != 0) {
         out << "seed " << seed << "\n";
     }
@@ -130,7 +135,7 @@ WorldEntry inspect_world_dir(const std::filesystem::path& dir) {
     e.terrain_version = read_world_generator(dir, vgc_count > 0);
     e.preset = terrain_version_to_preset(e.terrain_version);
     std::uint64_t cfg_seed = 0;
-    (void)read_world_cfg(dir, e.display_name, e.created_utc, e.last_played_utc, &cfg_seed);
+    (void)read_world_cfg(dir, e.display_name, e.created_utc, e.last_played_utc, &cfg_seed, &e.game_mode);
     if (const auto sf = read_seed_file(dir)) {
         e.seed = *sf;
     } else {
@@ -185,7 +190,8 @@ std::optional<WorldEntry> create_new_world(const std::filesystem::path& worlds_r
                                            std::string_view display_name,
                                            WorldGeneratorPreset preset,
                                            std::string& error,
-                                           std::string_view seed_input) {
+                                           std::string_view seed_input,
+                                           WorldGameMode game_mode) {
     if (is_generator_preset_locked(preset)) {
         error = "Custom generator is locked";
         return std::nullopt;
@@ -227,7 +233,7 @@ std::optional<WorldEntry> create_new_world(const std::filesystem::path& worlds_r
     }
 
     const auto ts = now_unix_seconds();
-    if (!write_world_cfg(dir, clean_name, ts, ts, world_seed)) {
+    if (!write_world_cfg(dir, clean_name, ts, ts, world_seed, game_mode)) {
         error = "Cannot write world.cfg";
         return std::nullopt;
     }
@@ -241,11 +247,12 @@ void touch_world_last_played(const std::filesystem::path& world_dir,
     if (world_dir.empty() || !std::filesystem::is_directory(world_dir, ec)) return;
     std::string name = fallback_display_name.empty() ? world_dir.filename().string() : std::string(fallback_display_name);
     std::uint64_t created = 0, played = 0, seed = 0;
-    (void)read_world_cfg(world_dir, name, created, played, &seed);
+    WorldGameMode mode = WorldGameMode::creative;
+    (void)read_world_cfg(world_dir, name, created, played, &seed, &mode);
     if (const auto sf = read_seed_file(world_dir)) seed = *sf;
     const auto ts = now_unix_seconds();
     if (created == 0) created = ts;
-    (void)write_world_cfg(world_dir, name, created, ts, seed);
+    (void)write_world_cfg(world_dir, name, created, ts, seed, mode);
 }
 
 bool delete_saved_world(const std::filesystem::path& worlds_root,

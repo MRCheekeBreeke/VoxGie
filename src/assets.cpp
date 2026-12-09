@@ -565,30 +565,88 @@ bool MaterialAtlas::parse_materials_manifest(const std::filesystem::path& cfg_pa
         int id = 0, layer = 0;
         std::string slug, tex;
         if (!(iss >> id >> layer >> slug >> tex)) continue;
-        if (id < 1 || id > 250 || layer < 0 || layer >= int(kDefaultLayers)) continue;
-        parsed.push_back({static_cast<std::uint8_t>(id), static_cast<std::uint8_t>(layer), slug, tex});
+        if (id < 1 || id > int(max_voxel_id_limit) || layer < 0 || layer >= int(kMaxLayers)) continue;
+        parsed.push_back({static_cast<Voxel>(id), static_cast<std::uint16_t>(layer), slug, tex});
     }
     if (parsed.empty()) return false;
-    out = std::move(parsed);
+    // Merge/override on top of existing descriptors so base materials 1..63 stay intact
+    // even when a pack or mod manifest only appends new voxel IDs (e.g. 64..500)!
+    std::vector<MaterialDescriptor> merged = out.empty() ? default_descriptors() : out;
+    for (const auto& item : parsed) {
+        auto it = std::find_if(merged.begin(), merged.end(), [&](const MaterialDescriptor& d) {
+            return d.id == item.id;
+        });
+        if (it != merged.end()) *it = item;
+        else merged.push_back(item);
+    }
+    std::sort(merged.begin(), merged.end(), [](const MaterialDescriptor& a, const MaterialDescriptor& b) {
+        return a.id < b.id;
+    });
+    out = std::move(merged);
     return true;
 }
 
+void MaterialAtlas::rebuild_lookup_and_storage() {
+    std::size_t needed_layers = kDefaultLayers;
+    Voxel highest_id = max_material;
+    for (const auto& d : descriptors_) {
+        if (d.id > highest_id && d.id <= max_voxel_id_limit) highest_id = d.id;
+        if (std::size_t(d.layer) + 1u > needed_layers && std::size_t(d.layer) < kMaxLayers) {
+            needed_layers = std::size_t(d.layer) + 1u;
+        }
+    }
+    layers_ = needed_layers;
+    max_id_ = highest_id;
+    id_to_layer_.assign(std::size_t(max_id_) + 1u, 0u);
+    for (std::size_t i = 1; i <= max_id_; ++i) {
+        id_to_layer_[i] = static_cast<std::uint16_t>((i - 1u) < layers_ ? (i - 1u) : 2u);
+    }
+    for (const auto& d : descriptors_) {
+        if (d.id >= 1 && d.id <= max_id_ && std::size_t(d.layer) < layers_) {
+            id_to_layer_[d.id] = d.layer;
+        }
+    }
+    pixels_.resize(layers_ * kLayerPixels);
+    const std::size_t builtin_copy = std::min<std::size_t>(material_pixels.size(), pixels_.size());
+    std::copy_n(material_pixels.begin(), builtin_copy, pixels_.begin());
+    // Fill any extended layers (>= kDefaultLayers) with a clean procedural stone fallback until PNG loads
+    for (std::size_t l = kDefaultLayers; l < layers_; ++l) {
+        const std::uint32_t* stone_src = material_pixels.data() + 2u * kLayerPixels;
+        std::uint32_t* dst = pixels_.data() + l * kLayerPixels;
+        const std::uint32_t tint_r = 180u + std::uint32_t((l * 37u) % 70u);
+        const std::uint32_t tint_g = 180u + std::uint32_t((l * 53u) % 70u);
+        const std::uint32_t tint_b = 180u + std::uint32_t((l * 71u) % 70u);
+        for (std::size_t p = 0; p < kLayerPixels; ++p) {
+            const std::uint32_t sp = stone_src[p];
+            const std::uint32_t r = std::min<std::uint32_t>(255u, ((sp & 0xFFu) * tint_r) >> 8);
+            const std::uint32_t g = std::min<std::uint32_t>(255u, (((sp >> 8) & 0xFFu) * tint_g) >> 8);
+            const std::uint32_t b = std::min<std::uint32_t>(255u, (((sp >> 16) & 0xFFu) * tint_b) >> 8);
+            dst[p] = r | (g << 8) | (b << 16) | 0xFF000000u;
+        }
+    }
+}
+
 void MaterialAtlas::reset_to_builtin() {
-    layers_ = kDefaultLayers;
     external_loaded_ = 0;
     pack_loaded_ = 0;
     descriptors_ = default_descriptors();
-    pixels_.assign(material_pixels.begin(), material_pixels.end());
+    rebuild_lookup_and_storage();
 }
 
 void MaterialAtlas::load(const std::filesystem::path& assets_dir,
                          const std::filesystem::path& pack_dir) {
-    reset_to_builtin();
+    external_loaded_ = 0;
+    pack_loaded_ = 0;
+    descriptors_ = default_descriptors();
     if (!assets_dir.empty()) {
         (void)parse_materials_manifest(assets_dir / "materials" / "materials.cfg", descriptors_);
     }
     if (!pack_dir.empty()) {
         (void)parse_materials_manifest(pack_dir / "materials" / "materials.cfg", descriptors_);
+    }
+    rebuild_lookup_and_storage();
+    if (max_id_ > runtime_max_material()) {
+        set_runtime_max_material(max_id_);
     }
 
     auto apply_dir = [&](const std::filesystem::path& mat_dir, std::size_t& counter) {
@@ -614,6 +672,13 @@ void MaterialAtlas::load(const std::filesystem::path& assets_dir,
 
     if (!assets_dir.empty()) apply_dir(assets_dir / "materials", external_loaded_);
     if (!pack_dir.empty()) apply_dir(pack_dir / "materials", pack_loaded_);
+}
+
+std::size_t MaterialAtlas::layer_for_material(Voxel mat) const noexcept {
+    if (mat >= 1 && std::size_t(mat) < id_to_layer_.size()) {
+        return id_to_layer_[std::size_t(mat)];
+    }
+    return 0;
 }
 
 const std::uint32_t* MaterialAtlas::layer_pixels(std::size_t layer) const noexcept {

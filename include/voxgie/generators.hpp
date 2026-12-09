@@ -71,6 +71,9 @@ int realistic_chunk_max_surf_y(std::int64_t cx, std::int64_t cz, std::uint64_t s
 int realistic_chunk_min_ground_y(std::int64_t cx, std::int64_t cz, std::uint64_t seed = 0) noexcept;
 void realistic_region_vertical_bounds(std::int64_t min_x, std::int64_t min_z, int span,
                                       std::uint64_t seed, int& out_min_y, int& out_max_y) noexcept;
+void resolve_realistic_chunk_sky_occluders(std::int64_t cx, std::int64_t cz, std::uint64_t seed,
+                                           std::array<std::int64_t, chunk_edge * chunk_edge>& io_all,
+                                           std::array<std::int64_t, chunk_edge * chunk_edge>& io_solid) noexcept;
 bool realistic_box_may_have_cave(std::int64_t wx0, std::int64_t wy0, std::int64_t wz0,
                                  std::int64_t span_xz, std::int64_t span_y,
                                  std::uint64_t seed = 0) noexcept;

@@ -72,7 +72,8 @@ def main() -> int:
         assert gen_txt.startswith("islands"), f"Expected islands generator.txt, got {gen_txt!r}"
         seed_txt = (created_dirs[0] / "seed.txt").read_text(encoding="utf-8").strip()
         assert int(seed_txt) > 0, f"Expected non-zero random seed.txt, got {seed_txt!r}"
-        assert (created_dirs[0] / "world.cfg").exists()
+        cfg_txt = (created_dirs[0] / "world.cfg").read_text(encoding="utf-8")
+        assert "game_mode survival_alpha" in cfg_txt, f"Expected survival_alpha in world.cfg, got {cfg_txt!r}"
 
         # Verify --generator custom is rejected by voxgie_server
         bad = subprocess.run(

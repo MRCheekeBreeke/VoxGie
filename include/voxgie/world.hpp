@@ -1,5 +1,7 @@
 #pragma once
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -27,7 +29,8 @@ inline constexpr std::int64_t player_barrier_margin = 1024;
 inline constexpr std::int64_t player_coordinate_barrier = coordinate_limit - player_barrier_margin;
 inline constexpr std::int64_t player_vertical_barrier = vertical_coordinate_limit - player_barrier_margin;
 inline constexpr std::size_t chunk_volume = chunk_edge * chunk_edge * chunk_edge;
-using Voxel = std::uint8_t;
+using Voxel = std::uint16_t;
+inline constexpr Voxel max_voxel_id_limit = 0x0FFFu; // up to 4,095 solid/surface voxel IDs
 enum : Voxel { air = 0, grass = 1, dirt = 2, stone = 3, sand = 4, gravel = 5, oak_bark = 6, oak_wood = 7, oak_leaves = 8,
     spruce_bark = 9, spruce_wood = 10, spruce_leaves = 11,
     pine_bark = 12, pine_wood = 13, pine_leaves = 14,
@@ -46,7 +49,24 @@ enum : Voxel { air = 0, grass = 1, dirt = 2, stone = 3, sand = 4, gravel = 5, oa
     bush_leaves = 56, flowering_bush_leaves = 57, berry_bush_leaves = 58,
     dry_grass = 59, red_sand = 60, loam = 61, tuff = 62, obsidian = 63 };
 inline constexpr Voxel max_material = obsidian;
-static_assert(max_material < 0x40, "Solid/surface materials must stay strictly below water_base (0x40)");
+static_assert(max_material <= max_voxel_id_limit, "Built-in materials must stay within 12-bit voxel ID space");
+
+namespace detail {
+inline std::atomic<Voxel>& runtime_max_material_slot() noexcept {
+    static std::atomic<Voxel> val{max_material};
+    return val;
+}
+} // namespace detail
+
+inline Voxel runtime_max_material() noexcept {
+    return detail::runtime_max_material_slot().load(std::memory_order_relaxed);
+}
+
+inline void set_runtime_max_material(Voxel max_id) noexcept {
+    const Voxel clamped = std::clamp<Voxel>(max_id, max_material, max_voxel_id_limit);
+    detail::runtime_max_material_slot().store(clamped, std::memory_order_relaxed);
+}
+
 constexpr bool is_foliage(Voxel v) noexcept {
     return v==oak_leaves || v==spruce_leaves || v==pine_leaves || v==birch_leaves || v==maple_leaves ||
            v==willow_leaves || v==acacia_leaves || v==redwood_leaves || v==cherry_leaves || v==jungle_leaves ||
@@ -68,21 +88,67 @@ constexpr bool is_wood_or_bark_material(Voxel v) noexcept {
 constexpr bool is_sky_translucent(Voxel v) noexcept {
     return is_foliage(v) || v==water;
 }
-constexpr bool is_solid_material(Voxel v) noexcept {
-    return v!=air && v<=max_material && v!=water;
+inline bool is_solid_material(Voxel v) noexcept {
+    return v!=air && v<=runtime_max_material() && v!=water;
 }
-inline constexpr Voxel water_base = 0x40; // eight stored values encode 1..8 units
+inline constexpr Voxel water_base = 0x1000u; // eight stored values encode 1..8 units
 inline constexpr std::uint64_t max_water_units = 524288;
 constexpr bool is_water(Voxel v) noexcept {return v>=water_base && v<water_base+8;}
 constexpr unsigned water_amount(Voxel v) noexcept {return is_water(v)?unsigned(v-water_base)+1:0;}
 constexpr Voxel make_water(unsigned amount) noexcept {return static_cast<Voxel>(water_base+amount-1);}
 // High bit is an internal chunk-state flag, not a new material. The underlying
-// ID is retained and is what existing clients receive over the protocol.
-inline constexpr Voxel grain_flag = 0x80;
-constexpr bool is_grain(Voxel v) noexcept {return v>grain_flag && v<=grain_flag+max_material && static_cast<Voxel>(v-grain_flag)!=water;}
-constexpr bool valid_stored_voxel(Voxel v) noexcept {return v<=max_material || is_grain(v) || is_water(v);}
-constexpr Voxel material_of(Voxel v) noexcept {return is_grain(v)?static_cast<Voxel>(v-grain_flag):is_water(v)?Voxel(water):v;}
+// ID is retained and is what clients receive over the protocol.
+inline constexpr Voxel grain_flag = 0x8000u;
+constexpr bool is_grain(Voxel v) noexcept {
+    return v>grain_flag && v<=static_cast<Voxel>(grain_flag+max_voxel_id_limit) &&
+           static_cast<Voxel>(v-grain_flag)!=water;
+}
+inline bool valid_stored_voxel(Voxel v) noexcept {
+    if (is_water(v)) return true;
+    if (is_grain(v)) return static_cast<Voxel>(v-grain_flag)<=runtime_max_material();
+    return v<=runtime_max_material();
+}
+constexpr Voxel material_of(Voxel v) noexcept {
+    return (v>grain_flag && v<=static_cast<Voxel>(grain_flag+max_voxel_id_limit))
+               ? static_cast<Voxel>(v-grain_flag)
+               : (is_water(v) ? Voxel(water) : v);
+}
 constexpr Voxel make_grain(Voxel v) noexcept {return static_cast<Voxel>(grain_flag+v);}
+
+// Legacy 8-bit disk encoding helpers (VGC01 / VGJ01 / VGJ02 backward compatibility for IDs <= 63).
+inline constexpr std::uint8_t legacy_u8_max_material = 63u;
+inline constexpr std::uint8_t legacy_u8_water_base = 0x40u;
+inline constexpr std::uint8_t legacy_u8_grain_flag = 0x80u;
+constexpr bool encode_legacy_voxel_u8(Voxel v, std::uint8_t& out) noexcept {
+    if (is_water(v)) {
+        out = static_cast<std::uint8_t>(legacy_u8_water_base + water_amount(v) - 1u);
+        return true;
+    }
+    if (v > grain_flag && v <= static_cast<Voxel>(grain_flag + legacy_u8_max_material)) {
+        const Voxel m = static_cast<Voxel>(v - grain_flag);
+        if (m == air || m == water) return false;
+        out = static_cast<std::uint8_t>(legacy_u8_grain_flag + m);
+        return true;
+    }
+    if (v <= legacy_u8_max_material) {
+        out = static_cast<std::uint8_t>(v);
+        return true;
+    }
+    return false;
+}
+constexpr Voxel decode_legacy_voxel_u8(std::uint8_t b) noexcept {
+    if (b >= legacy_u8_water_base && b < legacy_u8_water_base + 8u) {
+        return make_water(unsigned(b - legacy_u8_water_base) + 1u);
+    }
+    if (b > legacy_u8_grain_flag && b <= legacy_u8_grain_flag + legacy_u8_max_material) {
+        const Voxel m = static_cast<Voxel>(b - legacy_u8_grain_flag);
+        return (m != water) ? make_grain(m) : Voxel(0xFFFFu);
+    }
+    if (b <= legacy_u8_max_material) {
+        return static_cast<Voxel>(b);
+    }
+    return Voxel(0xFFFFu);
+}
 struct Vec3 {
     std::int64_t x{}, y{}, z{};
     bool operator==(const Vec3&) const = default;

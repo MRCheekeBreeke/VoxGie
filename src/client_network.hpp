@@ -385,7 +385,7 @@ class Network {
         };
         auto publish_cache_snapshot=[&](bool force) {
             const auto now=Clock::now();
-            if(!force && snapshot_published && now-last_snapshot<std::chrono::milliseconds(8))return;
+            if(!force && snapshot_published && now-last_snapshot<std::chrono::milliseconds(4))return;
             std::shared_ptr<const Cache> next;
             std::uint64_t next_gen=0;
             {
@@ -450,7 +450,36 @@ class Network {
             for(int c='a';c<='f';++c)lut[static_cast<std::size_t>(c)]=static_cast<std::int8_t>(c-'a'+10);
             return lut;
         }();
+        auto valid_stream_voxel=[](int val) noexcept -> bool {
+            if(val<0 || val>0xFFFF)return false;
+            const Voxel v=static_cast<Voxel>(val);
+            if(v==air || is_water(v))return true;
+            const Voxel base=static_cast<Voxel>(v & ~grain_flag);
+            return base>=1 && base<=runtime_max_material();
+        };
         auto decode_dense_hex_chunk=[&](std::string_view payload) -> std::shared_ptr<CachedChunk> {
+            if(payload.starts_with("W16 ")) {
+                payload.remove_prefix(4);
+                if(payload.size()!=chunk_volume*4)return {};
+                auto dense=std::make_shared<CachedChunk>();
+                const auto* raw=reinterpret_cast<const unsigned char*>(payload.data());
+                Voxel* dst=dense->blocks.data();
+                unsigned int non_zero=0;
+                for(std::size_t i=0;i<chunk_volume;++i) {
+                    const int d3=kHexLut[raw[i*4+0]];
+                    const int d2=kHexLut[raw[i*4+1]];
+                    const int d1=kHexLut[raw[i*4+2]];
+                    const int d0=kHexLut[raw[i*4+3]];
+                    if((d3|d2|d1|d0)<0)return {};
+                    const int val=(d3<<12)|(d2<<8)|(d1<<4)|d0;
+                    if(!valid_stream_voxel(val))return {};
+                    dst[i]=static_cast<Voxel>(val);
+                    non_zero|=static_cast<unsigned int>(val);
+                }
+                dense->empty=(non_zero==0u);
+                if(!dense->empty)dense->index_lamps();
+                return dense;
+            }
             if(payload.size()!=chunk_volume*2)return {};
             auto dense=std::make_shared<CachedChunk>();
             const auto* raw=reinterpret_cast<const unsigned char*>(payload.data());
@@ -460,7 +489,7 @@ class Network {
                 const int hi=kHexLut[raw[i*2]];
                 const int lo=kHexLut[raw[i*2+1]];
                 const int val=(hi<<4)|lo;
-                if((hi|lo)<0 || val>max_material)return {};
+                if((hi|lo)<0 || !valid_stream_voxel(val))return {};
                 dst[i]=static_cast<Voxel>(val);
                 non_zero|=static_cast<unsigned char>(val);
             }
@@ -561,8 +590,35 @@ class Network {
         std::size_t cursor=0, near_cursor=0, frontier_cursor=0;
         std::deque<Vec3> refresh;
         std::vector<Vec3> frontier;
-        std::array<std::shared_ptr<const CachedChunk>,max_material+1> uniform;
-        for (int i=0;i<=max_material;++i) { auto c=std::make_shared<CachedChunk>(); c->blocks.fill(static_cast<Voxel>(i)); c->empty=(i==0); c->uniform=i; if(i>=red_lamp) c->index_lamps(); uniform[i]=c; }
+        std::vector<std::shared_ptr<const CachedChunk>> uniform_vec(max_material+1u);
+        std::unordered_map<int,std::shared_ptr<const CachedChunk>> uniform_extra;
+        auto get_uniform=[&](int mv) -> std::shared_ptr<const CachedChunk> {
+            if(mv>=0 && mv<=int(max_voxel_id_limit)) {
+                if(static_cast<std::size_t>(mv)>=uniform_vec.size()) uniform_vec.resize(static_cast<std::size_t>(mv)+1u);
+                auto& slot=uniform_vec[static_cast<std::size_t>(mv)];
+                if(!slot) {
+                    auto c=std::make_shared<CachedChunk>();
+                    c->blocks.fill(static_cast<Voxel>(mv));
+                    c->empty=(mv==0);
+                    c->uniform=mv;
+                    if(mv>=int(red_lamp) && mv<=int(blue_lamp)) c->index_lamps();
+                    slot=std::move(c);
+                }
+                return slot;
+            }
+            auto& slot=uniform_extra[mv];
+            if(!slot) {
+                auto c=std::make_shared<CachedChunk>();
+                c->blocks.fill(static_cast<Voxel>(mv));
+                c->empty=(mv==0);
+                c->uniform=mv;
+                const Voxel base=material_of(static_cast<Voxel>(mv));
+                if(base>=red_lamp && base<=blue_lamp) c->index_lamps();
+                slot=std::move(c);
+            }
+            return slot;
+        };
+        for (int i=0;i<=max_material;++i) (void)get_uniform(i);
         while (running_) {
             publish_cache_snapshot(false);
             if(social_available && Clock::now()-last_social>=std::chrono::milliseconds(500)) {
@@ -919,7 +975,7 @@ class Network {
 
             // Fast batched in-process chunk streaming & immediate multi-chunk edit reconciliation:
             if (local_ && entity_mode && local_->batch_supported()) {
-                const std::size_t target_batch_cap = (chunks.size() < 64) ? 32u : ((chunks.size() < 512) ? 64u : 96u);
+                const std::size_t target_batch_cap = (chunks.size() < 128) ? 96u : ((chunks.size() < 1024) ? 160u : 256u);
                 LocalChunkBatchRequest batch_req;
                 batch_req.items.reserve(editing ? edit_sync_chunks.size() : target_batch_cap);
                 std::unordered_set<Vec3,Vec3Hash> batch_sky_cols;
@@ -983,7 +1039,7 @@ class Network {
                     }
                     if(!rep_i.error.empty() || rep_i.revision<0 ||
                        (rep_i.same && (req_i.known<0 || rep_i.revision!=req_i.known)) ||
-                       (!rep_i.same && ((rep_i.uniform<0 && !rep_i.chunk) || rep_i.uniform>max_material || (rep_i.uniform>=0 && rep_i.chunk))) ||
+                       (!rep_i.same && ((rep_i.uniform<0 && !rep_i.chunk) || (rep_i.uniform>=0 && !valid_stream_voxel(rep_i.uniform)) || (rep_i.uniform>=0 && rep_i.chunk))) ||
                        (req_i.sky && !rep_i.sky)) {
                         batch_bad=true; break;
                     }
@@ -998,7 +1054,7 @@ class Network {
                         continue;
                     }
                     std::shared_ptr<const CachedChunk> cptr = rep_i.uniform>=0
-                        ? uniform[static_cast<std::size_t>(rep_i.uniform)]
+                        ? get_uniform(rep_i.uniform)
                         : std::move(rep_i.chunk);
                     if(rep_i.revision>0) {
                         auto& slot=edited_chunks[req_i.coord];
@@ -1119,8 +1175,8 @@ class Network {
                         if(payload.starts_with("U ")) {
                             int mat=-1;
                             auto [em,err]=std::from_chars(payload.data()+2,payload.data()+payload.size(),mat);
-                            if(err!=std::errc{} || em!=payload.data()+payload.size() || mat<0 || mat>max_material) {pipe_bad=true;break;}
-                            cptr=uniform[static_cast<std::size_t>(mat)];
+                            if(err!=std::errc{} || em!=payload.data()+payload.size() || !valid_stream_voxel(mat)) {pipe_bad=true;break;}
+                            cptr=get_uniform(mat);
                         } else {
                             auto dense=decode_dense_hex_chunk(payload);
                             if(!dense) {pipe_bad=true;break;}
@@ -1160,7 +1216,7 @@ class Network {
                 if(!local_->request_chunk({target,known,missing_sky},local_reply)) {fail("CHUNK ERROR");break;}
                 if(log_ && log_->active())log_->local_chunk_snapshot("client",target.x,target.y,target.z,known,local_reply.revision,local_reply.error.empty()?(local_reply.same?"same":"ok"):local_reply.error,missing_sky);
                 if(!local_reply.error.empty() || local_reply.revision<0 || (local_reply.same && (known<0 || local_reply.revision!=known)) ||
-                   (!local_reply.same && ((local_reply.uniform<0 && !local_reply.chunk) || local_reply.uniform>max_material || (local_reply.uniform>=0 && local_reply.chunk))) ||
+                   (!local_reply.same && ((local_reply.uniform<0 && !local_reply.chunk) || (local_reply.uniform>=0 && !valid_stream_voxel(local_reply.uniform)) || (local_reply.uniform>=0 && local_reply.chunk))) ||
                    (missing_sky && !local_reply.sky) || !entity_stream.apply_list(local_reply.entities)) {fail("CHUNK ERROR");break;}
                 if(local_reply.sky) {
                     auto column=std::make_shared<SkyColumn>();column->heights=local_reply.sky->all;column->solid=local_reply.sky->solid;column->filtered=true;bundled_sky=std::move(column);
@@ -1205,7 +1261,7 @@ class Network {
             std::shared_ptr<const CachedChunk> chunk;
             if(direct) {
                 revision=local_reply.revision;
-                chunk=local_reply.uniform>=0?uniform[static_cast<std::size_t>(local_reply.uniform)]:std::move(local_reply.chunk);
+                chunk=local_reply.uniform>=0?get_uniform(local_reply.uniform):std::move(local_reply.chunk);
             } else {
                 auto sep=response.find(' ',3);
                 if (response.substr(0,3)!="OK " || sep==std::string::npos) { fail("CHUNK ERROR"); break; }
@@ -1215,12 +1271,11 @@ class Network {
                 if(payload.starts_with("U ")) {
                     int material=-1;
                     auto [end_material,error]=std::from_chars(payload.data()+2,payload.data()+payload.size(),material);
-                    if(error!=std::errc{} || end_material!=payload.data()+payload.size() || material<0 || material>max_material) {fail("INVALID CHUNK");break;}
-                    chunk=uniform[static_cast<std::size_t>(material)];
+                    if(error!=std::errc{} || end_material!=payload.data()+payload.size() || !valid_stream_voxel(material)) {fail("INVALID CHUNK");break;}
+                    chunk=get_uniform(material);
                 } else {
-                    if(payload.size()!=chunk_volume*2) { fail("CHUNK ERROR"); break; }
                     auto dense=decode_dense_hex_chunk(payload);
-                    if(!dense) { fail("INVALID CHUNK"); break; }
+                    if(!dense) { fail("CHUNK ERROR"); break; }
                     chunk=std::move(dense);
                 }
             }

@@ -2,7 +2,10 @@
 #include "voxgie/protocol.hpp"
 #include "voxgie/chunk_order.hpp"
 #include "voxgie/cache_prune.hpp"
+#include "voxgie/storage.hpp"
+#include "voxgie/mesh.hpp"
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <unordered_set>
 #include <deque>
@@ -302,5 +305,51 @@ int main() {
     CHECK(handle_request(brush, "BREAK 0 0 0 11") == "ERR radius\n");
     World limited(1); CHECK(handle_request(limited, "BREAK 15 -100 15 2") == "ERR capacity\n");
     CHECK(limited.get({15,-100,15})==stone && limited.modified_chunks()==0);
+
+    // 16-bit extended voxel IDs (>63 up to 4095): world, protocol W16/CHUNK_PACK, VGC02/VGJ03-04 storage, and terrain meshing!
+    {
+        struct RuntimeMaxGuard {
+            Voxel prev = runtime_max_material();
+            ~RuntimeMaxGuard() { set_runtime_max_material(prev); }
+        } guard;
+        set_runtime_max_material(512);
+        CHECK(runtime_max_material() == 512);
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "voxgie_wide_voxel_core_test";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        {
+            World wide(64);
+            Storage store(tmp_dir);
+            store.load(wide);
+            std::string err;
+            CHECK(store.set(wide, {2, 100, 3}, 300, err));
+            CHECK(store.set(wide, {3, 100, 3}, 450, err));
+            CHECK(!wide.set({4, 100, 3}, 513));
+            CHECK(handle_request(wide, "GET 2 100 3") == "OK 300\n");
+            CHECK(handle_request(wide, "GET 3 100 3") == "OK 450\n");
+            const auto raw_chunk = handle_request(wide, "CHUNK 0 6 0");
+            CHECK(raw_chunk.starts_with("OK W16 ") && raw_chunk.size() == 7 + chunk_volume * 4 + 1);
+            const auto pack_chunk = handle_request(wide, "CHUNK_PACK 0 6 0 -1");
+            CHECK(pack_chunk.starts_with("OK 2 W16 ") && pack_chunk.size() == 9 + chunk_volume * 4 + 1);
+
+            const Chunk ck = wide.chunk({0, 6, 0});
+            const auto quads = mesh_chunk_fast(ck, [](Vec3) { return air; }, true, [](Vec3) { return std::uint32_t{15}; });
+            bool saw_300 = false, saw_450 = false;
+            for (const auto& q : quads) {
+                if (q.material == 300) saw_300 = true;
+                if (q.material == 450) saw_450 = true;
+            }
+            CHECK(saw_300 && saw_450);
+        }
+        {
+            World reloaded(64);
+            Storage store2(tmp_dir);
+            store2.load(reloaded);
+            CHECK(reloaded.get({2, 100, 3}) == 300);
+            CHECK(reloaded.get({3, 100, 3}) == 450);
+        }
+        std::filesystem::remove_all(tmp_dir, ec);
+    }
+    CHECK(runtime_max_material() == max_material);
     std::cout << "Core tests passed\n";
 }

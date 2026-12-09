@@ -36,7 +36,10 @@ void main() {
     vec3 eye_pos=(gl_ModelViewMatrix*local_position).xyz;
     vec3 w_rel_eye=view_to_world_rot*eye_pos;
     vec3 w_pos_rel=eye_rel_origin+w_rel_eye;
-    int mat_id=int(floor(gl_Color.a*255.0+0.5));
+    float mat_hi=floor((gl_MultiTexCoord0.y+0.25)*0.0625);
+    float lb_q=gl_MultiTexCoord0.y-mat_hi*16.0;
+    float full_mat_id=floor(gl_Color.a*255.0+0.5)+mat_hi*256.0;
+    int mat_id=int(floor(full_mat_id+0.5));
     bool is_leaf=(mat_id==8 || mat_id==11 || mat_id==14 || mat_id==17 || mat_id==20 ||
                   mat_id==40 || mat_id==43 || mat_id==46 || mat_id==49 || mat_id==52 ||
                   mat_id==53 || (mat_id>=56 && mat_id<=58));
@@ -65,9 +68,9 @@ void main() {
         :(sign(gl_Normal)*step(vec3(0.5),abs(gl_Normal)));
     float lg_q=floor((gl_MultiTexCoord0.x+0.25)*0.0625);
     float lr_q=gl_MultiTexCoord0.x-lg_q*16.0;
-    vec3 block_light=vec3(lr_q,lg_q,gl_MultiTexCoord0.y)*(1.0/15.0);
+    vec3 block_light=vec3(lr_q,lg_q,lb_q)*(1.0/15.0);
     vec3 w_norm=normalize(view_to_world_rot*(gl_NormalMatrix*q_normal));
-    v_pos_mat=vec4(gl_Vertex.xyz+phase,gl_Color.a*255.0);
+    v_pos_mat=vec4(gl_Vertex.xyz+phase,full_mat_id);
     v_norm_dist=vec4(q_normal,length(eye_pos));
     v_wnorm_amb=vec4(w_norm,gl_Color.r);
     v_light_sun=vec4(block_light,gl_Color.g);
@@ -79,6 +82,7 @@ void main() {
 static constexpr const char* gl_scene_frag=R"GLSL(
 #version 120
 uniform sampler2D atlas;
+uniform vec3 atlas_params;
 uniform sampler2D biome_map;
 uniform sampler2D shadow_map;
 uniform float has_shadow_map;
@@ -117,7 +121,7 @@ bool allow_tile_d4(int id, vec3 normal) {
     if(id==25) return false;
     return true;
 }
-vec3 sample_atlas_mip_scale(float u, float v, float layer, float scale, float d4_code) {
+vec3 sample_atlas_mip_scale(float u, float v, float slot, float scale, float d4_code) {
     float tile=64.0*scale;
     float tx=mod(floor(u*scale),tile);
     float ty=mod(floor(v*scale),tile);
@@ -129,16 +133,24 @@ vec3 sample_atlas_mip_scale(float u, float v, float layer, float scale, float d4
         else if(c==2) { tx=max_i-tx; ty=max_i-ty; }
         else if(c==3) { float t=tx; tx=ty; ty=max_i-t; }
     }
-    float x_off=128.0-128.0*scale;
-    vec2 uv=vec2((x_off+tx+0.5)/128.0,(layer*64.0+ty+0.5)/4032.0);
+    float col=floor(slot*(1.0/64.0));
+    float row=slot-col*64.0;
+    float inv_w=1.0/max(atlas_params.x,128.0);
+    float inv_h=1.0/max(atlas_params.y,64.0);
+    float x_off=col*128.0+(128.0-128.0*scale);
+    vec2 uv=vec2((x_off+tx+0.5)*inv_w,(row*64.0+ty+0.5)*inv_h);
     return texture2D(atlas,uv).rgb;
 }
-vec3 sample_atlas_smooth_plane(float u, float v, float layer, float scale) {
+vec3 sample_atlas_smooth_plane(float u, float v, float slot, float scale) {
     float tile=max(64.0*scale,1.0);
-    float x_off=128.0-128.0*scale;
-    float y_base=layer*64.0;
+    float col=floor(slot*(1.0/64.0));
+    float row=slot-col*64.0;
+    float inv_w=1.0/max(atlas_params.x,128.0);
+    float inv_h=1.0/max(atlas_params.y,64.0);
+    float x_off=col*128.0+(128.0-128.0*scale);
+    float y_base=row*64.0;
     if(tile<2.0) {
-        return texture2D(atlas,vec2((x_off+0.5)*(1.0/128.0),(y_base+0.5)*(1.0/4032.0))).rgb;
+        return texture2D(atlas,vec2((x_off+0.5)*inv_w,(y_base+0.5)*inv_h)).rgb;
     }
     float gx=u*scale-0.5;
     float gy=v*scale-0.5;
@@ -148,10 +160,10 @@ vec3 sample_atlas_smooth_plane(float u, float v, float layer, float scale) {
     float iy1=mod(iy0+1.0,tile);
     vec2 f=fract(vec2(gx,gy));
     f=f*f*(3.0-2.0*f);
-    vec3 c00=texture2D(atlas,vec2((x_off+ix0+0.5)*(1.0/128.0),(y_base+iy0+0.5)*(1.0/4032.0))).rgb;
-    vec3 c10=texture2D(atlas,vec2((x_off+ix1+0.5)*(1.0/128.0),(y_base+iy0+0.5)*(1.0/4032.0))).rgb;
-    vec3 c01=texture2D(atlas,vec2((x_off+ix0+0.5)*(1.0/128.0),(y_base+iy1+0.5)*(1.0/4032.0))).rgb;
-    vec3 c11=texture2D(atlas,vec2((x_off+ix1+0.5)*(1.0/128.0),(y_base+iy1+0.5)*(1.0/4032.0))).rgb;
+    vec3 c00=texture2D(atlas,vec2((x_off+ix0+0.5)*inv_w,(y_base+iy0+0.5)*inv_h)).rgb;
+    vec3 c10=texture2D(atlas,vec2((x_off+ix1+0.5)*inv_w,(y_base+iy0+0.5)*inv_h)).rgb;
+    vec3 c01=texture2D(atlas,vec2((x_off+ix0+0.5)*inv_w,(y_base+iy1+0.5)*inv_h)).rgb;
+    vec3 c11=texture2D(atlas,vec2((x_off+ix1+0.5)*inv_w,(y_base+iy1+0.5)*inv_h)).rgb;
     return mix(mix(c00,c10,f.x),mix(c01,c11,f.x),f.y);
 }
 vec3 sample_atlas_triplanar(vec3 pos, vec3 wn, float layer, float scale, bool full_tri) {
@@ -237,7 +249,10 @@ R"GLSL(
     vec3 world_rel_eye=v_wrel_seam.xyz;
     float seam_blend=v_wrel_seam.w;
     int id=int(floor(material+0.5));
-    float layer=(id>=1 && id<=63)?float(id-1):7.0;
+    int max_id=int(floor(max(atlas_params.z,63.0)+0.5));
+    float layer=(id>=1 && id<=max_id)?float(id-1):7.0;
+    bool is_soft_turf=(id==1 || id==2 || id==4 || id==5 || id==21 || id==26 || id==27 ||
+                       (id>=28 && id<=33) || id==37 || (id>=59 && id<=62));
     float lod=clamp(log2(max(distance_to_eye*pixel_world_scale,1.0)),0.0,6.0);
     float m0=floor(lod);
     float scale0=exp2(-m0);
@@ -246,6 +261,10 @@ R"GLSL(
     float turf_tint_weight=1.0;
     if(no_sharp_cubes>0.5) {
         vec3 wn_tex=normalize(world_normal);
+        if(unified_fog>0.5 && is_soft_turf && (seam_blend>0.5 || lod_scale>=1.5)) {
+            float top_pull=(seam_blend>0.5)?0.92:smoothstep(96.0,260.0,distance_to_eye)*0.72;
+            wn_tex=normalize(mix(wn_tex,vec3(0.0,1.0,0.0),top_pull));
+        }
         bool full_tri=(distance_to_eye<220.0 && m0<3.5);
         color=sample_atlas_triplanar(position,wn_tex,layer,scale0,full_tri);
         if(blend>0.012) {
@@ -272,10 +291,13 @@ R"GLSL(
         }
     } else {
         vec3 cell=floor(position-normal*0.015625);
-        float u=abs(normal.x)>0.5?cell.z:cell.x;
-        float v=abs(normal.y)>0.5?cell.z:cell.y;
+        bool planar_lod_top=(unified_fog>0.5 && is_soft_turf && abs(normal.y)<0.5 &&
+                             (seam_blend>0.5 || (lod_scale>=1.5 && distance_to_eye>96.0)));
+        float u=planar_lod_top?cell.x:(abs(normal.x)>0.5?cell.z:cell.x);
+        float v=planar_lod_top?cell.z:(abs(normal.y)>0.5?cell.z:cell.y);
+        vec3 d4_norm=planar_lod_top?vec3(0.0,1.0,0.0):normal;
         float d4_code=0.0;
-        if(unified_fog>0.5 && m0<3.0 && allow_tile_d4(id,normal)) {
+        if(unified_fog>0.5 && m0<3.0 && allow_tile_d4(id,d4_norm)) {
             vec2 tile_ij=floor(vec2(u,v)*(1.0/64.0));
             d4_code=floor(fract(sin(dot(tile_ij,vec2(127.1,311.7)))*43758.5453)*8.0);
         }
@@ -283,6 +305,11 @@ R"GLSL(
         if(blend>0.012) {
             float scale1=(m0<5.5)?(scale0*0.5):scale0;
             color=mix(color,sample_atlas_mip_scale(u,v,layer,scale1,d4_code),blend);
+        }
+        if(unified_fog>0.5 && id==1 && abs(normal.y)<0.5 && lod_scale>=1.5 && seam_blend<=0.5 && distance_to_eye>64.0 && distance_to_eye<=140.0) {
+            float riser_fade=smoothstep(64.0,140.0,distance_to_eye);
+            vec3 top_col=sample_atlas_mip_scale(cell.x,cell.z,layer,scale0,0.0);
+            color=mix(color,top_col,riser_fade);
         }
         if(unified_fog>0.5 && id!=25 && !(id>=22 && id<=24)) {
             // Subtle macro mineral/foliage tone variation (+-3.2%) breaks repetition across vast rock faces & plains
@@ -337,23 +364,22 @@ R"GLSL(
     float sh_vis=1.0;
     if(unified_fog>0.5) {
         vec3 wn=normalize(world_normal);
-        bool is_soft_turf=(id==1 || id==2 || id==4 || id==5 || id==21 || id==26 || id==27 ||
-                           (id>=28 && id<=33) || id==37 || (id>=59 && id<=62));
-        bool soft_lod_riser=(lod_scale>=1.5 && is_soft_turf && abs(wn.y)<0.5);
+        float dist_riser_w=smoothstep(64.0,192.0,distance_to_eye);
+        bool soft_lod_riser=(lod_scale>=1.5 && is_soft_turf && abs(wn.y)<0.5 && dist_riser_w>0.01);
         if(seam_blend>0.5) {
             if(is_soft_turf) {
-                float sk_t=(lod_scale>=1.5)?clamp((lod_scale-1.0)/7.0,0.88,0.96):0.92;
+                float sk_t=(lod_scale>=1.5)?clamp((lod_scale-1.0)/7.0,0.90,0.97):0.93;
                 wn=normalize(mix(wn,vec3(0.0,1.0,0.0),sk_t));
-                ambient=mix(ambient,1.0,0.94);
+                ambient=mix(ambient,0.92,0.68);
             } else {
                 // Steep rock cliffs & mountains: preserve true rock slope normal & skylight so ring seams never glow!
-                ambient=mix(ambient,0.96,0.52);
+                ambient=mix(ambient,0.93,0.45);
             }
         } else if(soft_lod_riser) {
-            // Smooth quantization risers on distant plains, steppes, snowfields, gravel shores, and dunes!
-            float smooth_t=clamp((lod_scale-1.0)/8.0,0.62,0.92);
+            // Smooth quantization risers continuously across distance so LOD 0 -> LOD 1 -> LOD 7 has zero harsh step lines!
+            float smooth_t=clamp((lod_scale-1.0)/8.0,0.64,0.94)*dist_riser_w;
             wn=normalize(mix(wn,vec3(0.0,1.0,0.0),smooth_t));
-            ambient=mix(ambient,1.0,smooth_t*0.86);
+            ambient=mix(ambient,0.93,smooth_t*0.72);
         }
         float hemi_shade=0.70+0.30*clamp(wn.y*0.5+0.5,0.0,1.0);
         if(no_sharp_cubes<0.5 && abs(wn.x)>0.5 && !((seam_blend>0.5 || soft_lod_riser) && is_soft_turf)) hemi_shade*=0.94;

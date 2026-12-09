@@ -93,8 +93,8 @@ EntityMesh mesh_entity_merged(const EntityReplica& entity) {
         const int w_plane = comp(q.corners[0], q.axis);
         const int u0 = comp(q.corners[0], u);
         const int v0 = comp(q.corners[0], v);
-        const std::uint32_t tok = (1u << 24) |
-                                  (static_cast<std::uint32_t>(q.material) << 16) |
+        const std::uint32_t tok = (1u << 31) |
+                                  (static_cast<std::uint32_t>(q.material) << 8) |
                                   (static_cast<std::uint32_t>(q.ambient[0] & 3u) << 6) |
                                   (static_cast<std::uint32_t>(q.ambient[1] & 3u) << 4) |
                                   (static_cast<std::uint32_t>(q.ambient[2] & 3u) << 2) |

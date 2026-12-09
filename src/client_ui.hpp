@@ -397,7 +397,8 @@ inline void ui_slider_cell(SDL_Renderer* r, int x, int y, int w, int h,
 void draw_voxel_iso_icon(SDL_Renderer* r, float cx, float cy, float radius,
                          const MaterialAtlas& atlas, Voxel mat, std::uint8_t alpha = 255) {
     const Voxel mv = material_of(mat);
-    if (mv == air || mv > max_material) return;
+    const Voxel max_m = std::max(runtime_max_material(), atlas.max_registered_id());
+    if (mv == air || mv > max_m) return;
 
     struct UnitQuad {
         SDL_FPoint p[4];
@@ -451,13 +452,15 @@ void draw_voxel_iso_icon(SDL_Renderer* r, float cx, float cy, float radius,
         const std::uint32_t* data_ptr = nullptr;
         std::size_t data_size = 0;
         std::uint64_t checksum = 0;
-        std::array<CachedFaceColors, max_material + 1> mats{};
+        Voxel cached_max_m = 0;
+        std::vector<CachedFaceColors> mats;
     };
     thread_local CachedAtlasIcons icon_cache{};
 
     const auto& packed = atlas.packed_pixels();
     std::uint64_t cur_sum = static_cast<std::uint64_t>(atlas.external_layers_loaded()) * 0x9e3779b97f4a7c15ULL
-                          ^ static_cast<std::uint64_t>(atlas.pack_overrides_loaded());
+                          ^ static_cast<std::uint64_t>(atlas.pack_overrides_loaded())
+                          ^ (static_cast<std::uint64_t>(max_m) << 20);
     if (!packed.empty()) {
         const std::size_t n_layers = atlas.layer_count();
         for (std::size_t l = 0; l < n_layers; ++l) {
@@ -466,11 +469,14 @@ void draw_voxel_iso_icon(SDL_Renderer* r, float cx, float cy, float radius,
             }
         }
     }
-    if (icon_cache.data_ptr != packed.data() || icon_cache.data_size != packed.size() || icon_cache.checksum != cur_sum) {
+    if (icon_cache.data_ptr != packed.data() || icon_cache.data_size != packed.size() ||
+        icon_cache.checksum != cur_sum || icon_cache.cached_max_m != max_m) {
         icon_cache.data_ptr = packed.data();
         icon_cache.data_size = packed.size();
         icon_cache.checksum = cur_sum;
-        for (int m = 1; m <= int(max_material); ++m) {
+        icon_cache.cached_max_m = max_m;
+        icon_cache.mats.assign(static_cast<std::size_t>(max_m) + 1u, CachedFaceColors{});
+        for (int m = 1; m <= int(max_m); ++m) {
             const Voxel vmat = static_cast<Voxel>(m);
             const bool em = (vmat == red_lamp || vmat == green_lamp || vmat == blue_lamp);
             const float shades[3] = {em ? 1.12f : 1.06f, em ? 0.95f : 0.80f, em ? 0.82f : 0.62f};
@@ -489,7 +495,7 @@ void draw_voxel_iso_icon(SDL_Renderer* r, float cx, float cy, float radius,
                                 232
                             };
                         } else if (atlas.layer_count() > 0) {
-                            const std::size_t layer = static_cast<std::size_t>(std::clamp<int>(m - 1, 0, int(atlas.layer_count()) - 1));
+                            const std::size_t layer = atlas.layer_for_material(vmat);
                             if (const std::uint32_t* px = atlas.layer_pixels(layer)) {
                                 const int sx = i * 16 + 7;
                                 const int sy = j * 16 + 7;

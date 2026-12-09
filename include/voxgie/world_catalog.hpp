@@ -9,12 +9,18 @@
 
 namespace voxgie {
 
+enum class WorldGameMode : std::uint8_t {
+    creative = 0,
+    survival_alpha = 1,
+};
+
 struct WorldEntry {
     std::string folder_id;          // directory name inside worlds_root
     std::string display_name;       // UTF-8 user-visible title
     std::filesystem::path path;     // worlds_root / folder_id
     TerrainVersion terrain_version = TerrainVersion::realistic;
     WorldGeneratorPreset preset = WorldGeneratorPreset::realistic;
+    WorldGameMode game_mode = WorldGameMode::creative;
     std::uint64_t seed = 0;
     std::size_t modified_chunks = 0;
     std::uint64_t created_utc = 0;
@@ -30,7 +36,8 @@ std::optional<WorldEntry> create_new_world(const std::filesystem::path& worlds_r
                                            std::string_view display_name,
                                            WorldGeneratorPreset preset,
                                            std::string& error,
-                                           std::string_view seed_input = {});
+                                           std::string_view seed_input = {},
+                                           WorldGameMode game_mode = WorldGameMode::creative);
 
 // Update last_played_utc in world_dir/world.cfg (creates world.cfg if absent).
 void touch_world_last_played(const std::filesystem::path& world_dir,

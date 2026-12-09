@@ -1,4 +1,5 @@
 #pragma once
+#include "voxgie/world.hpp"
 #include <filesystem>
 #include <array>
 #include <algorithm>
@@ -198,7 +199,7 @@ struct GraphicsSettings {
     bool log_enabled = true;
     std::uint32_t log_categories = log_cat_all;
     int hotbar_slot = 5;             // 0..8
-    std::array<std::uint8_t, 9> hotbar = {1, 3, 7, 8, 4, 22, 23, 24, 25};
+    std::array<Voxel, 9> hotbar = {1, 3, 7, 8, 4, 22, 23, 24, 25};
     std::array<std::int32_t, control_action_count> controls = default_control_bindings;
     std::array<std::int32_t, control_action_count> controls_alt{};
 

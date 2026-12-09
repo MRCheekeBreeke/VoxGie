@@ -143,6 +143,47 @@ std::string handle_request(World& w, std::string_view line, Storage* storage, bo
             out.push_back('\n');
             return out;
         }
+        auto encode_dense_voxels = [&](auto&& fetch_v, std::uint64_t rev) -> std::string {
+            bool any_wide = false;
+            for (std::size_t i = 0; i < chunk_volume; ++i) {
+                if (unsigned(fetch_v(i)) > 255u) { any_wide = true; break; }
+            }
+            const char* lut = kHexLut.pairs.data();
+            std::string out;
+            if (!any_wide) {
+                out.reserve(chunk_volume * 2 + 32);
+                out.append("OK ");
+                if (t[0] != "CHUNK") { append_int(out, rev); out.push_back(' '); }
+                const std::size_t prefix_len = out.size();
+                out.resize(prefix_len + chunk_volume * 2 + 1);
+                char* dst = out.data() + prefix_len;
+                for (std::size_t i = 0; i < chunk_volume; ++i) {
+                    const unsigned v = unsigned(fetch_v(i));
+                    dst[i * 2]     = lut[v * 2];
+                    dst[i * 2 + 1] = lut[v * 2 + 1];
+                }
+                dst[chunk_volume * 2] = '\n';
+                return out;
+            }
+            out.reserve(chunk_volume * 4 + 40);
+            out.append("OK ");
+            if (t[0] != "CHUNK") { append_int(out, rev); out.push_back(' '); }
+            out.append("W16 ");
+            const std::size_t prefix_len = out.size();
+            out.resize(prefix_len + chunk_volume * 4 + 1);
+            char* dst = out.data() + prefix_len;
+            for (std::size_t i = 0; i < chunk_volume; ++i) {
+                const unsigned v = unsigned(fetch_v(i)) & 0xFFFFu;
+                const unsigned hi = (v >> 8) & 0xFFu;
+                const unsigned lo = v & 0xFFu;
+                dst[i * 4 + 0] = lut[hi * 2];
+                dst[i * 4 + 1] = lut[hi * 2 + 1];
+                dst[i * 4 + 2] = lut[lo * 2];
+                dst[i * 4 + 3] = lut[lo * 2 + 1];
+            }
+            dst[chunk_volume * 4] = '\n';
+            return out;
+        };
         if (!include_body_view) {
             const Chunk& raw = w.chunk_ref(p);
             const Voxel v0 = material_of(raw[0]);
@@ -154,21 +195,7 @@ std::string handle_request(World& w, std::string_view line, Storage* storage, bo
                 out.push_back('\n');
                 return out;
             }
-            std::string out;
-            out.reserve(chunk_volume * 2 + 32);
-            out.append("OK ");
-            if (t[0] != "CHUNK") { append_int(out, revision); out.push_back(' '); }
-            const std::size_t prefix_len = out.size();
-            out.resize(prefix_len + chunk_volume * 2 + 1);
-            char* dst = out.data() + prefix_len;
-            const char* lut = kHexLut.pairs.data();
-            for (std::size_t i = 0; i < chunk_volume; ++i) {
-                const unsigned v = unsigned(material_of(raw[i]));
-                dst[i * 2]     = lut[v * 2];
-                dst[i * 2 + 1] = lut[v * 2 + 1];
-            }
-            dst[chunk_volume * 2] = '\n';
-            return out;
+            return encode_dense_voxels([&](std::size_t i) noexcept { return material_of(raw[i]); }, revision);
         }
         auto chunk = w.view_chunk(p);
         if (t[0] == "CHUNK_PACK" && std::all_of(chunk.begin()+1,chunk.end(),[&](Voxel v){return v==chunk[0];})) {
@@ -179,21 +206,7 @@ std::string handle_request(World& w, std::string_view line, Storage* storage, bo
             out.push_back('\n');
             return out;
         }
-        std::string out;
-        out.reserve(chunk_volume * 2 + 32);
-        out.append("OK ");
-        if (t[0] != "CHUNK") { append_int(out, revision); out.push_back(' '); }
-        const std::size_t prefix_len = out.size();
-        out.resize(prefix_len + chunk_volume * 2 + 1);
-        char* dst = out.data() + prefix_len;
-        const char* lut = kHexLut.pairs.data();
-        for (std::size_t i = 0; i < chunk_volume; ++i) {
-            const unsigned v = unsigned(chunk[i]);
-            dst[i * 2]     = lut[v * 2];
-            dst[i * 2 + 1] = lut[v * 2 + 1];
-        }
-        dst[chunk_volume * 2] = '\n';
-        return out;
+        return encode_dense_voxels([&](std::size_t i) noexcept { return chunk[i]; }, revision);
     }
     if (!valid_voxel_position(p)) return "ERR range\n";
     if (t[0] == "BREAK") {
@@ -219,8 +232,9 @@ std::string handle_request(World& w, std::string_view line, Storage* storage, bo
     }
     if (t[0] == "GET") return "OK " + std::to_string(include_body_view?w.view_get(p):material_of(w.get(p))) + "\n";
     if (t[0] == "WATER") return "OK " + std::to_string(water_amount(w.get(p))) + "\n";
+    const Voxel max_mat = runtime_max_material();
     if (t[0] == "PLACE") {
-        if (material <= air || material > max_material) return "ERR material\n";
+        if (material <= air || material > max_mat) return "ERR material\n";
         if (place_radius < 0 || place_radius > max_brush_radius) return "ERR radius\n";
         if (place_radius == 0) {
             if ((w.view_get(p) != air && material_of(w.get(p)) != water) || w.has_body_voxel(p)) return "ERR occupied\n";
@@ -313,7 +327,7 @@ std::string handle_request(World& w, std::string_view line, Storage* storage, bo
         }
         return "OK\n";
     }
-    if (material < 0 || material > max_material) return "ERR material\n";
+    if (material < 0 || material > max_mat) return "ERR material\n";
     if (w.has_body_voxel(p)) return "ERR occupied\n";
     if(material==water) {
         if(w.water_units()-water_amount(w.get(p))+8>max_water_units)return "ERR capacity\n";

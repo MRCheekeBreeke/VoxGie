@@ -154,7 +154,7 @@ std::vector<MeshQuad> mesh_chunk_fast(const Chunk& chunk, Outside&& outside, boo
                     const unsigned s3=static_cast<unsigned>((u_neg&&v_pos)?0:3-u_neg-v_pos-int(ext_solid[std::size_t(a+18*(b+2))]));
                     const std::uint8_t pao=static_cast<std::uint8_t>(s0|(s1<<2)|(s2<<4)|(s3<<6));
                     packed_ao[cell]=pao;
-                    merge_keys[cell]=(static_cast<std::uint64_t>(light[cell])<<16)|(static_cast<std::uint64_t>(pao)<<8)|static_cast<std::uint64_t>(mat);
+                    merge_keys[cell]=(static_cast<std::uint64_t>(light[cell])<<24)|(static_cast<std::uint64_t>(pao)<<16)|static_cast<std::uint64_t>(mat);
                 }
 
                 const int plane_coord = slice + (dir>0?1:0);
@@ -514,7 +514,7 @@ std::vector<SmoothQuad> mesh_chunk_smooth(const Chunk& chunk,
                         const auto& n2 = eval_solid_node(x2, y2, z2, axis, dir);
                         const auto& n3 = eval_solid_node(x3, y3, z3, axis, dir);
                         if (n0.state == 2 && n1.state == 2 && n2.state == 2 && n3.state == 2) {
-                            merge_keys[cell] = (1ULL << 62) | (static_cast<std::uint64_t>(light[cell]) << 8) | static_cast<std::uint64_t>(mat);
+                            merge_keys[cell] = (1ULL << 62) | (static_cast<std::uint64_t>(light[cell]) << 16) | static_cast<std::uint64_t>(mat);
                         } else {
                             merge_keys[cell] = 0;
                         }

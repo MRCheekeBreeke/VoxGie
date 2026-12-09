@@ -161,10 +161,10 @@ template<class Vertex> class TerrainMeshWorker {
 public:
     using Signature=std::array<std::uint64_t,36>;
     struct Result {Vec3 coord;Signature signature;std::vector<Vertex> vertices;std::exception_ptr error;bool smooth=false;};
-    static constexpr std::size_t default_limit=8;
+    static constexpr std::size_t default_limit=256;
     static std::size_t recommended_threads() noexcept {
         const unsigned hc=std::thread::hardware_concurrency();
-        return std::clamp<unsigned>(hc>1 ? hc-1 : 2u, 4u, 10u);
+        return std::clamp<unsigned>(hc>1 ? hc-1 : 4u, 4u, 12u);
     }
 private:
     struct Job {Vec3 coord;Signature signature;std::shared_ptr<const Cache> snapshot;bool smooth=false;};

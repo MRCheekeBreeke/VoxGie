@@ -102,7 +102,8 @@ bool GranularGrid::apply(const std::vector<GrainChange>& changes,const std::func
     if(changes.size()>max_cells_ && changes.size()-max_cells_>max_cells_)return false;
     std::unordered_set<Vec3,Vec3Hash> touched;std::size_t additions=0,removals=0;
     for(const auto& change:changes) {
-        if(!valid_chunk_position(change.chunk) || change.index>=chunk_volume || change.value>max_material || change.expected>max_material)return false;
+        const Voxel max_mat = runtime_max_material();
+        if(!valid_chunk_position(change.chunk) || change.index>=chunk_volume || change.value>max_mat || change.expected>max_mat)return false;
         Vec3 p{change.chunk.x*16+std::int64_t(change.index%16),change.chunk.y*16+std::int64_t(change.index/256),change.chunk.z*16+std::int64_t((change.index/16)%16)};
         if(!valid_voxel_position(p) || !touched.insert(p).second)return false;
         auto it=chunks_.find(change.chunk);Voxel old=it==chunks_.end()?Voxel(air):it->second.values[change.index];

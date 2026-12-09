@@ -31,11 +31,19 @@ std::vector<std::uint8_t> encode_bodies(const std::vector<StoredBody>& bodies) {
         order.push_back(&item);
     }
     std::sort(order.begin(),order.end(),[](auto a,auto b){return a->id<b->id;});
-    const bool has_rigid6d=std::any_of(order.begin(),order.end(),[](const StoredBody* b){return bool(b->rigid6d);});
+    bool has_wide_mat=false;
+    for(const auto* b:order) {
+        for(const auto& [pos,mat]:b->body.cells()) {
+            (void)pos;
+            if(mat>255u) { has_wide_mat=true; break; }
+        }
+        if(has_wide_mat) break;
+    }
+    const bool has_rigid6d=has_wide_mat || std::any_of(order.begin(),order.end(),[](const StoredBody* b){return bool(b->rigid6d);});
     const bool angular=!has_rigid6d && std::any_of(order.begin(),order.end(),[](const StoredBody* b){return bool(b->rotation);});
     std::vector<std::uint8_t> out;
-    out.reserve(5+4+bodies.size()*(has_rigid6d?192:(angular?88:52))+total*25+4);
-    const char* magic=has_rigid6d?"VGO03":(angular?"VGO02":"VGO01");
+    out.reserve(5+4+bodies.size()*(has_rigid6d?192:(angular?88:52))+total*(has_wide_mat?26:25)+4);
+    const char* magic=has_wide_mat?"VGO04":(has_rigid6d?"VGO03":(angular?"VGO02":"VGO01"));
     for(int k=0;k<5;++k)out.push_back(static_cast<std::uint8_t>(magic[k]));
     put(out,bodies.size(),4);
     std::uint64_t previous=0;
@@ -84,7 +92,13 @@ std::vector<std::uint8_t> encode_bodies(const std::vector<StoredBody>& bodies) {
         }
         std::vector<BodyCell> cells;cells.reserve(item->body.cells().size());for(auto [p,v]:item->body.cells())cells.push_back({p,v});
         std::sort(cells.begin(),cells.end(),[](const BodyCell& a,const BodyCell& b){return less(a.position,b.position);});
-        for(auto cell:cells) {put(out,std::bit_cast<std::uint64_t>(cell.position.x),8);put(out,std::bit_cast<std::uint64_t>(cell.position.y),8);put(out,std::bit_cast<std::uint64_t>(cell.position.z),8);out.push_back(cell.material);}
+        for(auto cell:cells) {
+            put(out,std::bit_cast<std::uint64_t>(cell.position.x),8);
+            put(out,std::bit_cast<std::uint64_t>(cell.position.y),8);
+            put(out,std::bit_cast<std::uint64_t>(cell.position.z),8);
+            if(has_wide_mat) put(out,cell.material,2);
+            else out.push_back(static_cast<std::uint8_t>(cell.material));
+        }
     }
     put(out,sum(out,out.size()),4);return out;
 }
@@ -92,7 +106,8 @@ std::vector<StoredBody> decode_bodies(const std::vector<std::uint8_t>& data) {
     if(data.size()<13 || data.size()>max_body_snapshot_bytes)throw std::runtime_error("Invalid body snapshot header or size");
     const auto header=std::string(data.begin(),data.begin()+5);
     const bool angular=(header=="VGO02");
-    const bool v3=(header=="VGO03");
+    const bool v4=(header=="VGO04");
+    const bool v3=(header=="VGO03") || v4;
     if(!v3 && !angular && header!="VGO01")throw std::runtime_error("Invalid body snapshot header or size");
     std::size_t end=data.size()-4;std::size_t sum_at=end;auto stored=read(data,sum_at,4);
     if(stored!=sum(data,end))throw std::runtime_error("Body snapshot checksum mismatch");
@@ -139,11 +154,12 @@ std::vector<StoredBody> decode_bodies(const std::vector<std::uint8_t>& data) {
                 stopped=value!=0;pivot=RotationPivot{static_cast<int>(axis),sign==1?1:-1,point};
             }
         }
-        if(at>end || n>(end-at)/25)throw std::runtime_error("Invalid voxel body count");
+        const std::size_t cell_stride=v4?26u:25u;
+        if(at>end || n>(end-at)/cell_stride)throw std::runtime_error("Invalid voxel body count");
         total+=static_cast<std::size_t>(n);std::vector<BodyCell> cells;cells.reserve(static_cast<std::size_t>(n));
         for(std::size_t j=0;j<n;++j) {
             Vec3 p{std::bit_cast<std::int64_t>(read(data,at,8)),std::bit_cast<std::int64_t>(read(data,at,8)),std::bit_cast<std::int64_t>(read(data,at,8))};
-            auto material=static_cast<Voxel>(read(data,at,1));cells.push_back({p,material});
+            auto material=static_cast<Voxel>(read(data,at,v4?2:1));cells.push_back({p,material});
         }
         auto body=VoxelBody::restore(origin,cells,offset,velocity);if(!body)throw std::runtime_error("Invalid voxel body geometry or motion");
         std::optional<RotationMotion> rotation;

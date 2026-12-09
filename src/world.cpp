@@ -864,7 +864,12 @@ int terrain_ground_height(TerrainVersion version, std::int64_t x, std::int64_t z
         const auto ic=sample_island_column(x,z,seed);
         return ic.any() ? ic.highest_y() : -1024;
     }
-    if(version==TerrainVersion::realistic) return sample_realistic_column_fast(x,z,seed).ground_y;
+    if(version==TerrainVersion::realistic) {
+        return cached_realistic_column(
+            std::clamp(x, -coordinate_limit, coordinate_limit - 1),
+            std::clamp(z, -coordinate_limit, coordinate_limit - 1),
+            seed).ground_y;
+    }
     if(version==TerrainVersion::biomes) return sample_earth_column_fast(version,x,z,seed).ground_y;
     return natural_height(x,z,seed);
 }
@@ -1744,6 +1749,21 @@ OrganicTree generate_biome_tree(std::int64_t gx, std::int64_t gz, std::uint64_t 
 
     const std::int64_t cell_min_x = gx * 80 + 1, cell_max_x = gx * 80 + 78;
     const std::int64_t cell_min_z = gz * 80 + 1, cell_max_z = gz * 80 + 78;
+    tree.blocks.reserve(std::size_t(std::clamp(plan.height * 140, 2048, 24576)));
+    std::array<int, 80 * 80> local_gh_grid;
+    local_gh_grid.fill(std::numeric_limits<int>::min());
+    auto fast_gh = [&](std::int64_t rx, std::int64_t rz) noexcept -> int {
+        const std::int64_t dx = rx - gx * 80;
+        const std::int64_t dz = rz - gz * 80;
+        if (dx >= 0 && dx < 80 && dz >= 0 && dz < 80) {
+            int& slot = local_gh_grid[std::size_t(dz * 80 + dx)];
+            if (slot == std::numeric_limits<int>::min()) {
+                slot = terrain_ground_height(version, rx, rz, wseed);
+            }
+            return slot;
+        }
+        return terrain_ground_height(version, rx, rz, wseed);
+    };
     auto clamp_goal = [&](Vec3 p) noexcept -> Vec3 {
         p.x = std::clamp(p.x, cell_min_x + 4, cell_max_x - 4);
         p.z = std::clamp(p.z, cell_min_z + 4, cell_max_z - 4);
@@ -1758,7 +1778,7 @@ OrganicTree generate_biome_tree(std::int64_t gx, std::int64_t gz, std::uint64_t 
     auto put_leaf = [&](Vec3 p) {
         if (plan.dead || leaves == air) return;
         if (valid_voxel_position(p) && p.x >= cell_min_x && p.x <= cell_max_x && p.z >= cell_min_z && p.z <= cell_max_z && p.y <= max_leaf_y) {
-            if (p.y <= std::int64_t(terrain_ground_height(version, p.x, p.z, wseed) + 2)) return;
+            if (p.y <= std::int64_t(fast_gh(p.x, p.z) + 2)) return;
             tree.blocks.try_emplace(p, leaves);
         }
     };
@@ -2763,6 +2783,7 @@ OrganicTree generate_world_bush(std::int64_t bx, std::int64_t bz, std::uint64_t 
     constexpr double tau = 6.283185307179586;
 
     const std::int64_t cell_min_x = bx * bush_grid_step + 1;
+    bush.blocks.reserve(512);
     const std::int64_t cell_max_x = bx * bush_grid_step + bush_grid_step - 2;
     const std::int64_t cell_min_z = bz * bush_grid_step + 1;
     const std::int64_t cell_max_z = bz * bush_grid_step + bush_grid_step - 2;
@@ -2773,6 +2794,8 @@ OrganicTree generate_world_bush(std::int64_t bx, std::int64_t bz, std::uint64_t 
     bush.trunks = plan.stems;
     bush.roots = 1;
 
+    std::array<int, bush_grid_step * bush_grid_step> bush_gh;
+    bush_gh.fill(std::numeric_limits<int>::min());
     auto put_wood = [&](Vec3 p) {
         if (!valid_voxel_position(p) || p.x < cell_min_x || p.x > cell_max_x || p.z < cell_min_z || p.z > cell_max_z) return;
         bush.blocks[p] = plan.bark;
@@ -2780,9 +2803,21 @@ OrganicTree generate_world_bush(std::int64_t bx, std::int64_t bz, std::uint64_t 
     auto put_leaf = [&](Vec3 p) {
         if (plan.dead || plan.leaves == air) return;
         if (!valid_voxel_position(p) || p.x < cell_min_x || p.x > cell_max_x || p.z < cell_min_z || p.z > cell_max_z) return;
-        int gy = 0, wy = 0;
-        sample_realistic_heights_only(p.x, p.z, wseed, gy, wy);
-        if (wy > gy || p.y <= gy) return;
+        const std::int64_t dx = p.x - bx * bush_grid_step;
+        const std::int64_t dz = p.z - bz * bush_grid_step;
+        int min_clear_y = 0;
+        if (dx >= 0 && dx < bush_grid_step && dz >= 0 && dz < bush_grid_step) {
+            int& slot = bush_gh[std::size_t(dz * bush_grid_step + dx)];
+            if (slot == std::numeric_limits<int>::min()) {
+                const auto rcol = cached_realistic_column(p.x, p.z, wseed);
+                slot = (rcol.water_y > rcol.ground_y) ? std::numeric_limits<int>::max() : rcol.ground_y;
+            }
+            min_clear_y = slot;
+        } else {
+            const auto rcol = cached_realistic_column(p.x, p.z, wseed);
+            min_clear_y = (rcol.water_y > rcol.ground_y) ? std::numeric_limits<int>::max() : rcol.ground_y;
+        }
+        if (p.y <= std::int64_t(min_clear_y)) return;
         bush.blocks.try_emplace(p, plan.leaves);
     };
     auto step_stem = [&](Vec3 a, Vec3 b) -> Vec3 {
@@ -3190,22 +3225,23 @@ SkyOccluders World::compute_procedural_sky_layers(std::int64_t x,std::int64_t z)
     if(terrain_ == TerrainVersion::realistic) {
         const std::int64_t wx0 = x * chunk_edge;
         const std::int64_t wz0 = z * chunk_edge;
-        const auto& rcols = cached_realistic_chunk_cols(x, z, seed_);
         const int min_gy = realistic_chunk_min_ground_y(x, z, seed_);
         const int max_sy = realistic_chunk_max_surf_y(x, z, seed_);
         if(min_gy < 13500) {
-            const std::int64_t gx0 = floor_div(wx0 + 8, 80);
-            const std::int64_t gz0 = floor_div(wz0 + 8, 80);
-            for(std::int64_t dz = -1; dz <= 1; ++dz) {
-                for(std::int64_t dx = -1; dx <= 1; ++dx) {
-                    const auto desc = describe_world_tree(TerrainVersion::realistic, gx0 + dx, gz0 + dz, seed_);
+            const std::int64_t gx_lo = floor_div(wx0 - 78, 80);
+            const std::int64_t gx_hi = floor_div(wx0 + 14, 80);
+            const std::int64_t gz_lo = floor_div(wz0 - 78, 80);
+            const std::int64_t gz_hi = floor_div(wz0 + 14, 80);
+            for(std::int64_t tgz = gz_lo; tgz <= gz_hi; ++tgz) {
+                for(std::int64_t tgx = gx_lo; tgx <= gx_hi; ++tgx) {
+                    const auto desc = describe_world_tree(TerrainVersion::realistic, tgx, tgz, seed_);
                     if(!desc.valid) continue;
                     const double reach = desc.crown_radius + std::abs(desc.lean_x) + std::abs(desc.lean_z) + 32.0;
                     if(double(wx0 + 16) < double(desc.x) - reach || double(wx0) > double(desc.x) + reach ||
                        double(wz0 + 16) < double(desc.z) - reach || double(wz0) > double(desc.z) + reach) {
                         continue;
                     }
-                    const auto tree = cached_world_tree(TerrainVersion::realistic, gx0 + dx, gz0 + dz, seed_);
+                    const auto tree = cached_world_tree(TerrainVersion::realistic, tgx, tgz, seed_);
                     if(!tree || !tree->contains_column_xz(x, z)) continue;
                     auto col_it = tree->by_column.find({x, 0, z});
                     if(col_it == tree->by_column.end()) continue;
@@ -3229,18 +3265,20 @@ SkyOccluders World::compute_procedural_sky_layers(std::int64_t x,std::int64_t z)
             }
         }
         if(min_gy < 13800) {
-            const std::int64_t bx0 = floor_div(wx0 + 8, bush_grid_step);
-            const std::int64_t bz0 = floor_div(wz0 + 8, bush_grid_step);
-            for(std::int64_t dz = -1; dz <= 1; ++dz) {
-                for(std::int64_t dx = -1; dx <= 1; ++dx) {
-                    const auto bdesc = describe_world_bush(TerrainVersion::realistic, bx0 + dx, bz0 + dz, seed_);
+            const std::int64_t bx_lo = floor_div(wx0 - (bush_grid_step - 2), bush_grid_step);
+            const std::int64_t bx_hi = floor_div(wx0 + 14, bush_grid_step);
+            const std::int64_t bz_lo = floor_div(wz0 - (bush_grid_step - 2), bush_grid_step);
+            const std::int64_t bz_hi = floor_div(wz0 + 14, bush_grid_step);
+            for(std::int64_t tbz = bz_lo; tbz <= bz_hi; ++tbz) {
+                for(std::int64_t tbx = bx_lo; tbx <= bx_hi; ++tbx) {
+                    const auto bdesc = describe_world_bush(TerrainVersion::realistic, tbx, tbz, seed_);
                     if(!bdesc.valid) continue;
                     const std::int64_t reach = bdesc.radius + 10;
                     if(wx0 + 16 < bdesc.x - reach || wx0 > bdesc.x + reach ||
                        wz0 + 16 < bdesc.z - reach || wz0 > bdesc.z + reach) {
                         continue;
                     }
-                    const auto bush = cached_world_bush(TerrainVersion::realistic, bx0 + dx, bz0 + dz, seed_);
+                    const auto bush = cached_world_bush(TerrainVersion::realistic, tbx, tbz, seed_);
                     if(!bush || !bush->contains_column_xz(x, z)) continue;
                     auto col_it = bush->by_column.find({x, 0, z});
                     if(col_it == bush->by_column.end()) continue;
@@ -3261,46 +3299,7 @@ SkyOccluders World::compute_procedural_sky_layers(std::int64_t x,std::int64_t z)
                 }
             }
         }
-        for(int lz = 0; lz < chunk_edge; ++lz) {
-            for(int lx = 0; lx < chunk_edge; ++lx) {
-                const auto n = std::size_t(lx + 16 * lz);
-                const EarthColumn& col = rcols[n];
-                std::int64_t all_y = result.all[n];
-                std::int64_t sol_y = result.solid[n];
-                if(col.water_y > col.ground_y) {
-                    all_y = std::max<std::int64_t>(all_y, col.water_y);
-                    if((col.flags & 64u) != 0u) {
-                        sol_y = std::max<std::int64_t>(sol_y, col.water_y);
-                    }
-                }
-                if(sol_y < col.ground_y) {
-                    const bool caprock = (col.water_y > col.ground_y) ||
-                                         ((col.flags & 3u) != 0u) ||
-                                         ((col.slope < 5 || col.ground_y < 16) && col.biome != Biome::karst);
-                    if(caprock) {
-                        all_y = std::max<std::int64_t>(all_y, col.ground_y);
-                        sol_y = std::max<std::int64_t>(sol_y, col.ground_y);
-                    } else {
-                        for(std::int64_t wy = col.ground_y; wy > sol_y; --wy) {
-                            if(wy <= realistic_stone_floor) {
-                                all_y = std::max(all_y, wy);
-                                sol_y = std::max(sol_y, wy);
-                                break;
-                            }
-                            const Voxel v = sample_realistic_voxel(col, wx0 + lx, wy, wz0 + lz, false, seed_);
-                            if(v == air) continue;
-                            all_y = std::max(all_y, wy);
-                            if(!is_sky_translucent(v)) {
-                                sol_y = std::max(sol_y, wy);
-                                break;
-                            }
-                        }
-                    }
-                }
-                result.all[n] = all_y;
-                result.solid[n] = sol_y;
-            }
-        }
+        resolve_realistic_chunk_sky_occluders(x, z, seed_, result.all, result.solid);
         return result;
     }
 

@@ -54,6 +54,7 @@ private:
     bool water_format_=false;
     bool rotation_format_=false;
     bool rigid6d_format_=false;
+    bool voxels16_format_=false;
     std::unordered_map<Vec3,Chunk,Vec3Hash> deferred_disk_chunks_;
     std::optional<std::vector<std::uint8_t>> deferred_body_snapshot_;
     bool write_chunk(World& world, Vec3 c, const Chunk& chunk, std::string& error, bool force_disk=false);
@@ -65,6 +66,7 @@ private:
     void pin_water_format();
     void pin_rotation_format();
     void pin_rigid6d_format();
+    void pin_voxels16_format();
     bool commit(World& world,const std::vector<std::pair<Vec3,Chunk>>& chunks,const std::vector<std::uint8_t>* body_snapshot,std::string& error);
 #ifdef _WIN32
     void* lock_handle_ = nullptr;

@@ -222,6 +222,10 @@ int main(int argc, char** argv) {
         for(int i=1;i<argc;++i) if(std::string_view(argv[i])=="--skin") return true;
         return false;
     }();
+    auto reload_language_only = [&]() {
+        const auto pack_dir = asset_paths.resolve_pack_dir(settings.resource_pack);
+        i18n.load(settings.language, asset_paths.assets_dir, pack_dir);
+    };
     auto reload_assets_and_lang = [&](GLScene* active_gl) {
         const auto pack_dir = asset_paths.resolve_pack_dir(settings.resource_pack);
         if (!pack_dir.empty() && std::filesystem::exists(pack_dir / "fonts" / "cjk_12px.vfont")) {
@@ -243,7 +247,7 @@ int main(int argc, char** argv) {
             }
             set_active_player_skin(skin);
         }
-        if (active_gl) active_gl->reload_material_pixels(material_atlas.packed_pixels().data());
+        if (active_gl) active_gl->reload_material_atlas(material_atlas);
     };
     reload_assets_and_lang(nullptr);
 
@@ -303,10 +307,10 @@ int main(int argc, char** argv) {
         tex=SDL_CreateTexture(renderer,SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_STREAMING,rw,rh);
         if(!tex) return false;
         if(settings.renderer==1) {
-            auto candidate=std::make_unique<GLScene>(win,512u*1024u*1024u,true,512);
+            auto candidate=std::make_unique<GLScene>(win,512u*1024u*1024u,true,1024);
             if(candidate->init()) {
                 candidate->configure_auto_vram_budgets(SDL_GetSystemRAM());
-                candidate->reload_material_pixels(material_atlas.packed_pixels().data());
+                candidate->reload_material_atlas(material_atlas);
                 candidate->set_no_sharp_cubes(settings.no_sharp_cubes);
                 candidate->set_dynamic_leaves(settings.dynamic_leaves);
                 candidate->set_fog_enabled(settings.fog_enabled);
@@ -361,6 +365,7 @@ int main(int argc, char** argv) {
     bool f3_toggled_debug_this_hold = false;
 
     bool running=true, paused=false, options_hub=false, graphics=false, game_elements_open=false, audio_open=false, controls_open=false, lang_in_pause=false, logging_open=false, experimental=false, debug=false, jump_requested=false, catalog_open=false;
+    int catalog_scroll_row=0;
     int dragging_slider=0;
     bool vsync_before_drag = settings.vsync;
     int rebinding_action=-1;
@@ -827,7 +832,7 @@ int main(int argc, char** argv) {
     host = initial_host;
     port = initial_port;
     world_path = initial_world_path;
-    paused = false; options_hub = false; graphics = false; game_elements_open = false; audio_open = false; controls_open = false; lang_in_pause = false; logging_open = false; experimental = false; jump_requested = false; catalog_open = false;
+    paused = false; options_hub = false; graphics = false; game_elements_open = false; audio_open = false; controls_open = false; lang_in_pause = false; logging_open = false; experimental = false; jump_requested = false; catalog_open = false; catalog_scroll_row = 0;
     dragging_slider = 0; rebinding_action = -1; rebinding_slot = 0; rebinding_solo_mod = SDLK_UNKNOWN; controls_scroll = 0; lang_scroll = 0;
     yaw = 0; pitch = -0.12;
     player = Player{};
@@ -1564,7 +1569,7 @@ int main(int argc, char** argv) {
                     if (lang_scroll + r < langs.size()) {
                         audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
                         settings.language = langs[lang_scroll + r].code;
-                        reload_assets_and_lang(gl_scene.get());
+                        reload_language_only();
                         save_config();
                     }
                 } else if (rx >= 704 && rx <= 738) {
@@ -1658,6 +1663,8 @@ int main(int argc, char** argv) {
         std::string new_world_name;
         std::string new_world_seed;
         WorldGeneratorPreset new_world_preset = WorldGeneratorPreset::realistic;
+        WorldGameMode new_world_mode = WorldGameMode::creative;
+        bool gen_dropdown_open = false;
 
         auto refresh_worlds = [&] {
             saved_worlds = list_saved_worlds(worlds_dir);
@@ -1673,6 +1680,8 @@ int main(int argc, char** argv) {
             new_world_name = i18n.str("create.default_name") + " " + std::to_string(saved_worlds.size() + 1);
             new_world_seed.clear();
             new_world_preset = WorldGeneratorPreset::realistic;
+            new_world_mode = WorldGameMode::creative;
+            gen_dropdown_open = false;
             editing_world_name = false;
             editing_world_seed = false;
             menu_message.clear();
@@ -1716,23 +1725,25 @@ int main(int argc, char** argv) {
                 auto click=[&](int x,int y){SDL_Event ev{};ev.type=SDL_MOUSEBUTTONDOWN;ev.button.button=SDL_BUTTON_LEFT;ev.button.windowID=SDL_GetWindowID(win);SDL_RenderLogicalToWindow(renderer,float(x),float(y),&ev.button.x,&ev.button.y);SDL_PushEvent(&ev);};
                 if(worlds_smoke) {
                     // Exercise Language menu (Chinese -> Zoomer -> English), Unlimited Worlds browser,
-                    // locked Custom card rejection, automatic random seed, and Islands generator creation!
-                    if(menu_stage==0 && elapsed>120) {click(480,476);++menu_stage;} // Main -> Language
-                    else if(menu_stage==1 && elapsed>240) {click(480,311);++menu_stage;} // Select Chinese (zh)
-                    else if(menu_stage==2 && elapsed>360) {click(480,353);++menu_stage;} // Select Zoomer
-                    else if(menu_stage==3 && elapsed>480) {click(480,185);++menu_stage;} // Select English
-                    else if(menu_stage==4 && elapsed>600) {click(480,414);++menu_stage;} // Back to Main
-                    else if(menu_stage==5 && elapsed>720) {click(480,240);++menu_stage;} // Main -> Worlds
-                    else if(menu_stage==6 && elapsed>840) {click(535,426);++menu_stage;} // Worlds -> Create World
-                    else if(menu_stage==7 && elapsed>940) {click(480,325);++menu_stage;} // Click locked Custom card (must remain Realistic!)
-                    else if(menu_stage==8 && elapsed>1040) {
-                        if(new_world_preset != WorldGeneratorPreset::realistic) {
+                    // generator dropdown [3.1] with locked CUSTOM rejection, mode toggle [3.2], and Islands creation!
+                    if(menu_stage==0 && elapsed>100) {click(480,476);++menu_stage;} // Main -> Language
+                    else if(menu_stage==1 && elapsed>190) {click(480,311);++menu_stage;} // Select Chinese (zh)
+                    else if(menu_stage==2 && elapsed>280) {click(480,353);++menu_stage;} // Select Zoomer
+                    else if(menu_stage==3 && elapsed>370) {click(480,185);++menu_stage;} // Select English
+                    else if(menu_stage==4 && elapsed>460) {click(480,414);++menu_stage;} // Back to Main
+                    else if(menu_stage==5 && elapsed>550) {click(480,240);++menu_stage;} // Main -> Worlds
+                    else if(menu_stage==6 && elapsed>640) {click(535,426);++menu_stage;} // Worlds -> Create World
+                    else if(menu_stage==7 && elapsed>730) {click(324,233);++menu_stage;} // [3.1] Open Generator dropdown
+                    else if(menu_stage==8 && elapsed>820) {click(324,418);++menu_stage;} // Click locked CUSTOM item in dropdown (must remain Realistic!)
+                    else if(menu_stage==9 && elapsed>910) {
+                        if(new_world_preset != WorldGeneratorPreset::realistic || !gen_dropdown_open) {
                             std::cerr<<"Locked Custom preset was selectable!\n"; running=false;
                         } else {
-                            click(644,269);++menu_stage; // Select Islands generator
+                            click(324,382);++menu_stage; // Select Islands generator from dropdown
                         }
                     }
-                    else if(menu_stage==9 && elapsed>1160) {click(316,432);++menu_stage;} // Create & Play (auto-generates random seed!)
+                    else if(menu_stage==10 && elapsed>1000) {click(636,233);++menu_stage;} // [3.2] Toggle Survival [ALPHA] (still runs Creative!)
+                    else if(menu_stage==11 && elapsed>1090) {click(636,448);++menu_stage;} // [7.2] Done -> Create & Play (auto-generates random seed!)
                 } else if(social_menu_smoke) {
                     if(menu_stage==0 && elapsed>150) {click(480,185);++menu_stage;}
                     else if(menu_stage==1 && elapsed>300) {
@@ -1879,7 +1890,10 @@ int main(int argc, char** argv) {
                     }
                     if(key==SDLK_ESCAPE) {
                         if(page==Menu::home) running=false;
-                        else if(page==Menu::create_world) {page=Menu::worlds;refresh_worlds();}
+                        else if(page==Menu::create_world) {
+                            if(gen_dropdown_open) gen_dropdown_open=false;
+                            else {page=Menu::worlds;refresh_worlds();}
+                        }
                         else {page=Menu::home;SDL_StopTextInput();}
                     }
                     else if(page==Menu::worlds && key==SDLK_UP && selected_world_idx>0) {
@@ -1895,8 +1909,9 @@ int main(int argc, char** argv) {
                         else open_create_world();
                     }
                     else if(page==Menu::create_world && (key==SDLK_RETURN || key==SDLK_KP_ENTER)) {
+                        gen_dropdown_open=false;
                         std::string err;
-                        if(auto created=create_new_world(worlds_dir,new_world_name,new_world_preset,err,new_world_seed)) launch_world_entry(*created);
+                        if(auto created=create_new_world(worlds_dir,new_world_name,new_world_preset,err,new_world_seed,new_world_mode)) launch_world_entry(*created);
                         else menu_message=err;
                     }
                     else if(page==Menu::servers && key==SDLK_BACKSPACE && !address.empty()) address.pop_back();
@@ -1979,43 +1994,64 @@ int main(int argc, char** argv) {
                             page = Menu::home;
                         }
                     } else if(page==Menu::create_world) {
-                        if(x>=160 && x<=472 && y>=124 && y<162) {
-                            editing_world_seed = false;
-                            if(!editing_world_name) { editing_world_name = true; SDL_StartTextInput(); }
-                        } else if(x>=488 && x<=702 && y>=124 && y<162) {
-                            editing_world_name = false;
-                            if(!editing_world_seed) { editing_world_seed = true; SDL_StartTextInput(); }
-                        } else if(x>=708 && x<=800 && y>=124 && y<162) {
+                        // Priority 1: open generator dropdown [3.1] items (x in 176..472, y in 256..436, 5 rows * 36px)
+                        if(gen_dropdown_open && x>=176 && x<=472 && y>=256 && y<436) {
                             finish_world_name();
-                            new_world_seed = format_world_seed(generate_random_world_seed());
+                            const std::size_t idx = std::size_t((y - 256) / 36);
+                            if(idx < all_generator_presets.size()) {
+                                const auto chosen_preset = all_generator_presets[idx];
+                                if(is_generator_preset_locked(chosen_preset)) {
+                                    // CUSTOM generator stays locked!
+                                    menu_message = i18n.str("gen.custom.desc");
+                                } else {
+                                    new_world_preset = chosen_preset;
+                                    gen_dropdown_open = false;
+                                    menu_message.clear();
+                                }
+                            }
+                        } else if(x>=176 && x<=472 && y>=214 && y<252) {
+                            // [3.1] Generator dropdown toggle button
+                            finish_world_name();
+                            gen_dropdown_open = !gen_dropdown_open;
+                            menu_message.clear();
                         } else {
-                            finish_world_name();
-                            // Generator cards:
-                            // (160..472, 186..236) Realistic | (488..800, 186..236) Classic
-                            // (160..472, 244..294) Flat      | (488..800, 244..294) Islands
-                            // (160..800, 302..348) Custom [LOCKED]
-                            if(y>=186 && y<236) {
-                                menu_message.clear();
-                                if(x>=160 && x<=472) new_world_preset = WorldGeneratorPreset::realistic;
-                                else if(x>=488 && x<=800) new_world_preset = WorldGeneratorPreset::classic;
-                            } else if(y>=244 && y<294) {
-                                menu_message.clear();
-                                if(x>=160 && x<=472) new_world_preset = WorldGeneratorPreset::flat;
-                                else if(x>=488 && x<=800) new_world_preset = WorldGeneratorPreset::islands;
-                            } else if(x>=160 && x<=800 && y>=302 && y<348) {
-                                // Locked Custom generator — intentionally cannot be selected or launched yet!
-                                menu_message = i18n.str("gen.custom.desc");
-                            } else if(y>=412 && y<452) {
-                                if(x>=160 && x<=472) {
-                                    std::string err;
-                                    if(auto created=create_new_world(worlds_dir,new_world_name,new_world_preset,err,new_world_seed)) {
-                                        launch_world_entry(*created);
-                                    } else {
-                                        menu_message = err;
+                            gen_dropdown_open = false;
+                            if(x>=176 && x<=784 && y>=114 && y<150) {
+                                // [1.1] World Name input
+                                editing_world_seed = false;
+                                if(!editing_world_name) { editing_world_name = true; SDL_StartTextInput(); }
+                            } else if(x>=176 && x<=686 && y>=168 && y<204) {
+                                // [2.1] World Seed input
+                                editing_world_name = false;
+                                if(!editing_world_seed) { editing_world_seed = true; SDL_StartTextInput(); }
+                            } else if(x>=692 && x<=784 && y>=168 && y<204) {
+                                // [2.1] Random Seed reroll button
+                                finish_world_name();
+                                new_world_seed = format_world_seed(generate_random_world_seed());
+                            } else {
+                                finish_world_name();
+                                if(x>=488 && x<=784 && y>=214 && y<252) {
+                                    // [3.2] Game Mode toggle: Creative <-> Survival [ALPHA] (runs Creative under the hood)
+                                    new_world_mode = (new_world_mode == WorldGameMode::creative)
+                                        ? WorldGameMode::survival_alpha
+                                        : WorldGameMode::creative;
+                                    menu_message.clear();
+                                } else if(x>=176 && x<=784 && y>=262 && y<382) {
+                                    // [4.1] World Difficulty, [5.1] World Rules, [6.1] More World Options -> LOCKED no-op
+                                } else if(y>=428 && y<468) {
+                                    if(x>=176 && x<=472) {
+                                        // [7.1] Cancel
+                                        refresh_worlds();
+                                        page = Menu::worlds;
+                                    } else if(x>=488 && x<=784) {
+                                        // [7.2] Done -> Create & Play
+                                        std::string err;
+                                        if(auto created=create_new_world(worlds_dir,new_world_name,new_world_preset,err,new_world_seed,new_world_mode)) {
+                                            launch_world_entry(*created);
+                                        } else {
+                                            menu_message = err;
+                                        }
                                     }
-                                } else if(x>=488 && x<=800) {
-                                    refresh_worlds();
-                                    page = Menu::worlds;
                                 }
                             }
                         }
@@ -2076,11 +2112,12 @@ int main(int argc, char** argv) {
                                              : (w.terrain_version == TerrainVersion::realistic) ? grass : stone;
                         draw_voxel_iso_icon(renderer, float(ui_ox + 184), float(ui_oy + ry + 25), 11.5f, material_atlas, icon_mat);
                         text_fit(renderer, ui_ox + 204, ui_oy + ry + 8, 410, w.display_name, 2, {242, 252, 245, 255});
+                        const std::string mode_badge = i18n.str(w.game_mode == WorldGameMode::survival_alpha ? "create.mode_survival_alpha" : "create.mode_creative");
                         const std::string gen_badge = i18n.str(terrain_version_name_key(w.terrain_version));
                         const std::string seed_badge = (w.seed != 0)
                             ? ("  /  " + i18n.str("worlds.seed") + " " + format_world_seed(w.seed))
                             : "";
-                        const std::string meta = gen_badge + seed_badge + "  /  " + i18n.str("worlds.chunks_edited") + " " + std::to_string(w.modified_chunks) + "  /  " + w.folder_id;
+                        const std::string meta = mode_badge + "  /  " + gen_badge + seed_badge + "  /  " + i18n.str("worlds.chunks_edited") + " " + std::to_string(w.modified_chunks) + "  /  " + w.folder_id;
                         text_fit(renderer, ui_ox + 204, ui_oy + ry + 30, 584, meta, 1, {182, 224, 200, 255});
                     }
                     if(saved_worlds.size() > 5) {
@@ -2101,52 +2138,88 @@ int main(int argc, char** argv) {
                           pt_in_rect(rmx, rmy, 300, 458, 360, 40));
                 if(!menu_message.empty()) text_centered(renderer, ui_ox + 160, 640, ui_oy + 502, menu_message, 1, {255, 195, 170, 255});
             } else if(page==Menu::create_world) {
-                ui_panel(renderer, ui_ox + 140, ui_oy + 74, 680, 402);
-                text_centered(renderer, ui_ox + 160, 640, ui_oy + 86, i18n.str("create.title"), 2, {226, 246, 232, 255});
-                text_fit(renderer, ui_ox + 160, ui_oy + 110, 312, i18n.str("create.name_label"), 1, {188, 224, 204, 255});
-                ui_button(renderer, ui_ox + 160, ui_oy + 124, 312, 38, new_world_name + (editing_world_name ? "_" : ""), 2, UiBtnStyle::input,
-                          pt_in_rect(rmx, rmy, 160, 124, 312, 38), editing_world_name);
+                ui_panel(renderer, ui_ox + 150, ui_oy + 68, 660, 416);
+                text_centered(renderer, ui_ox + 170, 620, ui_oy + 80, i18n.str("create.title"), 2, {226, 246, 232, 255});
 
-                text_fit(renderer, ui_ox + 488, ui_oy + 110, 312, i18n.str("create.seed_label"), 1, {188, 224, 204, 255});
-                ui_button(renderer, ui_ox + 488, ui_oy + 124, 214, 38, "", 2, UiBtnStyle::input,
-                          pt_in_rect(rmx, rmy, 488, 124, 214, 38), editing_world_seed);
+                // [1.1] World Name
+                text_fit(renderer, ui_ox + 176, ui_oy + 101, 608, i18n.str("create.name_label"), 1, {188, 224, 204, 255});
+                ui_button(renderer, ui_ox + 176, ui_oy + 114, 608, 36, new_world_name + (editing_world_name ? "_" : ""), 2, UiBtnStyle::input,
+                          !gen_dropdown_open && pt_in_rect(rmx, rmy, 176, 114, 608, 36), editing_world_name);
+
+                // [2.1] World Seed + Random Reroll
+                text_fit(renderer, ui_ox + 176, ui_oy + 155, 608, i18n.str("create.seed_label"), 1, {188, 224, 204, 255});
+                ui_button(renderer, ui_ox + 176, ui_oy + 168, 510, 36, "", 2, UiBtnStyle::input,
+                          !gen_dropdown_open && pt_in_rect(rmx, rmy, 176, 168, 510, 36), editing_world_seed);
                 if(new_world_seed.empty() && !editing_world_seed) {
-                    text_fit(renderer, ui_ox + 500, ui_oy + 139, 190, i18n.str("create.seed_random"), 1, {144, 186, 168, 255});
+                    text_fit(renderer, ui_ox + 188, ui_oy + 182, 486, i18n.str("create.seed_random"), 1, {144, 186, 168, 255});
                 } else {
-                    text_fit(renderer, ui_ox + 500, ui_oy + 136, 190, new_world_seed + (editing_world_seed ? "_" : ""), 2, {236, 247, 240, 255});
+                    text_fit(renderer, ui_ox + 188, ui_oy + 179, 486, new_world_seed + (editing_world_seed ? "_" : ""), 2, {236, 247, 240, 255});
                 }
-                ui_button(renderer, ui_ox + 708, ui_oy + 124, 92, 38, i18n.str("create.seed_reroll"), 1, UiBtnStyle::accent,
-                          pt_in_rect(rmx, rmy, 708, 124, 92, 38));
+                ui_button(renderer, ui_ox + 692, ui_oy + 168, 92, 36, i18n.str("create.seed_reroll"), 1, UiBtnStyle::accent,
+                          !gen_dropdown_open && pt_in_rect(rmx, rmy, 692, 168, 92, 36));
 
-                text_shadowed(renderer, ui_ox + 160, ui_oy + 171, i18n.str("create.generator"), 1, {188, 224, 204, 255});
+                // [3.1] World Generator (Dropdown) | [3.2] Mode (Creative / Survival [ALPHA])
+                const std::string gen_btn_lbl = i18n.str("create.generator") + " " +
+                    i18n.str(generator_name_key(new_world_preset)) + (gen_dropdown_open ? "  ^" : "  v");
+                ui_button(renderer, ui_ox + 176, ui_oy + 214, 296, 38, gen_btn_lbl, 1, UiBtnStyle::secondary,
+                          pt_in_rect(rmx, rmy, 176, 214, 296, 38), gen_dropdown_open);
 
-                for(std::size_t gi=0; gi<4; ++gi) {
-                    const auto preset = all_generator_presets[gi];
-                    const bool active = (preset == new_world_preset);
-                    const int gx = (gi % 2 == 0) ? 160 : 488;
-                    const int gy = (gi < 2) ? 186 : 244;
-                    ui_button(renderer, ui_ox + gx, ui_oy + gy, 312, 50, "", 1, UiBtnStyle::secondary,
-                              pt_in_rect(rmx, rmy, gx, gy, 312, 50), active);
-                    text_centered(renderer, ui_ox + gx, 312, ui_oy + gy + 10, i18n.str(generator_name_key(preset)), 2, {242, 252, 245, 255});
-                    text_centered(renderer, ui_ox + gx, 312, ui_oy + gy + 33, std::string(terrain_version_tag(preset_to_terrain_version(preset))), 1, {186, 228, 204, 255});
+                const std::string mode_btn_lbl = i18n.str("create.mode") + " " +
+                    i18n.str(new_world_mode == WorldGameMode::survival_alpha ? "create.mode_survival_alpha" : "create.mode_creative");
+                ui_button(renderer, ui_ox + 488, ui_oy + 214, 296, 38, mode_btn_lbl, 1,
+                          new_world_mode == WorldGameMode::survival_alpha ? UiBtnStyle::accent : UiBtnStyle::secondary,
+                          !gen_dropdown_open && pt_in_rect(rmx, rmy, 488, 214, 296, 38));
+
+                auto draw_locked_full_row = [&](int ry, const std::string& row_title) {
+                    ui_button(renderer, ui_ox + 176, ui_oy + ry, 608, 36, "", 1, UiBtnStyle::locked, false, false);
+                    text_fit(renderer, ui_ox + 192, ui_oy + ry + 11, 430, row_title, 2, {154, 174, 180, 255});
+                    rect(renderer, ui_ox + 636, ui_oy + ry + 6, 136, 24, {56, 48, 34, 245});
+                    rect_outline(renderer, ui_ox + 636, ui_oy + ry + 6, 136, 24, {178, 152, 88, 235});
+                    text_centered(renderer, ui_ox + 636, 136, ui_oy + ry + 14, i18n.str("gen.locked_badge"), 1, {244, 212, 128, 255});
+                };
+
+                // [4.1] World Difficulty (LOCKED)
+                draw_locked_full_row(262, i18n.str("create.difficulty"));
+                // [5.1] World Rules (LOCKED)
+                draw_locked_full_row(304, i18n.str("create.rules"));
+                // [6.1] More World Options (LOCKED)
+                draw_locked_full_row(346, i18n.str("create.more_options"));
+
+                // Selected generator summary strip
+                rect(renderer, ui_ox + 176, ui_oy + 390, 608, 28, {12, 28, 34, 235});
+                rect_outline(renderer, ui_ox + 176, ui_oy + 390, 608, 28, {64, 114, 104, 180});
+                text_centered(renderer, ui_ox + 184, 592, ui_oy + 400, i18n.str(generator_desc_key(new_world_preset)), 1, {212, 240, 222, 255});
+
+                // [7.1] Cancel | [7.2] Done
+                ui_button(renderer, ui_ox + 176, ui_oy + 428, 296, 40, i18n.str("create.cancel"), 2, UiBtnStyle::secondary,
+                          !gen_dropdown_open && pt_in_rect(rmx, rmy, 176, 428, 296, 40));
+                ui_button(renderer, ui_ox + 488, ui_oy + 428, 296, 40, i18n.str("create.done"), 2, UiBtnStyle::primary,
+                          !gen_dropdown_open && pt_in_rect(rmx, rmy, 488, 428, 296, 40));
+
+                // Overlay dropdown list for [3.1] Generator (including locked CUSTOM item!)
+                if(gen_dropdown_open) {
+                    rect(renderer, ui_ox + 172, ui_oy + 253, 304, 186, {6, 14, 18, 252});
+                    rect_outline(renderer, ui_ox + 172, ui_oy + 253, 304, 186, {132, 224, 182, 235});
+                    for(std::size_t gi = 0; gi < all_generator_presets.size(); ++gi) {
+                        const auto preset = all_generator_presets[gi];
+                        const bool locked = is_generator_preset_locked(preset);
+                        const bool active = (!locked && preset == new_world_preset);
+                        const int dy = 256 + int(gi) * 36;
+                        const bool hov = !locked && pt_in_rect(rmx, rmy, 176, dy, 296, 34);
+                        ui_button(renderer, ui_ox + 176, ui_oy + dy, 296, 34, "", 1,
+                                  locked ? UiBtnStyle::locked : UiBtnStyle::secondary, hov, active);
+                        if(locked) {
+                            text_fit(renderer, ui_ox + 188, ui_oy + dy + 11, 152, i18n.str(generator_name_key(preset)), 1, {154, 174, 180, 255});
+                            rect(renderer, ui_ox + 344, ui_oy + dy + 6, 120, 22, {56, 48, 34, 245});
+                            rect_outline(renderer, ui_ox + 344, ui_oy + dy + 6, 120, 22, {178, 152, 88, 235});
+                            text_centered(renderer, ui_ox + 344, 120, ui_oy + dy + 13, i18n.str("gen.locked_badge"), 1, {244, 212, 128, 255});
+                        } else {
+                            text_fit(renderer, ui_ox + 188, ui_oy + dy + 6, 200, i18n.str(generator_name_key(preset)), 1, {242, 252, 245, 255});
+                            text_fit(renderer, ui_ox + 188, ui_oy + dy + 19, 272, std::string(terrain_version_tag(preset_to_terrain_version(preset))), 1, {172, 218, 194, 240});
+                        }
+                    }
                 }
-                // Locked Custom ("Настраиваемый") generator card
-                ui_button(renderer, ui_ox + 160, ui_oy + 302, 640, 46, "", 1, UiBtnStyle::locked, false, false);
-                text_fit(renderer, ui_ox + 176, ui_oy + 311, 430, i18n.str(generator_name_key(WorldGeneratorPreset::custom)), 2, {154, 174, 180, 255});
-                text_fit(renderer, ui_ox + 176, ui_oy + 332, 450, i18n.str(generator_desc_key(WorldGeneratorPreset::custom)), 1, {126, 148, 154, 255});
-                rect(renderer, ui_ox + 640, ui_oy + 312, 144, 26, {56, 48, 34, 245});
-                rect_outline(renderer, ui_ox + 640, ui_oy + 312, 144, 26, {178, 152, 88, 235});
-                text_centered(renderer, ui_ox + 640, 144, ui_oy + 321, i18n.str("gen.locked_badge"), 1, {244, 212, 128, 255});
-
-                rect(renderer, ui_ox + 160, ui_oy + 356, 640, 44, {12, 28, 34, 235});
-                rect_outline(renderer, ui_ox + 160, ui_oy + 356, 640, 44, {64, 114, 104, 180});
-                text_centered(renderer, ui_ox + 160, 640, ui_oy + 374, i18n.str(generator_desc_key(new_world_preset)), 1, {212, 240, 222, 255});
-
-                ui_button(renderer, ui_ox + 160, ui_oy + 412, 312, 40, i18n.str("create.start"), 2, UiBtnStyle::primary,
-                          pt_in_rect(rmx, rmy, 160, 412, 312, 40));
-                ui_button(renderer, ui_ox + 488, ui_oy + 412, 312, 40, i18n.str("menu.back"), 2, UiBtnStyle::secondary,
-                          pt_in_rect(rmx, rmy, 488, 412, 312, 40));
-                if(!menu_message.empty()) text_centered(renderer, ui_ox + 160, 640, ui_oy + 482, menu_message, 1, {255, 205, 155, 255});
+                if(!menu_message.empty()) text_centered(renderer, ui_ox + 160, 640, ui_oy + 492, menu_message, 1, {255, 205, 155, 255});
             } else if(page==Menu::options) {
                 draw_unified_options(menu_mx, menu_my);
             } else {
@@ -2492,12 +2565,27 @@ int main(int argc, char** argv) {
                 continue;
             }
             if(catalog_open && !paused) {
-                if(e.type==SDL_KEYDOWN && !e.key.repeat) {
+                const int total_mats = std::max(int(max_material), int(runtime_max_material()));
+                const int total_rows = std::max(7, (total_mats + 8) / 9);
+                const int max_scroll_row = std::max(0, total_rows - 7);
+                catalog_scroll_row = std::clamp(catalog_scroll_row, 0, max_scroll_row);
+                if(e.type==SDL_MOUSEWHEEL && max_scroll_row > 0) {
+                    const int dy = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
+                    catalog_scroll_row = std::clamp(catalog_scroll_row - dy, 0, max_scroll_row);
+                } else if(e.type==SDL_KEYDOWN && !e.key.repeat) {
                     const auto key=e.key.keysym.sym;
                     if(key==SDLK_ESCAPE || matches_binding_event(ControlAction::inventory,e)) {
                         catalog_open=false;
                         audio_engine.play_ui(WorldSoundEffect::ui_catalog_close);
                         SDL_SetRelativeMouseMode(SDL_TRUE);
+                    } else if(key==SDLK_UP && catalog_scroll_row > 0) {
+                        --catalog_scroll_row;
+                    } else if(key==SDLK_DOWN && catalog_scroll_row < max_scroll_row) {
+                        ++catalog_scroll_row;
+                    } else if(key==SDLK_PAGEUP && catalog_scroll_row > 0) {
+                        catalog_scroll_row = std::max(0, catalog_scroll_row - 7);
+                    } else if(key==SDLK_PAGEDOWN && catalog_scroll_row < max_scroll_row) {
+                        catalog_scroll_row = std::min(max_scroll_row, catalog_scroll_row + 7);
                     } else if(key>=SDLK_1 && key<=SDLK_9) {
                         const int target_slot=int(key-SDLK_1);
                         int win_mx=0,win_my=0; SDL_GetMouseState(&win_mx,&win_my);
@@ -2505,8 +2593,8 @@ int main(int argc, char** argv) {
                         const int cx=int(lx) - ui_ox, cy=int(ly) - ui_oy;
                         if(cx>=246 && cx<714 && cy>=78 && cy<386) {
                             const int col=(cx-246)/52, row=(cy-78)/44;
-                            const int idx=row*9+col;
-                            if(col>=0 && col<9 && row>=0 && row<7 && ((cx-246)%52)<46 && ((cy-78)%44)<40 && idx>=0 && idx<int(max_material)) {
+                            const int idx=(catalog_scroll_row+row)*9+col;
+                            if(col>=0 && col<9 && row>=0 && row<7 && ((cx-246)%52)<46 && ((cy-78)%44)<40 && idx>=0 && idx<total_mats) {
                                 hotbar_slots[static_cast<std::size_t>(target_slot)]=static_cast<Voxel>(idx+1);
                                 hotbar_slot=target_slot;
                                 hotbar_label_timer=2.2;
@@ -2517,10 +2605,14 @@ int main(int argc, char** argv) {
                     }
                 } else if(e.type==SDL_MOUSEBUTTONDOWN && e.button.button==SDL_BUTTON_LEFT) {
                     const int cx=e.button.x - ui_ox, cy=e.button.y - ui_oy;
-                    if(cx>=246 && cx<714 && cy>=78 && cy<386) {
+                    if(max_scroll_row > 0 && cx>=714 && cx<=734 && cy>=78 && cy<112) {
+                        if(catalog_scroll_row > 0) { --catalog_scroll_row; audio_engine.play_ui(WorldSoundEffect::ui_click, 0.50f); }
+                    } else if(max_scroll_row > 0 && cx>=714 && cx<=734 && cy>=348 && cy<382) {
+                        if(catalog_scroll_row < max_scroll_row) { ++catalog_scroll_row; audio_engine.play_ui(WorldSoundEffect::ui_click, 0.50f); }
+                    } else if(cx>=246 && cx<714 && cy>=78 && cy<386) {
                         const int col=(cx-246)/52, row=(cy-78)/44;
-                        const int idx=row*9+col;
-                        if(col>=0 && col<9 && row>=0 && row<7 && ((cx-246)%52)<46 && ((cy-78)%44)<40 && idx>=0 && idx<int(max_material)) {
+                        const int idx=(catalog_scroll_row+row)*9+col;
+                        if(col>=0 && col<9 && row>=0 && row<7 && ((cx-246)%52)<46 && ((cy-78)%44)<40 && idx>=0 && idx<total_mats) {
                             hotbar_slots[static_cast<std::size_t>(hotbar_slot)]=static_cast<Voxel>(idx+1);
                             hotbar_label_timer=2.2;
                             save_config();
@@ -3132,14 +3224,23 @@ int main(int argc, char** argv) {
                     text_centered(renderer, (ui_w - nw) / 2, nw, bar_y - 17, item_name, 1, {242, 252, 246, a_u});
                 }
 
-                // Full 63-Block Creative Selection Catalog (9x7 grid, 'E' by default)
+                // Dynamic Creative Selection Catalog (9x7 scrollable grid supporting up to 4095 voxel IDs!)
                 if (catalog_open) {
+                    const int total_mats = std::max(int(max_material), int(runtime_max_material()));
+                    const int total_rows = std::max(7, (total_mats + 8) / 9);
+                    const int max_scroll_row = std::max(0, total_rows - 7);
+                    catalog_scroll_row = std::clamp(catalog_scroll_row, 0, max_scroll_row);
                     vgrad_rect(renderer, 0, 0, ui_w, ui_h - 60, {4, 10, 15, 148}, {6, 16, 20, 176});
                     ui_panel(renderer, ui_ox + 220, ui_oy + 32, 520, 440);
-                    text_centered(renderer, ui_ox + 240, 480, ui_oy + 46, i18n.str("catalog.title"), 2, {234, 248, 238, 255});
+                    const std::string cat_hdr = (max_scroll_row > 0)
+                        ? (i18n.str("catalog.title") + " (" + std::to_string(total_mats) + ")")
+                        : i18n.str("catalog.title");
+                    text_centered(renderer, ui_ox + 240, 480, ui_oy + 46, cat_hdr, 2, {234, 248, 238, 255});
                     Voxel hovered_mat = air;
-                    for (int idx = 0; idx < int(max_material); ++idx) {
-                        const int col = idx % 9, row = idx / 9;
+                    for (int vis_idx = 0; vis_idx < 63; ++vis_idx) {
+                        const int col = vis_idx % 9, row = vis_idx / 9;
+                        const int idx = (catalog_scroll_row + row) * 9 + col;
+                        if (idx >= total_mats) continue;
                         const int cx = ui_ox + 246 + col * 52;
                         const int cy = ui_oy + 78 + row * 44;
                         const Voxel mat = static_cast<Voxel>(idx + 1);
@@ -3153,6 +3254,19 @@ int main(int argc, char** argv) {
                                      hov ? SDL_Color{255, 236, 122, 255}
                                          : (in_cur ? SDL_Color{142, 240, 192, 230} : SDL_Color{58, 96, 92, 185}));
                         draw_voxel_iso_icon(renderer, float(cx + 23), float(cy + 22), hov ? 11.4f : 10.0f, material_atlas, mat);
+                    }
+                    if (max_scroll_row > 0) {
+                        ui_button(renderer, ui_ox + 714, ui_oy + 78, 20, 34, "^", 1,
+                                  catalog_scroll_row > 0 ? UiBtnStyle::secondary : UiBtnStyle::locked,
+                                  pt_in_rect(ui_mx, ui_my, ui_ox + 714, ui_oy + 78, 20, 34));
+                        ui_button(renderer, ui_ox + 714, ui_oy + 348, 20, 34, "V", 1,
+                                  catalog_scroll_row < max_scroll_row ? UiBtnStyle::secondary : UiBtnStyle::locked,
+                                  pt_in_rect(ui_mx, ui_my, ui_ox + 714, ui_oy + 348, 20, 34));
+                        const int track_y = ui_oy + 116, track_h = 228;
+                        rect(renderer, ui_ox + 721, track_y, 6, track_h, {12, 24, 30, 220});
+                        const int thumb_h = std::max(20, track_h * 7 / total_rows);
+                        const int thumb_y = track_y + (track_h - thumb_h) * catalog_scroll_row / max_scroll_row;
+                        rect(renderer, ui_ox + 720, thumb_y, 8, thumb_h, {122, 224, 176, 235});
                     }
                     const std::string hover_lbl = (hovered_mat != air)
                         ? (i18n.block_name(hovered_mat) + "  (#" + std::to_string(unsigned(hovered_mat)) + ")")
@@ -3491,10 +3605,10 @@ int main(int argc, char** argv) {
         SDL_StopTextInput();
         if (gl_scene) {
             gl_scene.reset();
-            auto candidate=std::make_unique<GLScene>(win,512u*1024u*1024u,true,512);
+            auto candidate=std::make_unique<GLScene>(win,512u*1024u*1024u,true,1024);
             if(candidate->init()) {
                 candidate->configure_auto_vram_budgets(SDL_GetSystemRAM());
-                candidate->reload_material_pixels(material_atlas.packed_pixels().data());
+                candidate->reload_material_atlas(material_atlas);
                 candidate->set_no_sharp_cubes(settings.no_sharp_cubes);
                 candidate->set_dynamic_leaves(settings.dynamic_leaves);
                 candidate->set_fog_enabled(settings.fog_enabled);

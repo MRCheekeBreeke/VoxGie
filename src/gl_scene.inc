@@ -42,6 +42,21 @@ class GLScene {
              nx(normal(nx_)),ny(normal(ny_)),nz(normal(nz_)),
              lx(static_cast<std::int16_t>(nibble(lr_)+nibble(lg_)*16)),
              ly(nibble(lb_)) {}
+        static Vertex voxel(float x_,float y_,float z_,float r_,float g_,float b_,Voxel mat,float nx_,float ny_,float nz_,float lr_=0,float lg_=0,float lb_=0) noexcept {
+            Vertex v;
+            v.x=x_; v.y=y_; v.z=z_;
+            v.r=color(r_); v.g=color(g_); v.b=color(b_);
+            const std::uint16_t m12=static_cast<std::uint16_t>(material_of(mat)&0x0FFFu);
+            v.a=static_cast<std::uint8_t>(m12&0xFFu);
+            v.nx=normal(nx_); v.ny=normal(ny_); v.nz=normal(nz_);
+            v.lx=static_cast<std::int16_t>(nibble(lr_)+nibble(lg_)*16);
+            v.ly=static_cast<std::int16_t>(nibble(lb_)|static_cast<std::int16_t>((m12>>8)<<4));
+            return v;
+        }
+        std::uint16_t material_id() const noexcept {
+            const std::uint16_t hi=static_cast<std::uint16_t>((static_cast<std::uint16_t>(ly)>>4)&0x0Fu);
+            return static_cast<std::uint16_t>(static_cast<std::uint16_t>(a)|(hi<<8));
+        }
     };
     static_assert(sizeof(Vertex)==24);
     static constexpr std::int64_t arena_sector_span=16384; // 2^14 voxels (divisible by 64): <2e-3 float ULP across 16.4 km sector!
@@ -151,7 +166,8 @@ class GLScene {
     int cloud_fbo_w_=0, cloud_fbo_h_=0;
     bool scene_depth_ready_=false;
     bool cloud_fbo_ready_=false;
-    GLint phase_=-1, max_distance_=-1, atlas_location_=-1, chunk_offset_=-1, pitch_trig_=-1;
+    GLint phase_=-1, max_distance_=-1, atlas_location_=-1, atlas_params_loc_=-1, chunk_offset_=-1, pitch_trig_=-1;
+    int atlas_w_=128, atlas_h_=texture_size*texture_layers, atlas_max_id_=texture_layers;
     GLint pixel_world_scale_=-1, unified_fog_=-1, lod_scale_=-1;
     GLint biome_map_loc_=-1, biome_tint_strength_=-1, biome_uv_transform_=-1;
     GLint sky_fog_color_=-1, sun_light_color_=-1, ambient_floor_=-1;
@@ -391,21 +407,44 @@ class GLScene {
     static std::int64_t floor_div_lod(std::int64_t n,std::int64_t d) noexcept {
         const auto q=n/d,r=n%d;return q-(r<0?1:0);
     }
-    static std::vector<std::uint32_t> build_mip_atlas(const std::uint32_t* src_pixels = nullptr) {
+    static std::vector<std::uint32_t> build_mip_atlas(const std::uint32_t* src_pixels = nullptr,
+                                                       int layer_count = texture_layers,
+                                                       const MaterialAtlas* mat_map = nullptr,
+                                                       int* out_w = nullptr,
+                                                       int* out_h = nullptr,
+                                                       int* out_max_id = nullptr) {
         if(!src_pixels) src_pixels = material_pixels.data();
-        constexpr int atlas_w=128,atlas_h=texture_size*texture_layers;
+        const int max_id = mat_map
+            ? std::clamp<int>(static_cast<int>(mat_map->max_material_id()), texture_layers, static_cast<int>(max_voxel_id_limit))
+            : std::max(texture_layers, layer_count);
+        constexpr int kRowsPerCol = 64;
+        const int cols = std::max(1, (max_id + kRowsPerCol - 1) / kRowsPerCol);
+        const int rows = (cols > 1) ? kRowsPerCol : max_id;
+        const int atlas_w = cols * 128;
+        const int atlas_h = rows * texture_size;
+        if(out_w) *out_w = atlas_w;
+        if(out_h) *out_h = atlas_h;
+        if(out_max_id) *out_max_id = max_id;
+        const int src_layers = mat_map ? std::max(1, mat_map->layer_count()) : std::max(1, layer_count);
         std::vector<std::uint32_t> atlas(std::size_t(atlas_w)*std::size_t(atlas_h),0u);
-        for(int layer=0;layer<texture_layers;++layer) {
-            const int y0=layer*texture_size;
-            const std::size_t src_base=std::size_t(layer)*texture_size*texture_size;
+        for(int id=1;id<=max_id;++id) {
+            const int slot=id-1;
+            const int col=slot/kRowsPerCol;
+            const int row=slot%kRowsPerCol;
+            const int x_col=col*128;
+            const int y0=row*texture_size;
+            const int src_layer = mat_map
+                ? std::clamp(mat_map->layer_for_material(static_cast<Voxel>(id)), 0, src_layers - 1)
+                : std::clamp(slot, 0, src_layers - 1);
+            const std::size_t src_base=std::size_t(src_layer)*texture_size*texture_size;
             for(int y=0;y<texture_size;++y) {
                 for(int x=0;x<texture_size;++x) {
-                    atlas[std::size_t(y0+y)*atlas_w+std::size_t(x)]=src_pixels[src_base+std::size_t(y)*texture_size+std::size_t(x)];
+                    atlas[std::size_t(y0+y)*atlas_w+std::size_t(x_col+x)]=src_pixels[src_base+std::size_t(y)*texture_size+std::size_t(x)];
                 }
             }
             for(int m=1;m<=6;++m) {
                 const int prev_size=texture_size>>(m-1),cur_size=texture_size>>m;
-                const int prev_x=128-2*prev_size,cur_x=128-2*cur_size;
+                const int prev_x=x_col+(128-2*prev_size),cur_x=x_col+(128-2*cur_size);
                 for(int y=0;y<cur_size;++y) {
                     for(int x=0;x<cur_size;++x) {
                         const std::uint32_t p00=atlas[std::size_t(y0+2*y)*atlas_w+std::size_t(prev_x+2*x)];
@@ -793,7 +832,7 @@ class GLScene {
     static int count_trailing_water_vertices(const std::vector<Vertex>& vertices) noexcept {
         int w=0;
         const int total=static_cast<int>(vertices.size());
-        while(w+6<=total && vertices[std::size_t(total-w-1)].a==static_cast<std::uint8_t>(water)) {
+        while(w+6<=total && vertices[std::size_t(total-w-1)].material_id()==water) {
             w+=6;
         }
         return w;
@@ -931,7 +970,7 @@ class GLScene {
         constexpr std::array<int,6> standard={0,1,2,0,2,3}, flipped={1,2,3,1,3,0};
         const auto& triangles=q.ambient[0]+q.ambient[2]>q.ambient[1]+q.ambient[3] ? flipped : standard;
         for(int i : triangles) {
-            auto p=q.corners[i]; vertices.push_back({float(p.x),float(p.y),float(p.z),ambient_factor(q.ambient[i]),sunlight,seam_ok,float(q.material)/255.0f,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0),light.r/15.0f,light.g/15.0f,light.b/15.0f});
+            auto p=q.corners[i]; vertices.push_back(Vertex::voxel(float(p.x),float(p.y),float(p.z),ambient_factor(q.ambient[i]),sunlight,seam_ok,q.material,float(q.axis==0?q.direction:0),float(q.axis==1?q.direction:0),float(q.axis==2?q.direction:0),light.r/15.0f,light.g/15.0f,light.b/15.0f));
         }
     }
     static void smooth_quad(std::vector<Vertex>& vertices,const SmoothQuad& q,RgbLight light,float sunlight=1.0f,float seam_ok=1.0f) {
@@ -940,11 +979,10 @@ class GLScene {
         const float d13=q.verts[1].nx*q.verts[3].nx+q.verts[1].ny*q.verts[3].ny+q.verts[1].nz*q.verts[3].nz;
         const bool use_flip=(std::fabs(d02-d13)>0.02f)?(d13>d02):((q.verts[0].ao+q.verts[2].ao)<(q.verts[1].ao+q.verts[3].ao));
         const auto& triangles=use_flip?flipped:standard;
-        const float mat_a=float(q.material)/255.0f;
         const float lr=light.r/15.0f,lg=light.g/15.0f,lb=light.b/15.0f;
         for(int i:triangles) {
             const auto& sv=q.verts[i];
-            vertices.push_back({sv.x,sv.y,sv.z,sv.ao,sunlight,seam_ok,mat_a,sv.nx,sv.ny,sv.nz,lr,lg,lb});
+            vertices.push_back(Vertex::voxel(sv.x,sv.y,sv.z,sv.ao,sunlight,seam_ok,q.material,sv.nx,sv.ny,sv.nz,lr,lg,lb));
         }
     }
     static std::vector<Vertex> encode_mesh(const std::vector<MeshQuad>& faces) {
@@ -2198,7 +2236,7 @@ public:
                         }
                     }
                 };
-                const int max_lod_builds=lod_worker_?512:32;
+                const int max_lod_builds=lod_worker_?1024:32;
                 // Phase 1: Camera-frustum priority pass! Stream visible 3D octree surface cells directly in front
                 // of the player's gaze first (across all rings 1..max_level) before meshing off-screen backsides!
                 if(lod_worker_) {
@@ -2223,12 +2261,12 @@ public:
                         return prio_frustum.visible_scaled(vx,vy,vz,sc);
                     };
                     std::size_t frustum_probed=0;
-                    for(int pass=0;pass<64 && frustum_probed<4096 && lod_built<max_lod_builds && !lod_capacity.full();++pass) {
-                        if((pass&7)==0 && Clock::now()-lod_start>=std::chrono::milliseconds(2))break;
+                    for(int pass=0;pass<96 && frustum_probed<8192 && lod_built<max_lod_builds && !lod_capacity.full();++pass) {
+                        if((pass&7)==0 && Clock::now()-lod_start>=std::chrono::milliseconds(3))break;
                         bool any_vis=false;
                         for(int lvl=1;lvl<=lod_layout_.max_level && lod_built<max_lod_builds && !lod_capacity.full();++lvl) {
                             const auto& ring=lod_level_targets_[lvl];
-                            const int quota=(lvl==1)?4:((lvl==2)?3:2);
+                            const int quota=(lvl==1)?8:((lvl==2)?6:4);
                             int sent_lvl=0;
                             while(lod_frustum_cursors_[lvl]<ring.size() && sent_lvl<quota && frustum_probed<4096 && !lod_capacity.full()) {
                                 const auto& tgt=ring[lod_frustum_cursors_[lvl]++];
@@ -2803,6 +2841,7 @@ public:
         active_texture_(GL_TEXTURE1);glBindTexture_(GL_TEXTURE_2D,biome_texture_);
         active_texture_(GL_TEXTURE0);glBindTexture_(GL_TEXTURE_2D,material_texture_);use_(program_);
         uniform1i_(atlas_location_,0);uniform1f_(max_distance_,float(fog_maxdist));
+        if(atlas_params_loc_>=0)uniform3f_(atlas_params_loc_,float(atlas_w_),float(atlas_h_),float(atlas_max_id_));
         if(biome_map_loc_>=0)uniform1i_(biome_map_loc_,1);
         if(biome_tint_strength_>=0)uniform1f_(biome_tint_strength_,enable_biome_tint?1.0f:0.0f);
         const double biome_span=double(biome_tex_size)*double(biome_tex_step);

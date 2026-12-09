@@ -9,6 +9,8 @@
 #include <fstream>
 #include <iostream>
 #include <numeric>
+#include <atomic>
+#include <thread>
 #include <vector>
 
 #define CHECK(cond) do { \
@@ -489,6 +491,38 @@ int main(int argc, char** argv) {
         CHECK(loaded.audio_ui_pct == 45);
         std::error_code ec;
         std::filesystem::remove(cfg_path, ec);
+    }
+
+    // Concurrent SoundBank hot-swap stress test (verifies language/resource reload never races with SDL audio thread!)
+    {
+        AudioVolumeSettings full_vols{1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+        engine.set_volumes(full_vols);
+        AudioEnvironmentState env{};
+        env.in_main_menu = true;
+        engine.update_environment(env);
+        std::atomic<bool> keep_mixing{true};
+        std::atomic<bool> mix_ok{true};
+        std::thread mixer([&] {
+            std::vector<float> pcm(512 * 2, 0.0f);
+            SoundPlayParams sp{};
+            sp.spatial = false;
+            sp.gain = 0.6f;
+            while (keep_mixing.load(std::memory_order_relaxed)) {
+                engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                engine.play_voxel_action(granite, MaterialSoundAction::footstep_walk, sp);
+                engine.mix_stereo(pcm.data(), 512);
+                for (float s : pcm) {
+                    if (!std::isfinite(s) || std::abs(s) > 4.0f) mix_ok.store(false, std::memory_order_relaxed);
+                }
+            }
+        });
+        for (int iter = 0; iter < 8; ++iter) {
+            engine.play_ui(WorldSoundEffect::ui_click, 0.65f);
+            engine.reload_overrides(assets_dir, {});
+        }
+        keep_mixing.store(false, std::memory_order_relaxed);
+        mixer.join();
+        CHECK(mix_ok.load());
     }
 
     std::cout << "AUDIO ENGINE OK: " << engine.total_clips_generated()

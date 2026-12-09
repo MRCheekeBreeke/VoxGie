@@ -101,7 +101,7 @@ private:
     }
 public:
     explicit BatchGenPool(int nthreads) {
-        nthreads = std::clamp(nthreads, 1, 8);
+        nthreads = std::clamp(nthreads, 1, 12);
         threads_.reserve(static_cast<std::size_t>(nthreads));
         for (int i = 0; i < nthreads; ++i) threads_.emplace_back([this] { worker_loop(); });
     }
@@ -879,7 +879,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
     std::unique_ptr<BatchGenPool> batch_gen_pool;
     if(local) {
         const int hw=static_cast<int>(std::thread::hardware_concurrency());
-        batch_gen_pool=std::make_unique<BatchGenPool>(std::clamp(hw>1?hw-1:4,4,10));
+        batch_gen_pool=std::make_unique<BatchGenPool>(std::clamp(hw>1?hw-1:4,4,12));
     }
     auto local_chunk_batch=[&](Client& c,const LocalChunkBatchRequest& batch) {
         LocalChunkBatchReply out;

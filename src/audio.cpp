@@ -475,6 +475,7 @@ enum class VoiceCategory : std::uint8_t {
 
 struct QueuedVoiceCmd {
     const AudioClip* clip = nullptr;
+    std::shared_ptr<const SoundBank> bank_owner;
     SoundPlayParams params{};
     VoiceCategory category = VoiceCategory::world;
     float brightness = 1.0f;
@@ -483,6 +484,7 @@ struct QueuedVoiceCmd {
 struct ActiveVoice {
     bool active = false;
     const AudioClip* clip = nullptr;
+    std::shared_ptr<const SoundBank> bank_owner;
     double cursor = 0.0;
     double rate = 1.0;
     VoiceCategory category = VoiceCategory::world;
@@ -647,6 +649,19 @@ public:
         out_r = r * gain_scale;
         rev_l = rl * gain_scale;
         rev_r = rr * gain_scale;
+    }
+
+    void on_bank_swapped(const SoundBank& new_bank) noexcept {
+        for (auto& mv : micro_voices_) {
+            mv.active = false;
+            mv.clip = nullptr;
+        }
+        for (std::size_t li = 0; li < ambience_loop_count; ++li) {
+            const std::size_t n = new_bank.ambience_loops[li].frame_count();
+            if (n == 0 || loop_cursors_[li] >= static_cast<double>(n)) {
+                loop_cursors_[li] = 0.0;
+            }
+        }
     }
 
 private:
@@ -939,13 +954,14 @@ struct AudioEngine::Impl {
     }
 
     void enqueue_clip(const AudioClip* clip,
+                      std::shared_ptr<const SoundBank> bank_owner,
                       const SoundPlayParams& params,
                       VoiceCategory cat,
                       float brightness) {
         if (!clip || clip->samples.empty() || params.gain <= 0.0002f) return;
         std::lock_guard lock(cmd_mutex_);
         if (cmd_count_ < cmd_queue_.size()) {
-            cmd_queue_[cmd_count_++] = QueuedVoiceCmd{clip, params, cat, brightness};
+            cmd_queue_[cmd_count_++] = QueuedVoiceCmd{clip, std::move(bank_owner), params, cat, brightness};
         }
     }
 };
@@ -1061,7 +1077,8 @@ void AudioEngine::play_material_action(AcousticMaterial family,
                                    action == MaterialSoundAction::jump_takeoff ||
                                    action == MaterialSoundAction::land_light ||
                                    action == MaterialSoundAction::land_heavy);
-    impl_->enqueue_clip(&vars[pick], p, is_player_action ? VoiceCategory::player : VoiceCategory::world, 1.0f);
+    const AudioClip* chosen_clip = &vars[pick];
+    impl_->enqueue_clip(chosen_clip, std::move(bank), p, is_player_action ? VoiceCategory::player : VoiceCategory::world, 1.0f);
 }
 
 void AudioEngine::play_effect(WorldSoundEffect effect,
@@ -1103,7 +1120,8 @@ void AudioEngine::play_effect(WorldSoundEffect effect,
                             : is_amb       ? VoiceCategory::ambience_event
                             : is_player_fx ? VoiceCategory::player
                                            : VoiceCategory::world;
-    impl_->enqueue_clip(&vars[pick], p, cat, 1.0f);
+    const AudioClip* chosen_clip = &vars[pick];
+    impl_->enqueue_clip(chosen_clip, std::move(bank), p, cat, 1.0f);
 }
 
 void AudioEngine::play_ui(WorldSoundEffect ui_effect, float gain, float pitch) {
@@ -1182,8 +1200,9 @@ void AudioEngine::mix_stereo(float* out_interleaved_lr, std::size_t frames) noex
 
     {
         std::unique_lock lock(impl_->bank_mutex_, std::try_to_lock);
-        if (lock.owns_lock() && impl_->active_bank_) {
+        if (lock.owns_lock() && impl_->active_bank_ && impl_->render_bank_keepalive_ != impl_->active_bank_) {
             impl_->render_bank_keepalive_ = impl_->active_bank_;
+            impl_->ambience_player_.on_bank_swapped(*impl_->render_bank_keepalive_);
         }
     }
     if (!impl_->render_bank_keepalive_) return;
@@ -1200,18 +1219,20 @@ void AudioEngine::mix_stereo(float* out_interleaved_lr, std::size_t frames) noex
         listener = impl_->listener_;
         env = impl_->env_;
         n_cmds = std::min(impl_->cmd_count_, local_cmds.size());
-        for (std::size_t i = 0; i < n_cmds; ++i) local_cmds[i] = impl_->cmd_queue_[i];
+        for (std::size_t i = 0; i < n_cmds; ++i) local_cmds[i] = std::move(impl_->cmd_queue_[i]);
         if (n_cmds < impl_->cmd_count_) {
             const std::size_t rem = impl_->cmd_count_ - n_cmds;
-            for (std::size_t i = 0; i < rem; ++i) impl_->cmd_queue_[i] = impl_->cmd_queue_[n_cmds + i];
+            for (std::size_t i = 0; i < rem; ++i) impl_->cmd_queue_[i] = std::move(impl_->cmd_queue_[n_cmds + i]);
+            for (std::size_t i = rem; i < impl_->cmd_count_; ++i) impl_->cmd_queue_[i] = {};
             impl_->cmd_count_ = rem;
         } else {
+            for (std::size_t i = 0; i < n_cmds; ++i) impl_->cmd_queue_[i] = {};
             impl_->cmd_count_ = 0;
         }
     }
 
     for (std::size_t ci = 0; ci < n_cmds; ++ci) {
-        const auto& cmd = local_cmds[ci];
+        auto& cmd = local_cmds[ci];
         if (!cmd.clip || cmd.clip->samples.empty()) continue;
         ActiveVoice* slot = nullptr;
         for (auto& v : impl_->voices_) {
@@ -1231,6 +1252,7 @@ void AudioEngine::mix_stereo(float* out_interleaved_lr, std::size_t frames) noex
         if (slot) {
             slot->active = true;
             slot->clip = cmd.clip;
+            slot->bank_owner = std::move(cmd.bank_owner);
             slot->cursor = 0.0;
             slot->rate = std::clamp(static_cast<double>(cmd.params.pitch), 0.4, 2.5);
             slot->category = cmd.category;
@@ -1303,6 +1325,8 @@ void AudioEngine::mix_stereo(float* out_interleaved_lr, std::size_t frames) noex
             const std::size_t total_frames = v.clip->frame_count();
             if (total_frames < 2 || v.cursor >= static_cast<double>(total_frames - 1)) {
                 v.active = false;
+                v.clip = nullptr;
+                v.bank_owner.reset();
                 continue;
             }
 
@@ -1404,6 +1428,8 @@ void AudioEngine::mix_stereo(float* out_interleaved_lr, std::size_t frames) noex
                 const auto idx0 = static_cast<std::size_t>(v.cursor);
                 if (idx0 + 1 >= total_frames) {
                     v.active = false;
+                    v.clip = nullptr;
+                    v.bank_owner.reset();
                     break;
                 }
                 const float frac = static_cast<float>(v.cursor - static_cast<double>(idx0));

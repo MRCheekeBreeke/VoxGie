@@ -170,9 +170,11 @@ std::vector<LanguageInfo> Localization::available_languages(
 }
 
 std::string Localization::block_name(Voxel v) const {
-    if (v >= 1 && v <= max_material) {
+    if (v >= 1 && v <= runtime_max_material()) {
         const std::string key = "block." + std::to_string(unsigned(v));
-        return str(key);
+        const std::string res = str(key);
+        if (res != key) return res;
+        return "BLOCK #" + std::to_string(unsigned(v));
     }
     return "BLOCK";
 }

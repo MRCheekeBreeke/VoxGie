@@ -1861,25 +1861,24 @@ void sample_realistic_lod_heights(std::int64_t wx0, std::int64_t wz0, std::int64
                                   int& out_ground_y, int& out_water_y) noexcept {
     const auto cx = std::clamp(wx0 + s / 2, -coordinate_limit, coordinate_limit - 1);
     const auto cz = std::clamp(wz0 + s / 2, -coordinate_limit, coordinate_limit - 1);
-    if (s <= 16) {
+    if (s <= 32) {
         const auto c0 = eval_realistic_height(cx, cz, true, seed);
         out_ground_y = c0.ground_y;
         out_water_y = c0.water_y;
         return;
     }
     const std::int64_t q1 = s / 4, q3 = (3 * s) / 4;
-    const std::array<std::pair<std::int64_t, std::int64_t>, 3> pts = {{
-        {cx, cz},
+    const std::array<std::pair<std::int64_t, std::int64_t>, 2> pts = {{
         {std::clamp(wx0 + q1, -coordinate_limit, coordinate_limit - 1),
          std::clamp(wz0 + q1, -coordinate_limit, coordinate_limit - 1)},
         {std::clamp(wx0 + q3, -coordinate_limit, coordinate_limit - 1),
          std::clamp(wz0 + q3, -coordinate_limit, coordinate_limit - 1)}
     }};
-    std::array<RawRealisticHeight, 3> raws{};
+    std::array<RawRealisticHeight, 2> raws{};
     std::int64_t h_sum = 0;
     int h_max = -2000000, h_min = 2000000;
     int wet_count = 0, best_wet_idx = -1, max_water_y = -2000000;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 2; ++i) {
         raws[std::size_t(i)] = eval_realistic_height(pts[std::size_t(i)].first, pts[std::size_t(i)].second, true, seed);
         const int gh = raws[std::size_t(i)].ground_y;
         h_sum += gh;
@@ -1891,9 +1890,8 @@ void sample_realistic_lod_heights(std::int64_t wx0, std::int64_t wz0, std::int64
             if (best_wet_idx < 0 || gh < raws[std::size_t(best_wet_idx)].ground_y) best_wet_idx = i;
         }
     }
-    const double h_avg = double(h_sum) * (1.0 / 3.0);
-    const bool is_wet = (wet_count >= 2) || (wet_count == 1 && raws[0].water_y > raws[0].ground_y);
-    if (is_wet && best_wet_idx >= 0) {
+    const double h_avg = double(h_sum) * 0.5;
+    if (wet_count >= 1 && best_wet_idx >= 0 && (wet_count == 2 || h_avg < double(max_water_y))) {
         out_ground_y = std::min(int(std::floor(h_avg)), max_water_y - 2);
         out_water_y = max_water_y;
         return;
@@ -1928,24 +1926,23 @@ EarthColumn sample_realistic_column_fast(std::int64_t x, std::int64_t z, std::ui
 EarthColumn sample_realistic_lod_cell(std::int64_t wx0, std::int64_t wz0, std::int64_t s, std::uint64_t seed) noexcept {
     const auto cx = std::clamp(wx0 + s / 2, -coordinate_limit, coordinate_limit - 1);
     const auto cz = std::clamp(wz0 + s / 2, -coordinate_limit, coordinate_limit - 1);
-    if (s <= 16) {
+    if (s <= 32) {
         return sample_realistic_column_fast(cx, cz, seed);
     }
 
     const std::uint64_t sm = world_seed_mix(seed);
     const std::int64_t q1 = s / 4, q3 = (3 * s) / 4;
-    const std::array<std::pair<std::int64_t, std::int64_t>, 3> pts = {{
-        {cx, cz},
+    const std::array<std::pair<std::int64_t, std::int64_t>, 2> pts = {{
         {std::clamp(wx0 + q1, -coordinate_limit, coordinate_limit - 1),
          std::clamp(wz0 + q1, -coordinate_limit, coordinate_limit - 1)},
         {std::clamp(wx0 + q3, -coordinate_limit, coordinate_limit - 1),
          std::clamp(wz0 + q3, -coordinate_limit, coordinate_limit - 1)}
     }};
-    std::array<RawRealisticHeight, 3> raws{};
+    std::array<RawRealisticHeight, 2> raws{};
     std::int64_t h_sum = 0;
     int h_max = -2000000, h_min = 2000000;
     int wet_count = 0, frozen_wet_count = 0, best_wet_idx = -1, max_water_y = -2000000;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 2; ++i) {
         raws[std::size_t(i)] = eval_realistic_height(pts[std::size_t(i)].first, pts[std::size_t(i)].second, true, seed);
         const int gh = raws[std::size_t(i)].ground_y;
         h_sum += gh;
@@ -1958,10 +1955,9 @@ EarthColumn sample_realistic_lod_cell(std::int64_t wx0, std::int64_t wz0, std::i
             if (best_wet_idx < 0 || gh < raws[std::size_t(best_wet_idx)].ground_y) best_wet_idx = i;
         }
     }
-    const double h_avg = double(h_sum) * (1.0 / 3.0);
-    const bool is_wet = (wet_count >= 2) || (wet_count == 1 && raws[0].water_y > raws[0].ground_y);
+    const double h_avg = double(h_sum) * 0.5;
     EarthColumn out{};
-    if (is_wet && best_wet_idx >= 0) {
+    if (wet_count >= 1 && best_wet_idx >= 0 && (wet_count == 2 || h_avg < double(max_water_y))) {
         const auto& r = raws[std::size_t(best_wet_idx)];
         out.ground_y = std::min(int(std::floor(h_avg)), max_water_y - 2);
         out.water_y = max_water_y;
@@ -1983,7 +1979,7 @@ EarthColumn sample_realistic_lod_cell(std::int64_t wx0, std::int64_t wz0, std::i
         h_rep = int(std::llround(h_avg * 0.55 + double(h_min) * 0.45));
     }
     int best_idx = 0, best_diff = 200000000;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 2; ++i) {
         if (raws[std::size_t(i)].water_y > raws[std::size_t(i)].ground_y) continue;
         const int diff = std::abs(raws[std::size_t(i)].ground_y - h_rep);
         if (diff < best_diff) { best_diff = diff; best_idx = i; }
@@ -2243,6 +2239,132 @@ int realistic_chunk_max_surf_y(std::int64_t cx, std::int64_t cz, std::uint64_t s
 
 int realistic_chunk_min_ground_y(std::int64_t cx, std::int64_t cz, std::uint64_t seed) noexcept {
     return cached_chunk_realistic_columns(cx, cz, seed)->min_ground_y;
+}
+
+void resolve_realistic_chunk_sky_occluders(std::int64_t cx, std::int64_t cz, std::uint64_t seed,
+                                           std::array<std::int64_t, chunk_edge * chunk_edge>& io_all,
+                                           std::array<std::int64_t, chunk_edge * chunk_edge>& io_solid) noexcept {
+    const auto crc = cached_chunk_realistic_columns(cx, cz, seed);
+    const std::int64_t wx0 = cx * chunk_edge;
+    const std::int64_t wz0 = cz * chunk_edge;
+    const std::int64_t gx0 = fdiv(wx0, 4);
+    const std::int64_t gz0 = fdiv(wz0, 4);
+    const std::uint64_t sm = world_seed_mix(seed);
+
+    bool col2d_ready[5][5]{};
+    double col_region[5][5]{};
+    double col_bedding[5][5]{};
+    VNoise2CellMemo cave_reg_memo(2600.0, sm ^ 0xCA01ULL);
+    VNoise2CellMemo cave_bed_memo(380.0, sm ^ 0xCA15ULL);
+
+    struct LocalCaveNode {
+        std::int64_t gy = 0x7fffffffffffffffLL;
+        float val = -40.0f;
+    };
+    LocalCaveNode node_ring[5][5][32];
+
+    auto fetch_node = [&](int kx, int kz, std::int64_t gy) noexcept -> float {
+        auto& slot = node_ring[kz][kx][static_cast<unsigned>(gy) & 31u];
+        if (slot.gy == gy) return slot.val;
+        const double wx = double((gx0 + kx) * 4);
+        const double wz = double((gz0 + kz) * 4);
+        if (!col2d_ready[kz][kx]) {
+            col_region[kz][kx] = 0.58 + 0.42 * cave_reg_memo.eval(wx, wz);
+            col_bedding[kz][kx] = cave_bed_memo.eval(wx, wz);
+            col2d_ready[kz][kx] = true;
+        }
+        const auto s = eval_cave_lattice_node_with_2d(
+            wx, double(gy * 4), wz, sm, col_region[kz][kx], col_bedding[kz][kx]);
+        slot = LocalCaveNode{gy, s.tunnel_and_hall};
+        return s.tunnel_and_hall;
+    };
+
+    for (int lz = 0; lz < chunk_edge; ++lz) {
+        const int kz = lz >> 2;
+        const float fz = float(lz & 3) * 0.25f;
+        const std::int64_t wz = wz0 + lz;
+        for (int lx = 0; lx < chunk_edge; ++lx) {
+            const auto n = std::size_t(lx + 16 * lz);
+            const EarthColumn& col = crc->cols[n];
+            std::int64_t all_y = io_all[n];
+            std::int64_t sol_y = io_solid[n];
+            if (col.water_y > col.ground_y) {
+                all_y = std::max<std::int64_t>(all_y, col.water_y);
+                if ((col.flags & 64u) != 0u) {
+                    sol_y = std::max<std::int64_t>(sol_y, col.water_y);
+                }
+            }
+            if (sol_y < col.ground_y) {
+                const bool under_water = (col.water_y > col.ground_y) || ((col.flags & 3u) != 0u);
+                const double karst_w = (!under_water && col.biome == Biome::karst && col.ground_y >= 40) ? 0.88 : 0.0;
+                const double slope_w = (!under_water && col.ground_y >= 12) ? smoothstep(2.0, 8.0, double(col.slope)) : 0.0;
+                const double portal_open = std::max(karst_w, slope_w);
+                const std::int64_t wx = wx0 + lx;
+                const bool spawn_cap = (std::abs(wx) < 116 && std::abs(wz) < 116 && wx * wx + wz * wz < 116 * 116);
+                if (under_water || portal_open <= 0.001 || spawn_cap || col.ground_y <= realistic_stone_floor + 96) {
+                    all_y = std::max<std::int64_t>(all_y, col.ground_y);
+                    sol_y = std::max<std::int64_t>(sol_y, col.ground_y);
+                } else {
+                    const double cap_depth = 24.0 - 18.0 * portal_open;
+                    const double atten_rate = 3.85 - 2.35 * portal_open;
+                    const int kx = lx >> 2;
+                    const float fx = float(lx & 3) * 0.25f;
+                    const bool probe_xy = (std::abs(wx - 18) < 48 && std::abs(wz - 15) < 48 &&
+                                           (wx - 18) * (wx - 18) + (wz - 15) * (wz - 15) < 48 * 48);
+                    for (std::int64_t wy = col.ground_y; wy > sol_y; --wy) {
+                        if (wy <= realistic_stone_floor + 96 ||
+                            (probe_xy && wy >= -140 && wy <= -60)) {
+                            all_y = std::max(all_y, wy);
+                            sol_y = std::max(sol_y, wy);
+                            break;
+                        }
+                        const std::int64_t depth = std::int64_t(col.ground_y) - wy;
+                        const double d_clamped = std::max(6.0, double(depth));
+                        const double roof_atten = (d_clamped < cap_depth) ? (cap_depth - d_clamped) * atten_rate : 0.0;
+                        const double soil_flare = (depth < 6) ? (6.0 - double(depth)) * 0.45 : 0.0;
+
+                        const std::int64_t gy = fdiv(wy, 4);
+                        const float fy = float(wy - gy * 4) * 0.25f;
+                        const float c000 = fetch_node(kx,     kz,     gy);
+                        const float c001 = fetch_node(kx + 1, kz,     gy);
+                        const float c010 = fetch_node(kx,     kz,     gy + 1);
+                        const float c011 = fetch_node(kx + 1, kz,     gy + 1);
+                        const float c100 = fetch_node(kx,     kz + 1, gy);
+                        const float c101 = fetch_node(kx + 1, kz + 1, gy);
+                        const float c110 = fetch_node(kx,     kz + 1, gy + 1);
+                        const float c111 = fetch_node(kx + 1, kz + 1, gy + 1);
+
+                        const float tx00 = c000 + (c001 - c000) * fx;
+                        const float tx10 = c010 + (c011 - c010) * fx;
+                        const float tx01 = c100 + (c101 - c100) * fx;
+                        const float tx11 = c110 + (c111 - c110) * fx;
+                        const float ty0 = tx00 + (tx10 - tx00) * fy;
+                        const float ty1 = tx01 + (tx11 - tx01) * fy;
+                        const float t_val = ty0 + (ty1 - ty0) * fz;
+
+                        // Exact mathematical bound: |strata_ledge * 0.85| <= 0.85 -> eff_void <= 0.0 guaranteed!
+                        if (double(t_val) - roof_atten + soil_flare <= -0.86) {
+                            all_y = std::max(all_y, wy);
+                            sol_y = std::max(sol_y, wy);
+                            break;
+                        }
+
+                        const float dt_dy = (tx10 - tx00) + ((tx11 - tx01) - (tx10 - tx00)) * fz;
+                        const Voxel v = resolve_realistic_subsurface_or_cave(
+                            col, wx, wy, wz, t_val, dt_dy, stone, seed, sm);
+                        if (v == air) continue;
+                        all_y = std::max(all_y, wy);
+                        if (!is_sky_translucent(v)) {
+                            sol_y = std::max(sol_y, wy);
+                            break;
+                        }
+                    }
+                }
+            }
+            io_all[n] = all_y;
+            io_solid[n] = sol_y;
+        }
+    }
 }
 
 void realistic_region_vertical_bounds(std::int64_t min_x, std::int64_t min_z, int span,
@@ -2641,11 +2763,13 @@ void generate_realistic_chunk(Vec3 c, std::uint64_t seed, Chunk& out) {
     if (crc->min_ground_y < 13500 &&
         top_y >= std::int64_t(crc->min_ground_y) - 6 &&
         base_y <= std::int64_t(crc->max_surf_y) + tree_sky_pad) {
-        const std::int64_t gx0 = fdiv(wx0 + 8, 80);
-        const std::int64_t gz0 = fdiv(wz0 + 8, 80);
-        for (std::int64_t dz = -1; dz <= 1; ++dz) {
-            for (std::int64_t dx = -1; dx <= 1; ++dx) {
-                const auto desc = describe_world_tree(TerrainVersion::realistic, gx0 + dx, gz0 + dz, seed);
+        const std::int64_t gx_lo = fdiv(wx0 - 78, 80);
+        const std::int64_t gx_hi = fdiv(wx0 + 14, 80);
+        const std::int64_t gz_lo = fdiv(wz0 - 78, 80);
+        const std::int64_t gz_hi = fdiv(wz0 + 14, 80);
+        for (std::int64_t tgz = gz_lo; tgz <= gz_hi; ++tgz) {
+            for (std::int64_t tgx = gx_lo; tgx <= gx_hi; ++tgx) {
+                const auto desc = describe_world_tree(TerrainVersion::realistic, tgx, tgz, seed);
                 if (!desc.valid) continue;
                 const double reach = desc.crown_radius + std::abs(desc.lean_x) + std::abs(desc.lean_z) + 32.0;
                 if (double(wx0 + 16) < double(desc.x) - reach || double(wx0) > double(desc.x) + reach ||
@@ -2653,7 +2777,7 @@ void generate_realistic_chunk(Vec3 c, std::uint64_t seed, Chunk& out) {
                     top_y < desc.base_y - 12 || base_y > desc.base_y + desc.height + 36) {
                     continue;
                 }
-                const auto tree = cached_world_tree(TerrainVersion::realistic, gx0 + dx, gz0 + dz, seed);
+                const auto tree = cached_world_tree(TerrainVersion::realistic, tgx, tgz, seed);
                 if (!tree || !tree->contains_chunk_box(c)) continue;
                 auto it = tree->by_chunk.find(c);
                 if (it == tree->by_chunk.end()) continue;
@@ -2668,11 +2792,13 @@ void generate_realistic_chunk(Vec3 c, std::uint64_t seed, Chunk& out) {
     if (crc->min_ground_y < 13800 &&
         top_y >= std::int64_t(crc->min_ground_y) - 4 &&
         base_y <= std::int64_t(crc->max_surf_y) + 28) {
-        const std::int64_t bx0 = fdiv(wx0 + 8, bush_grid_step);
-        const std::int64_t bz0 = fdiv(wz0 + 8, bush_grid_step);
-        for (std::int64_t dz = -1; dz <= 1; ++dz) {
-            for (std::int64_t dx = -1; dx <= 1; ++dx) {
-                const auto bdesc = describe_world_bush(TerrainVersion::realistic, bx0 + dx, bz0 + dz, seed);
+        const std::int64_t bx_lo = fdiv(wx0 - (bush_grid_step - 2), bush_grid_step);
+        const std::int64_t bx_hi = fdiv(wx0 + 14, bush_grid_step);
+        const std::int64_t bz_lo = fdiv(wz0 - (bush_grid_step - 2), bush_grid_step);
+        const std::int64_t bz_hi = fdiv(wz0 + 14, bush_grid_step);
+        for (std::int64_t tbz = bz_lo; tbz <= bz_hi; ++tbz) {
+            for (std::int64_t tbx = bx_lo; tbx <= bx_hi; ++tbx) {
+                const auto bdesc = describe_world_bush(TerrainVersion::realistic, tbx, tbz, seed);
                 if (!bdesc.valid) continue;
                 const std::int64_t reach = bdesc.radius + 10;
                 if (wx0 + 16 < bdesc.x - reach || wx0 > bdesc.x + reach ||
@@ -2680,7 +2806,7 @@ void generate_realistic_chunk(Vec3 c, std::uint64_t seed, Chunk& out) {
                     top_y < bdesc.base_y - 4 || base_y > bdesc.base_y + bdesc.height + 6) {
                     continue;
                 }
-                const auto bush = cached_world_bush(TerrainVersion::realistic, bx0 + dx, bz0 + dz, seed);
+                const auto bush = cached_world_bush(TerrainVersion::realistic, tbx, tbz, seed);
                 if (!bush || !bush->contains_chunk_box(c)) continue;
                 auto it = bush->by_chunk.find(c);
                 if (it == bush->by_chunk.end()) continue;

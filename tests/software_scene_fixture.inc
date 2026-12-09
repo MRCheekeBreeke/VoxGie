@@ -63,7 +63,7 @@ void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& ca
             for (const auto& p:players) {
                 double distance=0.0, nx=0.0, ny=0.0, nz=0.0; std::uint32_t hit_rgba=0u;
                 if (avatar_model->trace_posed_ray(eye.x,eye.y,eye.z,d.x,d.y,d.z,p,hit.dist,distance,nx,ny,nz,hit_rgba)) {
-                    hit.voxel=255;hit.dist=distance;hit.normal={nx,ny,nz};avatar_rgba=hit_rgba;
+                    hit.voxel=0xFFFFu;hit.dist=distance;hit.normal={nx,ny,nz};avatar_rgba=hit_rgba;
                 }
             }
         }
@@ -75,9 +75,9 @@ void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Cache& ca
             Vector face=hit.entity?Vector{double(hit.local_normal.x),double(hit.local_normal.y),double(hit.local_normal.z)}:hit.normal;
             int axis=face.x!=0 ? 0 : face.y!=0 ? 1 : 2;
             int direction=axis==0 ? (face.x>0?1:-1) : axis==1 ? (face.y>0?1:-1) : (face.z>0?1:-1);
-            auto pixel=(hit.voxel==255)?avatar_rgba:material_pixel(hit.voxel,hit.cell,axis,direction);
+            auto pixel=(hit.voxel==0xFFFFu)?avatar_rgba:material_pixel(hit.voxel,hit.cell,axis,direction);
             double r=double(pixel&255),g=double((pixel>>8)&255),b=double((pixel>>16)&255);
-            if(hit.voxel!=255) {
+            if(hit.voxel!=0xFFFFu) {
                 Vec3 outside{hit.cell.x+std::int64_t(hit.normal.x),hit.cell.y+std::int64_t(hit.normal.y),hit.cell.z+std::int64_t(hit.normal.z)};
                 auto c=address_of(hit.cell).chunk;auto face=surface_lights.find(outside);
                 if(face==surface_lights.end() || !(face->second.chunk==c)) {

@@ -78,7 +78,7 @@ GraphicsSettings load_settings(const std::filesystem::path& path) {
         else if (key=="log_categories" && value>=0 && value<=int(log_cat_all)) s.log_categories=static_cast<std::uint32_t>(value);
         else if (key=="hotbar_slot" && value>=0 && value<9) s.hotbar_slot=value;
         else if (key.size()==8 && key.starts_with("hotbar_") && key[7]>='0' && key[7]<='8') {
-            if (value>=1 && value<=63) s.hotbar[static_cast<std::size_t>(key[7]-'0')]=static_cast<std::uint8_t>(value);
+            if (value>=1 && value<=int(max_voxel_id_limit)) s.hotbar[static_cast<std::size_t>(key[7]-'0')]=static_cast<Voxel>(value);
         }
         else {
             bool matched = false;
@@ -159,7 +159,7 @@ bool save_settings(const std::filesystem::path& path, const GraphicsSettings& s,
             << "\nlog_categories " << (s.log_categories & log_cat_all)
             << "\nhotbar_slot " << std::clamp(s.hotbar_slot,0,8) << '\n';
         for(std::size_t hi=0;hi<9;++hi) {
-            const int hv = (s.hotbar[hi]>=1 && s.hotbar[hi]<=63) ? int(s.hotbar[hi]) : 1;
+            const int hv = (s.hotbar[hi]>=1 && s.hotbar[hi]<=max_voxel_id_limit) ? int(s.hotbar[hi]) : 1;
             out << "hotbar_" << hi << ' ' << hv << '\n';
         }
         for(std::size_t ai=0;ai<control_action_count;++ai) {
