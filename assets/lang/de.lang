@@ -69,6 +69,9 @@ exp.lod_x2_off = X  LOD_DISTANT_X2: AUS
 exp.desc1 = VERDOPPELT DEN FERN-LOD-RADIUS AUF 4096 CHUNKS (6554 M)
 exp.desc2 = FÜGT LOD-7-RING MIT STABILISIERTEM FERNNEBEL HINZU
 exp.effective_view = EFFEKTIVE GESAMTSICHT:
+exp.no_sharp_cubes_on = N  NO_SHARP_CUBES: EIN
+exp.no_sharp_cubes_off = N  NO_SHARP_CUBES: AUS
+exp.no_sharp_cubes_desc = GLATTE ORGANISCHE NICHT-VOXEL-GEOMETRIE (NUR GRAFIK)
 exp.back_graphics = ZURÜCK ZUR GRAFIK
 
 loading.title = WELT WIRD GELADEN

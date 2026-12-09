@@ -20,6 +20,7 @@ uniform vec3 biome_uv_transform;
 uniform vec3 eye_rel_origin;
 uniform mat3 view_to_world_rot;
 uniform mat4 sun_shadow_mvp;
+uniform float no_sharp_cubes;
 varying vec4 v_pos_mat;
 varying vec4 v_norm_dist;
 varying vec4 v_wnorm_amb;
@@ -30,7 +31,9 @@ varying vec2 biome_uv;
 void main() {
     vec4 local_position=vec4(gl_Vertex.xyz+chunk_offset,1.0);
     gl_Position=gl_ModelViewProjectionMatrix*local_position;
-    vec3 q_normal=sign(gl_Normal)*step(vec3(0.5),abs(gl_Normal));
+    vec3 q_normal=(no_sharp_cubes>0.5)
+        ?normalize(gl_Normal+vec3(0.0,1.0e-5,0.0))
+        :(sign(gl_Normal)*step(vec3(0.5),abs(gl_Normal)));
     float lg_q=floor((gl_MultiTexCoord0.x+0.25)*0.0625);
     float lr_q=gl_MultiTexCoord0.x-lg_q*16.0;
     vec3 block_light=vec3(lr_q,lg_q,gl_MultiTexCoord0.y)*(1.0/15.0);
@@ -67,6 +70,7 @@ uniform float cave_enclosure;
 uniform vec3 sun_world_dir;
 uniform float water_time;
 uniform float smooth_lighting;
+uniform float no_sharp_cubes;
 uniform vec3 color_grade;
 uniform int num_point_lights;
 uniform vec4 point_light_pos[8];
@@ -101,6 +105,43 @@ vec3 sample_atlas_mip_scale(float u, float v, float layer, float scale, float d4
     float x_off=128.0-128.0*scale;
     vec2 uv=vec2((x_off+tx+0.5)/128.0,(layer*64.0+ty+0.5)/4032.0);
     return texture2D(atlas,uv).rgb;
+}
+vec3 sample_atlas_smooth_plane(float u, float v, float layer, float scale) {
+    float tile=max(64.0*scale,1.0);
+    float x_off=128.0-128.0*scale;
+    float y_base=layer*64.0;
+    if(tile<2.0) {
+        return texture2D(atlas,vec2((x_off+0.5)*(1.0/128.0),(y_base+0.5)*(1.0/4032.0))).rgb;
+    }
+    float gx=u*scale-0.5;
+    float gy=v*scale-0.5;
+    float ix0=mod(floor(gx),tile);
+    float iy0=mod(floor(gy),tile);
+    float ix1=mod(ix0+1.0,tile);
+    float iy1=mod(iy0+1.0,tile);
+    vec2 f=fract(vec2(gx,gy));
+    f=f*f*(3.0-2.0*f);
+    vec3 c00=texture2D(atlas,vec2((x_off+ix0+0.5)*(1.0/128.0),(y_base+iy0+0.5)*(1.0/4032.0))).rgb;
+    vec3 c10=texture2D(atlas,vec2((x_off+ix1+0.5)*(1.0/128.0),(y_base+iy0+0.5)*(1.0/4032.0))).rgb;
+    vec3 c01=texture2D(atlas,vec2((x_off+ix0+0.5)*(1.0/128.0),(y_base+iy1+0.5)*(1.0/4032.0))).rgb;
+    vec3 c11=texture2D(atlas,vec2((x_off+ix1+0.5)*(1.0/128.0),(y_base+iy1+0.5)*(1.0/4032.0))).rgb;
+    return mix(mix(c00,c10,f.x),mix(c01,c11,f.x),f.y);
+}
+vec3 sample_atlas_triplanar(vec3 pos, vec3 wn, float layer, float scale, bool full_tri) {
+    vec3 aw=abs(wn);
+    if(!full_tri) {
+        if(aw.y>=aw.x && aw.y>=aw.z) return sample_atlas_smooth_plane(pos.x,pos.z,layer,scale);
+        if(aw.x>=aw.z) return sample_atlas_smooth_plane(pos.z,pos.y,layer,scale);
+        return sample_atlas_smooth_plane(pos.x,pos.y,layer,scale);
+    }
+    vec3 w=pow(max(aw,vec3(1.0e-3)),vec3(3.5));
+    w/=max(w.x+w.y+w.z,1.0e-4);
+    vec3 acc=vec3(0.0);
+    float wsum=0.0;
+    if(w.y>0.06) { acc+=sample_atlas_smooth_plane(pos.x,pos.z,layer,scale)*w.y; wsum+=w.y; }
+    if(w.x>0.06) { acc+=sample_atlas_smooth_plane(pos.z,pos.y,layer,scale)*w.x; wsum+=w.x; }
+    if(w.z>0.06) { acc+=sample_atlas_smooth_plane(pos.x,pos.y,layer,scale)*w.z; wsum+=w.z; }
+    return acc/max(wsum,1.0e-4);
 }
 float shadow_ign_angle(vec2 pix) {
     return 6.2831853 * fract(52.9829189 * fract(dot(pix, vec2(0.06711056, 0.00583715))));
@@ -159,7 +200,7 @@ void main() {
     float ambient=v_wnorm_amb.w;
     vec3 block_light=v_light_sun.xyz;
     float sunlight=v_light_sun.w;
-    if(smooth_lighting<0.5 && lod_scale<1.5) {
+    if(smooth_lighting<0.5 && no_sharp_cubes<0.5 && lod_scale<1.5) {
         ambient=clamp(floor(ambient*5.0+0.5)*0.20,0.18,1.0);
         sunlight=clamp(floor(sunlight*6.0+0.5)*(1.0/6.0),0.0,1.0);
         block_light=floor(max(block_light,vec3(0.0))*6.0+vec3(0.5))*(1.0/6.0);
@@ -170,34 +211,66 @@ R"GLSL(
     float seam_blend=v_wrel_seam.w;
     int id=int(floor(material+0.5));
     float layer=(id>=1 && id<=63)?float(id-1):7.0;
-    vec3 cell=floor(position-normal*0.015625);
-    float u=abs(normal.x)>0.5?cell.z:cell.x;
-    float v=abs(normal.y)>0.5?cell.z:cell.y;
-    float d4_code=0.0;
-    if(unified_fog>0.5 && allow_tile_d4(id,normal)) {
-        vec2 tile_ij=floor(vec2(u,v)*(1.0/64.0));
-        d4_code=floor(fract(sin(dot(tile_ij,vec2(127.1,311.7)))*43758.5453)*8.0);
-    }
     float lod=clamp(log2(max(distance_to_eye*pixel_world_scale,1.0)),0.0,6.0);
     float m0=floor(lod);
     float scale0=exp2(-m0);
-    vec3 color=sample_atlas_mip_scale(u,v,layer,scale0,d4_code);
     float blend=lod-m0;
-    if(blend>0.012) {
-        float scale1=(m0<5.5)?(scale0*0.5):scale0;
-        color=mix(color,sample_atlas_mip_scale(u,v,layer,scale1,d4_code),blend);
-    }
-    if(unified_fog>0.5 && id!=25 && !(id>=22 && id<=24)) {
-        // Subtle macro mineral/foliage tone variation (+-3.2%) breaks repetition across vast rock faces & plains
-        float macro_n=sin(cell.x*0.043+cell.z*0.037+cell.y*0.029)*cos(cell.z*0.051-cell.x*0.031);
-        color*=(1.0+0.032*macro_n);
+    vec3 color;
+    float turf_tint_weight=1.0;
+    if(no_sharp_cubes>0.5) {
+        vec3 wn_tex=normalize(world_normal);
+        bool full_tri=(distance_to_eye<220.0 && m0<3.5);
+        color=sample_atlas_triplanar(position,wn_tex,layer,scale0,full_tri);
+        if(blend>0.012) {
+            float scale1=(m0<5.5)?(scale0*0.5):scale0;
+            color=mix(color,sample_atlas_triplanar(position,wn_tex,layer,scale1,false),blend);
+        }
+        if(unified_fog>0.5) {
+            if(id==1 || id==29 || id==30 || id==59) {
+                float turf_w=smoothstep(0.28,0.72,wn_tex.y);
+                turf_tint_weight=turf_w;
+                if(turf_w<0.992) {
+                    vec3 sub_col=sample_atlas_triplanar(position,wn_tex,1.0,scale0,false);
+                    color=mix(sub_col,color,turf_w);
+                }
+            } else if(id==21 && wn_tex.y<0.54) {
+                float snow_w=smoothstep(0.18,0.54,wn_tex.y);
+                vec3 rock_col=sample_atlas_triplanar(position,wn_tex,2.0,scale0,false);
+                color=mix(rock_col,color,snow_w);
+            }
+        }
+        if(unified_fog>0.5 && id!=25 && !(id>=22 && id<=24)) {
+            float macro_n=sin(position.x*0.043+position.z*0.037+position.y*0.029)*cos(position.z*0.051-position.x*0.031);
+            color*=(1.0+0.032*macro_n);
+        }
+    } else {
+        vec3 cell=floor(position-normal*0.015625);
+        float u=abs(normal.x)>0.5?cell.z:cell.x;
+        float v=abs(normal.y)>0.5?cell.z:cell.y;
+        float d4_code=0.0;
+        if(unified_fog>0.5 && m0<3.0 && allow_tile_d4(id,normal)) {
+            vec2 tile_ij=floor(vec2(u,v)*(1.0/64.0));
+            d4_code=floor(fract(sin(dot(tile_ij,vec2(127.1,311.7)))*43758.5453)*8.0);
+        }
+        color=sample_atlas_mip_scale(u,v,layer,scale0,d4_code);
+        if(blend>0.012) {
+            float scale1=(m0<5.5)?(scale0*0.5):scale0;
+            color=mix(color,sample_atlas_mip_scale(u,v,layer,scale1,d4_code),blend);
+        }
+        if(unified_fog>0.5 && id!=25 && !(id>=22 && id<=24)) {
+            // Subtle macro mineral/foliage tone variation (+-3.2%) breaks repetition across vast rock faces & plains
+            float macro_n=sin(cell.x*0.043+cell.z*0.037+cell.y*0.029)*cos(cell.z*0.051-cell.x*0.031);
+            color*=(1.0+0.032*macro_n);
+        }
     }
     if(id==1 && biome_tint_strength>0.001) {
         vec3 btint=texture2D(biome_map,clamp(biome_uv,0.002,0.998)).rgb*2.0;
-        color*=mix(vec3(1.0),btint,biome_tint_strength);
+        color*=mix(vec3(1.0),btint,biome_tint_strength*turf_tint_weight);
     }
     if(fullbright_mode>0.5) {
-        float fb_face=normal.y>0.5?1.0:(normal.y<-0.5?0.88:(abs(normal.x)>0.5?0.93:0.96));
+        float fb_face=(no_sharp_cubes>0.5)
+            ?(0.88+0.12*clamp(normalize(world_normal).y*0.5+0.5,0.0,1.0))
+            :(normal.y>0.5?1.0:(normal.y<-0.5?0.88:(abs(normal.x)>0.5?0.93:0.96)));
         if(seam_blend>0.5) fb_face=0.98;
         vec3 fb_col=color*fb_face;
         float fb_alpha=(id==25)?0.78:1.0;
@@ -256,7 +329,7 @@ R"GLSL(
             ambient=mix(ambient,1.0,smooth_t*0.86);
         }
         float hemi_shade=0.70+0.30*clamp(wn.y*0.5+0.5,0.0,1.0);
-        if(abs(wn.x)>0.5 && !((seam_blend>0.5 || soft_lod_riser) && is_soft_turf)) hemi_shade*=0.94;
+        if(no_sharp_cubes<0.5 && abs(wn.x)>0.5 && !((seam_blend>0.5 || soft_lod_riser) && is_soft_turf)) hemi_shade*=0.94;
         color*=hemi_shade*ambient;
 
         float sun_above=smoothstep(-0.04,0.14,sun_world_dir.y);
@@ -265,7 +338,11 @@ R"GLSL(
         float eff_ndotl=mix(ndotl,max(ndotl,0.42),is_foliage_mat);
         // Analytic distant slope & valley self-shadowing beyond the near shadow map cascade:
         float far_lit=clamp(smoothstep(0.02,0.28,eff_ndotl)*mix(0.62,1.0,clamp(sunlight,0.0,1.0)),0.0,1.0);
-        sh_vis=(sun_above>0.01 && eff_ndotl>0.005)?sample_sun_shadow(shadow_coord.xyz,eff_ndotl,far_lit):0.0;
+        if(sun_above>0.01 && eff_ndotl>0.005) {
+            sh_vis=(distance_to_eye<235.0)?sample_sun_shadow(shadow_coord.xyz,eff_ndotl,far_lit):far_lit;
+        } else {
+            sh_vis=0.0;
+        }
         if(is_soft_turf && sunlight>0.72) {
             // Eliminate artificial 1-step ring-skirt shadow lines across open sunlit turf, snow, and shorelines:
             if(seam_blend>0.5) sh_vis=max(sh_vis,far_lit*0.95);
@@ -385,6 +462,7 @@ uniform vec3 cloud_vox_anchor;
 uniform sampler2D cloud_noise_tex;
 uniform sampler2D cloud_scene_depth_tex;
 uniform int cloud_has_scene_depth;
+uniform int cloud_premult;
 uniform vec4 cloud_viewport;
 uniform vec3 cloud_proj_params;
 uniform vec3 cloud_forward;
@@ -585,7 +663,8 @@ void main() {
         float sun_edge=clamp(0.68+0.42*(raw2d-raw_sun)*4.5,0.28,1.05);
         vec3 col2d=mix(cloud_shade_color,cloud_lit_color,sun_edge);
         float aerial2d=smoothstep(0.16,0.92,horiz_d/max_ext)*0.70;
-        gl_FragColor=vec4(mix(col2d,cloud_fog_color,aerial2d),alpha2d);
+        vec3 out2d=mix(col2d,cloud_fog_color,aerial2d);
+        gl_FragColor=(cloud_premult!=0)?vec4(out2d*alpha2d,alpha2d):vec4(out2d,alpha2d);
         return;
     }
 )GLSL"
@@ -769,7 +848,8 @@ R"GLSL(
         float final_a_v=raw_a_v*h_fade_v;
         if(final_a_v<0.003) discard;
         float aerial_v=smoothstep(0.18,0.94,mean_d_v)*0.72;
-        gl_FragColor=vec4(mix(body_v,cloud_fog_color,aerial_v),final_a_v);
+        vec3 out_v=mix(body_v,cloud_fog_color,aerial_v);
+        gl_FragColor=(cloud_premult!=0)?vec4(out_v*final_a_v,final_a_v):vec4(out_v,final_a_v);
         return;
     }
 
@@ -794,7 +874,7 @@ R"GLSL(
 
     float jitter=ign_jitter(floor(gl_FragCoord.xy));
     float elev=smoothstep(0.14,0.82,abs(rd.y));
-    int steps=(cloud_layer==0)?int(mix(24.0,15.0,elev)+0.5):int(mix(8.0,5.0,elev)+0.5);
+    int steps=(cloud_layer==0)?int(mix(16.0,10.0,elev)+0.5):int(mix(6.0,4.0,elev)+0.5);
     float dt=span/float(steps);
     float cos_sun=dot(rd,cloud_sun_dir);
 
@@ -811,14 +891,14 @@ R"GLSL(
     float weight_sum=0.0;
 
     float sigma_k=(cloud_layer==0)?0.00145:0.00085;
-    // Two-scale solar shadow raymarch (fine cauliflower crease + deep convective tower shadow):
+    // Two-scale solar shadow raymarch (fine cauliflower crease + analytic deep convective tower shadow):
     vec3 sun_step_near=cloud_sun_dir*(slab_h*0.16);
     vec3 sun_step_far =cloud_sun_dir*(slab_h*0.52);
     vec3 sun_q_near=sun_step_near*inv_scale;
     vec3 sun_q_far =sun_step_far*inv_scale;
 
-    for(int i=0;i<24;++i) {
-        if(i>=steps || trans<0.012) break;
+    for(int i=0;i<16;++i) {
+        if(i>=steps || trans<0.015) break;
         float t=t0+(float(i)+jitter)*dt;
         float terrain_atten=1.0;
         if(has_terrain_hit) {
@@ -840,7 +920,7 @@ R"GLSL(
         if(cloud_layer==0) {
             float raw_cov=eval_cumulus_cov_above(p3.xz,0.41);
             if(raw_cov>0.41) {
-                dens=eval_realistic_cumulus_3d(p3,h_frac,raw_cov,true);
+                dens=eval_realistic_cumulus_3d(p3,h_frac,raw_cov,trans>0.08);
             }
         } else {
             dens=eval_realistic_cirrus_3d(p3,h_frac);
@@ -855,14 +935,18 @@ R"GLSL(
                 if(h_sn>0.0 && h_sn<1.0) {
                     vec3 pn=p3+sun_q_near;
                     float rc_n=eval_cumulus_cov_above(pn.xz,0.41);
-                    if(rc_n>0.41) d_sn=eval_realistic_cumulus_3d(pn,h_sn,rc_n,false);
+                    if(rc_n>0.41) {
+                        d_sn=(trans>0.12)
+                            ?eval_realistic_cumulus_3d(pn,h_sn,rc_n,false)
+                            :clamp((rc_n-0.41)*1.75*sin(h_sn*3.14159),0.0,0.92);
+                    }
                 }
                 float h_sf=(rel.y+sun_step_far.y-dy_bot)/slab_h;
                 float d_sf=0.0;
                 if(h_sf>0.0 && h_sf<1.0) {
                     vec3 pf=p3+sun_q_far;
                     float rc_f=eval_cumulus_cov_above(pf.xz,0.41);
-                    if(rc_f>0.41) d_sf=eval_realistic_cumulus_3d(pf,h_sf,rc_f,false);
+                    if(rc_f>0.41) d_sf=clamp((rc_f-0.41)*1.65*sin(h_sf*3.14159),0.0,0.88);
                 }
                 float tau_sun=d_sn*1.15+d_sf*1.55;
 
@@ -909,6 +993,75 @@ R"GLSL(
     float final_alpha=raw_alpha*horizon_fade;
     if(final_alpha<0.003) discard;
     float aerial=smoothstep(0.18,0.94,mean_d)*((cloud_layer==0)?0.72:0.52);
-    gl_FragColor=vec4(mix(body,cloud_fog_color,aerial),final_alpha);
+    vec3 out_col=mix(body,cloud_fog_color,aerial);
+    gl_FragColor=(cloud_premult!=0)?vec4(out_col*final_alpha,final_alpha):vec4(out_col,final_alpha);
+}
+)GLSL";
+
+static constexpr const char* gl_cloud_upsample_vert=R"GLSL(
+#version 120
+varying vec2 v_uv;
+void main() {
+    gl_Position=vec4(gl_Vertex.xy,0.0,1.0);
+    v_uv=gl_Vertex.xy*0.5+0.5;
+}
+)GLSL";
+
+static constexpr const char* gl_cloud_upsample_frag=R"GLSL(
+#version 120
+uniform sampler2D cloud_low_tex;
+uniform sampler2D cloud_scene_depth_tex;
+uniform vec3 low_texel_size;
+uniform int has_scene_depth;
+varying vec2 v_uv;
+void main() {
+    if(has_scene_depth==0) {
+        vec4 c=texture2D(cloud_low_tex,v_uv);
+        if(c.a<0.002) discard;
+        gl_FragColor=c;
+        return;
+    }
+    vec2 ts=low_texel_size.xy;
+    float z_ref=texture2D(cloud_scene_depth_tex,v_uv).r;
+    float ref_sky=(z_ref>=0.999985)?1.0:0.0;
+    vec2 g=v_uv/ts-0.5;
+    vec2 base=(floor(g)+0.5)*ts;
+    vec2 f=fract(g);
+    vec2 uv00=clamp(base,ts*0.5,vec2(1.0)-ts*0.5);
+    vec2 uv10=clamp(base+vec2(ts.x,0.0),ts*0.5,vec2(1.0)-ts*0.5);
+    vec2 uv01=clamp(base+vec2(0.0,ts.y),ts*0.5,vec2(1.0)-ts*0.5);
+    vec2 uv11=clamp(base+ts,ts*0.5,vec2(1.0)-ts*0.5);
+
+    float z00=texture2D(cloud_scene_depth_tex,uv00).r;
+    float z10=texture2D(cloud_scene_depth_tex,uv10).r;
+    float z01=texture2D(cloud_scene_depth_tex,uv01).r;
+    float z11=texture2D(cloud_scene_depth_tex,uv11).r;
+
+    float d_max=max(max(abs(z00-z_ref),abs(z10-z_ref)),max(abs(z01-z_ref),abs(z11-z_ref)));
+    if(d_max<0.00025) {
+        vec4 c=texture2D(cloud_low_tex,v_uv);
+        if(c.a<0.002) discard;
+        gl_FragColor=c;
+        return;
+    }
+
+    float s00=(z00>=0.999985)?1.0:0.0;
+    float s10=(z10>=0.999985)?1.0:0.0;
+    float s01=(z01>=0.999985)?1.0:0.0;
+    float s11=(z11>=0.999985)?1.0:0.0;
+
+    float w00=(1.0-f.x)*(1.0-f.y)*mix(0.015,1.0,1.0-abs(s00-ref_sky))*exp(-abs(z00-z_ref)*600.0);
+    float w10=f.x*(1.0-f.y)*mix(0.015,1.0,1.0-abs(s10-ref_sky))*exp(-abs(z10-z_ref)*600.0);
+    float w01=(1.0-f.x)*f.y*mix(0.015,1.0,1.0-abs(s01-ref_sky))*exp(-abs(z01-z_ref)*600.0);
+    float w11=f.x*f.y*mix(0.015,1.0,1.0-abs(s11-ref_sky))*exp(-abs(z11-z_ref)*600.0);
+    float wsum=w00+w10+w01+w11;
+
+    vec4 c00=texture2D(cloud_low_tex,uv00);
+    vec4 c10=texture2D(cloud_low_tex,uv10);
+    vec4 c01=texture2D(cloud_low_tex,uv01);
+    vec4 c11=texture2D(cloud_low_tex,uv11);
+    vec4 res=(wsum>1.0e-5)?((c00*w00+c10*w10+c01*w01+c11*w11)/wsum):texture2D(cloud_low_tex,v_uv);
+    if(res.a<0.002) discard;
+    gl_FragColor=res;
 }
 )GLSL";

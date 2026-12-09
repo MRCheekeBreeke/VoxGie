@@ -43,5 +43,18 @@ int main() {
     CHECK(actual==expected);
     auto moved=*object;CHECK(moved.set_pose({200,-10000000001LL,1},.2));
     CHECK(mesh_entity(moved).quads.size()==mesh.quads.size());
-    std::cout<<"Independent entity local mesh, face culling, winding and ambient occlusion verified\n";
+
+    // Smooth non-voxel entity mesh (NO_SHARP_CUBES) keeps exact physical cells untouched while generating unit-normal organic quads
+    const auto smesh = mesh_entity_smooth(*object);
+    CHECK(smesh.anchor == mesh.anchor);
+    CHECK(smesh.quads.size() == mesh.quads.size());
+    for (const auto& q : smesh.quads) {
+        for (const auto& v : q.verts) {
+            const float nl = std::sqrt(v.nx * v.nx + v.ny * v.ny + v.nz * v.nz);
+            CHECK(std::abs(nl - 1.0f) < 2e-3f);
+            CHECK(v.ao >= 0.25f && v.ao <= 1.001f);
+        }
+    }
+    CHECK(object->cells().size() == cells.size());
+    std::cout<<"Independent entity local mesh, smooth entity mesh, face culling, winding and ambient occlusion verified\n";
 }

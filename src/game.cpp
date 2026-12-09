@@ -303,10 +303,11 @@ int main(int argc, char** argv) {
         tex=SDL_CreateTexture(renderer,SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_STREAMING,rw,rh);
         if(!tex) return false;
         if(settings.renderer==1) {
-            auto candidate=std::make_unique<GLScene>(win,512u*1024u*1024u,true);
+            auto candidate=std::make_unique<GLScene>(win,512u*1024u*1024u,true,512);
             if(candidate->init()) {
                 candidate->configure_auto_vram_budgets(SDL_GetSystemRAM());
                 candidate->reload_material_pixels(material_atlas.packed_pixels().data());
+                candidate->set_no_sharp_cubes(settings.no_sharp_cubes);
                 session_log.write("gpu_init",{
                     {"renderer",candidate->gpu_renderer()},
                     {"version",candidate->gpu_version()},
@@ -605,6 +606,12 @@ int main(int argc, char** argv) {
     auto set_lod_distant_x2 = [&] {
         settings.lod_distant_x2=!settings.lod_distant_x2;
         graphics_message.clear(); save_config();
+    };
+    auto set_no_sharp_cubes = [&] {
+        settings.no_sharp_cubes=!settings.no_sharp_cubes;
+        if (gl_scene) gl_scene->set_no_sharp_cubes(settings.no_sharp_cubes);
+        graphics_message.clear();
+        save_config();
     };
     auto step_cloud_mode = [&] {
         settings.cloud_mode = (std::clamp(settings.cloud_mode, 0, 3) + 1) % 4;
@@ -1076,8 +1083,14 @@ int main(int argc, char** argv) {
                  i18n.str("settings.chunks") + " (" + std::to_string((eff_total * 16 + 5) / 10) + " M)",
                  1, {164, 240, 198, 255});
 
-        ui_button(renderer, ox + 255, oy + 300, 450, 40, cloud_mode_label(),
-                  1, UiBtnStyle::secondary, pt_in_rect(mx, my, ox + 255, oy + 300, 450, 40), settings.cloud_mode > 0);
+        ui_button(renderer, ox + 255, oy + 296, 450, 38, cloud_mode_label(),
+                  1, UiBtnStyle::secondary, pt_in_rect(mx, my, ox + 255, oy + 296, 450, 38), settings.cloud_mode > 0);
+
+        ui_button(renderer, ox + 255, oy + 342, 450, 38,
+                  i18n.str(settings.no_sharp_cubes ? "exp.no_sharp_cubes_on" : "exp.no_sharp_cubes_off"),
+                  1, settings.no_sharp_cubes ? UiBtnStyle::primary : UiBtnStyle::secondary,
+                  pt_in_rect(mx, my, ox + 255, oy + 342, 450, 38), settings.no_sharp_cubes);
+        text_fit(renderer, ox + 255, oy + 388, 450, i18n.str("exp.no_sharp_cubes_desc"), 1, {176, 226, 214, 255});
 
         ui_button(renderer, ox + 255, oy + 420, 450, 40, i18n.str("exp.back_graphics"), 2, UiBtnStyle::primary,
                   pt_in_rect(mx, my, ox + 255, oy + 420, 450, 40));
@@ -1231,6 +1244,7 @@ int main(int argc, char** argv) {
             if (experimental) {
                 if (key == SDLK_x) set_lod_distant_x2();
                 else if (key == SDLK_c) step_cloud_mode();
+                else if (key == SDLK_n) set_no_sharp_cubes();
                 return true;
             }
             if (graphics) {
@@ -1274,7 +1288,8 @@ int main(int argc, char** argv) {
             if (experimental) {
                 if (rx >= 255 && rx <= 705) {
                     if (ry >= 168 && ry < 208) { audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f); set_lod_distant_x2(); }
-                    else if (ry >= 300 && ry < 340) { audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f); step_cloud_mode(); }
+                    else if (ry >= 296 && ry < 336) { audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f); step_cloud_mode(); }
+                    else if (ry >= 342 && ry < 382) { audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f); set_no_sharp_cubes(); }
                     else if (ry >= 420 && ry < 460) { audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f); experimental = false; }
                 }
             } else if (graphics) {
@@ -2241,6 +2256,7 @@ int main(int argc, char** argv) {
             else if(exp_stage==1 && elapsed>750) { click(362,300);++exp_stage; }  // Pause [3.1] -> Settings
             else if(exp_stage==2 && elapsed>1050) { click(342,223);++exp_stage; } // Settings [3.1] -> Video
             else if(exp_stage==3 && elapsed>1350) { click(630,350);++exp_stage; } // Video [8.2] -> Experimental
+            else if(exp_stage==4 && elapsed>1650) { click(480,360);++exp_stage; } // Experimental -> Toggle NO_SHARP_CUBES
         }
         if (jump_smoke && jump_stage==0 && now-started>std::chrono::seconds(2)) {
             jump_start=player.feet.y; jump_peak=jump_start;
@@ -2850,6 +2866,7 @@ int main(int argc, char** argv) {
             gl_scene->set_cloud_mode(settings.cloud_mode);
             gl_scene->set_fov_degrees(effective_fov_deg);
             gl_scene->set_lighting_quality(settings.lighting_quality);
+            gl_scene->set_no_sharp_cubes(settings.no_sharp_cubes);
             gl_scene->set_entity_shadow_mode(settings.entity_shadows);
             gl_scene->set_color_grading(settings.brightness_pct, settings.contrast_pct);
             SDL_RenderFlush(renderer);
@@ -3261,7 +3278,7 @@ int main(int argc, char** argv) {
             if(!network.connected() || cache.empty() || fog_regressed ||
                (exercise && (!player.flying || !paused || !sent_resume || !sent_second_pause)) ||
                (graphics_smoke && (!debug || !graphics || settings.distance!=1024 || graphics_stage!=10 || !graphics_message.empty() || settings.resolution!=400 || !settings.fullscreen || settings.opengl_present)) ||
-               (experimental_smoke && (!paused || !graphics || !experimental || exp_stage!=4 || !settings.lod_distant_x2)) ||
+               (experimental_smoke && (!paused || !graphics || !experimental || exp_stage!=5 || !settings.lod_distant_x2 || !settings.no_sharp_cubes)) ||
                (debug_smoke && !debug) ||
                (brush_smoke && (!player.flying || brush_radius!=2 || brush_stage!=3)) ||
                (loading_smoke && loading) ||
@@ -3351,10 +3368,11 @@ int main(int argc, char** argv) {
         SDL_StopTextInput();
         if (gl_scene) {
             gl_scene.reset();
-            auto candidate=std::make_unique<GLScene>(win,512u*1024u*1024u,true);
+            auto candidate=std::make_unique<GLScene>(win,512u*1024u*1024u,true,512);
             if(candidate->init()) {
                 candidate->configure_auto_vram_budgets(SDL_GetSystemRAM());
                 candidate->reload_material_pixels(material_atlas.packed_pixels().data());
+                candidate->set_no_sharp_cubes(settings.no_sharp_cubes);
                 gl_scene=std::move(candidate);
             }
         }

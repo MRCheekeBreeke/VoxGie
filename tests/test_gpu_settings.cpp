@@ -9,7 +9,7 @@ int main(int argc,char** argv) {
     if(argc!=2)return 1;
     const std::filesystem::path path=argv[1];std::filesystem::remove(path);
     auto defaults=load_settings(path);
-    CHECK(defaults.renderer==1 && !defaults.vsync && !defaults.lod_distant_x2 && defaults.distance==4 && defaults.total_distance==4 && defaults.cloud_mode==static_cast<int>(CloudMode::fancy_realistic));
+    CHECK(defaults.renderer==1 && !defaults.vsync && !defaults.lod_distant_x2 && !defaults.no_sharp_cubes && defaults.distance==4 && defaults.total_distance==4 && defaults.cloud_mode==static_cast<int>(CloudMode::fancy_realistic));
     CHECK(valid_cloud_mode(0) && valid_cloud_mode(1) && valid_cloud_mode(2) && valid_cloud_mode(3) && !valid_cloud_mode(-1) && !valid_cloud_mode(4));
     CHECK(valid_total_distance(3) && valid_total_distance(64) && valid_total_distance(2048) && !valid_total_distance(2) && !valid_total_distance(4096));
     CHECK(effective_total_distance(16,4)==16 && effective_total_distance(16,512)==512 && effective_total_distance(1024,32)==63 && effective_total_distance(1024,2048)==2048);
@@ -59,6 +59,7 @@ int main(int argc,char** argv) {
         s.mouse_invert_y = true;
         s.log_enabled = false;
         s.log_categories = log_cat_system | log_cat_errors;
+        s.no_sharp_cubes = true;
 
         const std::int32_t chord_key = encode_key_combo(static_cast<std::int32_t>('e'), bind_mod_ctrl | bind_mod_shift);
         const std::int32_t chord_sc  = encode_key_combo(sdlk_scancode_mask | 60, bind_mod_alt);
@@ -79,6 +80,7 @@ int main(int argc,char** argv) {
         CHECK(rt.brightness_pct == 135 && rt.contrast_pct == 85 && !rt.vsync && rt.fps_cap == 144);
         CHECK(rt.audio_players_pct == 42 && rt.mouse_invert_y);
         CHECK(!rt.log_enabled && rt.log_categories == (log_cat_system | log_cat_errors));
+        CHECK(rt.no_sharp_cubes);
         CHECK(rt.controls[static_cast<std::size_t>(ControlAction::inventory)] == chord_key);
         CHECK(rt.controls_alt[static_cast<std::size_t>(ControlAction::inventory)] == chord_sc);
         CHECK(rt.controls_alt[static_cast<std::size_t>(ControlAction::place_block)] == chord_ms);

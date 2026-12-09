@@ -155,6 +155,7 @@ struct GraphicsSettings {
     int distance = 4; // native-detail chunk radius around player (capped at max_effective_distance)
     int total_distance = 4; // overall render distance in chunks (extended beyond native radius via LOD)
     bool lod_distant_x2 = false; // experimental 2x distant LOD horizon multiplier
+    bool no_sharp_cubes = false; // experimental non-voxel organic geometry & shading smoothing (visual only)
     int cloud_mode = static_cast<int>(CloudMode::fancy_realistic); // 0=Off, 1=Fast 2D, 2=Balanced Voxel, 3=Fancy Realistic
     int resolution = 320; // raycast fixture width, 240/320/400
     int window_width = 960;

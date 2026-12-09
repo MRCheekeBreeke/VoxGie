@@ -69,6 +69,9 @@ exp.lod_x2_off = X  LOD_DISTANT_X2: OFF
 exp.desc1 = DOUBLES DISTANT LOD RADIUS UP TO 4096 CHUNKS (6554 M)
 exp.desc2 = ADDS ULTRA-WIDE LOD 7 RING WITH STABILIZED FAR FOG
 exp.effective_view = EFFECTIVE TOTAL VIEW:
+exp.no_sharp_cubes_on = N  NO_SHARP_CUBES: ON
+exp.no_sharp_cubes_off = N  NO_SHARP_CUBES: OFF
+exp.no_sharp_cubes_desc = SMOOTH ORGANIC NON-VOXEL GEOMETRY (VISUAL ONLY)
 exp.back_graphics = BACK TO GRAPHICS
 
 loading.title = LOADING WORLD

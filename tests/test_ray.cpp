@@ -2113,6 +2113,13 @@ int main(int argc, char** argv) {
                     std::cerr<<"OpenGL error on flat world shadow + water pass\n";
                     return 1;
                 }
+                fresh_shadow.set_no_sharp_cubes(true);
+                fresh_shadow.render(sh_world,{},rem_poses,Vector{8,24.2,2},0,0,256.0,Hit{},0,center_only,nullptr,8,16,TerrainVersion::realistic,nullptr,Vec3{0,1,0},0.25,2.0,12345ULL,std::nullopt,&self_pose);
+                if(gl_err_fn && gl_err_fn()!=GL_NO_ERROR) {
+                    std::cerr<<"OpenGL error on NO_SHARP_CUBES smooth terrain + LOD + clouds pass\n";
+                    return 1;
+                }
+                fresh_shadow.set_no_sharp_cubes(false);
                 if(gl_pix_fn) gl_pix_fn(GL_UNPACK_ROW_LENGTH, 0);
             }
             // Rejected entity geometry recovers once another mesh releases the budget.

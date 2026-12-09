@@ -69,6 +69,9 @@ exp.lod_x2_off = X  超远视距倍增 LOD_X2: 关闭
 exp.desc1 = 将远景LOD半径翻倍至最高 4096 区块 (6554 米)
 exp.desc2 = 启用第7层超远LOD环带与稳定远景雾效
 exp.effective_view = 当前有效总视距:
+exp.no_sharp_cubes_on = N  无锐角方块 NO_SHARP_CUBES: 开启
+exp.no_sharp_cubes_off = N  无锐角方块 NO_SHARP_CUBES: 关闭
+exp.no_sharp_cubes_desc = 平滑有机非体素曲面渲染（纯视觉效果）
 exp.back_graphics = 返回图像设置
 
 loading.title = 正在加载世界

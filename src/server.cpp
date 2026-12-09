@@ -96,7 +96,7 @@ private:
     }
 public:
     explicit BatchGenPool(int nthreads) {
-        nthreads = std::clamp(nthreads, 1, 8);
+        nthreads = std::clamp(nthreads, 1, 10);
         threads_.reserve(static_cast<std::size_t>(nthreads));
         for (int i = 0; i < nthreads; ++i) threads_.emplace_back([this] { worker_loop(); });
     }
@@ -848,7 +848,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
     std::unique_ptr<BatchGenPool> batch_gen_pool;
     if(local) {
         const int hw=static_cast<int>(std::thread::hardware_concurrency());
-        batch_gen_pool=std::make_unique<BatchGenPool>(std::clamp(hw>1?hw-1:3,3,8));
+        batch_gen_pool=std::make_unique<BatchGenPool>(std::clamp(hw>1?hw-1:4,4,10));
     }
     auto local_chunk_batch=[&](Client& c,const LocalChunkBatchRequest& batch) {
         LocalChunkBatchReply out;
@@ -856,7 +856,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             c.read_closed=true;out.error="ERR protocol";return out;
         }
         if(!c.entity_mode) {out.error="ERR protocol";return out;}
-        if(batch.items.empty() || batch.items.size()>128) {out.error="ERR arguments";return out;}
+        if(batch.items.empty() || batch.items.size()>256) {out.error="ERR arguments";return out;}
         out.entities=entity_request(*scene,"ENTITY_LIST",true,c.angular_mode,c.rigid6d_mode,&c);
         if(out.entities.empty() || out.entities.back()!='\n') {out.error="ERR internal";return out;}
         if(out.entities.starts_with("ERR ")) {out.entities.pop_back();out.error=std::move(out.entities);return out;}

@@ -69,6 +69,9 @@ exp.lod_x2_off = X  LOD_DISTANT_X2: NO
 exp.desc1 = DUPLICA EL RADIO LOD LEJANO HASTA 4096 CHUNKS (6554 M)
 exp.desc2 = AÑADE ANILLO LOD 7 CON NIEBLA LEJANA ESTABILIZADA
 exp.effective_view = VISTA TOTAL EFECTIVA:
+exp.no_sharp_cubes_on = N  NO_SHARP_CUBES: SÍ
+exp.no_sharp_cubes_off = N  NO_SHARP_CUBES: NO
+exp.no_sharp_cubes_desc = GEOMETRÍA ORGÁNICA SUAVE SIN VÓXELES (SOLO VISUAL)
 exp.back_graphics = VOLVER A GRÁFICOS
 
 loading.title = CARGANDO MUNDO
