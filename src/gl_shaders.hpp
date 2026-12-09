@@ -161,7 +161,7 @@ void main() {
     float u=abs(normal.x)>0.5?cell.z:cell.x;
     float v=abs(normal.y)>0.5?cell.z:cell.y;
     float d4_code=0.0;
-    if(allow_tile_d4(id,normal)) {
+    if(unified_fog>0.5 && allow_tile_d4(id,normal)) {
         vec2 tile_ij=floor(vec2(u,v)*(1.0/64.0));
         d4_code=floor(fract(sin(dot(tile_ij,vec2(127.1,311.7)))*43758.5453)*8.0);
     }
@@ -174,7 +174,7 @@ void main() {
         float scale1=(m0<5.5)?(scale0*0.5):scale0;
         color=mix(color,sample_atlas_mip_scale(u,v,layer,scale1,d4_code),blend);
     }
-    if(id!=25 && !(id>=22 && id<=24)) {
+    if(unified_fog>0.5 && id!=25 && !(id>=22 && id<=24)) {
         // Subtle macro mineral/foliage tone variation (+-3.2%) breaks repetition across vast rock faces & plains
         float macro_n=sin(cell.x*0.043+cell.z*0.037+cell.y*0.029)*cos(cell.z*0.051-cell.x*0.031);
         color*=(1.0+0.032*macro_n);
@@ -201,7 +201,7 @@ void main() {
     // Extended perceptual block light + analytic long-range halo (up to 5.2 m = 52 voxels) for nearby RGB lamps!
     vec3 soft_block=pow(max(block_light,vec3(0.0)),vec3(0.62))*(1.14+0.24*max(block_light.r,max(block_light.g,block_light.b)));
     vec3 point_halo=vec3(0.0);
-    if(num_point_lights>0 && distance_to_eye<260.0) {
+    if(unified_fog>0.5 && num_point_lights>0 && distance_to_eye<260.0) {
         vec3 wn_l=normalize(world_normal);
         float occ_gate=clamp(ambient*1.12,0.18,1.0);
         for(int li=0;li<8;++li) {
@@ -273,8 +273,8 @@ void main() {
         }
         if(seam_blend>0.5) dir_shade=mix(dir_shade,0.94,0.5);
         color*=dir_shade*ambient;
-        float lamp_gain=0.92+max(0.0,0.92-sun_light_color.g)*0.22;
-        color*=vec3(ambient_floor)+sun_light_color*sunlight+total_lamp*lamp_gain;
+        float lamp_gain=0.85+max(0.0,0.92-sun_light_color.g)*0.18;
+        color*=vec3(ambient_floor)+sun_light_color*sunlight+block_light*lamp_gain;
     }
     float out_alpha=1.0;
     if(id==25) {

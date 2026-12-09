@@ -2290,9 +2290,9 @@ public:
                         const float d2=float(lx*lx+ly*ly+lz*lz);
                         if(d2>260.0f*260.0f)continue;
                         const Voxel mv=material_of(lv);
-                        const float lr=(mv==red_lamp)?1.0f:0.08f;
-                        const float lg=(mv==green_lamp)?1.0f:0.08f;
-                        const float lb=(mv==blue_lamp)?1.0f:0.08f;
+                        const float lr=(mv==red_lamp)?1.0f:0.0f;
+                        const float lg=(mv==green_lamp)?1.0f:0.0f;
+                        const float lb=(mv==blue_lamp)?1.0f:0.0f;
                         // Merge adjacent lamp blocks within 3.2 voxels into a brighter cluster so multi-block fixtures don't exhaust slots!
                         bool merged=false;
                         for(int k=0;k<n_lamps;++k) {
