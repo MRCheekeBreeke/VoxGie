@@ -1764,9 +1764,9 @@ int main(int argc, char** argv) {
                     else if(menu_stage==5 && elapsed>330)  {click(631,206);++menu_stage;}       // Video [4.2] View Bobbing -> Off (0)
                     else if(menu_stage==6 && elapsed>380)  {click(631,242);++menu_stage;}       // Video [5.2] Entity Shadows -> Off (0)
                     else if(menu_stage==7 && elapsed>430)  {click(329,350);++menu_stage;}       // Video [8.1] Shaders LOCKED (no-op)
-                    else if(menu_stage==8 && elapsed>480)  {click(630,350);++menu_stage;}       // Video [8.2] -> Experimental
-                    else if(menu_stage==9 && elapsed>530)  {click(480,320);++menu_stage;}       // Experimental -> Cloud Mode (3 -> 0)
-                    else if(menu_stage==10 && elapsed>580) {click(480,440);++menu_stage;}       // Experimental -> Video
+                    else if(menu_stage==8 && elapsed>480)  {click(329,386);++menu_stage;}       // Video [9.1] -> Game Elements
+                    else if(menu_stage==9 && elapsed>530)  {click(329,193);click(329,147);++menu_stage;} // Game Elements: locked 3D Particles (no-op) + Cloud Mode (3 -> 0)
+                    else if(menu_stage==10 && elapsed>580) {click(480,344);++menu_stage;}       // Game Elements -> Video
                     else if(menu_stage==11 && elapsed>630) {click(480,430);++menu_stage;}       // Video [10.1] -> Options Hub
                     else if(menu_stage==12 && elapsed>680) {click(618,223);++menu_stage;}       // Options Hub [3.2] -> Sounds
                     else if(menu_stage==13 && elapsed>730) {click_up(631,206);++menu_stage;}    // Sounds [2.2] Weather LOCKED (no-op)
@@ -1921,7 +1921,7 @@ int main(int argc, char** argv) {
                                 finish_nickname();
                                 lang_opened_from_home = false;
                                 options_hub = true;
-                                graphics = experimental = audio_open = controls_open = lang_in_pause = logging_open = false;
+                                graphics = game_elements_open = experimental = audio_open = controls_open = lang_in_pause = logging_open = false;
                                 dragging_slider = 0;
                                 rebinding_action = -1;
                                 page = Menu::options;
@@ -1930,7 +1930,7 @@ int main(int argc, char** argv) {
                             else if(y>=456 && y<496) {
                                 finish_nickname();
                                 lang_opened_from_home = true;
-                                options_hub = graphics = experimental = audio_open = controls_open = logging_open = false;
+                                options_hub = graphics = game_elements_open = experimental = audio_open = controls_open = logging_open = false;
                                 lang_scroll = 0;
                                 lang_in_pause = true;
                                 dragging_slider = 0;
@@ -2176,7 +2176,7 @@ int main(int argc, char** argv) {
             SDL_RenderPresent(renderer);SDL_Delay(16);
         }
         SDL_StopTextInput();if(scan!=invalid_socket) net_close(scan);
-        options_hub = graphics = experimental = audio_open = controls_open = lang_in_pause = logging_open = false;
+        options_hub = graphics = game_elements_open = experimental = audio_open = controls_open = lang_in_pause = logging_open = false;
         dragging_slider = 0;
         rebinding_action = -1;
         if(!running) { sdl_audio.shutdown(); gl_scene.reset();SDL_DestroyTexture(tex);SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();return 0; }
@@ -2983,6 +2983,10 @@ int main(int argc, char** argv) {
             gl_scene->set_fov_degrees(effective_fov_deg);
             gl_scene->set_lighting_quality(settings.lighting_quality);
             gl_scene->set_no_sharp_cubes(settings.no_sharp_cubes);
+            gl_scene->set_dynamic_leaves(settings.dynamic_leaves);
+            gl_scene->set_fog_enabled(settings.fog_enabled);
+            gl_scene->set_fancy_sky(settings.fancy_sky);
+            gl_scene->set_star_density(settings.star_density);
             gl_scene->set_entity_shadow_mode(settings.entity_shadows);
             gl_scene->set_color_grading(settings.brightness_pct, settings.contrast_pct);
             SDL_RenderFlush(renderer);
@@ -3020,6 +3024,9 @@ int main(int argc, char** argv) {
         }
 
         if(!loading) {
+            if(settings.vignette) {
+                draw_gameplay_vignette(renderer);
+            }
             // --- 3D-Projected Floating Player Nameplates above Remote Avatars ---
             if(!others.empty() && !social_players.empty()) {
                 const Vector cam_f=look(render_yaw,render_pitch);
@@ -3489,6 +3496,10 @@ int main(int argc, char** argv) {
                 candidate->configure_auto_vram_budgets(SDL_GetSystemRAM());
                 candidate->reload_material_pixels(material_atlas.packed_pixels().data());
                 candidate->set_no_sharp_cubes(settings.no_sharp_cubes);
+                candidate->set_dynamic_leaves(settings.dynamic_leaves);
+                candidate->set_fog_enabled(settings.fog_enabled);
+                candidate->set_fancy_sky(settings.fancy_sky);
+                candidate->set_star_density(settings.star_density);
                 gl_scene=std::move(candidate);
             }
         }
