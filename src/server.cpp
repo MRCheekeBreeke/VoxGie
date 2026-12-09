@@ -1,4 +1,5 @@
 #include "voxgie/protocol.hpp"
+#include "voxgie/generators.hpp"
 #include "voxgie/storage.hpp"
 #include "voxgie/server.hpp"
 #include "voxgie/local_transport.hpp"
@@ -202,12 +203,21 @@ std::string player_request(Client& client, const std::vector<Client>& clients, c
         if(world.terrain_version()!=voxgie::TerrainVersion::legacy) {
             // Place the entire player footprint above solid terrain, including edits.
             int top=-9999;
+            const bool unedited = (world.modified_chunks() == 0);
             for(int z=int(client.z)-3;z<int(client.z)+3;++z) for(int x=int(client.x)-3;x<int(client.x)+3;++x) {
                 int y_hi = 472, y_lo = -96;
                 if(world.terrain_version()==voxgie::TerrainVersion::realistic) {
                     const auto col = voxgie::sample_earth_column_fast(voxgie::TerrainVersion::realistic, x, z, world.seed());
-                    y_hi = (world.modified_chunks() == 0) ? (col.ground_y + 224) : std::max(472, col.ground_y + 224);
+                    y_hi = unedited ? (col.ground_y + 224) : std::max(472, col.ground_y + 224);
                     y_lo = std::min(-96, col.ground_y - 32);
+                } else if(world.terrain_version()==voxgie::TerrainVersion::islands && unedited) {
+                    const auto icol = voxgie::sample_island_column(x, z, world.seed());
+                    if(!icol.any()) continue;
+                    y_hi = std::min(voxgie::islands_max_world_y, icol.highest_y() + 56);
+                    y_lo = std::max(voxgie::islands_min_world_y, icol.lowest_y() - 4);
+                } else if(world.terrain_version()==voxgie::TerrainVersion::flat && unedited) {
+                    y_hi = voxgie::flat_ground_y + 2;
+                    y_lo = voxgie::flat_ground_y - 2;
                 }
                 for(int y=y_hi;y>=y_lo;--y) {
                     const auto v=world.view_get({x,y,z});
