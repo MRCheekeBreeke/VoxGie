@@ -138,13 +138,23 @@ enum class Biome {
     shrubland = 24,
     autumn_woodland = 25,
     oasis = 26,
-    dead_forest = 27
+    dead_forest = 27,
+    // Expanded 3D subterranean & atmospheric biomes:
+    dripstone_caverns = 28,
+    flooded_aquifers = 29,
+    obsidian_abyss = 30,
+    cloud_troposphere = 31,
+    stratosphere = 32
 };
 inline constexpr int classic_surface_biome_count = 12;
 inline constexpr int surface_biome_count = 24;
-inline constexpr int biome_count = 28;
+inline constexpr int biome_count = 33;
 constexpr bool is_subterranean_biome(Biome b) noexcept {
-    return b >= Biome::limestone_caverns && b <= Biome::basalt_depths;
+    return (b >= Biome::limestone_caverns && b <= Biome::basalt_depths) ||
+           (b >= Biome::dripstone_caverns && b <= Biome::obsidian_abyss);
+}
+constexpr bool is_atmospheric_biome(Biome b) noexcept {
+    return b == Biome::cloud_troposphere || b == Biome::stratosphere;
 }
 struct EarthColumn {
     int ground_y = 0;         // solid ground top Y (inclusive; supports >88,480 Everest scale)

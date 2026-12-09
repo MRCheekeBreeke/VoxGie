@@ -9,7 +9,8 @@ int main(int argc,char** argv) {
     if(argc!=2)return 1;
     const std::filesystem::path path=argv[1];std::filesystem::remove(path);
     auto defaults=load_settings(path);
-    CHECK(defaults.renderer==1 && !defaults.vsync && !defaults.lod_distant_x2 && defaults.distance==4 && defaults.total_distance==4);
+    CHECK(defaults.renderer==1 && !defaults.vsync && !defaults.lod_distant_x2 && defaults.distance==4 && defaults.total_distance==4 && defaults.cloud_mode==static_cast<int>(CloudMode::fancy_realistic));
+    CHECK(valid_cloud_mode(0) && valid_cloud_mode(1) && valid_cloud_mode(2) && valid_cloud_mode(3) && !valid_cloud_mode(-1) && !valid_cloud_mode(4));
     CHECK(valid_total_distance(3) && valid_total_distance(64) && valid_total_distance(2048) && !valid_total_distance(2) && !valid_total_distance(4096));
     CHECK(effective_total_distance(16,4)==16 && effective_total_distance(16,512)==512 && effective_total_distance(1024,32)==63 && effective_total_distance(1024,2048)==2048);
     CHECK(effective_total_distance(16,16,true)==32 && effective_total_distance(16,512,true)==1024 && effective_total_distance(16,2048,true)==4096);
@@ -27,8 +28,15 @@ int main(int argc,char** argv) {
     {std::ifstream in(path);std::string saved((std::istreambuf_iterator<char>(in)),{});CHECK(saved.find("renderer 1\n")!=std::string::npos && saved.find("distance 16\n")!=std::string::npos && saved.find("total_distance 2048\n")!=std::string::npos && saved.find("lod_distant_x2 1\n")!=std::string::npos && saved.find("language zh\n")!=std::string::npos && saved.find("resource_pack neon_pack\n")!=std::string::npos && saved.find("hotbar_slot 7\n")!=std::string::npos && saved.find("hotbar_0 63\n")!=std::string::npos && saved.find("vulkan_width")==std::string::npos);}
     auto restored=load_settings(path);
     CHECK(restored.renderer==1 && !restored.vsync && restored.lod_distant_x2 && effective_total_distance(restored)==4096 && restored.distance==16 && restored.total_distance==2048 && restored.language=="zh" && restored.resource_pack=="neon_pack" && restored.hotbar_slot==7 && restored.hotbar[0]==63 && restored.hotbar[1]==46 && restored.hotbar[4]==60);
-    {std::ofstream f(path);f<<"renderer 99\nvsync 9\nlod_distant_x2 9\ntotal_distance 99999\nvulkan_width 123\n";}
+    {std::ofstream f(path);f<<"renderer 99\nvsync 9\nlod_distant_x2 9\ntotal_distance 99999\nclouds 99\nvulkan_width 123\n";}
     auto invalid=load_settings(path);
-    CHECK(invalid.renderer==1 && !invalid.vsync && !invalid.lod_distant_x2 && invalid.total_distance==4);
-    std::filesystem::remove(path);std::cout<<"Legacy renderer settings, total_distance migration and VSync verified\n";
+    CHECK(invalid.renderer==1 && !invalid.vsync && !invalid.lod_distant_x2 && invalid.total_distance==4 && invalid.cloud_mode==static_cast<int>(CloudMode::fancy_realistic));
+    for(int cm=0;cm<=3;++cm) {
+        GraphicsSettings gs{};
+        gs.cloud_mode=cm;
+        CHECK(save_settings(path,gs,error));
+        auto roundtrip=load_settings(path);
+        CHECK(roundtrip.cloud_mode==cm);
+    }
+    std::filesystem::remove(path);std::cout<<"Legacy renderer settings, total_distance migration, 4-mode clouds, and VSync verified\n";
 }

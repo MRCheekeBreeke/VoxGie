@@ -765,9 +765,56 @@ Biome biome_at_3d(TerrainVersion version, std::uint64_t seed, Vec3 pos) noexcept
     if (version == TerrainVersion::realistic) {
         return sample_realistic_biome_3d(pos, seed);
     }
-    if (version == TerrainVersion::biomes) {
-        return sample_earth_column(TerrainVersion::biomes, pos.x, pos.z, seed).biome;
+    if (version == TerrainVersion::flat) {
+        const auto col = sample_earth_column(TerrainVersion::flat, pos.x, pos.z, seed);
+        const std::int64_t air_agl = pos.y - std::int64_t(col.ground_y);
+        if (air_agl >= 24500) return Biome::stratosphere;
+        if (air_agl >= 3200) return Biome::cloud_troposphere;
+        const std::int64_t depth = std::int64_t(col.ground_y) - pos.y;
+        if (depth > 48) {
+            if (pos.y < -3150) return Biome::obsidian_abyss;
+            if (pos.y < -1450) return Biome::basalt_depths;
+            return Biome::limestone_caverns;
+        }
+        return Biome::temperate;
     }
+    if (version == TerrainVersion::islands) {
+        const auto col = sample_earth_column(TerrainVersion::islands, pos.x, pos.z, seed);
+        const int surf_top = std::max(col.ground_y, col.water_y);
+        const std::int64_t air_agl = pos.y - std::int64_t(surf_top);
+        if (air_agl >= 24500) return Biome::stratosphere;
+        if (air_agl >= 3200) return Biome::cloud_troposphere;
+        const std::int64_t depth = std::int64_t(col.ground_y) - pos.y;
+        if (depth > 48) {
+            if (pos.y < -3150) return Biome::obsidian_abyss;
+            if (pos.y < -1450) return Biome::basalt_depths;
+            return (depth >= 300) ? Biome::flooded_aquifers : Biome::limestone_caverns;
+        }
+        return col.biome;
+    }
+    if (version == TerrainVersion::biomes) {
+        const auto col = sample_earth_column(TerrainVersion::biomes, pos.x, pos.z, seed);
+        const int surf_top = std::max(col.ground_y, col.water_y);
+        const std::int64_t air_agl = pos.y - std::int64_t(surf_top);
+        if (air_agl >= 24500) return Biome::stratosphere;
+        if (air_agl >= 3200) return Biome::cloud_troposphere;
+
+        const std::int64_t depth = std::int64_t(col.ground_y) - pos.y;
+        if (depth > 48) {
+            if (pos.y < -3150) return Biome::obsidian_abyss;
+            if (pos.y < -1450) return Biome::basalt_depths;
+            if (col.biome == Biome::glacier || col.biome == Biome::tundra) return Biome::ice_caverns;
+            if (col.biome == Biome::wetland || col.biome == Biome::forest) return Biome::lush_caverns;
+            if (col.biome == Biome::karst && depth >= 260) return Biome::dripstone_caverns;
+            return Biome::limestone_caverns;
+        }
+        if (air_agl >= 240 && (col.biome == Biome::alpine || pos.y >= 420)) {
+            return (pos.y >= 620) ? Biome::glacier : Biome::alpine;
+        }
+        return col.biome;
+    }
+    if (pos.y >= 24500) return Biome::stratosphere;
+    if (pos.y >= 3200) return Biome::cloud_troposphere;
     return Biome::temperate;
 }
 std::array<float,3> biome_grass_tint(TerrainVersion version, std::int64_t x, std::int64_t z, std::uint64_t seed) noexcept {
@@ -993,7 +1040,7 @@ BiomeTreePlan plan_biome_tree(std::int64_t gx, std::int64_t gz,
     // Never spawn underwater, above alpine treeline, or on sheer cliffs / water edges.
     if (col.water_y > ground_y || ground_y < -48 || ground_y > max_tree_elev || int(col.slope) >= max_tree_slope) return out;
 
-    const auto biome = col.biome;
+    auto biome = col.biome;
     const auto choice = mix(std::uint64_t(gx) ^ mix(std::uint64_t(gz) + (11233ULL ^ sm)));
     if (biome == Biome::glacier) return out;
     if (!is_real) {
@@ -1004,16 +1051,43 @@ BiomeTreePlan plan_biome_tree(std::int64_t gx, std::int64_t gz,
         if (biome == Biome::steppe && choice % 6 != 0) return out;
         if (biome == Biome::wetland && choice % 3 == 0) return out;
     } else {
-        if ((biome == Biome::desert || biome == Biome::red_desert) && choice % 28 != 0) return out;
-        if (biome == Biome::volcanic_wastes && choice % 18 != 0) return out;
-        if (biome == Biome::badlands && choice % 14 != 0) return out;
-        if (biome == Biome::tundra && choice % 5 != 0) return out;
-        if (biome == Biome::alpine && (ground_y > 11200 || choice % 3 != 0)) return out;
-        if (biome == Biome::steppe && choice % 6 != 0) return out;
-        if (biome == Biome::shrubland && choice % 4 != 0) return out;
-        if (biome == Biome::savanna && choice % 3 != 0) return out;
-        if (biome == Biome::dead_forest && choice % 5 == 0) return out;
-        if (biome == Biome::wetland && choice % 3 == 0) return out;
+        auto tree_permille = [](Biome b, int gy) noexcept -> unsigned {
+            switch (b) {
+                case Biome::glacier:             return 0u;
+                case Biome::desert:
+                case Biome::red_desert:          return 36u;
+                case Biome::volcanic_wastes:     return 55u;
+                case Biome::badlands:            return 72u;
+                case Biome::steppe:              return 165u;
+                case Biome::tundra:              return 200u;
+                case Biome::shrubland:           return 250u;
+                case Biome::savanna:             return 333u;
+                case Biome::alpine:              return (gy > 11200) ? 0u : 333u;
+                case Biome::wetland:             return 667u;
+                case Biome::dead_forest:         return 800u;
+                default:                         return 1000u;
+            }
+        };
+        const auto c_px = cached_realistic_column(std::clamp(x + 56, -coordinate_limit, coordinate_limit - 1), z, wseed);
+        const auto c_mx = cached_realistic_column(std::clamp(x - 56, -coordinate_limit, coordinate_limit - 1), z, wseed);
+        const auto c_pz = cached_realistic_column(x, std::clamp(z + 56, -coordinate_limit, coordinate_limit - 1), wseed);
+        const auto c_mz = cached_realistic_column(x, std::clamp(z - 56, -coordinate_limit, coordinate_limit - 1), wseed);
+        const unsigned p_center = tree_permille(biome, ground_y);
+        const unsigned p_blend = (2u * p_center +
+                                  tree_permille(c_px.biome, c_px.ground_y) +
+                                  tree_permille(c_mx.biome, c_mx.ground_y) +
+                                  tree_permille(c_pz.biome, c_pz.ground_y) +
+                                  tree_permille(c_mz.biome, c_mz.ground_y)) / 6u;
+        if (unsigned(choice % 1000u) >= p_blend) return out;
+
+        // Smooth species intergradation across forest/woodland ecotones:
+        if (((choice >> 20) % 100u) < 36u) {
+            const std::array<Biome, 4> nb = {c_px.biome, c_mx.biome, c_pz.biome, c_mz.biome};
+            const Biome cand = nb[std::size_t((choice >> 28) & 3u)];
+            if (cand != biome && tree_permille(cand, ground_y) >= 165u) {
+                biome = cand;
+            }
+        }
     }
 
     {
@@ -2369,34 +2443,50 @@ BushPlan plan_world_bush(std::int64_t bx, std::int64_t bz, std::uint64_t wseed, 
     if (col.biome == Biome::glacier) return out;
 
     const unsigned roll = unsigned((mix(s ^ 0x99117733ULL) >> 16) % 100u);
-    unsigned spawn_pct = 38u;
-    switch (col.biome) {
-        case Biome::shrubland:           spawn_pct = 72u; break;
-        case Biome::tropical_rainforest: spawn_pct = 64u; break;
-        case Biome::willow_fen:
-        case Biome::oasis:               spawn_pct = 58u; break;
-        case Biome::cherry_blossom_grove:
-        case Biome::redwood_forest:
-        case Biome::forest:
-        case Biome::autumn_woodland:     spawn_pct = 48u; break;
-        case Biome::savanna:
-        case Biome::birch_grove:
-        case Biome::taiga:
-        case Biome::larch_taiga:
-        case Biome::karst:
-        case Biome::temperate:
-        case Biome::wetland:             spawn_pct = 40u; break;
-        case Biome::steppe:
-        case Biome::tundra:
-        case Biome::dead_forest:         spawn_pct = 26u; break;
-        case Biome::alpine:              spawn_pct = (col.ground_y < 12600) ? 22u : 0u; break;
-        case Biome::badlands:            spawn_pct = 18u; break;
-        case Biome::desert:
-        case Biome::red_desert:
-        case Biome::volcanic_wastes:     spawn_pct = 10u; break;
-        default:                         spawn_pct = 32u; break;
-    }
+    auto bush_pct_for = [](Biome b, int gy) noexcept -> unsigned {
+        switch (b) {
+            case Biome::glacier:             return 0u;
+            case Biome::shrubland:           return 72u;
+            case Biome::tropical_rainforest: return 64u;
+            case Biome::willow_fen:
+            case Biome::oasis:               return 58u;
+            case Biome::cherry_blossom_grove:
+            case Biome::redwood_forest:
+            case Biome::forest:
+            case Biome::autumn_woodland:     return 48u;
+            case Biome::savanna:
+            case Biome::birch_grove:
+            case Biome::taiga:
+            case Biome::larch_taiga:
+            case Biome::karst:
+            case Biome::temperate:
+            case Biome::wetland:             return 40u;
+            case Biome::steppe:
+            case Biome::tundra:
+            case Biome::dead_forest:         return 26u;
+            case Biome::alpine:              return (gy < 12600) ? 22u : 0u;
+            case Biome::badlands:            return 18u;
+            case Biome::desert:
+            case Biome::red_desert:
+            case Biome::volcanic_wastes:     return 10u;
+            default:                         return 32u;
+        }
+    };
+    const auto nb_a = cached_realistic_column(
+        std::clamp(x + 32, -coordinate_limit, coordinate_limit - 1),
+        std::clamp(z + 32, -coordinate_limit, coordinate_limit - 1), wseed);
+    const auto nb_b = cached_realistic_column(
+        std::clamp(x - 32, -coordinate_limit, coordinate_limit - 1),
+        std::clamp(z - 32, -coordinate_limit, coordinate_limit - 1), wseed);
+    const unsigned spawn_pct = (2u * bush_pct_for(col.biome, col.ground_y) +
+                                bush_pct_for(nb_a.biome, nb_a.ground_y) +
+                                bush_pct_for(nb_b.biome, nb_b.ground_y)) / 4u;
     if (roll >= spawn_pct) return out;
+    Biome bush_biome = col.biome;
+    if (((s >> 24) % 100u) < 32u) {
+        const Biome cand = ((s >> 32) & 1u) ? nb_a.biome : nb_b.biome;
+        if (cand != Biome::glacier) bush_biome = cand;
+    }
 
     // Avoid growing directly inside a nearby tree's trunk collar:
     const std::int64_t tgx = floor_div(x, 80), tgz = floor_div(z, 80);
@@ -2417,7 +2507,7 @@ BushPlan plan_world_bush(std::int64_t bx, std::int64_t bz, std::uint64_t wseed, 
     bool dead = false;
     Voxel bark = oak_bark;
     Voxel leaves = bush_leaves;
-    switch (col.biome) {
+    switch (bush_biome) {
         case Biome::desert:
         case Biome::red_desert:
         case Biome::volcanic_wastes:
@@ -2448,7 +2538,7 @@ BushPlan plan_world_bush(std::int64_t bx, std::int64_t bz, std::uint64_t wseed, 
         case Biome::larch_taiga:
         case Biome::tundra:
         case Biome::redwood_forest:
-            bark = (col.biome == Biome::redwood_forest) ? redwood_bark : spruce_bark;
+            bark = (bush_biome == Biome::redwood_forest) ? redwood_bark : spruce_bark;
             leaves = (kind_roll < 56) ? berry_bush_leaves : bush_leaves;
             break;
         case Biome::willow_fen:

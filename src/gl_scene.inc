@@ -153,11 +153,13 @@ class GLScene {
     std::array<GLint,8> point_light_pos_{-1,-1,-1,-1,-1,-1,-1,-1};
     std::array<GLint,8> point_light_col_{-1,-1,-1,-1,-1,-1,-1,-1};
     std::string gpu_renderer_str_, gpu_version_str_;
-    GLint cloud_layer_loc_=-1, cloud_eye_rel_=-1, cloud_anchor_loc_=-1, cloud_morph_loc_=-1;
+    GLint cloud_mode_loc_=-1, cloud_layer_loc_=-1, cloud_eye_rel_=-1, cloud_anchor_loc_=-1, cloud_morph_loc_=-1;
+    GLint cloud_vox_eye_loc_=-1, cloud_vox_anchor_loc_=-1;
     GLint cloud_slab_=-1, cloud_opacity_=-1, cloud_sun_dir_=-1, cloud_noise_tex_loc_=-1;
     GLint cloud_scene_depth_tex_loc_=-1, cloud_has_scene_depth_loc_=-1;
     GLint cloud_viewport_loc_=-1, cloud_proj_params_loc_=-1, cloud_forward_loc_=-1;
     GLint cloud_lit_color_=-1, cloud_shade_color_=-1, cloud_fog_color_=-1;
+    int cloud_mode_=3;
     static constexpr int biome_tex_size=256;
     static constexpr std::int64_t biome_tex_step=512;
     bool biome_map_valid_=false;
@@ -296,12 +298,31 @@ class GLScene {
         const std::int64_t x0=cx-half_span, z0=cz-half_span;
         constexpr int sub_stride=8;
         constexpr int grid_n=biome_tex_size/sub_stride+1; // 33x33 coarse samples -> 60x fewer evaluations, zero region-crossing spike!
-        std::array<std::array<float,3>,std::size_t(grid_n*grid_n)> coarse{};
+        std::array<std::array<float,3>,std::size_t(grid_n*grid_n)> raw_coarse{};
         for(int gz=0;gz<grid_n;++gz) {
             const std::int64_t wz=z0+std::int64_t(gz*sub_stride)*biome_tex_step+biome_tex_step/2;
             for(int gx=0;gx<grid_n;++gx) {
                 const std::int64_t wx=x0+std::int64_t(gx*sub_stride)*biome_tex_step+biome_tex_step/2;
-                coarse[std::size_t(gz*grid_n+gx)]=biome_grass_tint(version,wx,wz,world_seed);
+                raw_coarse[std::size_t(gz*grid_n+gx)]=biome_grass_tint(version,wx,wz,world_seed);
+            }
+        }
+        // Separable 3x3 binomial smoothing across biome boundaries so grass/foliage tints blend silkily:
+        std::array<std::array<float,3>,std::size_t(grid_n*grid_n)> tmp_x{}, coarse{};
+        for(int gz=0;gz<grid_n;++gz) {
+            for(int gx=0;gx<grid_n;++gx) {
+                const auto& l=raw_coarse[std::size_t(gz*grid_n+std::max(0,gx-1))];
+                const auto& c=raw_coarse[std::size_t(gz*grid_n+gx)];
+                const auto& r=raw_coarse[std::size_t(gz*grid_n+std::min(grid_n-1,gx+1))];
+                tmp_x[std::size_t(gz*grid_n+gx)]={0.25f*(l[0]+2.0f*c[0]+r[0]),0.25f*(l[1]+2.0f*c[1]+r[1]),0.25f*(l[2]+2.0f*c[2]+r[2])};
+            }
+        }
+        for(int gz=0;gz<grid_n;++gz) {
+            const int zm=std::max(0,gz-1), zp=std::min(grid_n-1,gz+1);
+            for(int gx=0;gx<grid_n;++gx) {
+                const auto& u=tmp_x[std::size_t(zm*grid_n+gx)];
+                const auto& c=tmp_x[std::size_t(gz*grid_n+gx)];
+                const auto& d=tmp_x[std::size_t(zp*grid_n+gx)];
+                coarse[std::size_t(gz*grid_n+gx)]={0.25f*(u[0]+2.0f*c[0]+d[0]),0.25f*(u[1]+2.0f*c[1]+d[1]),0.25f*(u[2]+2.0f*c[2]+d[2])};
             }
         }
         for(int iz=0;iz<biome_tex_size;++iz) {
@@ -979,10 +1000,13 @@ public:
         delete_shader_(cvs);delete_shader_(cfs);
         GLint clinked=0;if(cloud_program_) get_program_(cloud_program_,GL_LINK_STATUS,&clinked);
         if(!clinked) {char log[2048]{};if(cloud_program_)program_log_(cloud_program_,sizeof(log),nullptr,log);std::cerr<<"OpenGL cloud shader link: "<<log<<'\n';return false;}
+        cloud_mode_loc_=uniform_location_(cloud_program_,"cloud_mode");
         cloud_layer_loc_=uniform_location_(cloud_program_,"cloud_layer");
         cloud_eye_rel_=uniform_location_(cloud_program_,"cloud_eye_rel");
         cloud_anchor_loc_=uniform_location_(cloud_program_,"cloud_anchor");
         cloud_morph_loc_=uniform_location_(cloud_program_,"cloud_morph");
+        cloud_vox_eye_loc_=uniform_location_(cloud_program_,"cloud_vox_eye");
+        cloud_vox_anchor_loc_=uniform_location_(cloud_program_,"cloud_vox_anchor");
         cloud_slab_=uniform_location_(cloud_program_,"cloud_slab");
         cloud_sun_dir_=uniform_location_(cloud_program_,"cloud_sun_dir");
         cloud_opacity_=uniform_location_(cloud_program_,"cloud_opacity");
@@ -1019,25 +1043,64 @@ public:
         glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
         glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_REPEAT);glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_REPEAT);
         {
+            auto hash_cell=[](int cx,int cy,std::uint64_t salt) noexcept -> std::uint64_t {
+                std::uint64_t h=static_cast<std::uint64_t>(cx)*0x9e3779b97f4a7c15ULL
+                               ^static_cast<std::uint64_t>(cy)*0xbf58476d1ce4e5b9ULL
+                               ^salt;
+                h=(h^(h>>30))*0xbf58476d1ce4e5b9ULL;
+                h=(h^(h>>27))*0x94d049bb133111ebULL;
+                return h^(h>>31);
+            };
+            // Seamless periodic 2D inverted Worley cellular distance on a [0,1)^2 torus with N x N cells:
+            auto tileable_inv_worley=[&](float u,float v,int cells,std::uint64_t salt) noexcept -> float {
+                const float gx=u*float(cells);
+                const float gy=v*float(cells);
+                const int ix=static_cast<int>(std::floor(gx));
+                const int iy=static_cast<int>(std::floor(gy));
+                float min_d2=8.0f;
+                for(int dy=-1;dy<=1;++dy) {
+                    for(int dx=-1;dx<=1;++dx) {
+                        const int wc_x=((ix+dx)%cells+cells)%cells;
+                        const int wc_y=((iy+dy)%cells+cells)%cells;
+                        const std::uint64_t hc=hash_cell(wc_x,wc_y,salt);
+                        const float jx=float(hc&0xFFFFu)*(1.0f/65536.0f);
+                        const float jy=float((hc>>16)&0xFFFFu)*(1.0f/65536.0f);
+                        const float px=float(ix+dx)+jx-gx;
+                        const float py=float(iy+dy)+jy-gy;
+                        min_d2=std::min(min_d2,px*px+py*py);
+                    }
+                }
+                const float d=std::min(std::sqrt(min_d2)*0.92f,1.0f);
+                return (1.0f-d)*(1.0f-d*0.35f);
+            };
+
             std::vector<std::uint8_t> r_base(256*256);
+            std::vector<std::uint8_t> w_base(256*256);
             for(int y=0;y<256;++y) {
+                const float v=(float(y)+0.5f)*(1.0f/256.0f);
                 for(int x=0;x<256;++x) {
-                    std::uint64_t h=static_cast<std::uint64_t>(x)*0x9e3779b97f4a7c15ULL
-                                   ^static_cast<std::uint64_t>(y)*0xbf58476d1ce4e5b9ULL
-                                   ^0x243f6a8885a308d3ULL;
-                    h=(h^(h>>30))*0xbf58476d1ce4e5b9ULL;
-                    h=(h^(h>>27))*0x94d049bb133111ebULL;
-                    h^=(h>>31);
+                    const float u=(float(x)+0.5f)*(1.0f/256.0f);
+                    const std::uint64_t h=hash_cell(x,y,0x243f6a8885a308d3ULL);
                     r_base[std::size_t(y*256+x)]=static_cast<std::uint8_t>(h&0xFFu);
+
+                    // 3-octave seamless Worley cauliflower FBM (8x8 + 16x16 + 32x32 periodic cells):
+                    const float w0=tileable_inv_worley(u,v,8, 0x517cc1b727220a95ULL);
+                    const float w1=tileable_inv_worley(u,v,16,0x94d049bb133111ebULL);
+                    const float w2=tileable_inv_worley(u,v,32,0x3c6ef372fe94f82aULL);
+                    const float wf=std::clamp(w0*0.56f+w1*0.29f+w2*0.15f,0.0f,1.0f);
+                    w_base[std::size_t(y*256+x)]=static_cast<std::uint8_t>(std::lround(wf*255.0f));
                 }
             }
             std::vector<std::uint32_t> noise_rgba(256*256);
             for(int y=0;y<256;++y) {
                 for(int x=0;x<256;++x) {
-                    const std::uint32_t r=r_base[std::size_t(y*256+x)];
-                    const std::uint32_t g=r_base[std::size_t(((y+17)&255)*256+((x+37)&255))];
-                    const std::uint32_t b=r_base[std::size_t(((y+73)&255)*256+((x+113)&255))];
-                    noise_rgba[std::size_t(y*256+x)]=r|(g<<8)|(b<<16)|0xFF000000u;
+                    const std::size_t idx0=std::size_t(y*256+x);
+                    const std::size_t idx1=std::size_t(((y+17)&255)*256+((x+37)&255));
+                    const std::uint32_t r=r_base[idx0];
+                    const std::uint32_t g=r_base[idx1];
+                    const std::uint32_t b=w_base[idx0];
+                    const std::uint32_t a=w_base[idx1];
+                    noise_rgba[idx0]=r|(g<<8)|(b<<16)|(a<<24);
                 }
             }
             upload_rgba_tex2d(256,256,noise_rgba.data());
@@ -1141,6 +1204,8 @@ public:
         glBindTexture_(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex0));
         active_texture_(static_cast<GLenum>(prev_active));
     }
+    void set_cloud_mode(int mode) noexcept { cloud_mode_ = std::clamp(mode, 0, 3); }
+    int cloud_mode() const noexcept { return cloud_mode_; }
     std::size_t native_worker_threads() const noexcept { return worker_ ? worker_->worker_count() : 0; }
     std::size_t lod_worker_threads() const noexcept { return lod_worker_ ? lod_worker_->worker_count() : 0; }
     std::size_t mesh_count() const { return meshes_.size(); }
@@ -2773,9 +2838,9 @@ public:
         active_texture_(GL_TEXTURE1);glBindTexture_(GL_TEXTURE_2D,0);
         active_texture_(GL_TEXTURE0);glBindTexture_(GL_TEXTURE_2D,0);
 
-        // Pass 3: Volumetric 3D clouds AFTER opaque terrain, players, AND water surface so scene_depth_texture_
+        // Pass 3: Volumetric 3D / 2D / Static-Voxel clouds AFTER opaque terrain, players, AND water surface so scene_depth_texture_
         // contains both mountain slopes and lakes/rivers — water never bleeds through clouds from above!
-        if(use_unified_fog && cloud_program_ && !eye_underwater && cave_f<0.88f) {
+        if(cloud_mode_>0 && use_unified_fog && cloud_program_ && !eye_underwater && cave_f<0.88f) {
             glDisable_(GL_FOG);
             glDepthMask_(GL_FALSE);
             struct CloudDeckSpec {
@@ -2847,6 +2912,7 @@ public:
             active_texture_(GL_TEXTURE0);
             glBindTexture_(GL_TEXTURE_2D,cloud_noise_texture_);
             use_(cloud_program_);
+            if(cloud_mode_loc_>=0)uniform1i_(cloud_mode_loc_,cloud_mode_);
             if(cloud_noise_tex_loc_>=0)uniform1i_(cloud_noise_tex_loc_,0);
             if(cloud_scene_depth_tex_loc_>=0)uniform1i_(cloud_scene_depth_tex_loc_,1);
             if(cloud_has_scene_depth_loc_>=0)uniform1i_(cloud_has_scene_depth_loc_,depth_tex_ok?1:0);
@@ -2863,7 +2929,9 @@ public:
             if(depth_tex_ok) glDisable_(GL_DEPTH_TEST);
 
             for(int li:order_idx) {
+                if(cloud_mode_<3 && li!=0) continue;
                 const auto& d=decks[std::size_t(li)];
+                const double deck_y_top=(cloud_mode_==2)?(d.y_bot+2880.0):d.y_top;
                 const double cloud_extent=std::max(render_maxdist*2.2,d.min_extent);
                 const float cr=float(cloud_extent);
 
@@ -2873,6 +2941,17 @@ public:
                 const float mx=float(wrap256(cloud_time*d.morph_sx+double((world_seed>>32)&0xFFu)));
                 const float my=float(wrap256(cloud_time*d.morph_sy+19.0));
                 const float mz=float(wrap256(cloud_time*d.morph_sz+double((world_seed>>40)&0xFFu)));
+
+                // Double-precision world-locked macro-voxel grid origin for Mode 2 (Balanced Static Voxels):
+                constexpr double vox_xz=320.0;
+                const double cell_ox=std::floor(eye.x/vox_xz)*vox_xz;
+                const double cell_oz=std::floor(eye.z/vox_xz)*vox_xz;
+                const float vox_ex=float(eye.x-cell_ox);
+                const float vox_ey=float(eye.y-d.y_bot);
+                const float vox_ez=float(eye.z-cell_oz);
+                const float vox_ax=float(wrap_q((cell_ox+cloud_time*d.wx)*inv_cloud_scale+seed_qx));
+                const float vox_ay=float(wrap_q(d.y_bot*inv_cloud_scale));
+                const float vox_az=float(wrap_q((cell_oz+cloud_time*d.wz)*inv_cloud_scale+seed_qz));
 
                 const double high_tw=(d.layer_id==1)?std::min(1.0,twilight_f*1.18):twilight_f;
                 float lit_r=float(0.090+(0.995-0.090)*day_f);
@@ -2886,15 +2965,15 @@ public:
                 shd_r+=(0.52f-shd_r)*tw_cloud; shd_g+=(0.34f-shd_g)*tw_cloud; shd_b+=(0.42f-shd_b)*tw_cloud;
 
                 extra.clear();
-                if(!depth_tex_ok && (eye.y<d.y_bot-6.0 || eye.y>d.y_top+6.0)) {
-                    const double proxy_wy=(eye.y<d.y_bot)?d.y_bot:d.y_top;
+                if(!depth_tex_ok && (eye.y<d.y_bot-6.0 || eye.y>deck_y_top+6.0)) {
+                    const double proxy_wy=(eye.y<d.y_bot)?d.y_bot:deck_y_top;
                     const float cy=float(proxy_wy-y_origin);
                     const float cp[4][3]={{ex-cr,cy,ez-cr},{ex+cr,cy,ez-cr},{ex+cr,cy,ez+cr},{ex-cr,cy,ez+cr}};
                     for(int i:{0,1,2,0,2,3})extra.push_back({cp[i][0],cp[i][1],cp[i][2],1,1,1,1,0,0,0});
                 } else {
                     const float r=float(std::max(2.4,n*3.0));
                     const bool below_slab=(eye.y<d.y_bot-6.0);
-                    const bool above_slab=(eye.y>d.y_top+6.0);
+                    const bool above_slab=(eye.y>deck_y_top+6.0);
                     const float y0=below_slab?ey:(ey-r);
                     const float y1=above_slab?ey:(ey+r);
                     const float p[8][3]={
@@ -2916,7 +2995,9 @@ public:
                 if(cloud_layer_loc_>=0)uniform1i_(cloud_layer_loc_,d.layer_id);
                 if(cloud_anchor_loc_>=0)uniform3f_(cloud_anchor_loc_,float(ax),float(ay),float(az));
                 if(cloud_morph_loc_>=0)uniform3f_(cloud_morph_loc_,mx,my,mz);
-                if(cloud_slab_>=0)uniform3f_(cloud_slab_,float(d.y_bot-eye.y),float(d.y_top-eye.y),cr);
+                if(cloud_vox_eye_loc_>=0)uniform3f_(cloud_vox_eye_loc_,vox_ex,vox_ey,vox_ez);
+                if(cloud_vox_anchor_loc_>=0)uniform3f_(cloud_vox_anchor_loc_,vox_ax,vox_ay,vox_az);
+                if(cloud_slab_>=0)uniform3f_(cloud_slab_,float(d.y_bot-eye.y),float(deck_y_top-eye.y),cr);
                 if(cloud_opacity_>=0)uniform1f_(cloud_opacity_,d.opacity);
                 if(cloud_lit_color_>=0)uniform3f_(cloud_lit_color_,lit_r,lit_g,lit_b);
                 if(cloud_shade_color_>=0)uniform3f_(cloud_shade_color_,shd_r,shd_g,shd_b);

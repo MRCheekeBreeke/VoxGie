@@ -7,6 +7,7 @@ with tempfile.TemporaryDirectory() as d:
         assert r.returncode==0, r.stderr.decode(errors='replace')
         return r.stdout
     run('--menu-smoke')
+    assert 'clouds 0' in (p/'settings').read_text().splitlines()
     run('--experimental-smoke')
     assert 'lod_distant_x2 1' in (p/'settings').read_text().splitlines()
     assert b'LOADING READY 36/36' in run('--loading-smoke')

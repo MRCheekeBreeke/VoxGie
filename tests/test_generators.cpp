@@ -487,6 +487,36 @@ int main() {
             CHECK(dead_trees > 0);
             CHECK(valid_bushes > 20 && verified_bush_chunk);
         }
+
+        // Verify 3D atmospheric biomes at +1 km / +3 km, deep obsidian abyss, and C1-smooth grass ecotone transitions!
+        {
+            const auto c0 = sample_earth_column(TerrainVersion::realistic, 0, 0, 777777ULL);
+            const int sy = std::max(c0.ground_y, c0.water_y);
+            const Biome ground_b = biome_at_3d(TerrainVersion::realistic, 777777ULL, {0, sy + 4, 0});
+            const Biome tropo_b  = biome_at_3d(TerrainVersion::realistic, 777777ULL, {0, sy + 10000, 0}); // +1 km
+            const Biome strato_b = biome_at_3d(TerrainVersion::realistic, 777777ULL, {0, sy + 30000, 0}); // +3 km
+            const Biome abyss_b  = biome_at_3d(TerrainVersion::realistic, 777777ULL, {0, -3500, 0});
+            CHECK(!is_atmospheric_biome(ground_b));
+            CHECK(tropo_b == Biome::cloud_troposphere);
+            CHECK(strato_b == Biome::stratosphere);
+            CHECK(abyss_b == Biome::obsidian_abyss);
+
+            // Verify smooth ecotone blending of realistic_grass_tint with zero sharp step discontinuities:
+            auto prev_t = realistic_grass_tint(-4000, 0, 777777ULL);
+            float max_step_delta = 0.0f;
+            float total_drift = 0.0f;
+            for (int x = -3999; x <= 4000; ++x) {
+                const auto cur_t = realistic_grass_tint(x, 0, 777777ULL);
+                for (int c = 0; c < 3; ++c) {
+                    const float d = std::abs(cur_t[std::size_t(c)] - prev_t[std::size_t(c)]);
+                    if (d > max_step_delta) max_step_delta = d;
+                    total_drift += d;
+                }
+                prev_t = cur_t;
+            }
+            CHECK(max_step_delta < 0.015f); // Smooth per-voxel gradient, never a sharp biome seam!
+            CHECK(total_drift > 0.25f);     // Distinct regional color variation across 800 m!
+        }
     }
 
     std::cout << "All world generators, seeds, locked Custom preset, 3D biomes, caves, and Everest peaks verified\n";

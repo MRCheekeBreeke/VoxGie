@@ -977,6 +977,10 @@ private:
             case Biome::glacier:
             case Biome::ice_caverns:
                 env.temperature = 0.08f; env.humidity = 0.35f; break;
+            case Biome::cloud_troposphere:
+                env.temperature = 0.14f; env.humidity = 0.45f; break;
+            case Biome::stratosphere:
+                env.temperature = 0.02f; env.humidity = 0.05f; break;
             case Biome::taiga:
             case Biome::larch_taiga:
             case Biome::dead_forest:
@@ -996,7 +1000,12 @@ private:
             case Biome::wetland:
             case Biome::willow_fen:
             case Biome::lush_caverns:
+            case Biome::flooded_aquifers:
                 env.temperature = 0.62f; env.humidity = 0.92f; break;
+            case Biome::dripstone_caverns:
+                env.temperature = 0.50f; env.humidity = 0.80f; break;
+            case Biome::obsidian_abyss:
+                env.temperature = 0.96f; env.humidity = 0.06f; break;
             case Biome::forest:
             case Biome::birch_grove:
             case Biome::redwood_forest:
@@ -1006,7 +1015,7 @@ private:
             default:
                 env.temperature = 0.55f; env.humidity = 0.50f; break;
         }
-        if (b3 == Biome::basalt_depths || b3 == Biome::volcanic_wastes) env.volcanic_depths = true;
+        if (b3 == Biome::basalt_depths || b3 == Biome::obsidian_abyss || b3 == Biome::volcanic_wastes) env.volcanic_depths = true;
         if (b3 == Biome::ice_caverns || b3 == Biome::glacier) {
             env.ice_wall_ratio = std::max(env.ice_wall_ratio, 0.8f);
         }
@@ -1014,6 +1023,9 @@ private:
         env.wind_exposure = std::clamp(
             env.sky_openness * (1.0f - 0.55f * env.cave_enclosure) * (1.0f - 0.25f * env.wood_foliage_ratio),
             0.0f, 1.0f);
+        if (is_atmospheric_biome(b3)) {
+            env.wind_exposure = std::max(env.wind_exposure, b3 == Biome::stratosphere ? 0.88f : 0.72f);
+        }
 
         // 5) Select physical environmental reverb space
         if (underwater) {
