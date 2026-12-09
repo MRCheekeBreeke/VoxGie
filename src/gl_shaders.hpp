@@ -499,7 +499,7 @@ float eval_voxel_cloud_field(vec3 p3, float h_frac) {
 float hg_phase(float cos_theta, float g) {
     float g2=g*g;
     float denom=max(1.0+g2-2.0*g*cos_theta,1e-3);
-    return (1.0-g2)/(4.0*3.14159265*pow(denom,1.5));
+    return (1.0-g2)/pow(denom,1.5);
 }
 
 void main() {
@@ -753,18 +753,18 @@ R"GLSL(
     float cos_sun=dot(rd,cloud_sun_dir);
 
     // Physical dual-lobe Mie scattering (intense forward silver-lining + soft opposition glory):
-    float mie_fwd=hg_phase(cos_sun,0.76);
+    float mie_fwd=hg_phase(cos_sun,0.65);
     float mie_back=hg_phase(cos_sun,-0.28);
-    float phase=mix(mie_fwd,mie_back,0.28);
-    float silver_lining=clamp(mie_fwd*0.85,0.0,1.65);
-    float phase_energy=clamp(0.78+phase*0.95,0.62,1.85);
+    float phase=mix(mie_fwd,mie_back,0.30);
+    float silver_lining=clamp(mie_fwd*0.22,0.0,1.45);
+    float phase_energy=clamp(0.86+phase*0.28,0.78,1.65);
 
     vec3 accum_rgb=vec3(0.0);
     float trans=1.0;
     float avg_horiz=0.0;
     float weight_sum=0.0;
 
-    float sigma_k=(cloud_layer==0)?0.00125:0.00078;
+    float sigma_k=(cloud_layer==0)?0.00145:0.00085;
     // Two-scale solar shadow raymarch (fine cauliflower crease + deep convective tower shadow):
     vec3 sun_step_near=cloud_sun_dir*(slab_h*0.16);
     vec3 sun_step_far =cloud_sun_dir*(slab_h*0.52);
@@ -818,27 +818,28 @@ R"GLSL(
                     float rc_f=eval_cumulus_cov_above(pf.xz,0.41);
                     if(rc_f>0.41) d_sf=eval_realistic_cumulus_3d(pf,h_sf,rc_f,false);
                 }
-                float tau_sun=d_sn*1.85+d_sf*2.45;
+                float tau_sun=d_sn*1.15+d_sf*1.55;
 
-                // 3-octave physical multiple-scattering energy integral (Schneider / Wrenninge):
-                float ms0=exp(-tau_sun*1.90);
-                float ms1=exp(-tau_sun*0.52)*0.55;
-                float ms2=exp(-tau_sun*0.16)*0.26;
-                float sun_energy=clamp((ms0+ms1+ms2)*0.62,0.0,1.12);
+                // 3-octave physical multiple-scattering energy integral (high water-droplet albedo ~0.9999):
+                float ms0=exp(-tau_sun*1.15);
+                float ms1=exp(-tau_sun*0.34)*0.72;
+                float ms2=exp(-tau_sun*0.10)*0.42;
+                float sun_energy=clamp((ms0+ms1+ms2)*0.62,0.0,1.18);
 
                 // Subtle powder-sugar effect on sunlit billowing domes, softened on forward-lit rims:
-                float powder=mix(1.0-0.36*exp(-dens*3.4),1.0,clamp(cos_sun*0.5+0.5,0.0,1.0));
+                float powder=mix(1.0-0.24*exp(-dens*3.4),1.0,clamp(cos_sun*0.5+0.5,0.0,1.0));
 
                 // Sky dome zenith bounce + warm ground earthshine on flat cloud bases:
-                float sky_bounce=smoothstep(0.04,0.88,h_frac);
-                float earth_bounce=(1.0-smoothstep(0.0,0.34,h_frac))*0.20;
-                vec3 deep_amb=mix(cloud_shade_color*0.86,mix(cloud_shade_color,cloud_fog_color,0.32),earth_bounce);
-                vec3 amb_col=mix(deep_amb,mix(cloud_shade_color,cloud_lit_color,0.62),sky_bounce);
+                float sky_bounce=smoothstep(0.02,0.78,h_frac);
+                float earth_bounce=(1.0-smoothstep(0.0,0.36,h_frac))*0.24;
+                vec3 deep_amb=mix(cloud_shade_color*0.94,mix(cloud_shade_color,cloud_fog_color,0.25),earth_bounce);
+                vec3 amb_col=mix(deep_amb,mix(cloud_shade_color,cloud_lit_color,0.72),sky_bounce);
 
-                float direct_mix=clamp(sun_energy*powder*phase_energy,0.0,1.18);
-                c_step=mix(amb_col,cloud_lit_color,clamp(direct_mix*0.82+sky_bounce*0.18,0.0,1.0));
+                float direct_mix=clamp(sun_energy*powder*phase_energy,0.0,1.15);
+                c_step=mix(amb_col,cloud_lit_color,clamp(direct_mix*0.85+sky_bounce*0.18,0.0,1.0));
                 // Luminous Mie silver lining along thin backlit cloud edges:
-                c_step+=cloud_lit_color*(silver_lining*exp(-tau_sun*1.15)*(1.0-0.55*dens)*0.30);
+                c_step+=cloud_lit_color*(silver_lining*exp(-tau_sun*0.95)*(1.0-0.45*dens)*0.28);
+                c_step=clamp(c_step,vec3(0.0),vec3(1.0));
             } else {
                 float lit_hi=clamp(0.68+0.30*h_frac+0.22*silver_lining,0.0,1.12);
                 c_step=mix(cloud_shade_color,cloud_lit_color,clamp(lit_hi,0.0,1.0));
