@@ -378,8 +378,8 @@ int main(int argc, char** argv) {
     double yaw=0, pitch=-0.12; int brush_radius=0;
     std::array<Voxel, 9> hotbar_slots{};
     for(std::size_t si=0; si<9; ++si) {
-        const std::uint8_t sv = settings.hotbar[si];
-        hotbar_slots[si] = (sv >= 1 && sv <= max_material) ? static_cast<Voxel>(sv) : grass;
+        const Voxel sv = settings.hotbar[si];
+        hotbar_slots[si] = (sv >= 1 && sv <= runtime_max_material()) ? sv : static_cast<Voxel>(grass);
     }
     int hotbar_slot = std::clamp(settings.hotbar_slot, 0, 8); // 1..9 switch any slot, E opens full 63-block catalog!
     double hotbar_label_timer = 0.0;

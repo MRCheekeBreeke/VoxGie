@@ -415,7 +415,7 @@ class GLScene {
                                                        int* out_max_id = nullptr) {
         if(!src_pixels) src_pixels = material_pixels.data();
         const int max_id = mat_map
-            ? std::clamp<int>(static_cast<int>(mat_map->max_material_id()), texture_layers, static_cast<int>(max_voxel_id_limit))
+            ? std::clamp<int>(static_cast<int>(mat_map->max_registered_id()), texture_layers, static_cast<int>(max_voxel_id_limit))
             : std::max(texture_layers, layer_count);
         constexpr int kRowsPerCol = 64;
         const int cols = std::max(1, (max_id + kRowsPerCol - 1) / kRowsPerCol);
@@ -425,7 +425,7 @@ class GLScene {
         if(out_w) *out_w = atlas_w;
         if(out_h) *out_h = atlas_h;
         if(out_max_id) *out_max_id = max_id;
-        const int src_layers = mat_map ? std::max(1, mat_map->layer_count()) : std::max(1, layer_count);
+        const int src_layers = mat_map ? std::max(1, static_cast<int>(mat_map->layer_count())) : std::max(1, layer_count);
         std::vector<std::uint32_t> atlas(std::size_t(atlas_w)*std::size_t(atlas_h),0u);
         for(int id=1;id<=max_id;++id) {
             const int slot=id-1;
@@ -434,7 +434,7 @@ class GLScene {
             const int x_col=col*128;
             const int y0=row*texture_size;
             const int src_layer = mat_map
-                ? std::clamp(mat_map->layer_for_material(static_cast<Voxel>(id)), 0, src_layers - 1)
+                ? std::clamp(static_cast<int>(mat_map->layer_for_material(static_cast<Voxel>(id))), 0, src_layers - 1)
                 : std::clamp(slot, 0, src_layers - 1);
             const std::size_t src_base=std::size_t(src_layer)*texture_size*texture_size;
             for(int y=0;y<texture_size;++y) {
@@ -1201,6 +1201,7 @@ public:
         phase_=uniform_location_(program_,"phase");
         max_distance_=uniform_location_(program_,"max_distance");
         atlas_location_=uniform_location_(program_,"atlas");
+        atlas_params_loc_=uniform_location_(program_,"atlas_params");
         chunk_offset_=uniform_location_(program_,"chunk_offset");
         pitch_trig_=uniform_location_(program_,"pitch_trig");
         pixel_world_scale_=uniform_location_(program_,"pixel_world_scale");
@@ -1293,8 +1294,8 @@ public:
         active_texture_(GL_TEXTURE0);glBindTexture_(GL_TEXTURE_2D,material_texture_);
         glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
         glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);glTexParameteri_(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
-        const auto mip_atlas=build_mip_atlas();
-        upload_rgba_tex2d(128,texture_size*texture_layers,mip_atlas.data());
+        const auto mip_atlas=build_mip_atlas(nullptr,texture_layers,nullptr,&atlas_w_,&atlas_h_,&atlas_max_id_);
+        upload_rgba_tex2d(atlas_w_,atlas_h_,mip_atlas.data());
 
         glGenTextures_(1,&biome_texture_);if(!biome_texture_) return false;
         glBindTexture_(GL_TEXTURE_2D,biome_texture_);
@@ -1461,15 +1462,29 @@ public:
         if(program_ && delete_program_) delete_program_(program_);
         if(cloud_program_ && delete_program_) delete_program_(cloud_program_);
     }
-    void reload_material_pixels(const std::uint32_t* src_pixels) {
+    void reload_material_pixels(const std::uint32_t* src_pixels, int layer_count = texture_layers) {
         if(!material_texture_ || !glBindTexture_ || !glTexImage2D_ || !active_texture_) return;
-        const auto mip_atlas = build_mip_atlas(src_pixels);
+        const auto mip_atlas = build_mip_atlas(src_pixels, layer_count, nullptr, &atlas_w_, &atlas_h_, &atlas_max_id_);
         GLint prev_active = GL_TEXTURE0, prev_tex0 = 0;
         if(glGetIntegerv_) glGetIntegerv_(GL_ACTIVE_TEXTURE, &prev_active);
         active_texture_(GL_TEXTURE0);
         if(glGetIntegerv_) glGetIntegerv_(GL_TEXTURE_BINDING_2D, &prev_tex0);
         glBindTexture_(GL_TEXTURE_2D, material_texture_);
-        upload_rgba_tex2d(128, texture_size * texture_layers, mip_atlas.data());
+        upload_rgba_tex2d(atlas_w_, atlas_h_, mip_atlas.data());
+        glBindTexture_(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex0));
+        active_texture_(static_cast<GLenum>(prev_active));
+    }
+    void reload_material_atlas(const MaterialAtlas& mat_atlas) {
+        if(!material_texture_ || !glBindTexture_ || !glTexImage2D_ || !active_texture_) return;
+        const auto mip_atlas = build_mip_atlas(mat_atlas.packed_pixels().data(),
+                                               static_cast<int>(mat_atlas.layer_count()),
+                                               &mat_atlas, &atlas_w_, &atlas_h_, &atlas_max_id_);
+        GLint prev_active = GL_TEXTURE0, prev_tex0 = 0;
+        if(glGetIntegerv_) glGetIntegerv_(GL_ACTIVE_TEXTURE, &prev_active);
+        active_texture_(GL_TEXTURE0);
+        if(glGetIntegerv_) glGetIntegerv_(GL_TEXTURE_BINDING_2D, &prev_tex0);
+        glBindTexture_(GL_TEXTURE_2D, material_texture_);
+        upload_rgba_tex2d(atlas_w_, atlas_h_, mip_atlas.data());
         glBindTexture_(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex0));
         active_texture_(static_cast<GLenum>(prev_active));
     }
@@ -1781,10 +1796,10 @@ public:
         }
         // Bounded VBO upload + decoupled worker submission per frame so worker threads never starve!
         auto start=Clock::now(); int built=0,installed=0;
-        const int max_native_builds=(native_chunks>0 && worker_)?static_cast<int>(std::min<std::size_t>(384,worker_->worker_count()*48)):8;
+        const int max_native_builds=(native_chunks>0 && worker_)?static_cast<int>(std::min<std::size_t>(768,worker_->worker_count()*72)):8;
         if(worker_) {
             TerrainMeshWorker<Vertex>::Result result;
-            while(installed<420 && Clock::now()-start<std::chrono::milliseconds(4) && worker_->pop(result)) {
+            while(installed<768 && Clock::now()-start<std::chrono::milliseconds(6) && worker_->pop(result)) {
                 if(result.smooth!=no_sharp_cubes_) continue;
                 if(result.error) {
                     try { std::rethrow_exception(result.error); }
@@ -1888,7 +1903,7 @@ public:
                 it->second.checked_epoch=cache_epoch_;
             }
         };
-        for(std::size_t i=0;i<std::min<std::size_t>(343,ordered.size()) && built<max_native_builds && !capacity.full();++i) {
+        for(std::size_t i=0;i<std::min<std::size_t>(729,ordered.size()) && built<max_native_builds && !capacity.full();++i) {
             if(built && Clock::now()-submit_start>=submit_budget)break;
             consider(ordered[i]);
         }
@@ -2051,6 +2066,41 @@ public:
                         lod_plan_inflight_=true;
                         lod_planner_.request(std::move(job));
                     }
+                } else if(lod_worker_ && desired_layout.max_level>2 && !force_all_lod_levels) {
+                    // Cold-start / setting-change fast path: build near L1..L2 rings immediately (~2 ms) so
+                    // foreground terrain meshes on frame 1, while LodTargetPlanner builds L3..L7 asynchronously!
+                    lod_planner_.invalidate();
+                    const int sync_max=std::min(2,desired_layout.max_level);
+                    for(int lvl=1;lvl<=sync_max;++lvl) {
+                        const bool ring_changed = rebuild_every_level ||
+                            !(desired_layout.boxes[lvl]==prev_layout.boxes[lvl]) ||
+                            !(desired_layout.boxes[lvl-1]==prev_layout.boxes[lvl-1]) ||
+                            lod_level_targets_[lvl].empty();
+                        if(ring_changed) {
+                            lod_level_targets_[lvl]=build_lod_level_targets(desired_layout,lvl,terrain_version,lod_edits.get(),world_seed);
+                            lod_ring_cursors_[lvl]=0;
+                            lod_frustum_cursors_[lvl]=0;
+                        }
+                    }
+                    for(int lvl=sync_max+1;lvl<=desired_layout.max_level;++lvl) {
+                        lod_level_targets_[lvl].clear();
+                        lod_ring_cursors_[lvl]=0;
+                        lod_frustum_cursors_[lvl]=0;
+                    }
+                    apply_new_lod_layout(desired_layout);
+                    LodTargetPlanner::Job job;
+                    job.desired=desired_layout;
+                    job.prev=desired_layout;
+                    job.rebuild_every_level=false;
+                    for(int lvl=1;lvl<=max_lod_level;++lvl) {
+                        job.prev_empty[lvl]=(lvl>sync_max && lvl<=desired_layout.max_level);
+                    }
+                    job.version=terrain_version;
+                    job.edits=lod_edits;
+                    job.seed=world_seed;
+                    lod_planned_layout_=desired_layout;
+                    lod_plan_inflight_=true;
+                    lod_planner_.request(std::move(job));
                 } else {
                     lod_planner_.invalidate();
                     lod_plan_inflight_=false;
@@ -2075,7 +2125,7 @@ public:
             int lod_installed=0;
             if(lod_worker_ && (!lod_scan_complete_ || !lod_worker_->idle())) {
                 typename LodMeshWorker<Vertex>::Result result;
-                while(lod_installed<640 && Clock::now()-lod_start<std::chrono::milliseconds(4) && lod_worker_->pop(result)) {
+                while(lod_installed<1024 && Clock::now()-lod_start<std::chrono::milliseconds(6) && lod_worker_->pop(result)) {
                     if(result.signature.smooth_geometry!=no_sharp_cubes_) continue;
                     if(result.error) {
                         try { std::rethrow_exception(result.error); }
