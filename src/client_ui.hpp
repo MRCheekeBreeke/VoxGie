@@ -323,6 +323,75 @@ void ui_slider(SDL_Renderer* r, int x, int y, int w, int h, int track_x, int tra
     rect(r, knob_x - 1, cy - 5, 2, 10, {32, 78, 58, 210});
 }
 
+inline void ui_slider_cell_track(int x, int w, int& track_x, int& track_w) noexcept {
+    track_x = x + 12;
+    track_w = std::max(16, w - 24);
+}
+
+inline void ui_slider_cell_frac(SDL_Renderer* r, int x, int y, int w, int h,
+                                const std::string& label, int max_scale, double frac_01,
+                                bool hovered, bool dragging, bool locked = false,
+                                std::size_t step_ticks = 0) {
+    const double f = std::clamp(frac_01, 0.0, 1.0);
+    ui_button(r, x, y, w, h, "", 1, locked ? UiBtnStyle::locked : UiBtnStyle::secondary,
+              !locked && hovered, !locked && dragging);
+
+    int track_x = 0, track_w = 0;
+    ui_slider_cell_track(x, w, track_x, track_w);
+    const int track_y = y + h - 9;
+    const int frac_w = static_cast<int>(std::lround(f * double(track_w)));
+
+    rect(r, track_x - 1, track_y - 1, track_w + 2, 6, locked ? SDL_Color{16, 22, 26, 210} : SDL_Color{10, 18, 22, 235});
+    rect_outline(r, track_x - 1, track_y - 1, track_w + 2, 6,
+                 locked ? SDL_Color{56, 70, 74, 165} : SDL_Color{54, 90, 88, 190});
+    if (frac_w > 0) {
+        if (locked) {
+            hgrad_rect(r, track_x, track_y, frac_w, 4, {54, 68, 72, 210}, {78, 96, 100, 210});
+        } else {
+            hgrad_rect(r, track_x, track_y, frac_w, 4, {62, 152, 114, 255}, {136, 236, 184, 255});
+        }
+    }
+    if (!locked && step_ticks > 1 && step_ticks <= 16) {
+        for (std::size_t i = 0; i < step_ticks; ++i) {
+            const int tx = track_x + int(i * std::size_t(track_w) / (step_ticks - 1));
+            const bool lit = (double(i) / double(step_ticks - 1) <= f + 1e-4);
+            rect(r, tx, track_y + 5, 1, 2, lit ? SDL_Color{140, 225, 182, 180} : SDL_Color{76, 108, 104, 140});
+        }
+    }
+
+    const int knob_x = track_x + frac_w;
+    if (locked) {
+        rect(r, knob_x - 4, track_y - 3, 8, 10, {12, 18, 22, 220});
+        vgrad_rect(r, knob_x - 3, track_y - 2, 6, 8, {96, 114, 118, 230}, {62, 76, 80, 230});
+        rect_outline(r, knob_x - 3, track_y - 2, 6, 8, {132, 150, 154, 190});
+    } else {
+        rect(r, knob_x - 5, track_y - 4, 10, 12, {6, 14, 18, 240});
+        vgrad_rect(r, knob_x - 4, track_y - 3, 8, 10,
+                   (hovered || dragging) ? SDL_Color{198, 255, 222, 255} : SDL_Color{150, 232, 186, 255},
+                   (hovered || dragging) ? SDL_Color{104, 198, 148, 255} : SDL_Color{78, 158, 118, 255});
+        rect_outline(r, knob_x - 4, track_y - 3, 8, 10, {225, 255, 238, 240});
+    }
+
+    if (!label.empty()) {
+        int fit_s = std::max(1, max_scale);
+        const int max_text_h = std::max(7, (track_y - 3) - (y + 3));
+        while (fit_s > 1 && (measure_ui_text_width(label, fit_s) > w - 12 || fit_s * 7 > max_text_h)) --fit_s;
+        const int ty = y + std::max(2, ((track_y - 2) - y - fit_s * 7) / 2);
+        const SDL_Color txt_c = locked ? SDL_Color{148, 168, 174, 255}
+                              : ((hovered || dragging) ? SDL_Color{245, 255, 250, 255} : SDL_Color{230, 242, 238, 255});
+        text_centered(r, x + 1, w, ty + 1, label, fit_s, {6, 12, 14, 215});
+        text_centered(r, x, w, ty, label, fit_s, txt_c);
+    }
+}
+
+inline void ui_slider_cell(SDL_Renderer* r, int x, int y, int w, int h,
+                           const std::string& label, int max_scale,
+                           std::size_t step_idx, std::size_t step_count,
+                           bool hovered, bool dragging, bool locked = false) {
+    const double frac = (step_count > 1) ? double(step_idx) / double(step_count - 1) : 1.0;
+    ui_slider_cell_frac(r, x, y, w, h, label, max_scale, frac, hovered, dragging, locked, step_count);
+}
+
 // Render an isometric 3D voxel block icon directly from MaterialAtlas pixels
 // using precomputed unit-cube geometry, static index buffer, and cached per-material face colors!
 void draw_voxel_iso_icon(SDL_Renderer* r, float cx, float cy, float radius,
@@ -480,15 +549,21 @@ void draw_voxel_iso_icon(SDL_Renderer* r, float cx, float cy, float radius,
 
 // Animated voxel-horizon diorama backdrop for the Main Menu & Loading Screens
 void draw_menu_backdrop(SDL_Renderer* r, double t) {
+    int lw = 960, lh = 540;
+    SDL_RenderGetLogicalSize(r, &lw, &lh);
+    if (lw <= 0 || lh <= 0) { lw = 960; lh = 540; }
+    const int b1 = lh * 210 / 540;
+    const int b2 = lh * 175 / 540;
+    const int b3 = lh - b1 - b2;
     // 3-band twilight alpine sky gradient
-    vgrad_rect(r, 0, 0, 960, 210, {8, 17, 30, 255}, {17, 44, 58, 255});
-    vgrad_rect(r, 0, 210, 960, 175, {17, 44, 58, 255}, {36, 82, 78, 255});
-    vgrad_rect(r, 0, 385, 960, 155, {36, 82, 78, 255}, {14, 30, 32, 255});
+    vgrad_rect(r, 0, 0, lw, b1, {8, 17, 30, 255}, {17, 44, 58, 255});
+    vgrad_rect(r, 0, b1, lw, b2, {17, 44, 58, 255}, {36, 82, 78, 255});
+    vgrad_rect(r, 0, b1 + b2, lw, b3, {36, 82, 78, 255}, {14, 30, 32, 255});
 
     // Subtle twinkling pixel stars in upper sky
     for (int i = 0; i < 36; ++i) {
-        const int sx = (i * 173 + 29) % 948 + 6;
-        const int sy = (i * 67 + 13) % 185 + 8;
+        const int sx = (i * 173 + 29) % std::max(1, lw - 12) + 6;
+        const int sy = (i * 67 + 13) % std::max(1, b1 - 20) + 8;
         const double pulse = 0.55 + 0.45 * std::sin(t * (1.4 + (i % 5) * 0.35) + i * 1.7);
         const Uint8 a = static_cast<Uint8>(45 + 115 * pulse);
         const int sz = (i % 7 == 0) ? 2 : 1;
@@ -496,7 +571,7 @@ void draw_menu_backdrop(SDL_Renderer* r, double t) {
     }
 
     // Warm voxel horizon sun/moon glow behind distant peaks
-    const int sun_x = 742, sun_y = 248;
+    const int sun_x = lw * 742 / 960, sun_y = lh * 248 / 540;
     rect(r, sun_x - 54, sun_y - 54, 108, 108, {120, 215, 175, 18});
     rect(r, sun_x - 36, sun_y - 36, 72, 72, {165, 238, 195, 32});
     rect(r, sun_x - 20, sun_y - 20, 40, 40, {225, 250, 210, 72});
@@ -506,7 +581,7 @@ void draw_menu_backdrop(SDL_Renderer* r, double t) {
     for (int ci = 0; ci < 7; ++ci) {
         const double speed = 6.0 + (ci % 3) * 3.5;
         const int cw = 84 + (ci * 29) % 68;
-        const int cx = int(std::fmod(ci * 165.0 + t * speed, 960.0 + cw)) - cw;
+        const int cx = int(std::fmod(ci * 165.0 + t * speed, double(lw + cw))) - cw;
         const int cy = 62 + (ci * 31) % 125;
         rect(r, cx + 12, cy - 6, cw - 24, 6, {155, 210, 208, 28});
         rect(r, cx, cy, cw, 8, {175, 228, 222, 36});
@@ -517,43 +592,46 @@ void draw_menu_backdrop(SDL_Renderer* r, double t) {
     const int scroll1 = int(t * 2.2);
     const int scroll2 = int(t * 4.5);
     const int scroll3 = int(t * 8.0);
-    for (int x = 0; x < 960; x += 8) {
+    for (int x = 0; x < lw; x += 8) {
         const double u1 = (x + scroll1) * 0.0085;
         const int h1 = int(78.0 + 36.0 * std::sin(u1) + 20.0 * std::cos(u1 * 2.3 + 1.1));
-        const int y1 = (540 - h1 - 92) & ~3;
-        rect(r, x, y1, 8, 540 - y1, {21, 52, 56, 220});
+        const int y1 = (lh - h1 - 92) & ~3;
+        rect(r, x, y1, 8, lh - y1, {21, 52, 56, 220});
         if (h1 > 106) rect(r, x, y1, 8, 6, {185, 224, 222, 95}); // snow-capped distant peaks!
     }
-    for (int x = 0; x < 960; x += 8) {
+    for (int x = 0; x < lw; x += 8) {
         const double u2 = (x + scroll2) * 0.0125 + 2.4;
         const int h2 = int(66.0 + 28.0 * std::sin(u2) + 16.0 * std::sin(u2 * 2.9));
-        const int y2 = (540 - h2 - 44) & ~3;
-        rect(r, x, y2, 8, 540 - y2, {15, 38, 41, 242});
+        const int y2 = (lh - h2 - 44) & ~3;
+        rect(r, x, y2, 8, lh - y2, {15, 38, 41, 242});
         rect(r, x, y2, 8, 4, {42, 92, 78, 140});
     }
-    for (int x = 0; x < 960; x += 8) {
+    for (int x = 0; x < lw; x += 8) {
         const double u3 = (x + scroll3) * 0.018 + 0.7;
         const int base_h = int(42.0 + 16.0 * std::sin(u3) + 10.0 * std::cos(u3 * 2.1));
         const int tree_spire = (((x + scroll3) / 8) % 5 == 0) ? 16 : ((((x + scroll3) / 8) % 5 == 1) ? 8 : 0);
-        const int y3 = (540 - base_h - tree_spire) & ~3;
-        rect(r, x, y3, 8, 540 - y3, {9, 22, 26, 255});
+        const int y3 = (lh - base_h - tree_spire) & ~3;
+        rect(r, x, y3, 8, lh - y3, {9, 22, 26, 255});
     }
 
     // Subtle top & bottom framing vignette
-    vgrad_rect(r, 0, 0, 960, 44, {4, 10, 16, 130}, {4, 10, 16, 0});
-    vgrad_rect(r, 0, 492, 960, 48, {4, 10, 14, 0}, {4, 10, 14, 185});
+    vgrad_rect(r, 0, 0, lw, 44, {4, 10, 16, 130}, {4, 10, 16, 0});
+    vgrad_rect(r, 0, lh - 48, lw, 48, {4, 10, 14, 0}, {4, 10, 14, 185});
 }
 
 // 3D extruded "VOXGIE" title banner + tilted, pulsing golden splash text!
 void draw_voxgie_hero(SDL_Renderer* r, int y, double t, std::string_view splash_text, bool show_splash) {
+    int lw = 960, lh = 540;
+    SDL_RenderGetLogicalSize(r, &lw, &lh);
+    if (lw <= 0) lw = 960;
     const std::string title = "VOXGIE";
     const int sc = 7;
     const int tw = measure_ui_text_width(title, sc);
-    const int tx = (960 - tw) / 2;
+    const int tx = (lw - tw) / 2;
 
     // Soft emerald glow behind title
-    hgrad_rect(r, 480 - 210, y + 18, 210, 26, {45, 160, 120, 0}, {75, 210, 155, 42});
-    hgrad_rect(r, 480, y + 18, 210, 26, {75, 210, 155, 42}, {45, 160, 120, 0});
+    hgrad_rect(r, lw / 2 - 210, y + 18, 210, 26, {45, 160, 120, 0}, {75, 210, 155, 42});
+    hgrad_rect(r, lw / 2, y + 18, 210, 26, {75, 210, 155, 42}, {45, 160, 120, 0});
 
     // 3D voxel block extrusion layers
     text(r, tx + 5, y + 6, title, sc, {5, 13, 18, 230});
@@ -575,7 +653,7 @@ void draw_voxgie_hero(SDL_Renderer* r, int y, double t, std::string_view splash_
         else if (raw_len > 160) base_scale = 1.88f;
         else if (raw_len > 125) base_scale = 2.04f;
         const float pulse = 1.0f + 0.062f * static_cast<float>(std::sin(t * 5.2));
-        const float splash_cx = std::min(785.0f, float(tx + tw + 26));
+        const float splash_cx = std::min(float(lw - 175), float(tx + tw + 26));
         const float splash_cy = float(y + 48);
         text_rotated(r, splash_cx, splash_cy, splash_text, base_scale * pulse, -0.215f, {255, 230, 88, 255});
     }
@@ -583,7 +661,10 @@ void draw_voxgie_hero(SDL_Renderer* r, int y, double t, std::string_view splash_
 
 // Compact, unobtrusive 9x9 crosshair with subtle 1px dark contrast shadow
 void draw_hud_crosshair(SDL_Renderer* r, bool has_target, bool is_entity_target) {
-    const int cx = 480, cy = 270;
+    int lw = 960, lh = 540;
+    SDL_RenderGetLogicalSize(r, &lw, &lh);
+    if (lw <= 0 || lh <= 0) { lw = 960; lh = 540; }
+    const int cx = lw / 2, cy = lh / 2;
     const SDL_Color arm_col = is_entity_target ? SDL_Color{255, 224, 118, 220}
                             : has_target       ? SDL_Color{240, 255, 245, 215}
                                                : SDL_Color{225, 238, 232, 180};

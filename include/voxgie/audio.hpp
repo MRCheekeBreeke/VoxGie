@@ -195,10 +195,11 @@ struct AudioEnvironmentState {
 
 struct AudioVolumeSettings {
     float master = 1.0f;    // 0..1
-    float world = 1.0f;     // footsteps, blocks, water, 6-DOF physics
+    float world = 1.0f;     // voxel break/place, water flow, 6-DOF debris physics
     float ambience = 0.85f; // wind, forest rustle, rivers, caves, birds/crickets
     float ui = 0.85f;       // tactile menu/HUD clicks
     float music = 0.85f;    // peaceful ambient soundtrack
+    float players = 1.0f;   // player footsteps, jumps, landings, swimming & foley
 };
 
 struct SoundPlayParams {

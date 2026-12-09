@@ -176,13 +176,6 @@ int main(int argc, char** argv) {
     if (worlds_dir.empty() && !exe_dir.empty()) worlds_dir=exe_dir/"worlds";
     const bool has_cli_world = !world_path.empty();
 
-    SessionLog session_log("client",session_logging);
-    if(session_logging && !session_log.active()) std::cerr<<"Warning: cannot open client session log\n";
-    if(session_log.active()) std::cerr<<"SESSION LOG "<<session_log.path()<<std::endl;
-    session_log.write("session_start",{{"role","client"},{"privacy","contains IPs and player activity"}});
-
-    try {
-
 #ifndef VOXGIE_HEADLESS_TEST
     const bool first_run_no_settings = !std::filesystem::exists(settings_path);
 #endif
@@ -194,6 +187,19 @@ int main(int argc, char** argv) {
     }
 #endif
     if(!nickname_override.empty())settings.nickname=nickname_override;
+
+    SessionLog session_log("client", session_logging && settings.log_enabled);
+    session_log.set_category_mask(settings.log_categories);
+    if(session_logging && settings.log_enabled && !session_log.active()) std::cerr<<"Warning: cannot open client session log\n";
+    if(session_log.active()) std::cerr<<"SESSION LOG "<<session_log.path()<<std::endl;
+    session_log.write("session_start",{{"role","client"},{"privacy","contains IPs and player activity"}});
+
+    try {
+    auto sync_logging_settings = [&]() noexcept {
+        session_log.set_category_mask(settings.log_categories);
+        session_log.set_runtime_enabled(session_logging && settings.log_enabled);
+    };
+    sync_logging_settings();
 
     // External assets, bitmap fonts, resource packs, and localization bootstrap
     const AssetPaths asset_paths = AssetPaths::discover(argv[0]);
@@ -209,6 +215,7 @@ int main(int argc, char** argv) {
         vols.world    = static_cast<float>(std::clamp(settings.audio_world_pct,    0, 125)) * 0.01f;
         vols.ambience = static_cast<float>(std::clamp(settings.audio_ambience_pct, 0, 125)) * 0.01f;
         vols.ui       = static_cast<float>(std::clamp(settings.audio_ui_pct,       0, 125)) * 0.01f;
+        vols.players  = static_cast<float>(std::clamp(settings.audio_players_pct,  0, 125)) * 0.01f;
         audio_engine.set_volumes(vols);
     };
     const bool has_cli_skin = [&]() {
@@ -244,11 +251,32 @@ int main(int argc, char** argv) {
     session_log.write("hardware",{{"platform",SDL_GetPlatform()},{"cpu_cores",std::to_string(SDL_GetCPUCount())},{"system_ram_mb",std::to_string(SDL_GetSystemRAM())},{"cpu_cache_line",std::to_string(SDL_GetCPUCacheLineSize())}});
     if(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_TIMER)!=0) { session_log.write("error",{{"message","SDL init failed"},{"detail",SDL_GetError()}}); std::cerr<<"SDL: "<<SDL_GetError()<<'\n';return 1; }
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE,24);
-    SDL_Window* win=SDL_CreateWindow("VoxGie 0.0.7b - prototype",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,960,540,SDL_WINDOW_RESIZABLE);
+    const int init_win_w = screenshot.empty() ? std::clamp(settings.window_width, 640, 7680) : 960;
+    const int init_win_h = screenshot.empty() ? std::clamp(settings.window_height, 360, 4320) : 540;
+    Uint32 init_win_flags = SDL_WINDOW_RESIZABLE | (settings.borderless ? SDL_WINDOW_BORDERLESS : 0u);
+    SDL_Window* win=SDL_CreateWindow("VoxGie 0.0.7b - prototype",SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,init_win_w,init_win_h,init_win_flags);
     if(!win) { session_log.write("error",{{"message","window creation failed"},{"detail",SDL_GetError()}}); std::cerr<<"Window: "<<SDL_GetError()<<'\n';SDL_Quit();return 1; }
 
+    int ui_w = 960, ui_h = 540, ui_ox = 0, ui_oy = 0;
     int rw=settings.resolution, rh=rw*9/16;
     SDL_Renderer* renderer=nullptr; SDL_Texture* tex=nullptr;
+    auto apply_ui_scale = [&]() noexcept {
+        int cur_w = 960, cur_h = 540;
+        if (win) SDL_GetWindowSize(win, &cur_w, &cur_h);
+        switch (std::clamp(settings.ui_scale, 0, 3)) {
+            case 1: ui_w = 1200; ui_h = 675; break; // Small
+            case 2: ui_w = 960;  ui_h = 540; break; // Normal
+            case 3: ui_w = 800;  ui_h = 450; break; // Large
+            case 0:
+            default:
+                if (cur_w >= 2400) { ui_w = 800; ui_h = 450; }
+                else               { ui_w = 960; ui_h = 540; }
+                break;
+        }
+        ui_ox = (ui_w - 960) / 2;
+        ui_oy = (ui_h - 540) / 2;
+        if (renderer) SDL_RenderSetLogicalSize(renderer, ui_w, ui_h);
+    };
     std::vector<std::uint32_t> pixels(static_cast<std::size_t>(rw)*rh);
     std::string graphics_message;
     std::unique_ptr<GLScene> gl_scene;
@@ -271,7 +299,7 @@ int main(int argc, char** argv) {
 #endif
         if(!renderer) return false;
         SDL_SetRenderDrawBlendMode(renderer,SDL_BLENDMODE_BLEND);
-        SDL_RenderSetLogicalSize(renderer,960,540);
+        apply_ui_scale();
         tex=SDL_CreateTexture(renderer,SDL_PIXELFORMAT_ARGB8888,SDL_TEXTUREACCESS_STREAMING,rw,rh);
         if(!tex) return false;
         if(settings.renderer==1) {
@@ -327,11 +355,16 @@ int main(int argc, char** argv) {
     bool f3_held = false;
     bool f3_toggled_debug_this_hold = false;
 
-    bool running=true, paused=false, options_hub=false, graphics=false, audio_open=false, controls_open=false, lang_in_pause=false, experimental=false, debug=false, jump_requested=false, catalog_open=false;
+    bool running=true, paused=false, options_hub=false, graphics=false, audio_open=false, controls_open=false, lang_in_pause=false, logging_open=false, experimental=false, debug=false, jump_requested=false, catalog_open=false;
     int dragging_slider=0;
+    bool vsync_before_drag = settings.vsync;
     int rebinding_action=-1;
+    int rebinding_slot=0;
+    SDL_Keycode rebinding_solo_mod = SDLK_UNKNOWN;
     std::size_t controls_scroll=0;
+    std::size_t lang_scroll=0;
     static constexpr std::size_t controls_visible_rows=6;
+    static constexpr std::size_t lang_visible_rows=6;
     double yaw=0, pitch=-0.12; int brush_radius=0;
     std::array<Voxel, 9> hotbar_slots{};
     for(std::size_t si=0; si<9; ++si) {
@@ -361,94 +394,132 @@ int main(int argc, char** argv) {
         default:                           return "controls.title";
         }
     };
+    auto is_modifier_sym = [](SDL_Keycode sym) noexcept -> bool {
+        return sym == SDLK_LCTRL || sym == SDLK_RCTRL ||
+               sym == SDLK_LSHIFT || sym == SDLK_RSHIFT ||
+               sym == SDLK_LALT || sym == SDLK_RALT;
+    };
+    auto current_kb_mod_bits = [](const Uint8* keys) noexcept -> std::int32_t {
+        if (!keys) return 0;
+        std::int32_t m = 0;
+        if (keys[SDL_SCANCODE_LCTRL]  || keys[SDL_SCANCODE_RCTRL])  m |= bind_mod_ctrl;
+        if (keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT]) m |= bind_mod_shift;
+        if (keys[SDL_SCANCODE_LALT]   || keys[SDL_SCANCODE_RALT])   m |= bind_mod_alt;
+        return m;
+    };
+    auto format_mod_prefix = [](std::int32_t mods) -> std::string {
+        std::string p;
+        if (mods & bind_mod_ctrl)  p += "CTRL+";
+        if (mods & bind_mod_shift) p += "SHIFT+";
+        if (mods & bind_mod_alt)   p += "ALT+";
+        return p;
+    };
+    auto mouse_btn_name = [&](int btn) -> std::string {
+        if (btn == 1) return i18n.str("controls.mouse1");
+        if (btn == 2) return i18n.str("controls.mouse2");
+        if (btn == 3) return i18n.str("controls.mouse3");
+        if (btn == 4) return i18n.str("controls.mouse4");
+        return i18n.str("controls.mouse5");
+    };
     auto binding_display_name = [&](std::int32_t code) -> std::string {
-        if(code == 0) return "---";
-        if(code == -1) return i18n.str("controls.mouse1");
-        if(code == -2) return i18n.str("controls.mouse2");
-        if(code == -3) return i18n.str("controls.mouse3");
-        if(code == -4) return i18n.str("controls.mouse4");
-        if(code <= -5) return i18n.str("controls.mouse5");
-        if(code == SDLK_LSHIFT) return "LSHIFT";
-        if(code == SDLK_RSHIFT) return "RSHIFT";
-        if(code == SDLK_LCTRL)  return "LCTRL";
-        if(code == SDLK_RCTRL)  return "RCTRL";
-        if(code == SDLK_SPACE)  return "SPACE";
-        const char* raw = SDL_GetKeyName(static_cast<SDL_Keycode>(code));
-        if(!raw || !raw[0]) return "KEY " + std::to_string(code);
+        if(code == 0) return i18n.str("controls.unbound");
+        const std::int32_t mods = bind_extract_mods(code);
+        const std::string prefix = format_mod_prefix(mods);
+        if(bind_is_mouse(code)) {
+            return prefix + mouse_btn_name(bind_mouse_button(code));
+        }
+        const std::int32_t base = bind_base_key(code);
+        if(base == SDLK_LSHIFT) return prefix + "LSHIFT";
+        if(base == SDLK_RSHIFT) return prefix + "RSHIFT";
+        if(base == SDLK_LCTRL)  return prefix + "LCTRL";
+        if(base == SDLK_RCTRL)  return prefix + "RCTRL";
+        if(base == SDLK_LALT)   return prefix + "LALT";
+        if(base == SDLK_RALT)   return prefix + "RALT";
+        if(base == SDLK_SPACE)  return prefix + "SPACE";
+        const char* raw = SDL_GetKeyName(static_cast<SDL_Keycode>(base));
+        if(!raw || !raw[0]) return prefix + "KEY " + std::to_string(base);
         std::string out(raw);
         for(char& ch : out) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-        return out;
+        return prefix + out;
     };
-    auto is_binding_down = [&](ControlAction act, const Uint8* keys, Uint32 mouse_mask) noexcept -> bool {
-        const std::int32_t code = settings.binding(act);
+    auto code_is_down = [&](std::int32_t code, const Uint8* keys, Uint32 mouse_mask, std::int32_t active_mods) noexcept -> bool {
         if(code == 0) return false;
-        if(code < 0) {
-            const int btn = -code;
+        const std::int32_t req_mods = bind_extract_mods(code);
+        if((active_mods & req_mods) != req_mods) return false;
+        if(bind_is_mouse(code)) {
+            const int btn = bind_mouse_button(code);
             return (btn >= 1 && btn <= 8) && ((mouse_mask & SDL_BUTTON(btn)) != 0u);
         }
-        const SDL_Scancode sc = SDL_GetScancodeFromKey(static_cast<SDL_Keycode>(code));
-        if(sc != SDL_SCANCODE_UNKNOWN && keys[sc]) return true;
-        if(code == SDLK_LSHIFT && keys[SDL_SCANCODE_RSHIFT]) return true;
-        if(code == SDLK_LCTRL  && keys[SDL_SCANCODE_RCTRL])  return true;
+        const std::int32_t base = bind_base_key(code);
+        const SDL_Scancode sc = SDL_GetScancodeFromKey(static_cast<SDL_Keycode>(base));
+        if(sc != SDL_SCANCODE_UNKNOWN && keys && keys[sc]) return true;
+        if(keys && base == SDLK_LSHIFT && keys[SDL_SCANCODE_RSHIFT]) return true;
+        if(keys && base == SDLK_LCTRL  && keys[SDL_SCANCODE_RCTRL])  return true;
+        if(keys && base == SDLK_LALT   && keys[SDL_SCANCODE_RALT])   return true;
         return false;
     };
-    auto matches_binding_event = [&](ControlAction act, const SDL_Event& ev) noexcept -> bool {
-        const std::int32_t code = settings.binding(act);
+    auto is_binding_down = [&](ControlAction act, const Uint8* keys, Uint32 mouse_mask) noexcept -> bool {
+        const std::int32_t active_mods = current_kb_mod_bits(keys);
+        return code_is_down(settings.binding(act, 0), keys, mouse_mask, active_mods) ||
+               code_is_down(settings.binding(act, 1), keys, mouse_mask, active_mods);
+    };
+    auto code_matches_event = [&](std::int32_t code, const SDL_Event& ev, std::int32_t active_mods) noexcept -> bool {
         if(code == 0) return false;
-        if(code < 0) {
-            return ev.type == SDL_MOUSEBUTTONDOWN && static_cast<int>(ev.button.button) == -code;
+        const std::int32_t req_mods = bind_extract_mods(code);
+        if(bind_is_mouse(code)) {
+            if(ev.type != SDL_MOUSEBUTTONDOWN || static_cast<int>(ev.button.button) != bind_mouse_button(code)) return false;
+            return req_mods == 0 ? true : ((active_mods & req_mods) == req_mods);
         }
         if(ev.type != SDL_KEYDOWN || ev.key.repeat) return false;
         const SDL_Keycode sym = ev.key.keysym.sym;
-        if(sym == static_cast<SDL_Keycode>(code)) return true;
-        if(code == SDLK_LSHIFT && sym == SDLK_RSHIFT) return true;
-        if(code == SDLK_LCTRL  && sym == SDLK_RCTRL)  return true;
+        const std::int32_t base = bind_base_key(code);
+        bool key_ok = (sym == static_cast<SDL_Keycode>(base)) ||
+                      (base == SDLK_LSHIFT && sym == SDLK_RSHIFT) ||
+                      (base == SDLK_LCTRL  && sym == SDLK_RCTRL)  ||
+                      (base == SDLK_LALT   && sym == SDLK_RALT);
+        if(!key_ok) return false;
+        if(req_mods != 0) return (active_mods & req_mods) == req_mods;
+        return true;
+    };
+    auto has_exact_combo_override = [&](const SDL_Event& ev, std::int32_t active_mods, ControlAction self_act) noexcept -> bool {
+        if(active_mods == 0) return false;
+        for(std::size_t ai = 0; ai < control_action_count; ++ai) {
+            if(static_cast<ControlAction>(ai) == self_act) continue;
+            for(int sl = 0; sl < 2; ++sl) {
+                const std::int32_t c = (sl == 0) ? settings.controls[ai] : settings.controls_alt[ai];
+                const std::int32_t cm = bind_extract_mods(c);
+                if(cm != 0 && (active_mods & cm) == cm && code_matches_event(c, ev, active_mods)) return true;
+            }
+        }
         return false;
     };
-    auto set_sensitivity_from_x = [&](float x) {
-        const double ratio = std::clamp((double(x) - 240.0) / 460.0, 0.0, 1.0);
-        settings.mouse_sensitivity_pct = std::clamp(static_cast<int>(std::lround(15.0 + ratio * 285.0)), 15, 300);
+    auto matches_binding_event = [&](ControlAction act, const SDL_Event& ev) noexcept -> bool {
+        const Uint8* keys = SDL_GetKeyboardState(nullptr);
+        std::int32_t active_mods = current_kb_mod_bits(keys);
+        if (ev.type == SDL_KEYDOWN) {
+            if (ev.key.keysym.mod & KMOD_CTRL)  active_mods |= bind_mod_ctrl;
+            if (ev.key.keysym.mod & KMOD_SHIFT) active_mods |= bind_mod_shift;
+            if (ev.key.keysym.mod & KMOD_ALT)   active_mods |= bind_mod_alt;
+        }
+        for (int sl = 0; sl < 2; ++sl) {
+            const std::int32_t c = settings.binding(act, sl);
+            if (!code_matches_event(c, ev, active_mods)) continue;
+            if (bind_extract_mods(c) == 0 && has_exact_combo_override(ev, active_mods, act)) continue;
+            return true;
+        }
+        return false;
+    };
+    auto slider_ratio_in_cell = [](float mx, int cell_x, int cell_w) noexcept -> double {
+        int tx = 0, tw = 0;
+        ui_slider_cell_track(cell_x, cell_w, tx, tw);
+        return std::clamp((double(mx) - double(tx)) / double(std::max(1, tw)), 0.0, 1.0);
     };
     int prev_audio_tick_bucket = -1;
-    auto set_audio_slider_from_x = [&](int which, float x) {
-        const double ratio = std::clamp((double(x) - 240.0) / 460.0, 0.0, 1.0);
-        const int pct = std::clamp(static_cast<int>(std::lround(ratio * 125.0)), 0, 125);
-        if (which == 4) settings.audio_master_pct = pct;
-        else if (which == 5) settings.audio_music_pct = pct;
-        else if (which == 6) settings.audio_world_pct = pct;
-        else if (which == 7) settings.audio_ambience_pct = pct;
-        else if (which == 8) settings.audio_ui_pct = pct;
-        sync_audio_volumes();
-        const int bucket = pct / 5;
-        if (bucket != prev_audio_tick_bucket) {
-            prev_audio_tick_bucket = bucket;
-            audio_engine.play_ui(WorldSoundEffect::ui_slider_tick, 0.55f, 0.85f + 0.35f * float(pct) / 125.0f);
+    auto play_slider_tick = [&](int bucket_val, float pitch_t) {
+        if (bucket_val != prev_audio_tick_bucket) {
+            prev_audio_tick_bucket = bucket_val;
+            audio_engine.play_ui(WorldSoundEffect::ui_slider_tick, 0.50f, 0.85f + 0.35f * std::clamp(pitch_t, 0.0f, 1.0f));
         }
-    };
-    auto play_3d_sound_preview = [&]() {
-        if (!audio_engine.initialized()) return;
-        AudioListenerState demo_l{};
-        demo_l.position = {0.0, 0.0, 0.0};
-        demo_l.forward  = {0.0, 0.0, 1.0};
-        demo_l.up       = {0.0, 1.0, 0.0};
-        demo_l.right    = {1.0, 0.0, 0.0};
-        if (!paused) audio_engine.update_listener(demo_l);
-
-        SoundPlayParams left_wood{};
-        left_wood.position = paused
-            ? AudioVec3{player.feet.x - std::cos(yaw) * 32.0, player.feet.y + 12.0, player.feet.z + std::sin(yaw) * 32.0}
-            : AudioVec3{-32.0, 2.0, 18.0};
-        left_wood.gain = 0.95f;
-        audio_engine.play_voxel_action(oak_wood, MaterialSoundAction::block_place, left_wood);
-
-        SoundPlayParams right_stone{};
-        right_stone.position = paused
-            ? AudioVec3{player.feet.x + std::cos(yaw) * 34.0, player.feet.y + 12.0, player.feet.z - std::sin(yaw) * 34.0}
-            : AudioVec3{34.0, 2.0, 18.0};
-        right_stone.gain = 0.90f;
-        audio_engine.play_voxel_action(granite, MaterialSoundAction::dig_hit, right_stone);
-
-        audio_engine.play_ui(WorldSoundEffect::ui_world_enter, 0.65f, 1.04f);
     };
 
     auto save_config = [&] {
@@ -485,15 +556,51 @@ int main(int argc, char** argv) {
         save_config();
     };
 #endif
+    auto apply_window_mode_and_size = [&]() {
+        if (!settings.fullscreen) {
+            SDL_SetWindowBordered(win, settings.borderless ? SDL_FALSE : SDL_TRUE);
+            if (screenshot.empty()) {
+                SDL_SetWindowSize(win, settings.window_width, settings.window_height);
+            }
+        }
+        apply_ui_scale();
+    };
     auto set_fullscreen = [&] {
         bool target=!settings.fullscreen;
         if(SDL_SetWindowFullscreen(win,target?SDL_WINDOW_FULLSCREEN_DESKTOP:0)!=0) { graphics_message=i18n.str("settings.fullscreen_failed"); return; }
-        settings.fullscreen=target; SDL_RenderSetLogicalSize(renderer,960,540); graphics_message.clear(); save_config();
+        settings.fullscreen=target;
+        if(!settings.fullscreen) SDL_SetWindowBordered(win, settings.borderless ? SDL_FALSE : SDL_TRUE);
+        apply_ui_scale();
+        graphics_message.clear(); save_config();
+    };
+    auto toggle_borderless = [&] {
+        settings.borderless = !settings.borderless;
+        if (settings.fullscreen && settings.borderless) {
+            (void)SDL_SetWindowFullscreen(win, 0);
+            settings.fullscreen = false;
+        }
+        SDL_SetWindowBordered(win, settings.borderless ? SDL_FALSE : SDL_TRUE);
+        apply_ui_scale();
+        graphics_message.clear();
+        save_config();
     };
     auto set_vsync = [&] {
         auto old=settings.vsync; settings.vsync=!settings.vsync;
+        if(!settings.vsync && settings.fps_cap == 0) settings.fps_cap = 0;
         if(!rebuild_renderer()) { settings.vsync=old; rebuild_renderer(); graphics_message=i18n.str("settings.vsync_failed"); return; }
         graphics_message.clear(); save_config();
+    };
+    auto commit_vsync_change_if_needed = [&](bool prev_vsync) {
+        if (settings.vsync == prev_vsync) return;
+        const bool wanted = settings.vsync;
+        if (!rebuild_renderer()) {
+            settings.vsync = prev_vsync;
+            rebuild_renderer();
+            graphics_message = i18n.str("settings.vsync_failed");
+            return;
+        }
+        settings.vsync = wanted;
+        graphics_message.clear();
     };
     auto set_lod_distant_x2 = [&] {
         settings.lod_distant_x2=!settings.lod_distant_x2;
@@ -522,16 +629,6 @@ int main(int argc, char** argv) {
         graphics_message.clear(); save_config();
     };
 #endif
-    auto set_distance_from_x = [&](float x) {
-        double ratio=std::clamp((double(x)-300.0)/380.0,0.0,1.0);
-        auto i=static_cast<std::size_t>(std::llround(ratio*double(distance_steps.size()-1)));
-        settings.distance=distance_steps[i];
-    };
-    auto set_total_distance_from_x = [&](float x) {
-        double ratio=std::clamp((double(x)-300.0)/380.0,0.0,1.0);
-        auto i=static_cast<std::size_t>(std::llround(ratio*double(total_distance_steps.size()-1)));
-        settings.total_distance=total_distance_steps[i];
-    };
     auto step_distance = [&] {
         auto it=std::find(distance_steps.begin(),distance_steps.end(),settings.distance);
         if(it==distance_steps.end() || *it>=max_effective_distance || ++it==distance_steps.end()) {
@@ -554,27 +651,118 @@ int main(int argc, char** argv) {
         }
         save_config();
     };
-    auto cycle_language = [&] {
-        const auto langs = i18n.available_languages(asset_paths.assets_dir, asset_paths.resolve_pack_dir(settings.resource_pack));
-        if (langs.empty()) return;
-        std::size_t idx = 0;
-        for (std::size_t i = 0; i < langs.size(); ++i) {
-            if (langs[i].code == settings.language) { idx = (i + 1) % langs.size(); break; }
+    auto window_res_step_index = [&]() noexcept -> std::size_t {
+        std::size_t best = 0;
+        int best_diff = 100000000;
+        for (std::size_t i = 0; i < window_resolution_steps.size(); ++i) {
+            const int d = std::abs(window_resolution_steps[i].first - settings.window_width) +
+                          std::abs(window_resolution_steps[i].second - settings.window_height);
+            if (d < best_diff) { best_diff = d; best = i; }
         }
-        settings.language = langs[idx].code;
-        reload_assets_and_lang(gl_scene.get());
-        save_config();
+        return best;
     };
-    auto cycle_resource_pack = [&] {
-        const auto packs = discover_resource_packs(asset_paths.resourcepacks_dir);
-        if (packs.empty()) return;
-        std::size_t idx = 0;
-        for (std::size_t i = 0; i < packs.size(); ++i) {
-            if (packs[i].id == settings.resource_pack) { idx = (i + 1) % packs.size(); break; }
+    auto fps_slider_step_index = [&]() noexcept -> std::size_t {
+        if (settings.vsync) return fps_slider_steps.size() - 1;
+        if (settings.fps_cap <= 0) return 0;
+        std::size_t best = 1;
+        int best_diff = 1000000;
+        for (std::size_t i = 1; i + 1 < fps_slider_steps.size(); ++i) {
+            const int d = std::abs(fps_slider_steps[i] - settings.fps_cap);
+            if (d < best_diff) { best_diff = d; best = i; }
         }
-        settings.resource_pack = packs[idx].id;
-        reload_assets_and_lang(gl_scene.get());
-        save_config();
+        return best;
+    };
+    auto ui_scale_name = [&]() -> std::string {
+        switch (std::clamp(settings.ui_scale, 0, 3)) {
+            case 1: return i18n.str("video.ui_small");
+            case 2: return i18n.str("video.ui_normal");
+            case 3: return i18n.str("video.ui_large");
+            case 0:
+            default: return i18n.str("video.ui_auto");
+        }
+    };
+    auto entity_shadows_name = [&]() -> std::string {
+        switch (std::clamp(settings.entity_shadows, 0, 2)) {
+            case 0: return i18n.str("video.off");
+            case 1: return i18n.str("video.fast");
+            case 2:
+            default: return i18n.str("video.fancy");
+        }
+    };
+    // Slider IDs:
+    //  1 = Chunk Distance [3.1]
+    //  2 = LOD Distance [3.2]
+    //  3 = Mouse Sensitivity
+    //  4 = Sound Master [1.1]
+    //  5 = Sound Music [2.1]
+    //  6 = Sound Voxels [3.1]
+    //  7 = Sound Ambience [3.2]
+    //  8 = Sound Players [4.2]
+    // 10 = Options FOV [1.1]
+    // 11 = Screen Resolution [1.1]
+    // 12 = Brightness [6.1]
+    // 13 = Contrast [6.2]
+    // 14 = Framerate / VSync [7.2]
+    auto update_slider_by_id = [&](int id, float mx) {
+        const int ox = ui_ox;
+        if (id == 10) {
+            const double r = slider_ratio_in_cell(mx, ox + 210, 264);
+            settings.fov_degrees = std::clamp(static_cast<int>(std::lround(30.0 + r * 80.0)), 30, 110);
+            play_slider_tick(settings.fov_degrees / 4, float(r));
+        } else if (id == 11) {
+            const double r = slider_ratio_in_cell(mx, ox + 184, 592);
+            const auto idx = static_cast<std::size_t>(std::llround(r * double(window_resolution_steps.size() - 1)));
+            settings.window_width  = window_resolution_steps[idx].first;
+            settings.window_height = window_resolution_steps[idx].second;
+            play_slider_tick(int(idx), float(r));
+        } else if (id == 1) {
+            const double r = slider_ratio_in_cell(mx, ox + 184, 290);
+            const auto idx = static_cast<std::size_t>(std::llround(r * double(distance_steps.size() - 1)));
+            settings.distance = distance_steps[idx];
+            play_slider_tick(int(idx), float(r));
+        } else if (id == 2) {
+            const double r = slider_ratio_in_cell(mx, ox + 486, 290);
+            const auto idx = static_cast<std::size_t>(std::llround(r * double(total_distance_steps.size() - 1)));
+            settings.total_distance = total_distance_steps[idx];
+            play_slider_tick(int(idx), float(r));
+        } else if (id == 12) {
+            const double r = slider_ratio_in_cell(mx, ox + 184, 290);
+            settings.brightness_pct = std::clamp(static_cast<int>(std::lround(50.0 + r * 100.0)), 50, 150);
+            play_slider_tick(settings.brightness_pct / 5, float(r));
+        } else if (id == 13) {
+            const double r = slider_ratio_in_cell(mx, ox + 486, 290);
+            settings.contrast_pct = std::clamp(static_cast<int>(std::lround(50.0 + r * 100.0)), 50, 150);
+            play_slider_tick(settings.contrast_pct / 5, float(r));
+        } else if (id == 14) {
+            const double r = slider_ratio_in_cell(mx, ox + 486, 290);
+            const auto idx = static_cast<std::size_t>(std::llround(r * double(fps_slider_steps.size() - 1)));
+            const int step_v = fps_slider_steps[idx];
+            if (step_v < 0) {
+                settings.vsync = true;
+            } else {
+                settings.vsync = false;
+                settings.fps_cap = step_v;
+            }
+            play_slider_tick(int(idx), float(r));
+        } else if (id == 3) {
+            const double r = slider_ratio_in_cell(mx, ox + 172, 312);
+            settings.mouse_sensitivity_pct = std::clamp(static_cast<int>(std::lround(15.0 + r * 285.0)), 15, 300);
+            play_slider_tick(settings.mouse_sensitivity_pct / 10, float(r));
+        } else if (id >= 4 && id <= 8) {
+            int cx = ox + 184, cw = 290;
+            if (id == 4) { cx = ox + 184; cw = 592; }
+            else if (id == 5 || id == 6) { cx = ox + 184; cw = 290; }
+            else { cx = ox + 486; cw = 290; }
+            const double r = slider_ratio_in_cell(mx, cx, cw);
+            const int pct = std::clamp(static_cast<int>(std::lround(r * 100.0)), 0, 100);
+            if (id == 4) settings.audio_master_pct = pct;
+            else if (id == 5) settings.audio_music_pct = pct;
+            else if (id == 6) settings.audio_world_pct = pct;
+            else if (id == 7) settings.audio_ambience_pct = pct;
+            else if (id == 8) settings.audio_players_pct = pct;
+            sync_audio_volumes();
+            play_slider_tick(pct / 5, float(r));
+        }
     };
 
     const bool initial_external = external;
@@ -589,8 +777,8 @@ int main(int argc, char** argv) {
     host = initial_host;
     port = initial_port;
     world_path = initial_world_path;
-    paused = false; options_hub = false; graphics = false; audio_open = false; controls_open = false; lang_in_pause = false; experimental = false; jump_requested = false; catalog_open = false;
-    dragging_slider = 0; rebinding_action = -1; controls_scroll = 0;
+    paused = false; options_hub = false; graphics = false; audio_open = false; controls_open = false; lang_in_pause = false; logging_open = false; experimental = false; jump_requested = false; catalog_open = false;
+    dragging_slider = 0; rebinding_action = -1; rebinding_slot = 0; rebinding_solo_mod = SDLK_UNKNOWN; controls_scroll = 0; lang_scroll = 0;
     yaw = 0; pitch = -0.12;
     player = Player{};
     last_jump_tap_sec = -10.0;
@@ -600,246 +788,414 @@ int main(int argc, char** argv) {
     bool return_to_menu = false;
     std::string active_world_title;
 
-    auto draw_options_hub_panel = [&](int mx, int my, int top_y) {
-        ui_panel(renderer, 236, top_y, 488, 344);
-        text_centered(renderer, 256, 448, top_y + 20, i18n.str("options.title"), 3, {236, 248, 240, 255});
-        hgrad_rect(renderer, 280, top_y + 56, 200, 1, {96, 188, 148, 0}, {132, 228, 182, 145});
-        hgrad_rect(renderer, 480, top_y + 56, 200, 1, {132, 228, 182, 145}, {96, 188, 148, 0});
+    auto draw_options_hub_panel = [&](int mx, int my) {
+        const int ox = ui_ox, oy = ui_oy;
+        ui_panel(renderer, ox + 180, oy + 84, 600, 344);
+        text_centered(renderer, ox + 200, 560, oy + 98, i18n.str("options.title"), 2, {236, 248, 240, 255});
 
-        ui_button(renderer, 260, top_y + 74, 440, 40, i18n.str("options.video"), 2, UiBtnStyle::secondary,
-                  pt_in_rect(mx, my, 260, top_y + 74, 440, 40));
-        ui_button(renderer, 260, top_y + 122, 440, 40, i18n.str("options.audio"), 2, UiBtnStyle::secondary,
-                  pt_in_rect(mx, my, 260, top_y + 122, 440, 40));
-        ui_button(renderer, 260, top_y + 170, 440, 40, i18n.str("options.controls"), 2, UiBtnStyle::secondary,
-                  pt_in_rect(mx, my, 260, top_y + 170, 440, 40));
-        ui_button(renderer, 260, top_y + 218, 440, 40, i18n.str("options.language") + "  [" + i18n.language_name() + "]", 2, UiBtnStyle::accent,
-                  pt_in_rect(mx, my, 260, top_y + 218, 440, 40));
-        ui_button(renderer, 260, top_y + 270, 440, 42, i18n.str("options.done"), 2, UiBtnStyle::primary,
-                  pt_in_rect(mx, my, 260, top_y + 270, 440, 42));
+        // [1.1] FOV slider | [1.2] Online Settings (LOCKED)
+        const std::string fov_lbl = i18n.str("options.fov") + ": " + std::to_string(settings.fov_degrees);
+        const double fov_frac = double(std::clamp(settings.fov_degrees, 30, 110) - 30) / 80.0;
+        ui_slider_cell_frac(renderer, ox + 210, oy + 134, 264, 38, fov_lbl, 1, fov_frac,
+                            pt_in_rect(mx, my, ox + 210, oy + 134, 264, 38), dragging_slider == 10, false);
+        ui_button(renderer, ox + 486, oy + 134, 264, 38, i18n.str("options.online"), 1, UiBtnStyle::locked, false, false);
+
+        // [2] EMPTY SEPARATOR ROW
+        hgrad_rect(renderer, ox + 230, oy + 188, 250, 1, {96, 188, 148, 0}, {132, 228, 182, 130});
+        hgrad_rect(renderer, ox + 480, oy + 188, 250, 1, {132, 228, 182, 130}, {96, 188, 148, 0});
+
+        // [3.1] Graphics Settings | [3.2] Music & Sounds
+        ui_button(renderer, ox + 210, oy + 204, 264, 38, i18n.str("options.graphics"), 1, UiBtnStyle::secondary,
+                  pt_in_rect(mx, my, ox + 210, oy + 204, 264, 38));
+        ui_button(renderer, ox + 486, oy + 204, 264, 38, i18n.str("options.music_sounds"), 1, UiBtnStyle::secondary,
+                  pt_in_rect(mx, my, ox + 486, oy + 204, 264, 38));
+
+        // [4.1] Language | [4.2] Controls
+        ui_button(renderer, ox + 210, oy + 250, 264, 38, i18n.str("options.lang_btn") + ": " + i18n.language_name(), 1, UiBtnStyle::secondary,
+                  pt_in_rect(mx, my, ox + 210, oy + 250, 264, 38));
+        ui_button(renderer, ox + 486, oy + 250, 264, 38, i18n.str("options.controls_btn"), 1, UiBtnStyle::secondary,
+                  pt_in_rect(mx, my, ox + 486, oy + 250, 264, 38));
+
+        // [5.1] Resource Packs (LOCKED) | [5.2] Logging Settings
+        ui_button(renderer, ox + 210, oy + 296, 264, 38, i18n.str("options.resource_packs"), 1, UiBtnStyle::locked, false, false);
+        ui_button(renderer, ox + 486, oy + 296, 264, 38, i18n.str("options.logging"), 1, UiBtnStyle::secondary,
+                  pt_in_rect(mx, my, ox + 486, oy + 296, 264, 38));
+
+        // [6.1] Apply Settings
+        ui_button(renderer, ox + 210, oy + 352, 540, 40, i18n.str("options.apply"), 2, UiBtnStyle::primary,
+                  pt_in_rect(mx, my, ox + 210, oy + 352, 540, 40));
+    };
+
+    auto draw_logging_panel = [&](int mx, int my) {
+        const int ox = ui_ox, oy = ui_oy;
+        ui_panel(renderer, ox + 200, oy + 68, 560, 404);
+        text_centered(renderer, ox + 220, 520, oy + 82, i18n.str("logging.title"), 2, {234, 248, 238, 255});
+
+        ui_button(renderer, ox + 230, oy + 114, 500, 38,
+                  i18n.str(settings.log_enabled ? "logging.enabled_on" : "logging.enabled_off"), 2,
+                  settings.log_enabled ? UiBtnStyle::primary : UiBtnStyle::danger,
+                  pt_in_rect(mx, my, ox + 230, oy + 114, 500, 38), settings.log_enabled);
+
+        struct LogCatItem { std::uint32_t bit; const char* key; };
+        static constexpr std::array<LogCatItem, 5> kCats{{
+            {log_cat_system,  "logging.cat_system"},
+            {log_cat_perf,    "logging.cat_perf"},
+            {log_cat_network, "logging.cat_network"},
+            {log_cat_world,   "logging.cat_world"},
+            {log_cat_errors,  "logging.cat_errors"},
+        }};
+        for (std::size_t i = 0; i < kCats.size(); ++i) {
+            const int by = oy + 164 + int(i) * 42;
+            const bool cat_on = (settings.log_categories & kCats[i].bit) != 0u;
+            const std::string lbl = i18n.str(kCats[i].key) + ": " + i18n.str(cat_on ? "video.on" : "video.off");
+            if (!settings.log_enabled) {
+                ui_button(renderer, ox + 230, by, 500, 36, lbl, 1, UiBtnStyle::locked, false, false);
+            } else {
+                ui_button(renderer, ox + 230, by, 500, 36, lbl, 1,
+                          cat_on ? UiBtnStyle::secondary : UiBtnStyle::danger,
+                          pt_in_rect(mx, my, ox + 230, by, 500, 36), cat_on);
+            }
+        }
+        ui_button(renderer, ox + 230, oy + 388, 500, 40, i18n.str("logging.done"), 2, UiBtnStyle::primary,
+                  pt_in_rect(mx, my, ox + 230, oy + 388, 500, 40));
     };
 
     auto draw_audio_panel = [&](int mx, int my) {
-        ui_panel(renderer, 160, 62, 640, 444);
-        text_centered(renderer, 180, 600, 76, i18n.str("audio.title"), 2, {234, 248, 238, 255});
+        const int ox = ui_ox, oy = ui_oy;
+        ui_panel(renderer, ox + 160, oy + 92, 640, 316);
+        text_centered(renderer, ox + 180, 600, oy + 106, i18n.str("sound.title"), 2, {234, 248, 238, 255});
 
-        auto draw_vol_row = [&](int slot_id, int label_y, int slider_y, const char* key, int pct) {
-            const std::string lbl = i18n.str(key) + ": " + std::to_string(pct) + "%";
-            text_centered(renderer, 190, 580, label_y, lbl, 1, {192, 228, 206, 255});
-            const std::size_t step = static_cast<std::size_t>(std::clamp(pct, 0, 125));
-            ui_slider(renderer, 190, slider_y, 580, 32, 240, 460, step, 126,
-                      pt_in_rect(mx, my, 190, slider_y, 580, 32), dragging_slider == slot_id);
+        auto pct_lbl = [&](const char* key, int pct) {
+            return i18n.str(key) + ": " + std::to_string(std::clamp(pct, 0, 100)) + "%";
         };
-        draw_vol_row(4, 100, 113, "audio.master",   settings.audio_master_pct);
-        draw_vol_row(5, 154, 167, "audio.music",    settings.audio_music_pct);
-        draw_vol_row(6, 208, 221, "audio.world",    settings.audio_world_pct);
-        draw_vol_row(7, 262, 275, "audio.ambience", settings.audio_ambience_pct);
-        draw_vol_row(8, 316, 329, "audio.ui",       settings.audio_ui_pct);
+        auto pct_frac = [](int pct) noexcept {
+            return double(std::clamp(pct, 0, 100)) * 0.01;
+        };
 
-        text_centered(renderer, 184, 592, 378, i18n.str("audio.hint"), 1, {164, 202, 186, 235});
-        if (sdl_audio.active()) {
-            std::string drv_info = "48 KHZ STEREO BINAURAL 3D  /  " +
-                std::to_string(audio_engine.total_clips_generated()) + " WAV SOUNDS  +  " +
-                std::to_string(music_track_count) + " OST TRACKS";
-            if (audio_engine.external_wav_overrides_loaded() > 0) {
-                drv_info += " (+" + std::to_string(audio_engine.external_wav_overrides_loaded()) + " PACK)";
-            }
-            text_centered(renderer, 184, 592, 398, drv_info, 1, {138, 214, 178, 220});
+        // [1.1] Master Volume
+        ui_slider_cell_frac(renderer, ox + 184, oy + 140, 592, 38,
+                            pct_lbl("sound.master", settings.audio_master_pct), 1, pct_frac(settings.audio_master_pct),
+                            pt_in_rect(mx, my, ox + 184, oy + 140, 592, 38), dragging_slider == 4, false);
 
-            std::string ost_line = "OST: VOXGIE - VOLUME 0: PRE-ALPHA";
-            if (audio_engine.is_music_playing()) {
-                ost_line += "  |  " + std::string(music_track_title(audio_engine.current_music_track()));
-            }
-            text_centered(renderer, 184, 592, 416, ost_line, 1, {186, 232, 208, 220});
-        }
+        // [2.1] Music Volume | [2.2] Weather Volume (LOCKED SLIDER)
+        ui_slider_cell_frac(renderer, ox + 184, oy + 188, 290, 38,
+                            pct_lbl("sound.music", settings.audio_music_pct), 1, pct_frac(settings.audio_music_pct),
+                            pt_in_rect(mx, my, ox + 184, oy + 188, 290, 38), dragging_slider == 5, false);
+        ui_slider_cell_frac(renderer, ox + 486, oy + 188, 290, 38,
+                            pct_lbl("sound.weather", 100), 1, 1.0, false, false, true);
 
-        ui_button(renderer, 184, 446, 206, 38, i18n.str("audio.test_btn"), 1, UiBtnStyle::accent,
-                  pt_in_rect(mx, my, 184, 446, 206, 38));
-        ui_button(renderer, 400, 446, 172, 38, i18n.str("audio.reset"), 1, UiBtnStyle::danger,
-                  pt_in_rect(mx, my, 400, 446, 172, 38));
-        ui_button(renderer, 582, 446, 194, 38, i18n.str("options.done"), 2, UiBtnStyle::primary,
-                  pt_in_rect(mx, my, 582, 446, 194, 38));
+        // [3.1] Voxels Volume | [3.2] Ambience Volume
+        ui_slider_cell_frac(renderer, ox + 184, oy + 236, 290, 38,
+                            pct_lbl("sound.voxels", settings.audio_world_pct), 1, pct_frac(settings.audio_world_pct),
+                            pt_in_rect(mx, my, ox + 184, oy + 236, 290, 38), dragging_slider == 6, false);
+        ui_slider_cell_frac(renderer, ox + 486, oy + 236, 290, 38,
+                            pct_lbl("sound.ambience", settings.audio_ambience_pct), 1, pct_frac(settings.audio_ambience_pct),
+                            pt_in_rect(mx, my, ox + 486, oy + 236, 290, 38), dragging_slider == 7, false);
+
+        // [4.1] Entities Volume (LOCKED SLIDER) | [4.2] Players Volume
+        ui_slider_cell_frac(renderer, ox + 184, oy + 284, 290, 38,
+                            pct_lbl("sound.entities", 100), 1, 1.0, false, false, true);
+        ui_slider_cell_frac(renderer, ox + 486, oy + 284, 290, 38,
+                            pct_lbl("sound.players", settings.audio_players_pct), 1, pct_frac(settings.audio_players_pct),
+                            pt_in_rect(mx, my, ox + 486, oy + 284, 290, 38), dragging_slider == 8, false);
+
+        // [5.1] Done
+        ui_button(renderer, ox + 184, oy + 342, 592, 40, i18n.str("options.done"), 2, UiBtnStyle::primary,
+                  pt_in_rect(mx, my, ox + 184, oy + 342, 592, 40));
     };
 
     auto draw_controls_panel = [&](int mx, int my) {
-        ui_panel(renderer, 160, 72, 640, 434);
-        text_centered(renderer, 180, 600, 86, i18n.str("controls.title"), 2, {234, 248, 238, 255});
+        const int ox = ui_ox, oy = ui_oy;
+        ui_panel(renderer, ox + 148, oy + 54, 664, 432);
+        text_centered(renderer, ox + 168, 624, oy + 66, i18n.str("controls.title"), 2, {234, 248, 238, 255});
 
+        // Top section: Mouse Settings (Sensitivity slider + Invert Y toggle)
         const std::string sens_lbl = i18n.str("controls.sensitivity") + ": " + std::to_string(settings.mouse_sensitivity_pct) + "%";
-        text_centered(renderer, 190, 580, 112, sens_lbl, 1, {192, 228, 206, 255});
-        const std::size_t sens_step = static_cast<std::size_t>(std::clamp(settings.mouse_sensitivity_pct - 15, 0, 285));
-        ui_slider(renderer, 190, 126, 580, 34, 240, 460, sens_step, 286,
-                  pt_in_rect(mx, my, 190, 126, 580, 34), dragging_slider == 3);
+        const double sens_frac = double(std::clamp(settings.mouse_sensitivity_pct, 15, 300) - 15) / 285.0;
+        ui_slider_cell_frac(renderer, ox + 172, oy + 92, 312, 36, sens_lbl, 1, sens_frac,
+                            pt_in_rect(mx, my, ox + 172, oy + 92, 312, 36), dragging_slider == 3, false);
+        const std::string inv_lbl = i18n.str("controls.invert_y") + ": " + i18n.str(settings.mouse_invert_y ? "video.on" : "video.off");
+        ui_button(renderer, ox + 496, oy + 92, 292, 36, inv_lbl, 1, UiBtnStyle::secondary,
+                  pt_in_rect(mx, my, ox + 496, oy + 92, 292, 36), settings.mouse_invert_y);
 
-        rect(renderer, 184, 168, 556, 266, {10, 22, 27, 235});
-        rect_outline(renderer, 184, 168, 556, 266, {56, 98, 92, 185});
+        // Column headers for dual slots: Primary & Alternative
+        text_centered(renderer, ox + 434, 152, oy + 136, i18n.str("controls.primary_hdr"), 1, {178, 224, 200, 245});
+        text_centered(renderer, ox + 592, 152, oy + 136, i18n.str("controls.alt_hdr"), 1, {178, 224, 200, 245});
+
+        // Scrollable action list
+        rect(renderer, ox + 172, oy + 150, 578, 250, {10, 22, 27, 235});
+        rect_outline(renderer, ox + 172, oy + 150, 578, 250, {56, 98, 92, 185});
+        const Uint8* kb_now = SDL_GetKeyboardState(nullptr);
+        const std::string live_mod_prefix = format_mod_prefix(current_kb_mod_bits(kb_now));
+
         for(std::size_t r = 0; r < controls_visible_rows && (controls_scroll + r) < control_action_count; ++r) {
             const std::size_t ai = controls_scroll + r;
             const auto act = static_cast<ControlAction>(ai);
-            const int ry = 174 + static_cast<int>(r) * 42;
-            rect(renderer, 190, ry, 544, 36, (r & 1u) ? SDL_Color{16, 32, 38, 200} : SDL_Color{13, 26, 32, 200});
-            text_fit(renderer, 202, ry + 13, 304, i18n.str(binding_label_key(act)), 1, {226, 244, 232, 255});
-            const bool active_rebind = (rebinding_action == static_cast<int>(ai));
-            const std::string key_txt = active_rebind ? i18n.str("controls.press_key") : binding_display_name(settings.controls[ai]);
-            ui_button(renderer, 516, ry + 2, 210, 32, key_txt, 1,
-                      active_rebind ? UiBtnStyle::primary : UiBtnStyle::secondary,
-                      pt_in_rect(mx, my, 516, ry + 2, 210, 32), active_rebind);
-        }
-        ui_button(renderer, 746, 174, 36, 40, "^", 2, controls_scroll > 0 ? UiBtnStyle::secondary : UiBtnStyle::locked,
-                  pt_in_rect(mx, my, 746, 174, 36, 40));
-        ui_button(renderer, 746, 388, 36, 40, "V", 2, (controls_scroll + controls_visible_rows < control_action_count) ? UiBtnStyle::secondary : UiBtnStyle::locked,
-                  pt_in_rect(mx, my, 746, 388, 36, 40));
+            const int ry = oy + 155 + static_cast<int>(r) * 40;
+            rect(renderer, ox + 178, ry, 566, 36, (r & 1u) ? SDL_Color{16, 32, 38, 200} : SDL_Color{13, 26, 32, 200});
+            text_fit(renderer, ox + 188, ry + 13, 238, i18n.str(binding_label_key(act)), 1, {226, 244, 232, 255});
 
-        text_centered(renderer, 184, 592, 438, i18n.str("controls.scroll_hint"), 1, {164, 202, 186, 235});
-        ui_button(renderer, 184, 454, 286, 38, i18n.str("controls.reset"), 2, UiBtnStyle::danger,
-                  pt_in_rect(mx, my, 184, 454, 286, 38));
-        ui_button(renderer, 486, 454, 296, 38, i18n.str("options.done"), 2, UiBtnStyle::primary,
-                  pt_in_rect(mx, my, 486, 454, 296, 38));
+            for (int sl = 0; sl < 2; ++sl) {
+                const int bx = ox + (sl == 0 ? 434 : 592);
+                const bool active_rebind = (rebinding_action == static_cast<int>(ai) && rebinding_slot == sl);
+                const std::int32_t cur_code = (sl == 0) ? settings.controls[ai] : settings.controls_alt[ai];
+                std::string key_txt;
+                if (active_rebind) {
+                    key_txt = live_mod_prefix.empty() ? i18n.str("controls.press_key") : ("> " + live_mod_prefix + "... <");
+                } else {
+                    key_txt = binding_display_name(cur_code);
+                }
+                ui_button(renderer, bx, ry + 2, 150, 32, key_txt, 1,
+                          active_rebind ? UiBtnStyle::primary : UiBtnStyle::secondary,
+                          pt_in_rect(mx, my, bx, ry + 2, 150, 32), active_rebind);
+            }
+        }
+        ui_button(renderer, ox + 756, oy + 155, 32, 38, "^", 2, controls_scroll > 0 ? UiBtnStyle::secondary : UiBtnStyle::locked,
+                  pt_in_rect(mx, my, ox + 756, oy + 155, 32, 38));
+        ui_button(renderer, ox + 756, oy + 357, 32, 38, "V", 2, (controls_scroll + controls_visible_rows < control_action_count) ? UiBtnStyle::secondary : UiBtnStyle::locked,
+                  pt_in_rect(mx, my, ox + 756, oy + 357, 32, 38));
+
+        text_centered(renderer, ox + 172, 616, oy + 408, i18n.str("controls.combo_hint"), 1, {164, 202, 186, 235});
+        ui_button(renderer, ox + 172, oy + 428, 296, 38, i18n.str("controls.reset"), 2, UiBtnStyle::danger,
+                  pt_in_rect(mx, my, ox + 172, oy + 428, 296, 38));
+        ui_button(renderer, ox + 484, oy + 428, 304, 38, i18n.str("options.done"), 2, UiBtnStyle::primary,
+                  pt_in_rect(mx, my, ox + 484, oy + 428, 304, 38));
     };
 
     auto draw_video_panel = [&](int mx, int my) {
+        const int ox = ui_ox, oy = ui_oy;
         const int eff_native = effective_distance(settings.distance);
         const int eff_total = effective_total_distance(settings);
-        ui_panel(renderer, 225, 85, 510, 440);
-        text_fit(renderer, 255, 102, 220, i18n.str("settings.title"), 3, {236, 248, 240, 255});
-        ui_button(renderer, 485, 96, 220, 36, i18n.str("settings.experimental_btn"), 2, UiBtnStyle::accent,
-                  pt_in_rect(mx, my, 485, 96, 220, 36));
+        ui_panel(renderer, ox + 160, oy + 48, 640, 418);
+        text_centered(renderer, ox + 184, 592, oy + 58, i18n.str("settings.title"), 2, {236, 248, 240, 255});
 
-        text_fit(renderer, 260, 150, 445,
-                 i18n.str("settings.native_detail") + " " + std::to_string(eff_native) + " " +
-                 i18n.str("settings.chunks") + " (" + std::to_string((eff_native * 16 + 5) / 10) + " M)",
-                 1, {192, 226, 206, 255});
-        auto slider_it = std::find(distance_steps.begin(), distance_steps.end(), settings.distance);
-        const std::size_t slider_index = slider_it == distance_steps.end()
-            ? 0u
-            : std::size_t(std::distance(distance_steps.begin(), slider_it));
-        ui_slider(renderer, 255, 170, 450, 40, 300, 380, slider_index, distance_steps.size(),
-                  pt_in_rect(mx, my, 255, 170, 450, 40), dragging_slider == 1);
+        // [1.1] Screen Resolution (Slider)
+        const std::size_t wres_idx = window_res_step_index();
+        const std::string res_lbl = i18n.str("video.screen_res") + ": " +
+            std::to_string(settings.window_width) + "X" + std::to_string(settings.window_height);
+        ui_slider_cell(renderer, ox + 184, oy + 82, 592, 32, res_lbl, 1,
+                       wres_idx, window_resolution_steps.size(),
+                       pt_in_rect(mx, my, ox + 184, oy + 82, 592, 32), dragging_slider == 11, false);
 
-#ifdef VOXGIE_HEADLESS_TEST
-        ui_button(renderer, 255, 215, 218, 40,
-                  i18n.str("settings.cpu_res") + " " + std::to_string(rw) + " X " + std::to_string(rh),
-                  1, UiBtnStyle::secondary, pt_in_rect(mx, my, 255, 215, 218, 40));
-        ui_button(renderer, 481, 215, 224, 40, cloud_mode_label(),
-                  1, UiBtnStyle::secondary, pt_in_rect(mx, my, 481, 215, 224, 40), settings.cloud_mode > 0);
-#else
-        ui_button(renderer, 255, 215, 450, 40, cloud_mode_label(),
-                  2, UiBtnStyle::secondary, pt_in_rect(mx, my, 255, 215, 450, 40), settings.cloud_mode > 0);
-#endif
-        ui_button(renderer, 255, 260, 450, 40,
-                  i18n.str(settings.fullscreen ? "settings.fullscreen_on" : "settings.fullscreen_off"),
-                  2, UiBtnStyle::secondary, pt_in_rect(mx, my, 255, 260, 450, 40), settings.fullscreen);
+        // [2.1] Fullscreen | [2.2] Borderless
+        ui_button(renderer, ox + 184, oy + 118, 290, 32,
+                  i18n.str("video.fullscreen") + ": " + i18n.str(settings.fullscreen ? "video.on" : "video.off"),
+                  1, UiBtnStyle::secondary, pt_in_rect(mx, my, ox + 184, oy + 118, 290, 32), settings.fullscreen);
+        ui_button(renderer, ox + 486, oy + 118, 290, 32,
+                  i18n.str("video.borderless") + ": " + i18n.str(settings.borderless ? "video.on" : "video.off"),
+                  1, UiBtnStyle::secondary, pt_in_rect(mx, my, ox + 486, oy + 118, 290, 32), settings.borderless);
 
-        text_fit(renderer, 260, 316, 445,
-                 i18n.str("settings.total_view") + " " + std::to_string(eff_total) + " " +
-                 i18n.str("settings.chunks") + " (" + std::to_string((eff_total * 16 + 5) / 10) + " M / " +
-                 i18n.str(eff_total > eff_native ? (settings.lod_distant_x2 ? "settings.smooth_lod_x2" : "settings.smooth_lod")
-                                                 : "settings.lod_off") + ")",
-                 1, {192, 226, 206, 255});
-        const int base_tot_dist = effective_total_distance(settings.distance, settings.total_distance, false);
-        auto tot_it = std::lower_bound(total_distance_steps.begin(), total_distance_steps.end(), base_tot_dist);
-        const std::size_t tot_index = tot_it == total_distance_steps.end()
+        // [3.1] Chunk Distance (Slider) | [3.2] LOD Distance (Slider)
+        auto d_it = std::find(distance_steps.begin(), distance_steps.end(), settings.distance);
+        const std::size_t d_idx = (d_it == distance_steps.end()) ? 0u : std::size_t(std::distance(distance_steps.begin(), d_it));
+        const std::string chunk_lbl = i18n.str("video.chunk_dist") + ": " + std::to_string(eff_native);
+        ui_slider_cell(renderer, ox + 184, oy + 154, 290, 32, chunk_lbl, 1,
+                       d_idx, distance_steps.size(),
+                       pt_in_rect(mx, my, ox + 184, oy + 154, 290, 32), dragging_slider == 1, false);
+
+        const int base_tot = effective_total_distance(settings.distance, settings.total_distance, false);
+        auto tot_it = std::lower_bound(total_distance_steps.begin(), total_distance_steps.end(), base_tot);
+        const std::size_t tot_idx = (tot_it == total_distance_steps.end())
             ? (total_distance_steps.size() - 1)
             : std::size_t(std::distance(total_distance_steps.begin(), tot_it));
-        ui_slider(renderer, 255, 336, 450, 40, 300, 380, tot_index, total_distance_steps.size(),
-                  pt_in_rect(mx, my, 255, 336, 450, 40), dragging_slider == 2);
+        const std::string lod_lbl = i18n.str("video.lod_dist") + ": " + std::to_string(eff_total);
+        ui_slider_cell(renderer, ox + 486, oy + 154, 290, 32, lod_lbl, 1,
+                       tot_idx, total_distance_steps.size(),
+                       pt_in_rect(mx, my, ox + 486, oy + 154, 290, 32), dragging_slider == 2, false);
 
-        text_fit(renderer, 260, 384, 445, i18n.str("settings.sliders_hint"), 1, {172, 202, 188, 255});
-        ui_button(renderer, 255, 405, 450, 40,
-                  i18n.str(settings.vsync ? "settings.vsync_on" : "settings.vsync_off"),
-                  2, UiBtnStyle::secondary, pt_in_rect(mx, my, 255, 405, 450, 40), settings.vsync);
-        ui_button(renderer, 255, 455, 450, 40, i18n.str("menu.back"), 2, UiBtnStyle::primary,
-                  pt_in_rect(mx, my, 255, 455, 450, 40));
-        if (!graphics_message.empty()) text_fit(renderer, 260, 506, 440, graphics_message, 1, {255, 190, 170, 255});
+        // [4.1] Lighting Quality | [4.2] View Bobbing
+        ui_button(renderer, ox + 184, oy + 190, 290, 32,
+                  i18n.str("video.lighting") + ": " + i18n.str(settings.lighting_quality > 0 ? "video.fancy" : "video.fast"),
+                  1, UiBtnStyle::secondary, pt_in_rect(mx, my, ox + 184, oy + 190, 290, 32), settings.lighting_quality > 0);
+        ui_button(renderer, ox + 486, oy + 190, 290, 32,
+                  i18n.str("video.view_bobbing") + ": " + i18n.str(settings.view_bobbing ? "video.on" : "video.off"),
+                  1, UiBtnStyle::secondary, pt_in_rect(mx, my, ox + 486, oy + 190, 290, 32), settings.view_bobbing);
+
+        // [5.1] UI Scale | [5.2] Entity Shadows
+        ui_button(renderer, ox + 184, oy + 226, 290, 32,
+                  i18n.str("video.ui_scale") + ": " + ui_scale_name(),
+                  1, UiBtnStyle::secondary, pt_in_rect(mx, my, ox + 184, oy + 226, 290, 32));
+        ui_button(renderer, ox + 486, oy + 226, 290, 32,
+                  i18n.str("video.entity_shadows") + ": " + entity_shadows_name(),
+                  1, UiBtnStyle::secondary, pt_in_rect(mx, my, ox + 486, oy + 226, 290, 32), settings.entity_shadows > 0);
+
+        // [6.1] Brightness (Slider) | [6.2] Contrast (Slider)
+        const double br_frac = double(std::clamp(settings.brightness_pct, 50, 150) - 50) / 100.0;
+        ui_slider_cell_frac(renderer, ox + 184, oy + 262, 290, 32,
+                            i18n.str("video.brightness") + ": " + std::to_string(settings.brightness_pct) + "%", 1,
+                            br_frac, pt_in_rect(mx, my, ox + 184, oy + 262, 290, 32), dragging_slider == 12, false);
+        const double ct_frac = double(std::clamp(settings.contrast_pct, 50, 150) - 50) / 100.0;
+        ui_slider_cell_frac(renderer, ox + 486, oy + 262, 290, 32,
+                            i18n.str("video.contrast") + ": " + std::to_string(settings.contrast_pct) + "%", 1,
+                            ct_frac, pt_in_rect(mx, my, ox + 486, oy + 262, 290, 32), dragging_slider == 13, false);
+
+        // [7.1] Dynamic FOV | [7.2] Max Framerate / VSync (Slider)
+        ui_button(renderer, ox + 184, oy + 298, 290, 32,
+                  i18n.str("video.dynamic_fov") + ": " + i18n.str(settings.dynamic_fov ? "video.on" : "video.off"),
+                  1, UiBtnStyle::secondary, pt_in_rect(mx, my, ox + 184, oy + 298, 290, 32), settings.dynamic_fov);
+        const std::size_t fps_idx = fps_slider_step_index();
+        std::string fps_val_str;
+        if (settings.vsync) fps_val_str = i18n.str("video.fps_vsync");
+        else if (settings.fps_cap <= 0) fps_val_str = i18n.str("video.fps_unlimited");
+        else fps_val_str = std::to_string(settings.fps_cap) + " FPS";
+        ui_slider_cell(renderer, ox + 486, oy + 298, 290, 32,
+                       i18n.str("video.fps_limit") + ": " + fps_val_str, 1,
+                       fps_idx, fps_slider_steps.size(),
+                       pt_in_rect(mx, my, ox + 486, oy + 298, 290, 32), dragging_slider == 14, false);
+
+        // [8.1] Shaders (LOCKED) | [8.2] Experimental Features
+        ui_button(renderer, ox + 184, oy + 334, 290, 32, i18n.str("video.shaders"), 1, UiBtnStyle::locked, false, false);
+        ui_button(renderer, ox + 486, oy + 334, 290, 32, i18n.str("video.experimental"), 1, UiBtnStyle::accent,
+                  pt_in_rect(mx, my, ox + 486, oy + 334, 290, 32));
+
+        // [9.1] Game Elements (LOCKED) | [9.2] Animation (LOCKED)
+        ui_button(renderer, ox + 184, oy + 370, 290, 32, i18n.str("video.game_elements"), 1, UiBtnStyle::locked, false, false);
+        ui_button(renderer, ox + 486, oy + 370, 290, 32, i18n.str("video.animation"), 1, UiBtnStyle::locked, false, false);
+
+        // [10.1] Done
+        ui_button(renderer, ox + 184, oy + 412, 592, 36, i18n.str("options.done"), 2, UiBtnStyle::primary,
+                  pt_in_rect(mx, my, ox + 184, oy + 412, 592, 36));
+        if (!graphics_message.empty()) text_fit(renderer, ox + 184, oy + 453, 592, graphics_message, 1, {255, 190, 170, 255});
     };
 
     auto draw_experimental_panel = [&](int mx, int my) {
+        const int ox = ui_ox, oy = ui_oy;
         const int eff_total = effective_total_distance(settings);
-        ui_panel(renderer, 225, 85, 510, 440, {18, 38, 48, 244}, {11, 23, 31, 250}, {112, 202, 248, 150});
-        text_fit(renderer, 255, 104, 450, i18n.str("exp.title"), 3, {214, 242, 255, 255});
-        text_fit(renderer, 255, 146, 450, i18n.str("exp.warning"), 1, {255, 208, 156, 255});
-        text_fit(renderer, 255, 166, 450, i18n.str("exp.toggle_hint"), 1, {182, 212, 198, 255});
-        ui_button(renderer, 255, 195, 450, 40,
+        ui_panel(renderer, ox + 225, oy + 65, 510, 420, {18, 38, 48, 244}, {11, 23, 31, 250}, {112, 202, 248, 150});
+        text_fit(renderer, ox + 255, oy + 84, 450, i18n.str("exp.title"), 2, {214, 242, 255, 255});
+        text_fit(renderer, ox + 255, oy + 120, 450, i18n.str("exp.warning"), 1, {255, 208, 156, 255});
+        text_fit(renderer, ox + 255, oy + 140, 450, i18n.str("exp.toggle_hint"), 1, {182, 212, 198, 255});
+        ui_button(renderer, ox + 255, oy + 168, 450, 40,
                   i18n.str(settings.lod_distant_x2 ? "exp.lod_x2_on" : "exp.lod_x2_off"),
                   2, settings.lod_distant_x2 ? UiBtnStyle::primary : UiBtnStyle::secondary,
-                  pt_in_rect(mx, my, 255, 195, 450, 40), settings.lod_distant_x2);
-        text_fit(renderer, 255, 252, 450, i18n.str("exp.desc1"), 1, {192, 224, 206, 255});
-        text_fit(renderer, 255, 270, 450, i18n.str("exp.desc2"), 1, {192, 224, 206, 255});
-        text_fit(renderer, 255, 298, 450,
+                  pt_in_rect(mx, my, ox + 255, oy + 168, 450, 40), settings.lod_distant_x2);
+        text_fit(renderer, ox + 255, oy + 220, 450, i18n.str("exp.desc1"), 1, {192, 224, 206, 255});
+        text_fit(renderer, ox + 255, oy + 238, 450, i18n.str("exp.desc2"), 1, {192, 224, 206, 255});
+        text_fit(renderer, ox + 255, oy + 262, 450,
                  i18n.str("exp.effective_view") + " " + std::to_string(eff_total) + " " +
                  i18n.str("settings.chunks") + " (" + std::to_string((eff_total * 16 + 5) / 10) + " M)",
                  1, {164, 240, 198, 255});
-        ui_button(renderer, 255, 455, 450, 40, i18n.str("exp.back_graphics"), 2, UiBtnStyle::primary,
-                  pt_in_rect(mx, my, 255, 455, 450, 40));
-        if (!graphics_message.empty()) text_fit(renderer, 260, 506, 440, graphics_message, 1, {255, 190, 170, 255});
+
+        ui_button(renderer, ox + 255, oy + 300, 450, 40, cloud_mode_label(),
+                  1, UiBtnStyle::secondary, pt_in_rect(mx, my, ox + 255, oy + 300, 450, 40), settings.cloud_mode > 0);
+
+        ui_button(renderer, ox + 255, oy + 420, 450, 40, i18n.str("exp.back_graphics"), 2, UiBtnStyle::primary,
+                  pt_in_rect(mx, my, ox + 255, oy + 420, 450, 40));
+        if (!graphics_message.empty()) text_fit(renderer, ox + 260, oy + 468, 440, graphics_message, 1, {255, 190, 170, 255});
     };
 
     auto draw_language_panel = [&](int mx, int my) {
-        ui_panel(renderer, 170, 86, 620, 402);
-        text_centered(renderer, 190, 580, 102, i18n.str("menu.select_language"), 2, {226, 246, 232, 255});
+        const int ox = ui_ox, oy = ui_oy;
+        ui_panel(renderer, ox + 200, oy + 76, 560, 382);
+        text_centered(renderer, ox + 220, 520, oy + 92, i18n.str("menu.select_language"), 2, {226, 246, 232, 255});
+
         const auto langs = i18n.available_languages(asset_paths.assets_dir, asset_paths.resolve_pack_dir(settings.resource_pack));
-        for (std::size_t i = 0; i < langs.size() && i < 6; ++i) {
-            const int bx = (i % 2 == 0) ? 190 : 490;
-            const int by = 136 + int(i / 2) * 58;
-            const bool active = (langs[i].code == settings.language);
-            ui_button(renderer, bx, by, 280, 46, langs[i].display_name, 2,
-                      active ? UiBtnStyle::primary : UiBtnStyle::secondary,
-                      pt_in_rect(mx, my, bx, by, 280, 46), active);
+        if (lang_scroll > 0 && lang_scroll + lang_visible_rows > langs.size()) {
+            lang_scroll = (langs.size() > lang_visible_rows) ? (langs.size() - lang_visible_rows) : 0;
         }
-        const std::string pack_disp = settings.resource_pack.empty() ? i18n.str("menu.pack_default") : settings.resource_pack;
-        ui_button(renderer, 190, 326, 580, 42, i18n.str("menu.resource_pack") + " " + pack_disp, 2, UiBtnStyle::accent,
-                  pt_in_rect(mx, my, 190, 326, 580, 42));
-        text_centered(renderer, 190, 580, 384,
-                      "ASSETS/ + RESOURCEPACKS/ (" + std::to_string(material_atlas.external_layers_loaded()) + "/" +
-                      std::to_string(texture_layers) + " PNG)", 1, {176, 218, 198, 255});
-        ui_button(renderer, 300, 430, 360, 40, i18n.str("options.done"), 2, UiBtnStyle::primary,
-                  pt_in_rect(mx, my, 300, 430, 360, 40));
+        rect(renderer, ox + 224, oy + 118, 474, 260, {10, 22, 27, 235});
+        rect_outline(renderer, ox + 224, oy + 118, 474, 260, {56, 98, 92, 185});
+        for (std::size_t r = 0; r < lang_visible_rows && (lang_scroll + r) < langs.size(); ++r) {
+            const std::size_t i = lang_scroll + r;
+            const int by = oy + 124 + int(r) * 42;
+            const bool active = (langs[i].code == settings.language);
+            ui_button(renderer, ox + 232, by, 458, 38, langs[i].display_name, 2,
+                      active ? UiBtnStyle::primary : UiBtnStyle::secondary,
+                      pt_in_rect(mx, my, ox + 232, by, 458, 38), active);
+        }
+        ui_button(renderer, ox + 704, oy + 124, 34, 38, "^", 2,
+                  lang_scroll > 0 ? UiBtnStyle::secondary : UiBtnStyle::locked,
+                  pt_in_rect(mx, my, ox + 704, oy + 124, 34, 38));
+        ui_button(renderer, ox + 704, oy + 336, 34, 38, "V", 2,
+                  (lang_scroll + lang_visible_rows < langs.size()) ? UiBtnStyle::secondary : UiBtnStyle::locked,
+                  pt_in_rect(mx, my, ox + 704, oy + 336, 34, 38));
+
+        // Bottom: ONLY the button returning to Settings menu
+        ui_button(renderer, ox + 260, oy + 394, 440, 40, i18n.str("menu.back"), 2, UiBtnStyle::primary,
+                  pt_in_rect(mx, my, ox + 260, oy + 394, 440, 40));
     };
 
     // Single shared options event processor used identically by both Main Menu and Pause Menu!
     auto handle_unified_options_event = [&](const SDL_Event& e, auto&& on_close_hub, auto&& on_close_lang) -> bool {
-        const bool any_open = options_hub || graphics || experimental || audio_open || controls_open || lang_in_pause;
+        const bool any_open = options_hub || graphics || experimental || audio_open || controls_open || lang_in_pause || logging_open;
         if (!any_open) return false;
+        const int ox = ui_ox, oy = ui_oy;
 
         if (controls_open && rebinding_action >= 0) {
+            auto& target_arr = (rebinding_slot == 1) ? settings.controls_alt : settings.controls;
             if (e.type == SDL_KEYDOWN && !e.key.repeat) {
-                if (e.key.keysym.sym != SDLK_ESCAPE) {
-                    settings.controls[static_cast<std::size_t>(rebinding_action)] = static_cast<std::int32_t>(e.key.keysym.sym);
-                    save_config();
+                const SDL_Keycode sym = e.key.keysym.sym;
+                if (sym == SDLK_ESCAPE) {
+                    rebinding_action = -1;
+                    rebinding_solo_mod = SDLK_UNKNOWN;
+                    return true;
                 }
+                if (sym == SDLK_DELETE || sym == SDLK_BACKSPACE) {
+                    target_arr[static_cast<std::size_t>(rebinding_action)] = 0;
+                    save_config();
+                    rebinding_action = -1;
+                    rebinding_solo_mod = SDLK_UNKNOWN;
+                    return true;
+                }
+                if (is_modifier_sym(sym)) {
+                    rebinding_solo_mod = sym;
+                    return true;
+                }
+                const Uint8* kb = SDL_GetKeyboardState(nullptr);
+                std::int32_t mods = current_kb_mod_bits(kb);
+                if (e.key.keysym.mod & KMOD_CTRL)  mods |= bind_mod_ctrl;
+                if (e.key.keysym.mod & KMOD_SHIFT) mods |= bind_mod_shift;
+                if (e.key.keysym.mod & KMOD_ALT)   mods |= bind_mod_alt;
+                target_arr[static_cast<std::size_t>(rebinding_action)] = encode_key_combo(static_cast<std::int32_t>(sym), mods);
+                save_config();
                 rebinding_action = -1;
+                rebinding_solo_mod = SDLK_UNKNOWN;
+                return true;
+            }
+            if (e.type == SDL_KEYUP && rebinding_solo_mod != SDLK_UNKNOWN && e.key.keysym.sym == rebinding_solo_mod) {
+                target_arr[static_cast<std::size_t>(rebinding_action)] = static_cast<std::int32_t>(rebinding_solo_mod);
+                save_config();
+                rebinding_action = -1;
+                rebinding_solo_mod = SDLK_UNKNOWN;
                 return true;
             }
             if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button >= 1 && e.button.button <= 5) {
-                settings.controls[static_cast<std::size_t>(rebinding_action)] = -static_cast<std::int32_t>(e.button.button);
+                const Uint8* kb = SDL_GetKeyboardState(nullptr);
+                const std::int32_t mods = current_kb_mod_bits(kb);
+                target_arr[static_cast<std::size_t>(rebinding_action)] = encode_mouse_combo(static_cast<int>(e.button.button), mods);
                 save_config();
                 rebinding_action = -1;
+                rebinding_solo_mod = SDLK_UNKNOWN;
                 return true;
             }
         }
 
-        if (controls_open && e.type == SDL_MOUSEWHEEL) {
+        if (e.type == SDL_MOUSEWHEEL) {
             const int dy = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
-            if (dy > 0 && controls_scroll > 0) --controls_scroll;
-            else if (dy < 0 && controls_scroll + controls_visible_rows < control_action_count) ++controls_scroll;
-            return true;
+            if (controls_open) {
+                if (dy > 0 && controls_scroll > 0) --controls_scroll;
+                else if (dy < 0 && controls_scroll + controls_visible_rows < control_action_count) ++controls_scroll;
+                return true;
+            }
+            if (lang_in_pause) {
+                const auto langs = i18n.available_languages(asset_paths.assets_dir, asset_paths.resolve_pack_dir(settings.resource_pack));
+                if (dy > 0 && lang_scroll > 0) --lang_scroll;
+                else if (dy < 0 && lang_scroll + lang_visible_rows < langs.size()) ++lang_scroll;
+                return true;
+            }
         }
 
         if (dragging_slider && e.type == SDL_MOUSEMOTION) {
-            const float mx = float(e.motion.x);
-            if (dragging_slider == 1 && graphics && !experimental) set_distance_from_x(mx);
-            else if (dragging_slider == 2 && graphics && !experimental) set_total_distance_from_x(mx);
-            else if (dragging_slider == 3 && controls_open) set_sensitivity_from_x(mx);
-            else if (dragging_slider >= 4 && dragging_slider <= 8 && audio_open) set_audio_slider_from_x(dragging_slider, mx);
+            update_slider_by_id(dragging_slider, float(e.motion.x));
             return true;
         }
 
         if (dragging_slider && e.type == SDL_MOUSEBUTTONUP && e.button.button == SDL_BUTTON_LEFT) {
-            const float mx = float(e.button.x);
-            if (dragging_slider == 1 && graphics && !experimental) set_distance_from_x(mx);
-            else if (dragging_slider == 2 && graphics && !experimental) set_total_distance_from_x(mx);
-            else if (dragging_slider == 3 && controls_open) set_sensitivity_from_x(mx);
-            else if (dragging_slider >= 4 && dragging_slider <= 8 && audio_open) set_audio_slider_from_x(dragging_slider, mx);
+            const int finished_id = dragging_slider;
+            update_slider_by_id(finished_id, float(e.button.x));
             dragging_slider = 0;
+            if (finished_id == 11) apply_window_mode_and_size();
+            else if (finished_id == 14) commit_vsync_change_if_needed(vsync_before_drag);
             save_config();
             return true;
         }
@@ -847,19 +1203,34 @@ int main(int argc, char** argv) {
         if (e.type == SDL_KEYDOWN && !e.key.repeat) {
             const auto key = e.key.keysym.sym;
             if (key == SDLK_ESCAPE) {
-                if (dragging_slider) { dragging_slider = 0; save_config(); }
+                if (dragging_slider) {
+                    const int finished_id = dragging_slider;
+                    dragging_slider = 0;
+                    if (finished_id == 11) apply_window_mode_and_size();
+                    else if (finished_id == 14) commit_vsync_change_if_needed(vsync_before_drag);
+                    save_config();
+                }
                 rebinding_action = -1;
+                rebinding_solo_mod = SDLK_UNKNOWN;
                 audio_engine.play_ui(WorldSoundEffect::ui_back, 0.55f);
                 if (experimental) experimental = false;
                 else if (graphics) { graphics = false; options_hub = true; }
                 else if (audio_open) { audio_open = false; options_hub = true; }
                 else if (controls_open) { controls_open = false; options_hub = true; }
+                else if (logging_open) { logging_open = false; options_hub = true; }
                 else if (lang_in_pause) { lang_in_pause = false; on_close_lang(); }
-                else if (options_hub) { options_hub = false; on_close_hub(); }
+                else if (options_hub) { save_config(); options_hub = false; on_close_hub(); }
+                return true;
+            }
+            if (lang_in_pause) {
+                const auto langs = i18n.available_languages(asset_paths.assets_dir, asset_paths.resolve_pack_dir(settings.resource_pack));
+                if (key == SDLK_UP && lang_scroll > 0) --lang_scroll;
+                else if (key == SDLK_DOWN && lang_scroll + lang_visible_rows < langs.size()) ++lang_scroll;
                 return true;
             }
             if (experimental) {
                 if (key == SDLK_x) set_lod_distant_x2();
+                else if (key == SDLK_c) step_cloud_mode();
                 return true;
             }
             if (graphics) {
@@ -877,78 +1248,245 @@ int main(int argc, char** argv) {
             return true;
         }
 
+        if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_RIGHT && controls_open && rebinding_action < 0) {
+            const int rx = e.button.x - ox, ry = e.button.y - oy;
+            if (ry >= 155 && ry < 395 && ((ry - 155) % 40) < 36) {
+                const std::size_t row = static_cast<std::size_t>((ry - 155) / 40);
+                if (controls_scroll + row < control_action_count) {
+                    if (rx >= 434 && rx < 584) {
+                        settings.controls[controls_scroll + row] = 0;
+                        audio_engine.play_ui(WorldSoundEffect::ui_back, 0.50f);
+                        save_config();
+                        return true;
+                    } else if (rx >= 592 && rx < 742) {
+                        settings.controls_alt[controls_scroll + row] = 0;
+                        audio_engine.play_ui(WorldSoundEffect::ui_back, 0.50f);
+                        save_config();
+                        return true;
+                    }
+                }
+            }
+        }
+
         if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT) {
             const float mx = float(e.button.x), my = float(e.button.y);
-            const int imx = int(mx), imy = int(my);
-            audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
-            if (experimental && mx >= 255 && mx <= 705) {
-                if (my >= 195 && my < 235) set_lod_distant_x2();
-                else if (my >= 455 && my < 495) experimental = false;
-            } else if (graphics && mx >= 255 && mx <= 705) {
-                if (mx >= 485 && my >= 96 && my < 132) { dragging_slider = 0; experimental = true; }
-                else if (my >= 170 && my < 210) { set_distance_from_x(mx); dragging_slider = 1; }
-#ifdef VOXGIE_HEADLESS_TEST
-                else if (my >= 215 && my < 255 && mx <= 473) set_quality();
-                else if (my >= 215 && my < 255 && mx >= 481) step_cloud_mode();
-#else
-                else if (my >= 215 && my < 255) step_cloud_mode();
-#endif
-                else if (my >= 260 && my < 300) set_fullscreen();
-                else if (my >= 336 && my < 376) { set_total_distance_from_x(mx); dragging_slider = 2; }
-                else if (my >= 405 && my < 445) set_vsync();
-                else if (my >= 455 && my < 495) { graphics = false; options_hub = true; }
-            } else if (audio_open) {
-                if (imx >= 190 && imx <= 770) {
-                    if (imy >= 113 && imy < 145) { dragging_slider = 4; set_audio_slider_from_x(4, mx); }
-                    else if (imy >= 167 && imy < 199) { dragging_slider = 5; set_audio_slider_from_x(5, mx); }
-                    else if (imy >= 221 && imy < 253) { dragging_slider = 6; set_audio_slider_from_x(6, mx); }
-                    else if (imy >= 275 && imy < 307) { dragging_slider = 7; set_audio_slider_from_x(7, mx); }
-                    else if (imy >= 329 && imy < 361) { dragging_slider = 8; set_audio_slider_from_x(8, mx); }
+            const int rx = int(mx) - ox, ry = int(my) - oy;
+            if (experimental) {
+                if (rx >= 255 && rx <= 705) {
+                    if (ry >= 168 && ry < 208) { audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f); set_lod_distant_x2(); }
+                    else if (ry >= 300 && ry < 340) { audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f); step_cloud_mode(); }
+                    else if (ry >= 420 && ry < 460) { audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f); experimental = false; }
                 }
-                if (imy >= 446 && imy < 484) {
-                    if (imx >= 184 && imx <= 390) play_3d_sound_preview();
-                    else if (imx >= 400 && imx <= 572) { settings.reset_audio(); sync_audio_volumes(); save_config(); }
-                    else if (imx >= 582 && imx <= 776) { dragging_slider = 0; save_config(); audio_open = false; options_hub = true; }
+            } else if (graphics) {
+                if (rx >= 184 && rx <= 776 && ry >= 82 && ry < 114) {
+                    audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                    dragging_slider = 11; update_slider_by_id(11, mx);
+                } else if (ry >= 118 && ry < 150) {
+                    if (rx >= 184 && rx < 474) { audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f); set_fullscreen(); }
+                    else if (rx >= 486 && rx <= 776) { audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f); toggle_borderless(); }
+                } else if (ry >= 154 && ry < 186) {
+                    if (rx >= 184 && rx < 474) { audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f); dragging_slider = 1; update_slider_by_id(1, mx); }
+                    else if (rx >= 486 && rx <= 776) { audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f); dragging_slider = 2; update_slider_by_id(2, mx); }
+                } else if (ry >= 190 && ry < 222) {
+                    if (rx >= 184 && rx < 474) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                        settings.lighting_quality = (settings.lighting_quality > 0) ? 0 : 1;
+                        save_config();
+                    } else if (rx >= 486 && rx <= 776) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                        settings.view_bobbing = !settings.view_bobbing;
+                        save_config();
+                    }
+                } else if (ry >= 226 && ry < 258) {
+                    if (rx >= 184 && rx < 474) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                        settings.ui_scale = (std::clamp(settings.ui_scale, 0, 3) + 1) % 4;
+                        apply_ui_scale();
+                        save_config();
+                    } else if (rx >= 486 && rx <= 776) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                        settings.entity_shadows = (std::clamp(settings.entity_shadows, 0, 2) + 1) % 3;
+                        save_config();
+                    }
+                } else if (ry >= 262 && ry < 294) {
+                    if (rx >= 184 && rx < 474) { audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f); dragging_slider = 12; update_slider_by_id(12, mx); }
+                    else if (rx >= 486 && rx <= 776) { audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f); dragging_slider = 13; update_slider_by_id(13, mx); }
+                } else if (ry >= 298 && ry < 330) {
+                    if (rx >= 184 && rx < 474) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                        settings.dynamic_fov = !settings.dynamic_fov;
+                        save_config();
+                    } else if (rx >= 486 && rx <= 776) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                        vsync_before_drag = settings.vsync;
+                        dragging_slider = 14; update_slider_by_id(14, mx);
+                    }
+                } else if (ry >= 334 && ry < 366) {
+                    // [8.1] Shaders is LOCKED; [8.2] Experimental Features opens submenu
+                    if (rx >= 486 && rx <= 776) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                        dragging_slider = 0; experimental = true;
+                    }
+                } else if (ry >= 412 && ry < 448 && rx >= 184 && rx <= 776) {
+                    audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                    save_config();
+                    graphics = false; options_hub = true;
+                }
+            } else if (audio_open) {
+                if (rx >= 184 && rx <= 776 && ry >= 140 && ry < 178) {
+                    audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                    dragging_slider = 4; update_slider_by_id(4, mx);
+                } else if (ry >= 188 && ry < 226) {
+                    // [2.1] Music | [2.2] Weather is LOCKED
+                    if (rx >= 184 && rx < 474) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                        dragging_slider = 5; update_slider_by_id(5, mx);
+                    }
+                } else if (ry >= 236 && ry < 274) {
+                    if (rx >= 184 && rx < 474) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                        dragging_slider = 6; update_slider_by_id(6, mx);
+                    } else if (rx >= 486 && rx <= 776) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                        dragging_slider = 7; update_slider_by_id(7, mx);
+                    }
+                } else if (ry >= 284 && ry < 322) {
+                    // [4.1] Entities is LOCKED | [4.2] Players
+                    if (rx >= 486 && rx <= 776) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                        dragging_slider = 8; update_slider_by_id(8, mx);
+                    }
+                } else if (ry >= 342 && ry < 382 && rx >= 184 && rx <= 776) {
+                    audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                    dragging_slider = 0; save_config(); audio_open = false; options_hub = true;
                 }
             } else if (controls_open) {
-                if (imx >= 190 && imx <= 770 && imy >= 126 && imy < 160) {
-                    set_sensitivity_from_x(mx); dragging_slider = 3;
-                } else if (imx >= 516 && imx <= 726 && imy >= 174 && imy < 426) {
-                    const std::size_t row = static_cast<std::size_t>((imy - 174) / 42);
-                    if (((imy - 174) % 42) < 36 && controls_scroll + row < control_action_count) {
-                        rebinding_action = static_cast<int>(controls_scroll + row);
+                if (ry >= 92 && ry < 128) {
+                    if (rx >= 172 && rx < 484) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                        dragging_slider = 3; update_slider_by_id(3, mx);
+                    } else if (rx >= 496 && rx <= 788) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                        settings.mouse_invert_y = !settings.mouse_invert_y;
+                        save_config();
                     }
-                } else if (imx >= 746 && imx <= 782) {
-                    if (imy >= 174 && imy < 214 && controls_scroll > 0) --controls_scroll;
-                    else if (imy >= 388 && imy < 428 && controls_scroll + controls_visible_rows < control_action_count) ++controls_scroll;
-                } else if (imy >= 454 && imy < 492) {
-                    if (imx >= 184 && imx <= 470) { settings.reset_controls(); save_config(); rebinding_action = -1; }
-                    else if (imx >= 486 && imx <= 782) { rebinding_action = -1; controls_open = false; options_hub = true; }
+                } else if (ry >= 155 && ry < 395 && ((ry - 155) % 40) < 36) {
+                    const std::size_t row = static_cast<std::size_t>((ry - 155) / 40);
+                    if (controls_scroll + row < control_action_count) {
+                        if (rx >= 434 && rx < 584) {
+                            audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                            rebinding_action = static_cast<int>(controls_scroll + row);
+                            rebinding_slot = 0;
+                            rebinding_solo_mod = SDLK_UNKNOWN;
+                        } else if (rx >= 592 && rx < 742) {
+                            audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                            rebinding_action = static_cast<int>(controls_scroll + row);
+                            rebinding_slot = 1;
+                            rebinding_solo_mod = SDLK_UNKNOWN;
+                        }
+                    }
+                } else if (rx >= 756 && rx <= 788) {
+                    if (ry >= 155 && ry < 193 && controls_scroll > 0) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f); --controls_scroll;
+                    } else if (ry >= 357 && ry < 395 && controls_scroll + controls_visible_rows < control_action_count) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f); ++controls_scroll;
+                    }
+                } else if (ry >= 428 && ry < 466) {
+                    if (rx >= 172 && rx <= 468) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                        settings.reset_controls(); save_config();
+                        rebinding_action = -1; rebinding_solo_mod = SDLK_UNKNOWN;
+                    } else if (rx >= 484 && rx <= 788) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                        rebinding_action = -1; rebinding_solo_mod = SDLK_UNKNOWN;
+                        controls_open = false; options_hub = true;
+                    }
+                }
+            } else if (logging_open) {
+                if (rx >= 230 && rx <= 730) {
+                    if (ry >= 114 && ry < 152) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                        settings.log_enabled = !settings.log_enabled;
+                        sync_logging_settings();
+                        save_config();
+                    } else if (settings.log_enabled && ry >= 164 && ry < 374 && ((ry - 164) % 42) < 36) {
+                        static constexpr std::array<std::uint32_t, 5> kBits{{
+                            log_cat_system, log_cat_perf, log_cat_network, log_cat_world, log_cat_errors
+                        }};
+                        const std::size_t ci = static_cast<std::size_t>((ry - 164) / 42);
+                        if (ci < kBits.size()) {
+                            audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                            settings.log_categories ^= kBits[ci];
+                            sync_logging_settings();
+                            save_config();
+                        }
+                    } else if (ry >= 388 && ry < 428) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                        sync_logging_settings();
+                        save_config();
+                        logging_open = false; options_hub = true;
+                    }
                 }
             } else if (lang_in_pause) {
                 const auto langs = i18n.available_languages(asset_paths.assets_dir, asset_paths.resolve_pack_dir(settings.resource_pack));
-                for (std::size_t i = 0; i < langs.size() && i < 6; ++i) {
-                    const int bx = (i % 2 == 0) ? 190 : 490;
-                    const int by = 136 + int(i / 2) * 58;
-                    if (imx >= bx && imx <= bx + 280 && imy >= by && imy < by + 46) {
-                        settings.language = langs[i].code;
+                if (rx >= 232 && rx <= 690 && ry >= 124 && ry < 376 && ((ry - 124) % 42) < 38) {
+                    const std::size_t r = static_cast<std::size_t>((ry - 124) / 42);
+                    if (lang_scroll + r < langs.size()) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                        settings.language = langs[lang_scroll + r].code;
                         reload_assets_and_lang(gl_scene.get());
                         save_config();
                     }
-                }
-                if (imx >= 190 && imx <= 770 && imy >= 326 && imy < 368) {
-                    cycle_resource_pack();
-                } else if (imx >= 300 && imx <= 660 && imy >= 430 && imy < 470) {
+                } else if (rx >= 704 && rx <= 738) {
+                    if (ry >= 124 && ry < 162 && lang_scroll > 0) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f); --lang_scroll;
+                    } else if (ry >= 336 && ry < 374 && lang_scroll + lang_visible_rows < langs.size()) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f); ++lang_scroll;
+                    }
+                } else if (rx >= 260 && rx <= 700 && ry >= 394 && ry < 434) {
+                    audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
                     lang_in_pause = false;
                     on_close_lang();
                 }
-            } else if (options_hub && imx >= 260 && imx <= 700) {
-                constexpr int top_y = 102;
-                if (imy >= top_y + 74 && imy < top_y + 114) { options_hub = false; graphics = true; }
-                else if (imy >= top_y + 122 && imy < top_y + 162) { options_hub = false; audio_open = true; }
-                else if (imy >= top_y + 170 && imy < top_y + 210) { options_hub = false; rebinding_action = -1; controls_scroll = 0; controls_open = true; }
-                else if (imy >= top_y + 218 && imy < top_y + 258) { options_hub = false; lang_in_pause = true; }
-                else if (imy >= top_y + 270 && imy < top_y + 312) { options_hub = false; on_close_hub(); }
+            } else if (options_hub) {
+                // [1.1] FOV slider | [1.2] Online (LOCKED)
+                if (ry >= 134 && ry < 172 && rx >= 210 && rx < 474) {
+                    audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                    dragging_slider = 10; update_slider_by_id(10, mx);
+                } else if (ry >= 204 && ry < 242) {
+                    // [3.1] Graphics | [3.2] Music & Sounds
+                    if (rx >= 210 && rx < 474) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                        options_hub = false; graphics = true;
+                    } else if (rx >= 486 && rx <= 750) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                        options_hub = false; audio_open = true;
+                    }
+                } else if (ry >= 250 && ry < 288) {
+                    // [4.1] Language | [4.2] Controls
+                    if (rx >= 210 && rx < 474) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                        options_hub = false; lang_scroll = 0; lang_in_pause = true;
+                    } else if (rx >= 486 && rx <= 750) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                        options_hub = false; rebinding_action = -1; rebinding_solo_mod = SDLK_UNKNOWN; controls_scroll = 0; controls_open = true;
+                    }
+                } else if (ry >= 296 && ry < 334) {
+                    // [5.1] Resource Packs is LOCKED | [5.2] Logging Settings
+                    if (rx >= 486 && rx <= 750) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                        options_hub = false; logging_open = true;
+                    }
+                } else if (ry >= 352 && ry < 392 && rx >= 210 && rx <= 750) {
+                    // [6.1] Apply Settings
+                    audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                    sync_logging_settings();
+                    sync_audio_volumes();
+                    apply_window_mode_and_size();
+                    save_config();
+                    options_hub = false;
+                    on_close_hub();
+                }
             }
             return true;
         }
@@ -956,12 +1494,13 @@ int main(int argc, char** argv) {
     };
 
     auto draw_unified_options = [&](int mx, int my) -> bool {
-        if (experimental) { draw_experimental_panel(mx, my); return true; }
-        if (graphics) { draw_video_panel(mx, my); return true; }
-        if (audio_open) { draw_audio_panel(mx, my); return true; }
+        if (experimental)  { draw_experimental_panel(mx, my); return true; }
+        if (graphics)      { draw_video_panel(mx, my); return true; }
+        if (audio_open)    { draw_audio_panel(mx, my); return true; }
         if (controls_open) { draw_controls_panel(mx, my); return true; }
+        if (logging_open)  { draw_logging_panel(mx, my); return true; }
         if (lang_in_pause) { draw_language_panel(mx, my); return true; }
-        if (options_hub) { draw_options_hub_panel(mx, my, 102); return true; }
+        if (options_hub)   { draw_options_hub_panel(mx, my); return true; }
         return false;
     };
 
@@ -1048,10 +1587,10 @@ int main(int argc, char** argv) {
                     // Exercise Language menu (Chinese -> Zoomer -> English), Unlimited Worlds browser,
                     // locked Custom card rejection, automatic random seed, and Islands generator creation!
                     if(menu_stage==0 && elapsed>120) {click(480,476);++menu_stage;} // Main -> Language
-                    else if(menu_stage==1 && elapsed>240) {click(330,275);++menu_stage;} // Select Chinese (zh)
-                    else if(menu_stage==2 && elapsed>360) {click(630,275);++menu_stage;} // Select Zoomer
-                    else if(menu_stage==3 && elapsed>480) {click(330,158);++menu_stage;} // Select English
-                    else if(menu_stage==4 && elapsed>600) {click(480,450);++menu_stage;} // Back to Main
+                    else if(menu_stage==1 && elapsed>240) {click(480,311);++menu_stage;} // Select Chinese (zh)
+                    else if(menu_stage==2 && elapsed>360) {click(480,353);++menu_stage;} // Select Zoomer
+                    else if(menu_stage==3 && elapsed>480) {click(480,185);++menu_stage;} // Select English
+                    else if(menu_stage==4 && elapsed>600) {click(480,414);++menu_stage;} // Back to Main
                     else if(menu_stage==5 && elapsed>720) {click(480,240);++menu_stage;} // Main -> Worlds
                     else if(menu_stage==6 && elapsed>840) {click(535,426);++menu_stage;} // Worlds -> Create World
                     else if(menu_stage==7 && elapsed>940) {click(480,325);++menu_stage;} // Click locked Custom card (must remain Realistic!)
@@ -1073,20 +1612,52 @@ int main(int argc, char** argv) {
                     else if(menu_stage==3 && elapsed>600) {click(480,240);++menu_stage;}
                 } else if(experimental_smoke) {
                     if(menu_stage==0 && elapsed>120) {click(480,360);++menu_stage;}      // Home -> Options Hub
-                    else if(menu_stage==1 && elapsed>240) {click(480,196);++menu_stage;} // Options Hub -> Video
-                    else if(menu_stage==2 && elapsed>360) {click(595,114);++menu_stage;} // Video -> Experimental
-                    else if(menu_stage==3 && elapsed>480) {click(480,215);++menu_stage;} // Toggle LOD X2
-                    else if(menu_stage==4 && elapsed>600) {click(480,475);++menu_stage;} // Experimental -> Video
-                    else if(menu_stage==5 && elapsed>720) {click(480,475);++menu_stage;} // Video -> Options Hub
-                    else if(menu_stage==6 && elapsed>840) {click(480,392);++menu_stage;} // Options Hub -> Home
+                    else if(menu_stage==1 && elapsed>240) {click(342,223);++menu_stage;} // Options Hub [3.1] -> Video
+                    else if(menu_stage==2 && elapsed>360) {click(630,350);++menu_stage;} // Video [8.2] -> Experimental
+                    else if(menu_stage==3 && elapsed>480) {click(480,188);++menu_stage;} // Toggle LOD X2
+                    else if(menu_stage==4 && elapsed>600) {click(480,440);++menu_stage;} // Experimental -> Video
+                    else if(menu_stage==5 && elapsed>720) {click(480,430);++menu_stage;} // Video [10.1] -> Options Hub
+                    else if(menu_stage==6 && elapsed>840) {click(480,372);++menu_stage;} // Options Hub [6.1] -> Home
                     else if(menu_stage==7 && elapsed>960) {click(480,240);++menu_stage;} // Home -> Singleplayer
                 } else if(menu_smoke) {
-                    if(menu_stage==0 && elapsed>150) {click(480,360);++menu_stage;}      // Home -> Options Hub
-                    else if(menu_stage==1 && elapsed>300) {click(480,196);++menu_stage;} // Options Hub -> Video
-                    else if(menu_stage==2 && elapsed>420) {click(590,235);++menu_stage;} // Video -> Cycle Cloud Mode (3 -> 0)
-                    else if(menu_stage==3 && elapsed>540) {click(480,475);++menu_stage;} // Video -> Options Hub
-                    else if(menu_stage==4 && elapsed>660) {click(480,392);++menu_stage;} // Options Hub -> Home
-                    else if(menu_stage==5 && elapsed>780) {click(480,240);++menu_stage;} // Home -> Singleplayer
+                    auto click_up=[&](int x,int y){
+                        click(x,y);
+                        SDL_Event up{};up.type=SDL_MOUSEBUTTONUP;up.button.button=SDL_BUTTON_LEFT;up.button.windowID=SDL_GetWindowID(win);
+                        SDL_RenderLogicalToWindow(renderer,float(x),float(y),&up.button.x,&up.button.y);SDL_PushEvent(&up);
+                    };
+                    if(menu_stage==0 && elapsed>80)        {click(480,360);++menu_stage;}       // Home -> Options Hub
+                    else if(menu_stage==1 && elapsed>130)  {click_up(468,153);++menu_stage;}    // Options Hub [1.1] FOV -> 110
+                    else if(menu_stage==2 && elapsed>180)  {click(618,153);++menu_stage;}       // Options Hub [1.2] Online LOCKED (no-op)
+                    else if(menu_stage==3 && elapsed>230)  {click(342,223);++menu_stage;}       // Options Hub [3.1] -> Video
+                    else if(menu_stage==4 && elapsed>280)  {click(329,206);++menu_stage;}       // Video [4.1] Lighting -> Fast (0)
+                    else if(menu_stage==5 && elapsed>330)  {click(631,206);++menu_stage;}       // Video [4.2] View Bobbing -> Off (0)
+                    else if(menu_stage==6 && elapsed>380)  {click(631,242);++menu_stage;}       // Video [5.2] Entity Shadows -> Off (0)
+                    else if(menu_stage==7 && elapsed>430)  {click(329,350);++menu_stage;}       // Video [8.1] Shaders LOCKED (no-op)
+                    else if(menu_stage==8 && elapsed>480)  {click(630,350);++menu_stage;}       // Video [8.2] -> Experimental
+                    else if(menu_stage==9 && elapsed>530)  {click(480,320);++menu_stage;}       // Experimental -> Cloud Mode (3 -> 0)
+                    else if(menu_stage==10 && elapsed>580) {click(480,440);++menu_stage;}       // Experimental -> Video
+                    else if(menu_stage==11 && elapsed>630) {click(480,430);++menu_stage;}       // Video [10.1] -> Options Hub
+                    else if(menu_stage==12 && elapsed>680) {click(618,223);++menu_stage;}       // Options Hub [3.2] -> Sounds
+                    else if(menu_stage==13 && elapsed>730) {click_up(631,206);++menu_stage;}    // Sounds [2.2] Weather LOCKED (no-op)
+                    else if(menu_stage==14 && elapsed>780) {click_up(550,302);++menu_stage;}    // Sounds [4.2] Players -> ~20%
+                    else if(menu_stage==15 && elapsed>830) {click(480,362);++menu_stage;}       // Sounds [5.1] -> Options Hub
+                    else if(menu_stage==16 && elapsed>880) {click(342,269);++menu_stage;}       // Options Hub [4.1] -> Language
+                    else if(menu_stage==17 && elapsed>930) {click(460,311);++menu_stage;}       // Language -> select 'ru'
+                    else if(menu_stage==18 && elapsed>980) {click(480,414);++menu_stage;}       // Language -> Back to Settings
+                    else if(menu_stage==19 && elapsed>1030){click(618,269);++menu_stage;}       // Options Hub [4.2] -> Controls
+                    else if(menu_stage==20 && elapsed>1080){click(642,110);++menu_stage;}       // Controls -> Mouse Invert Y -> On
+                    else if(menu_stage==21 && elapsed>1130){click(667,173);++menu_stage;}       // Controls -> Alt slot for Forward
+                    else if(menu_stage==22 && elapsed>1180){
+                        SDL_Event kd{};kd.type=SDL_KEYDOWN;kd.key.keysym.sym=SDLK_UP;kd.key.keysym.mod=KMOD_LCTRL;SDL_PushEvent(&kd);
+                        ++menu_stage;
+                    }
+                    else if(menu_stage==23 && elapsed>1230){click(636,447);++menu_stage;}       // Controls -> Done
+                    else if(menu_stage==24 && elapsed>1280){click(342,315);++menu_stage;}       // Options Hub [5.1] Resource Packs LOCKED (no-op)
+                    else if(menu_stage==25 && elapsed>1330){click(618,315);++menu_stage;}       // Options Hub [5.2] -> Logging Settings
+                    else if(menu_stage==26 && elapsed>1380){click(480,224);++menu_stage;}       // Logging -> Toggle Perf category off
+                    else if(menu_stage==27 && elapsed>1430){click(480,408);++menu_stage;}       // Logging -> Done
+                    else if(menu_stage==28 && elapsed>1480){click(480,372);++menu_stage;}       // Options Hub [6.1] -> Apply Settings
+                    else if(menu_stage==29 && elapsed>1530){click(480,240);++menu_stage;}       // Home -> Singleplayer
                 } else {
                     if(menu_stage==0 && elapsed>200) {click(480,300);++menu_stage;}
                     else if(menu_stage==1 && !found.empty()) {click(480,268);++menu_stage;}
@@ -1117,6 +1688,7 @@ int main(int argc, char** argv) {
             SDL_Event e;
             while(SDL_PollEvent(&e)) {
                 if(e.type==SDL_QUIT) running=false;
+                if(e.type==SDL_WINDOWEVENT && e.window.event==SDL_WINDOWEVENT_SIZE_CHANGED) apply_ui_scale();
                 if(e.type==SDL_MOUSEMOTION) { menu_mx=e.motion.x; menu_my=e.motion.y; }
                 if(page==Menu::options && handle_unified_options_event(
                         e,
@@ -1200,7 +1772,7 @@ int main(int argc, char** argv) {
                     else if(page==Menu::servers && key==SDLK_RETURN) select_address(address);
                 }
                 if(e.type==SDL_MOUSEBUTTONDOWN && e.button.button==SDL_BUTTON_LEFT) {
-                    int x=e.button.x, y=e.button.y;
+                    int x=e.button.x - ui_ox, y=e.button.y - ui_oy;
                     audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
                     if(page==Menu::home) {
                         if(x>=260 && x<=740 && y>=18 && y<118) {
@@ -1218,7 +1790,7 @@ int main(int argc, char** argv) {
                                 finish_nickname();
                                 lang_opened_from_home = false;
                                 options_hub = true;
-                                graphics = experimental = audio_open = controls_open = lang_in_pause = false;
+                                graphics = experimental = audio_open = controls_open = lang_in_pause = logging_open = false;
                                 dragging_slider = 0;
                                 rebinding_action = -1;
                                 page = Menu::options;
@@ -1227,7 +1799,8 @@ int main(int argc, char** argv) {
                             else if(y>=456 && y<496) {
                                 finish_nickname();
                                 lang_opened_from_home = true;
-                                options_hub = graphics = experimental = audio_open = controls_open = false;
+                                options_hub = graphics = experimental = audio_open = controls_open = logging_open = false;
+                                lang_scroll = 0;
                                 lang_in_pause = true;
                                 dragging_slider = 0;
                                 rebinding_action = -1;
@@ -1327,151 +1900,152 @@ int main(int argc, char** argv) {
             const double menu_t = std::chrono::duration<double>(Clock::now() - menu_start).count();
             draw_menu_backdrop(renderer, menu_t);
             const std::string_view active_splash = pick_splash(settings.language, splash_idx);
-            draw_voxgie_hero(renderer, (page == Menu::home) ? 30 : 20, menu_t, active_splash, page == Menu::home);
+            draw_voxgie_hero(renderer, std::max(4, ui_oy + ((page == Menu::home) ? 30 : 20)), menu_t, active_splash, page == Menu::home);
+            const int rmx = menu_mx - ui_ox, rmy = menu_my - ui_oy;
 
             if(page==Menu::home) {
-                ui_panel(renderer, 274, 122, 412, 386);
-                text_centered(renderer, 284, 392, 136, i18n.str("menu.subtitle"), 2, {194, 232, 210, 255});
-                hgrad_rect(renderer, 304, 158, 176, 1, {96, 185, 148, 0}, {126, 224, 178, 130});
-                hgrad_rect(renderer, 480, 158, 176, 1, {126, 224, 178, 130}, {96, 185, 148, 0});
+                ui_panel(renderer, ui_ox + 274, ui_oy + 122, 412, 386);
+                text_centered(renderer, ui_ox + 284, 392, ui_oy + 136, i18n.str("menu.subtitle"), 2, {194, 232, 210, 255});
+                hgrad_rect(renderer, ui_ox + 304, ui_oy + 158, 176, 1, {96, 185, 148, 0}, {126, 224, 178, 130});
+                hgrad_rect(renderer, ui_ox + 480, ui_oy + 158, 176, 1, {126, 224, 178, 130}, {96, 185, 148, 0});
 
                 const std::string nick_label = i18n.str("menu.nick") + " " +
                     (settings.nickname.empty() ? i18n.str("menu.nick_auto") : settings.nickname) +
                     (editing_nickname ? "_" : "");
-                ui_button(renderer, 300, 170, 360, 40, nick_label, 2, UiBtnStyle::input,
-                          pt_in_rect(menu_mx, menu_my, 300, 170, 360, 40), editing_nickname);
+                ui_button(renderer, ui_ox + 300, ui_oy + 170, 360, 40, nick_label, 2, UiBtnStyle::input,
+                          pt_in_rect(rmx, rmy, 300, 170, 360, 40), editing_nickname);
 
-                ui_button(renderer, 300, 220, 360, 40, i18n.str("menu.singleplayer"), 2, UiBtnStyle::primary,
-                          pt_in_rect(menu_mx, menu_my, 300, 220, 360, 40));
-                ui_button(renderer, 300, 280, 360, 40, i18n.str("menu.servers"), 2, UiBtnStyle::secondary,
-                          pt_in_rect(menu_mx, menu_my, 300, 280, 360, 40));
-                ui_button(renderer, 300, 340, 360, 40, i18n.str("menu.settings"), 2, UiBtnStyle::secondary,
-                          pt_in_rect(menu_mx, menu_my, 300, 340, 360, 40));
-                ui_button(renderer, 300, 400, 360, 40, i18n.str("menu.quit"), 2, UiBtnStyle::danger,
-                          pt_in_rect(menu_mx, menu_my, 300, 400, 360, 40));
-                ui_button(renderer, 300, 456, 360, 40, i18n.str("menu.language") + ": " + i18n.language_name(), 2, UiBtnStyle::accent,
-                          pt_in_rect(menu_mx, menu_my, 300, 456, 360, 40));
+                ui_button(renderer, ui_ox + 300, ui_oy + 220, 360, 40, i18n.str("menu.singleplayer"), 2, UiBtnStyle::primary,
+                          pt_in_rect(rmx, rmy, 300, 220, 360, 40));
+                ui_button(renderer, ui_ox + 300, ui_oy + 280, 360, 40, i18n.str("menu.servers"), 2, UiBtnStyle::secondary,
+                          pt_in_rect(rmx, rmy, 300, 280, 360, 40));
+                ui_button(renderer, ui_ox + 300, ui_oy + 340, 360, 40, i18n.str("menu.settings"), 2, UiBtnStyle::secondary,
+                          pt_in_rect(rmx, rmy, 300, 340, 360, 40));
+                ui_button(renderer, ui_ox + 300, ui_oy + 400, 360, 40, i18n.str("menu.quit"), 2, UiBtnStyle::danger,
+                          pt_in_rect(rmx, rmy, 300, 400, 360, 40));
+                ui_button(renderer, ui_ox + 300, ui_oy + 456, 360, 40, i18n.str("menu.language") + ": " + i18n.language_name(), 2, UiBtnStyle::accent,
+                          pt_in_rect(rmx, rmy, 300, 456, 360, 40));
             } else if(page==Menu::worlds) {
-                ui_panel(renderer, 140, 84, 730, 428);
-                text_centered(renderer, 160, 640, 98, i18n.str("worlds.title") + " (" + std::to_string(saved_worlds.size()) + ")", 2, {226, 246, 232, 255});
-                rect(renderer, 154, 122, 652, 272, {10, 22, 27, 235});
-                rect_outline(renderer, 154, 122, 652, 272, {56, 98, 92, 185});
+                ui_panel(renderer, ui_ox + 140, ui_oy + 84, 730, 428);
+                text_centered(renderer, ui_ox + 160, 640, ui_oy + 98, i18n.str("worlds.title") + " (" + std::to_string(saved_worlds.size()) + ")", 2, {226, 246, 232, 255});
+                rect(renderer, ui_ox + 154, ui_oy + 122, 652, 272, {10, 22, 27, 235});
+                rect_outline(renderer, ui_ox + 154, ui_oy + 122, 652, 272, {56, 98, 92, 185});
                 if(saved_worlds.empty()) {
-                    text_centered(renderer, 160, 640, 248, i18n.str("worlds.empty"), 2, {178, 212, 194, 255});
+                    text_centered(renderer, ui_ox + 160, 640, ui_oy + 248, i18n.str("worlds.empty"), 2, {178, 212, 194, 255});
                 } else {
                     for(std::size_t row=0; row<5 && world_scroll+row<saved_worlds.size(); ++row) {
                         const std::size_t idx = world_scroll + row;
                         const auto& w = saved_worlds[idx];
                         const bool sel = (idx == selected_world_idx);
                         const int ry = 128 + int(row) * 52;
-                        const bool hov = pt_in_rect(menu_mx, menu_my, 160, ry, 640, 46);
-                        ui_button(renderer, 160, ry, 640, 46, "", 1, UiBtnStyle::secondary, hov, sel);
+                        const bool hov = pt_in_rect(rmx, rmy, 160, ry, 640, 46);
+                        ui_button(renderer, ui_ox + 160, ui_oy + ry, 640, 46, "", 1, UiBtnStyle::secondary, hov, sel);
                         const Voxel icon_mat = (w.terrain_version == TerrainVersion::islands)   ? oak_leaves
                                              : (w.terrain_version == TerrainVersion::flat)      ? sandstone
                                              : (w.terrain_version == TerrainVersion::realistic) ? grass : stone;
-                        draw_voxel_iso_icon(renderer, 184.0f, float(ry + 25), 11.5f, material_atlas, icon_mat);
-                        text_fit(renderer, 204, ry + 8, 410, w.display_name, 2, {242, 252, 245, 255});
+                        draw_voxel_iso_icon(renderer, float(ui_ox + 184), float(ui_oy + ry + 25), 11.5f, material_atlas, icon_mat);
+                        text_fit(renderer, ui_ox + 204, ui_oy + ry + 8, 410, w.display_name, 2, {242, 252, 245, 255});
                         const std::string gen_badge = i18n.str(terrain_version_name_key(w.terrain_version));
                         const std::string seed_badge = (w.seed != 0)
                             ? ("  /  " + i18n.str("worlds.seed") + " " + format_world_seed(w.seed))
                             : "";
                         const std::string meta = gen_badge + seed_badge + "  /  " + i18n.str("worlds.chunks_edited") + " " + std::to_string(w.modified_chunks) + "  /  " + w.folder_id;
-                        text_fit(renderer, 204, ry + 30, 584, meta, 1, {182, 224, 200, 255});
+                        text_fit(renderer, ui_ox + 204, ui_oy + ry + 30, 584, meta, 1, {182, 224, 200, 255});
                     }
                     if(saved_worlds.size() > 5) {
-                        ui_button(renderer, 812, 128, 44, 44, "^", 2, world_scroll > 0 ? UiBtnStyle::secondary : UiBtnStyle::locked,
-                                  pt_in_rect(menu_mx, menu_my, 812, 128, 44, 44));
-                        ui_button(renderer, 812, 342, 44, 44, "V", 2, (world_scroll + 5 < saved_worlds.size()) ? UiBtnStyle::secondary : UiBtnStyle::locked,
-                                  pt_in_rect(menu_mx, menu_my, 812, 342, 44, 44));
+                        ui_button(renderer, ui_ox + 812, ui_oy + 128, 44, 44, "^", 2, world_scroll > 0 ? UiBtnStyle::secondary : UiBtnStyle::locked,
+                                  pt_in_rect(rmx, rmy, 812, 128, 44, 44));
+                        ui_button(renderer, ui_ox + 812, ui_oy + 342, 44, 44, "V", 2, (world_scroll + 5 < saved_worlds.size()) ? UiBtnStyle::secondary : UiBtnStyle::locked,
+                                  pt_in_rect(rmx, rmy, 812, 342, 44, 44));
                     }
                 }
-                ui_button(renderer, 160, 406, 235, 40, i18n.str("worlds.play"), 2, UiBtnStyle::primary,
-                          pt_in_rect(menu_mx, menu_my, 160, 406, 235, 40));
-                ui_button(renderer, 410, 406, 255, 40, i18n.str("worlds.create"), 2, UiBtnStyle::secondary,
-                          pt_in_rect(menu_mx, menu_my, 410, 406, 255, 40));
-                ui_button(renderer, 680, 406, 120, 40, i18n.str(delete_confirm ? "worlds.confirm_delete" : "worlds.delete"), 2,
+                ui_button(renderer, ui_ox + 160, ui_oy + 406, 235, 40, i18n.str("worlds.play"), 2, UiBtnStyle::primary,
+                          pt_in_rect(rmx, rmy, 160, 406, 235, 40));
+                ui_button(renderer, ui_ox + 410, ui_oy + 406, 255, 40, i18n.str("worlds.create"), 2, UiBtnStyle::secondary,
+                          pt_in_rect(rmx, rmy, 410, 406, 255, 40));
+                ui_button(renderer, ui_ox + 680, ui_oy + 406, 120, 40, i18n.str(delete_confirm ? "worlds.confirm_delete" : "worlds.delete"), 2,
                           saved_worlds.empty() ? UiBtnStyle::locked : UiBtnStyle::danger,
-                          pt_in_rect(menu_mx, menu_my, 680, 406, 120, 40), delete_confirm);
-                ui_button(renderer, 300, 458, 360, 40, i18n.str("menu.back"), 2, UiBtnStyle::secondary,
-                          pt_in_rect(menu_mx, menu_my, 300, 458, 360, 40));
-                if(!menu_message.empty()) text_centered(renderer, 160, 640, 502, menu_message, 1, {255, 195, 170, 255});
+                          pt_in_rect(rmx, rmy, 680, 406, 120, 40), delete_confirm);
+                ui_button(renderer, ui_ox + 300, ui_oy + 458, 360, 40, i18n.str("menu.back"), 2, UiBtnStyle::secondary,
+                          pt_in_rect(rmx, rmy, 300, 458, 360, 40));
+                if(!menu_message.empty()) text_centered(renderer, ui_ox + 160, 640, ui_oy + 502, menu_message, 1, {255, 195, 170, 255});
             } else if(page==Menu::create_world) {
-                ui_panel(renderer, 140, 74, 680, 402);
-                text_centered(renderer, 160, 640, 86, i18n.str("create.title"), 2, {226, 246, 232, 255});
-                text_fit(renderer, 160, 110, 312, i18n.str("create.name_label"), 1, {188, 224, 204, 255});
-                ui_button(renderer, 160, 124, 312, 38, new_world_name + (editing_world_name ? "_" : ""), 2, UiBtnStyle::input,
-                          pt_in_rect(menu_mx, menu_my, 160, 124, 312, 38), editing_world_name);
+                ui_panel(renderer, ui_ox + 140, ui_oy + 74, 680, 402);
+                text_centered(renderer, ui_ox + 160, 640, ui_oy + 86, i18n.str("create.title"), 2, {226, 246, 232, 255});
+                text_fit(renderer, ui_ox + 160, ui_oy + 110, 312, i18n.str("create.name_label"), 1, {188, 224, 204, 255});
+                ui_button(renderer, ui_ox + 160, ui_oy + 124, 312, 38, new_world_name + (editing_world_name ? "_" : ""), 2, UiBtnStyle::input,
+                          pt_in_rect(rmx, rmy, 160, 124, 312, 38), editing_world_name);
 
-                text_fit(renderer, 488, 110, 312, i18n.str("create.seed_label"), 1, {188, 224, 204, 255});
-                ui_button(renderer, 488, 124, 214, 38, "", 2, UiBtnStyle::input,
-                          pt_in_rect(menu_mx, menu_my, 488, 124, 214, 38), editing_world_seed);
+                text_fit(renderer, ui_ox + 488, ui_oy + 110, 312, i18n.str("create.seed_label"), 1, {188, 224, 204, 255});
+                ui_button(renderer, ui_ox + 488, ui_oy + 124, 214, 38, "", 2, UiBtnStyle::input,
+                          pt_in_rect(rmx, rmy, 488, 124, 214, 38), editing_world_seed);
                 if(new_world_seed.empty() && !editing_world_seed) {
-                    text_fit(renderer, 500, 139, 190, i18n.str("create.seed_random"), 1, {144, 186, 168, 255});
+                    text_fit(renderer, ui_ox + 500, ui_oy + 139, 190, i18n.str("create.seed_random"), 1, {144, 186, 168, 255});
                 } else {
-                    text_fit(renderer, 500, 136, 190, new_world_seed + (editing_world_seed ? "_" : ""), 2, {236, 247, 240, 255});
+                    text_fit(renderer, ui_ox + 500, ui_oy + 136, 190, new_world_seed + (editing_world_seed ? "_" : ""), 2, {236, 247, 240, 255});
                 }
-                ui_button(renderer, 708, 124, 92, 38, i18n.str("create.seed_reroll"), 1, UiBtnStyle::accent,
-                          pt_in_rect(menu_mx, menu_my, 708, 124, 92, 38));
+                ui_button(renderer, ui_ox + 708, ui_oy + 124, 92, 38, i18n.str("create.seed_reroll"), 1, UiBtnStyle::accent,
+                          pt_in_rect(rmx, rmy, 708, 124, 92, 38));
 
-                text_shadowed(renderer, 160, 171, i18n.str("create.generator"), 1, {188, 224, 204, 255});
+                text_shadowed(renderer, ui_ox + 160, ui_oy + 171, i18n.str("create.generator"), 1, {188, 224, 204, 255});
 
                 for(std::size_t gi=0; gi<4; ++gi) {
                     const auto preset = all_generator_presets[gi];
                     const bool active = (preset == new_world_preset);
                     const int gx = (gi % 2 == 0) ? 160 : 488;
                     const int gy = (gi < 2) ? 186 : 244;
-                    ui_button(renderer, gx, gy, 312, 50, "", 1, UiBtnStyle::secondary,
-                              pt_in_rect(menu_mx, menu_my, gx, gy, 312, 50), active);
-                    text_centered(renderer, gx, 312, gy + 10, i18n.str(generator_name_key(preset)), 2, {242, 252, 245, 255});
-                    text_centered(renderer, gx, 312, gy + 33, std::string(terrain_version_tag(preset_to_terrain_version(preset))), 1, {186, 228, 204, 255});
+                    ui_button(renderer, ui_ox + gx, ui_oy + gy, 312, 50, "", 1, UiBtnStyle::secondary,
+                              pt_in_rect(rmx, rmy, gx, gy, 312, 50), active);
+                    text_centered(renderer, ui_ox + gx, 312, ui_oy + gy + 10, i18n.str(generator_name_key(preset)), 2, {242, 252, 245, 255});
+                    text_centered(renderer, ui_ox + gx, 312, ui_oy + gy + 33, std::string(terrain_version_tag(preset_to_terrain_version(preset))), 1, {186, 228, 204, 255});
                 }
                 // Locked Custom ("Настраиваемый") generator card
-                ui_button(renderer, 160, 302, 640, 46, "", 1, UiBtnStyle::locked, false, false);
-                text_fit(renderer, 176, 311, 430, i18n.str(generator_name_key(WorldGeneratorPreset::custom)), 2, {154, 174, 180, 255});
-                text_fit(renderer, 176, 332, 450, i18n.str(generator_desc_key(WorldGeneratorPreset::custom)), 1, {126, 148, 154, 255});
-                rect(renderer, 640, 312, 144, 26, {56, 48, 34, 245});
-                rect_outline(renderer, 640, 312, 144, 26, {178, 152, 88, 235});
-                text_centered(renderer, 640, 144, 321, i18n.str("gen.locked_badge"), 1, {244, 212, 128, 255});
+                ui_button(renderer, ui_ox + 160, ui_oy + 302, 640, 46, "", 1, UiBtnStyle::locked, false, false);
+                text_fit(renderer, ui_ox + 176, ui_oy + 311, 430, i18n.str(generator_name_key(WorldGeneratorPreset::custom)), 2, {154, 174, 180, 255});
+                text_fit(renderer, ui_ox + 176, ui_oy + 332, 450, i18n.str(generator_desc_key(WorldGeneratorPreset::custom)), 1, {126, 148, 154, 255});
+                rect(renderer, ui_ox + 640, ui_oy + 312, 144, 26, {56, 48, 34, 245});
+                rect_outline(renderer, ui_ox + 640, ui_oy + 312, 144, 26, {178, 152, 88, 235});
+                text_centered(renderer, ui_ox + 640, 144, ui_oy + 321, i18n.str("gen.locked_badge"), 1, {244, 212, 128, 255});
 
-                rect(renderer, 160, 356, 640, 44, {12, 28, 34, 235});
-                rect_outline(renderer, 160, 356, 640, 44, {64, 114, 104, 180});
-                text_centered(renderer, 160, 640, 374, i18n.str(generator_desc_key(new_world_preset)), 1, {212, 240, 222, 255});
+                rect(renderer, ui_ox + 160, ui_oy + 356, 640, 44, {12, 28, 34, 235});
+                rect_outline(renderer, ui_ox + 160, ui_oy + 356, 640, 44, {64, 114, 104, 180});
+                text_centered(renderer, ui_ox + 160, 640, ui_oy + 374, i18n.str(generator_desc_key(new_world_preset)), 1, {212, 240, 222, 255});
 
-                ui_button(renderer, 160, 412, 312, 40, i18n.str("create.start"), 2, UiBtnStyle::primary,
-                          pt_in_rect(menu_mx, menu_my, 160, 412, 312, 40));
-                ui_button(renderer, 488, 412, 312, 40, i18n.str("menu.back"), 2, UiBtnStyle::secondary,
-                          pt_in_rect(menu_mx, menu_my, 488, 412, 312, 40));
-                if(!menu_message.empty()) text_centered(renderer, 160, 640, 482, menu_message, 1, {255, 205, 155, 255});
+                ui_button(renderer, ui_ox + 160, ui_oy + 412, 312, 40, i18n.str("create.start"), 2, UiBtnStyle::primary,
+                          pt_in_rect(rmx, rmy, 160, 412, 312, 40));
+                ui_button(renderer, ui_ox + 488, ui_oy + 412, 312, 40, i18n.str("menu.back"), 2, UiBtnStyle::secondary,
+                          pt_in_rect(rmx, rmy, 488, 412, 312, 40));
+                if(!menu_message.empty()) text_centered(renderer, ui_ox + 160, 640, ui_oy + 482, menu_message, 1, {255, 205, 155, 255});
             } else if(page==Menu::options) {
                 draw_unified_options(menu_mx, menu_my);
             } else {
-                ui_panel(renderer, 200, 96, 560, 404);
-                text_fit(renderer, 220, 118, 520, i18n.str("servers.prompt"), 1, {188, 224, 204, 255});
-                ui_button(renderer, 220, 143, 520, 40, address + "_", 2, UiBtnStyle::input,
-                          pt_in_rect(menu_mx, menu_my, 220, 143, 520, 40), true);
-                ui_button(renderer, 220, 195, 520, 40, i18n.str("servers.connect"), 2, UiBtnStyle::primary,
-                          pt_in_rect(menu_mx, menu_my, 220, 195, 520, 40));
-                text_fit(renderer, 220, 244, 520, i18n.str("servers.local_title"), 1, {188, 224, 204, 255});
-                rect(renderer, 220, 258, 520, 154, {10, 22, 27, 225});
-                rect_outline(renderer, 220, 258, 520, 154, {56, 98, 92, 175});
+                ui_panel(renderer, ui_ox + 200, ui_oy + 96, 560, 404);
+                text_fit(renderer, ui_ox + 220, ui_oy + 118, 520, i18n.str("servers.prompt"), 1, {188, 224, 204, 255});
+                ui_button(renderer, ui_ox + 220, ui_oy + 143, 520, 40, address + "_", 2, UiBtnStyle::input,
+                          pt_in_rect(rmx, rmy, 220, 143, 520, 40), true);
+                ui_button(renderer, ui_ox + 220, ui_oy + 195, 520, 40, i18n.str("servers.connect"), 2, UiBtnStyle::primary,
+                          pt_in_rect(rmx, rmy, 220, 195, 520, 40));
+                text_fit(renderer, ui_ox + 220, ui_oy + 244, 520, i18n.str("servers.local_title"), 1, {188, 224, 204, 255});
+                rect(renderer, ui_ox + 220, ui_oy + 258, 520, 154, {10, 22, 27, 225});
+                rect_outline(renderer, ui_ox + 220, ui_oy + 258, 520, 154, {56, 98, 92, 175});
                 for(std::size_t i=0; i<found.size() && i<6; ++i) {
                     const int sy = 260 + int(i) * 24;
-                    if(pt_in_rect(menu_mx, menu_my, 222, sy, 516, 22)) rect(renderer, 222, sy, 516, 22, {48, 94, 82, 185});
-                    text_shadowed(renderer, 232, sy + 4, found[i].ip + ":" + std::to_string(found[i].port), 2, {236, 248, 240, 255});
+                    if(pt_in_rect(rmx, rmy, 222, sy, 516, 22)) rect(renderer, ui_ox + 222, ui_oy + sy, 516, 22, {48, 94, 82, 185});
+                    text_shadowed(renderer, ui_ox + 232, ui_oy + sy + 4, found[i].ip + ":" + std::to_string(found[i].port), 2, {236, 248, 240, 255});
                 }
-                if(found.empty()) text_fit(renderer, 234, 278, 492, i18n.str("servers.searching"), 1, {162, 196, 182, 255});
-                ui_button(renderer, 220, 430, 520, 40, i18n.str("menu.back"), 2, UiBtnStyle::secondary,
-                          pt_in_rect(menu_mx, menu_my, 220, 430, 520, 40));
-                if(!menu_message.empty()) text_fit(renderer, 220, 480, 520, menu_message, 1, {255, 190, 170, 255});
+                if(found.empty()) text_fit(renderer, ui_ox + 234, ui_oy + 278, 492, i18n.str("servers.searching"), 1, {162, 196, 182, 255});
+                ui_button(renderer, ui_ox + 220, ui_oy + 430, 520, 40, i18n.str("menu.back"), 2, UiBtnStyle::secondary,
+                          pt_in_rect(rmx, rmy, 220, 430, 520, 40));
+                if(!menu_message.empty()) text_fit(renderer, ui_ox + 220, ui_oy + 480, 520, menu_message, 1, {255, 190, 170, 255});
             }
-            text_centered(renderer, 20, 920, 522,
+            text_centered(renderer, 20, ui_w - 40, ui_h - 18,
                           session_log.active() ? i18n.str("hud.session_log_active")
                                                : session_logging ? i18n.str("hud.session_log_unavail") : i18n.str("hud.session_log_off"),
                           1, {168, 204, 192, 215});
             SDL_RenderPresent(renderer);SDL_Delay(16);
         }
         SDL_StopTextInput();if(scan!=invalid_socket) net_close(scan);
-        options_hub = graphics = experimental = audio_open = controls_open = lang_in_pause = false;
+        options_hub = graphics = experimental = audio_open = controls_open = lang_in_pause = logging_open = false;
         dragging_slider = 0;
         rebinding_action = -1;
         if(!running) { sdl_audio.shutdown(); gl_scene.reset();SDL_DestroyTexture(tex);SDL_DestroyRenderer(renderer);SDL_DestroyWindow(win);SDL_Quit();return 0; }
@@ -1499,7 +2073,7 @@ int main(int argc, char** argv) {
             const auto srv_wait_start = Clock::now();
             local_server=std::thread([&] {
                 try {
-                    run_server(0,world_path,[&]{return server_running.load();},&ready,&lan,local_transport,session_logging);
+                    run_server(0,world_path,[&]{return server_running.load();},&ready,&lan,local_transport,session_logging && settings.log_enabled);
                 } catch(const std::exception& e) {
                     session_log.write("error",{{"source","local_server"},{"detail",e.what()}});
                     try { ready.set_value({0, e.what()}); } catch(...) {}
@@ -1623,7 +2197,7 @@ int main(int argc, char** argv) {
             SDL_Event key{}; key.type=SDL_KEYDOWN; key.key.keysym.sym=SDLK_ESCAPE; SDL_PushEvent(&key); sent_pause=true;
         }
         if (exercise && !sent_resume && now-started>std::chrono::milliseconds(2450)) {
-            SDL_Event click{}; click.type=SDL_MOUSEBUTTONDOWN; click.button.button=SDL_BUTTON_LEFT; click.button.x=480; click.button.y=280; SDL_PushEvent(&click); sent_resume=true;
+            SDL_Event click{}; click.type=SDL_MOUSEBUTTONDOWN; click.button.button=SDL_BUTTON_LEFT; click.button.x=480; click.button.y=204; SDL_PushEvent(&click); sent_resume=true;
         }
         if (exercise && !sent_second_pause && now-started>std::chrono::milliseconds(2750)) {
             SDL_Event key{}; key.type=SDL_KEYDOWN; key.key.keysym.sym=SDLK_ESCAPE; SDL_PushEvent(&key); sent_second_pause=true;
@@ -1637,36 +2211,36 @@ int main(int argc, char** argv) {
             };
             if(graphics_stage==0 && elapsed>250) { press(SDLK_F3); ++graphics_stage; }
             else if(graphics_stage==1 && elapsed>500) { press(SDLK_ESCAPE); ++graphics_stage; }
-            else if(graphics_stage==2 && elapsed>750) { click(SDL_MOUSEBUTTONDOWN,480,336); ++graphics_stage; } // Pause -> Options
-            else if(graphics_stage==3 && elapsed>1000) { click(SDL_MOUSEBUTTONDOWN,480,200); ++graphics_stage; } // Options -> Video Settings
+            else if(graphics_stage==2 && elapsed>750) { click(SDL_MOUSEBUTTONDOWN,362,300); ++graphics_stage; } // Pause [3.1] -> Settings
+            else if(graphics_stage==3 && elapsed>1000) { click(SDL_MOUSEBUTTONDOWN,342,223); ++graphics_stage; } // Settings [3.1] -> Video
             else if(graphics_stage==4 && elapsed>1250) { press(SDLK_d); ++graphics_stage; }
             else if(graphics_stage==5 && elapsed>1500) { press(SDLK_r); ++graphics_stage; }
             else if(graphics_stage==6 && elapsed>1750) { press(SDLK_f); ++graphics_stage; }
-            else if(graphics_stage==7 && elapsed>2050) { click(SDL_MOUSEBUTTONDOWN,680,195); ++graphics_stage; }
-            else if(graphics_stage==8 && elapsed>2250) { click(SDL_MOUSEBUTTONUP,680,195); ++graphics_stage; }
-            else if(graphics_stage==9 && elapsed>2500) { click(SDL_MOUSEBUTTONDOWN,480,425); ++graphics_stage; }
+            else if(graphics_stage==7 && elapsed>2050) { click(SDL_MOUSEBUTTONDOWN,468,170); ++graphics_stage; } // Chunk dist [3.1] max
+            else if(graphics_stage==8 && elapsed>2250) { click(SDL_MOUSEBUTTONUP,468,170); ++graphics_stage; }
+            else if(graphics_stage==9 && elapsed>2500) { press(SDLK_t); ++graphics_stage; } // Toggle VSync off
         }
         if(gl_smoke) {
             auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(now-started).count();
             auto press=[](SDL_Keycode key) { SDL_Event e{};e.type=SDL_KEYDOWN;e.key.keysym.sym=key;SDL_PushEvent(&e); };
             auto click=[&](float x,float y) { SDL_Event e{};e.type=SDL_MOUSEBUTTONDOWN;e.button.button=SDL_BUTTON_LEFT;e.button.windowID=SDL_GetWindowID(win);SDL_RenderLogicalToWindow(renderer,x,y,&e.button.x,&e.button.y);SDL_PushEvent(&e); };
             if(gl_stage==0 && elapsed>400) { press(SDLK_ESCAPE);++gl_stage; }
-            else if(gl_stage==1 && elapsed>700) { click(480,336);++gl_stage; } // Pause -> Options
-            else if(gl_stage==2 && elapsed>1000) { click(480,200);++gl_stage; } // Options -> Video Settings
-            else if(gl_stage==3 && elapsed>1300) { click(480,425);++gl_stage; } // Toggle VSync
-            else if(gl_stage==4 && elapsed>1600) { press(SDLK_f);++gl_stage; } // Toggle Fullscreen
-            else if(gl_stage==5 && elapsed>1900) { click(480,475);++gl_stage; } // Back to Options
-            else if(gl_stage==6 && elapsed>2200) { click(480,388);++gl_stage; } // Options -> Done
-            else if(gl_stage==7 && elapsed>2500) { click(480,280);++gl_stage; } // Resume
+            else if(gl_stage==1 && elapsed>700) { click(362,300);++gl_stage; }  // Pause [3.1] -> Settings
+            else if(gl_stage==2 && elapsed>1000) { click(342,223);++gl_stage; } // Settings [3.1] -> Video
+            else if(gl_stage==3 && elapsed>1300) { press(SDLK_t);++gl_stage; }  // Toggle VSync
+            else if(gl_stage==4 && elapsed>1600) { press(SDLK_f);++gl_stage; }  // Toggle Fullscreen
+            else if(gl_stage==5 && elapsed>1900) { click(480,430);++gl_stage; } // Video [10.1] -> Done
+            else if(gl_stage==6 && elapsed>2200) { click(480,372);++gl_stage; } // Settings [6.1] -> Apply
+            else if(gl_stage==7 && elapsed>2500) { click(480,204);++gl_stage; } // Pause [1.1] -> Resume
         }
         if(experimental_smoke && !loading) {
             auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(now-started).count();
             auto press=[](SDL_Keycode key) { SDL_Event e{};e.type=SDL_KEYDOWN;e.key.keysym.sym=key;SDL_PushEvent(&e); };
             auto click=[&](float x,float y) { SDL_Event e{};e.type=SDL_MOUSEBUTTONDOWN;e.button.button=SDL_BUTTON_LEFT;e.button.windowID=SDL_GetWindowID(win);SDL_RenderLogicalToWindow(renderer,x,y,&e.button.x,&e.button.y);SDL_PushEvent(&e); };
             if(exp_stage==0 && elapsed>450) { press(SDLK_ESCAPE);++exp_stage; }
-            else if(exp_stage==1 && elapsed>750) { click(480,336);++exp_stage; } // Pause -> Options
-            else if(exp_stage==2 && elapsed>1050) { click(480,200);++exp_stage; } // Options -> Video Settings
-            else if(exp_stage==3 && elapsed>1350) { click(595,114);++exp_stage; } // Video -> Experimental
+            else if(exp_stage==1 && elapsed>750) { click(362,300);++exp_stage; }  // Pause [3.1] -> Settings
+            else if(exp_stage==2 && elapsed>1050) { click(342,223);++exp_stage; } // Settings [3.1] -> Video
+            else if(exp_stage==3 && elapsed>1350) { click(630,350);++exp_stage; } // Video [8.2] -> Experimental
         }
         if (jump_smoke && jump_stage==0 && now-started>std::chrono::seconds(2)) {
             jump_start=player.feet.y; jump_peak=jump_start;
@@ -1676,9 +2250,9 @@ int main(int argc, char** argv) {
             auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(now-started).count();
             auto click=[&](float x,float y){SDL_Event e{};e.type=SDL_MOUSEBUTTONDOWN;e.button.button=SDL_BUTTON_LEFT;e.button.windowID=SDL_GetWindowID(win);SDL_RenderLogicalToWindow(renderer,x,y,&e.button.x,&e.button.y);SDL_PushEvent(&e);};
             if(lan_stage==0 && elapsed>300) {SDL_Event e{};e.type=SDL_KEYDOWN;e.key.keysym.sym=SDLK_ESCAPE;SDL_PushEvent(&e);++lan_stage;}
-            else if(lan_stage==1 && elapsed>600) {click(480,440);++lan_stage;}
-            else if(lan_stage==2 && elapsed>900) {click(480,440);++lan_stage;}
-            else if(lan_stage==3 && elapsed>5000) {click(480,440);++lan_stage;}
+            else if(lan_stage==1 && elapsed>600) {click(598,300);++lan_stage;}  // Pause [3.2] Open LAN (confirm)
+            else if(lan_stage==2 && elapsed>900) {click(598,300);++lan_stage;}  // Pause [3.2] Confirm LAN
+            else if(lan_stage==3 && elapsed>5000) {click(598,300);++lan_stage;} // Pause [3.2] Close LAN
         }
         if(social_smoke) {
             std::vector<SocialPlayer> p;std::vector<SocialMessage> m;int state=-1;network.social_snapshot(p,m,state);
@@ -1702,10 +2276,13 @@ int main(int argc, char** argv) {
         SDL_Event e;
         while(SDL_PollEvent(&e)) {
             if(e.type==SDL_QUIT) running=false;
-            if(e.type==SDL_WINDOWEVENT && e.window.event==SDL_WINDOWEVENT_FOCUS_LOST) {
-                show_players=false;
-                f3_held=false;
-                f3_toggled_debug_this_hold=false;
+            if(e.type==SDL_WINDOWEVENT) {
+                if(e.window.event==SDL_WINDOWEVENT_SIZE_CHANGED) apply_ui_scale();
+                if(e.window.event==SDL_WINDOWEVENT_FOCUS_LOST) {
+                    show_players=false;
+                    f3_held=false;
+                    f3_toggled_debug_this_hold=false;
+                }
             }
             if(e.type==SDL_KEYUP && e.key.keysym.sym==SDLK_F3) {
                 f3_held=false;
@@ -1793,7 +2370,7 @@ int main(int argc, char** argv) {
                         const int target_slot=int(key-SDLK_1);
                         int win_mx=0,win_my=0; SDL_GetMouseState(&win_mx,&win_my);
                         float lx=0.f,ly=0.f; SDL_RenderWindowToLogical(renderer,win_mx,win_my,&lx,&ly);
-                        const int cx=int(lx), cy=int(ly);
+                        const int cx=int(lx) - ui_ox, cy=int(ly) - ui_oy;
                         if(cx>=246 && cx<714 && cy>=78 && cy<386) {
                             const int col=(cx-246)/52, row=(cy-78)/44;
                             const int idx=row*9+col;
@@ -1807,7 +2384,7 @@ int main(int argc, char** argv) {
                         }
                     }
                 } else if(e.type==SDL_MOUSEBUTTONDOWN && e.button.button==SDL_BUTTON_LEFT) {
-                    const int cx=e.button.x, cy=e.button.y;
+                    const int cx=e.button.x - ui_ox, cy=e.button.y - ui_oy;
                     if(cx>=246 && cx<714 && cy>=78 && cy<386) {
                         const int col=(cx-246)/52, row=(cy-78)/44;
                         const int idx=row*9+col;
@@ -1909,25 +2486,36 @@ int main(int argc, char** argv) {
             if(!paused && !catalog_open && e.type==SDL_MOUSEMOTION) {
                 const double sens=0.0025*settings.mouse_sensitivity_scale();
                 yaw+=double(e.motion.xrel)*sens;
-                pitch=std::clamp(pitch-double(e.motion.yrel)*sens,-1.54,1.54);
+                const double y_sign = settings.mouse_invert_y ? 1.0 : -1.0;
+                pitch=std::clamp(pitch + y_sign*double(e.motion.yrel)*sens,-1.54,1.54);
             }
             if(paused && e.type==SDL_MOUSEBUTTONDOWN && e.button.button==SDL_BUTTON_LEFT) {
-                const float mx=float(e.button.x), my=float(e.button.y);
-                audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
-                if(mx>=700 && mx<=944 && my>=48 && my<=84) {
-                    cycle_language();
-                } else if(mx>=350 && mx<=610) {
-                    if(my>=260 && my<=300) { paused=false;SDL_SetRelativeMouseMode(SDL_TRUE); }
-                    else if(my>=316 && my<=356) options_hub=true;
-                    else if(my>=372 && my<=412) {
-                        if(can_return_to_menu) return_to_menu=true;
-                        else running=false;
+                const int rx = e.button.x - ui_ox, ry = e.button.y - ui_oy;
+                // [1.1] Return to Game
+                if (rx >= 250 && rx <= 710 && ry >= 184 && ry < 224) {
+                    audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                    paused = false;
+                    SDL_SetRelativeMouseMode(SDL_TRUE);
+                }
+                // [2.1] Achievements & [2.2] Statistics are LOCKED (ignored)
+                // [3.1] Settings | [3.2] Open to LAN
+                else if (ry >= 280 && ry < 320) {
+                    if (rx >= 250 && rx < 474) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                        options_hub = true;
+                    } else if (rx >= 486 && rx <= 710 && !external) {
+                        audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                        if (lan.status == 1 || lan.requested) { lan.requested = false; lan_confirm = false; }
+                        else if (lan_confirm) { lan.requested = true; lan_confirm = false; }
+                        else lan_confirm = true;
                     }
-                    else if(my>=422 && my<=462 && !external) {
-                        if(lan.status==1 || lan.requested) {lan.requested=false;lan_confirm=false;}
-                        else if(lan_confirm) {lan.requested=true;lan_confirm=false;}
-                        else lan_confirm=true;
-                    }
+                }
+                // [4.1] Save and Quit
+                else if (rx >= 250 && rx <= 710 && ry >= 328 && ry < 368) {
+                    audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
+                    save_config();
+                    if (can_return_to_menu) return_to_menu = true;
+                    else running = false;
                 }
                 continue;
             }
@@ -2163,16 +2751,49 @@ int main(int argc, char** argv) {
         Hit selected;
         if(!paused && !loading && !chat_active && !catalog_open && network.connected() && camera_mode!=2) selected=trace_scene(cache,visual_entities,eye,look(yaw,pitch),50,true);
 
+        const double lhspeed_cur = std::hypot(local_vx, local_vz);
+        static double local_bob_weight = 0.0;
+        static double dynamic_fov_offset = 0.0;
+        if(!paused && !loading && dt>0) {
+            const double sim_dt=std::min(dt,0.1);
+            const double target_bob = (settings.view_bobbing && local_grounded && !player.flying && !player.swimming && lhspeed_cur > 1.2)
+                ? std::clamp(lhspeed_cur / 44.0, 0.0, 1.25) : 0.0;
+            local_bob_weight += (target_bob - local_bob_weight) * (1.0 - std::exp(-10.0 * sim_dt));
+
+            double target_fov_add = 0.0;
+            if (settings.dynamic_fov) {
+                if (player.flying) {
+                    target_fov_add = 5.5 + std::clamp(lhspeed_cur / 110.0, 0.0, 1.0) * 8.5;
+                } else if (player.sprinting && lhspeed_cur > 18.0) {
+                    target_fov_add = 9.5;
+                } else if (player.sneaking) {
+                    target_fov_add = -2.5;
+                }
+            }
+            dynamic_fov_offset += (target_fov_add - dynamic_fov_offset) * (1.0 - std::exp(-9.0 * sim_dt));
+        } else if (!settings.view_bobbing) {
+            local_bob_weight = 0.0;
+        }
+        const double effective_fov_deg = std::clamp(double(settings.fov_degrees) + (settings.dynamic_fov ? dynamic_fov_offset : 0.0), 28.0, 122.0);
+        const double eff_fov_y_slope = std::tan(effective_fov_deg * (3.14159265358979323846 / 360.0));
+
         const double local_swing_prog=(local_swing_until>now_sec)?(1.0-(local_swing_until-now_sec)/0.30):0.0;
         const AvatarPose self_pose=evaluate_avatar_kinematics(
             self_id,Point{player.feet.x,smooth_feet_y,player.feet.z},yaw,pitch,
-            std::hypot(local_vx,local_vz),local_vy,
+            lhspeed_cur,local_vy,
             local_grounded,local_walk_phase,local_swing_prog,local_body_yaw,std::min(dt,0.1),true,
             player.sneaking,player.swimming,local_swim_blend
         );
 
         Vector render_eye=eye;
         double render_yaw=yaw, render_pitch=pitch;
+        if(camera_mode==0 && settings.view_bobbing && local_bob_weight>0.005) {
+            const double bob_v = -std::abs(std::cos(local_walk_phase)) * 0.36 * local_bob_weight;
+            const double bob_h = std::sin(local_walk_phase) * 0.24 * local_bob_weight;
+            render_eye.x += std::cos(yaw) * bob_h;
+            render_eye.y += bob_v;
+            render_eye.z -= std::sin(yaw) * bob_h;
+        }
         std::vector<AvatarPose> render_players=others;
         const AvatarPose* first_person_shadow = &self_pose;
         if(camera_mode!=0) {
@@ -2227,6 +2848,10 @@ int main(int argc, char** argv) {
             const Vec3 stream_centre_chunk=address_of(pos).chunk;
             gl_scene->set_fullbright(fullbright_enabled);
             gl_scene->set_cloud_mode(settings.cloud_mode);
+            gl_scene->set_fov_degrees(effective_fov_deg);
+            gl_scene->set_lighting_quality(settings.lighting_quality);
+            gl_scene->set_entity_shadow_mode(settings.entity_shadows);
+            gl_scene->set_color_grading(settings.brightness_pct, settings.contrast_pct);
             SDL_RenderFlush(renderer);
             gl_scene->render(cache_snapshot,visual_entities,render_players,render_eye,render_yaw,render_pitch,gl_maxdist,selected,brush_radius,network.order_snapshot(),gl_timing_enabled?&gl_timing:nullptr,native_dist,total_dist,lod_terrain_ver,lod_edits,stream_centre_chunk,day_phase,cloud_time,lod_world_seed,network.optimistic_edit_epoch(),first_person_shadow);
             if(!loading) {
@@ -2267,7 +2892,9 @@ int main(int argc, char** argv) {
                 const Vector cam_f=look(render_yaw,render_pitch);
                 const Vector cam_r{std::cos(render_yaw),0.0,-std::sin(render_yaw)};
                 const Vector cam_u{-std::sin(render_yaw)*std::sin(render_pitch),std::cos(render_pitch),-std::cos(render_yaw)*std::sin(render_pitch)};
-                constexpr double aspect=960.0/540.0;
+                int out_dw = ui_w, out_dh = ui_h;
+                SDL_GetRendererOutputSize(renderer, &out_dw, &out_dh);
+                const double aspect = (out_dw > 0 && out_dh > 0) ? std::clamp(double(out_dw) / double(out_dh), 0.5, 4.5) : (double(ui_w) / double(ui_h));
                 for(const auto& rp:others) {
                     auto sit=std::find_if(social_players.begin(),social_players.end(),[&](const SocialPlayer& sp){return sp.id==rp.id;});
                     const std::string nick=(sit!=social_players.end() && !sit->nickname.empty())?sit->nickname:("P"+std::to_string(rp.id));
@@ -2277,8 +2904,8 @@ int main(int argc, char** argv) {
                     if(cz<=0.35 || cz>640.0)continue;
                     const double cx=rel.x*cam_r.x+rel.y*cam_r.y+rel.z*cam_r.z;
                     const double cy=rel.x*cam_u.x+rel.y*cam_u.y+rel.z*cam_u.z;
-                    const double ndc_x=cx/(cz*aspect*0.65);
-                    const double ndc_y=cy/(cz*0.65);
+                    const double ndc_x=cx/(cz*aspect*eff_fov_y_slope);
+                    const double ndc_y=cy/(cz*eff_fov_y_slope);
                     if(std::abs(ndc_x)>1.12 || std::abs(ndc_y)>1.12)continue;
                     const double dist3d=std::sqrt(rel.x*rel.x+rel.y*rel.y+rel.z*rel.z);
                     bool occluded=false;
@@ -2288,8 +2915,8 @@ int main(int argc, char** argv) {
                         if(los.voxel && los.dist+1.8<dist3d)occluded=true;
                     }
                     if(occluded && dist3d>240.0)continue;
-                    const int sx=static_cast<int>(std::lround((ndc_x*0.5+0.5)*960.0));
-                    const int sy=static_cast<int>(std::lround((0.5-ndc_y*0.5)*540.0));
+                    const int sx=static_cast<int>(std::lround((ndc_x*0.5+0.5)*double(ui_w)));
+                    const int sy=static_cast<int>(std::lround((0.5-ndc_y*0.5)*double(ui_h)));
                     const int tw=std::clamp(measure_ui_text_width(nick,1)+14,32,240);
                     const int tx=sx-tw/2;
                     const int ty=sy-16;
@@ -2307,9 +2934,9 @@ int main(int argc, char** argv) {
             if (!debug && (status != "CONNECTED" || (gl_scene && gl_scene->budget_hit()))) {
                 const std::string warn_txt = (status != "CONNECTED") ? localized_status : i18n.str("hud.mesh_limit");
                 const int ww = std::clamp(measure_ui_text_width(warn_txt, 1) + 28, 96, 360);
-                rect(renderer, 952 - ww, 8, ww, 20, {12, 24, 30, 195});
-                rect_outline(renderer, 952 - ww, 8, ww, 20, {245, 196, 102, 180});
-                text_centered(renderer, 952 - ww, ww, 14, warn_txt, 1, {255, 224, 162, 255});
+                rect(renderer, ui_w - 8 - ww, 8, ww, 20, {12, 24, 30, 195});
+                rect_outline(renderer, ui_w - 8 - ww, 8, ww, 20, {245, 196, 102, 180});
+                text_centered(renderer, ui_w - 8 - ww, ww, 14, warn_txt, 1, {255, 224, 162, 255});
             }
 
             // --- Clean Minimalist HUD: Compact Crosshair + 9-Slot Block Hotbar ---
@@ -2321,8 +2948,8 @@ int main(int argc, char** argv) {
                 // Centered 9-slot hotbar at bottom of screen
                 constexpr int slot_w = 40, slot_step = 42;
                 constexpr int bar_w = 9 * slot_step + 6;
-                constexpr int bar_x = (960 - bar_w) / 2;
-                constexpr int bar_y = 486;
+                const int bar_x = (ui_w - bar_w) / 2;
+                const int bar_y = ui_h - 54;
                 rect(renderer, bar_x, bar_y, bar_w, 46, {10, 20, 26, 212});
                 rect_outline(renderer, bar_x, bar_y, bar_w, 46, {74, 134, 116, 175});
                 static const std::array<std::string, 9> kSlotDigits = {"1","2","3","4","5","6","7","8","9"};
@@ -2361,20 +2988,20 @@ int main(int argc, char** argv) {
                     const Uint8 bg_u = static_cast<Uint8>(std::lround(155.0 * a_f));
                     const std::string item_name = i18n.block_name(hotbar_slots[static_cast<std::size_t>(hotbar_slot)]);
                     const int nw = measure_ui_text_width(item_name, 1) + 16;
-                    rect(renderer, (960 - nw) / 2, bar_y - 22, nw, 17, {8, 18, 24, bg_u});
-                    text_centered(renderer, (960 - nw) / 2, nw, bar_y - 17, item_name, 1, {242, 252, 246, a_u});
+                    rect(renderer, (ui_w - nw) / 2, bar_y - 22, nw, 17, {8, 18, 24, bg_u});
+                    text_centered(renderer, (ui_w - nw) / 2, nw, bar_y - 17, item_name, 1, {242, 252, 246, a_u});
                 }
 
                 // Full 63-Block Creative Selection Catalog (9x7 grid, 'E' by default)
                 if (catalog_open) {
-                    vgrad_rect(renderer, 0, 0, 960, 480, {4, 10, 15, 148}, {6, 16, 20, 176});
-                    ui_panel(renderer, 220, 32, 520, 440);
-                    text_centered(renderer, 240, 480, 46, i18n.str("catalog.title"), 2, {234, 248, 238, 255});
+                    vgrad_rect(renderer, 0, 0, ui_w, ui_h - 60, {4, 10, 15, 148}, {6, 16, 20, 176});
+                    ui_panel(renderer, ui_ox + 220, ui_oy + 32, 520, 440);
+                    text_centered(renderer, ui_ox + 240, 480, ui_oy + 46, i18n.str("catalog.title"), 2, {234, 248, 238, 255});
                     Voxel hovered_mat = air;
                     for (int idx = 0; idx < int(max_material); ++idx) {
                         const int col = idx % 9, row = idx / 9;
-                        const int cx = 246 + col * 52;
-                        const int cy = 78 + row * 44;
+                        const int cx = ui_ox + 246 + col * 52;
+                        const int cy = ui_oy + 78 + row * 44;
                         const Voxel mat = static_cast<Voxel>(idx + 1);
                         const bool hov = pt_in_rect(ui_mx, ui_my, cx, cy, 46, 40);
                         const bool in_cur = (hotbar_slots[static_cast<std::size_t>(hotbar_slot)] == mat);
@@ -2390,8 +3017,8 @@ int main(int argc, char** argv) {
                     const std::string hover_lbl = (hovered_mat != air)
                         ? (i18n.block_name(hovered_mat) + "  (#" + std::to_string(unsigned(hovered_mat)) + ")")
                         : i18n.block_name(hotbar_slots[static_cast<std::size_t>(hotbar_slot)]);
-                    text_centered(renderer, 240, 480, 398, hover_lbl, 2, {182, 244, 208, 255});
-                    text_centered(renderer, 232, 496, 434, i18n.str("catalog.hint"), 1, {172, 208, 192, 240});
+                    text_centered(renderer, ui_ox + 240, 480, ui_oy + 398, hover_lbl, 2, {182, 244, 208, 255});
+                    text_centered(renderer, ui_ox + 232, 496, ui_oy + 434, i18n.str("catalog.hint"), 1, {172, 208, 192, 240});
                 }
             }
         }
@@ -2427,35 +3054,36 @@ int main(int argc, char** argv) {
                 return static_cast<Uint8>(std::clamp(std::lround(double(a) * chat_alpha), 0L, 255L));
             };
 
+            const int chat_base_y = ui_h - 116;
             if(chat_alpha > 0.01 && !social_messages.empty()) {
                 auto start=social_messages.size()>6?social_messages.size()-6:0;
                 const int msg_rows = static_cast<int>(social_messages.size() - start);
                 const int box_h = 14 + msg_rows * 14;
-                ui_panel(renderer, 10, 424 - box_h, 430, box_h,
+                ui_panel(renderer, 10, chat_base_y - box_h, 430, box_h,
                          {10, 22, 28, scale_chat_a(198)},
                          {7, 15, 20, scale_chat_a(212)},
                          {78, 152, 128, scale_chat_a(105)});
                 for(std::size_t i=start;i<social_messages.size();++i) {
-                    text_fit(renderer, 20, 424 - box_h + 7 + int(i-start)*14, 410,
+                    text_fit(renderer, 20, chat_base_y - box_h + 7 + int(i-start)*14, 410,
                              social_messages[i].nickname + ": " + social_messages[i].text, 1,
                              {232, 246, 236, scale_chat_a(255)});
                 }
             }
             if(chat_alpha > 0.01 && !chat_notice.empty()) {
-                text_shadowed(renderer, 18, 446, chat_notice, 1, {255, 192, 168, scale_chat_a(255)});
+                text_shadowed(renderer, 18, chat_base_y + 22, chat_notice, 1, {255, 192, 168, scale_chat_a(255)});
             }
             if(chat_active) {
-                ui_button(renderer, 10, 430, 440, 28, "> " + chat_input + "_", 1, UiBtnStyle::input, false, true);
+                ui_button(renderer, 10, chat_base_y + 6, 440, 28, "> " + chat_input + "_", 1, UiBtnStyle::input, false, true);
             }
             if(show_players) {
-                ui_panel(renderer, 180, 56, 600, 382, {14, 30, 38, 238}, {9, 19, 26, 246}, {108, 204, 166, 155});
-                text_fit(renderer, 202, 70, 556, i18n.str("hud.players_header") + " (" + std::to_string(social_players.size()) + ")", 2, {168, 242, 202, 255});
-                hgrad_rect(renderer, 200, 94, 560, 1, {118, 216, 174, 155}, {118, 216, 174, 20});
-                if(social_status!=1) text_fit(renderer, 202, 106, 556, social_status==0?i18n.str("hud.no_player_list"):i18n.str("hud.connecting"), 1, {255, 194, 172, 255});
-                if(!social_notice.empty()) text_fit(renderer, 202, 418, 556, translate_status_label(i18n,social_notice), 1, {255, 194, 172, 255});
+                ui_panel(renderer, ui_ox + 180, ui_oy + 56, 600, 382, {14, 30, 38, 238}, {9, 19, 26, 246}, {108, 204, 166, 155});
+                text_fit(renderer, ui_ox + 202, ui_oy + 70, 556, i18n.str("hud.players_header") + " (" + std::to_string(social_players.size()) + ")", 2, {168, 242, 202, 255});
+                hgrad_rect(renderer, ui_ox + 200, ui_oy + 94, 560, 1, {118, 216, 174, 155}, {118, 216, 174, 20});
+                if(social_status!=1) text_fit(renderer, ui_ox + 202, ui_oy + 106, 556, social_status==0?i18n.str("hud.no_player_list"):i18n.str("hud.connecting"), 1, {255, 194, 172, 255});
+                if(!social_notice.empty()) text_fit(renderer, ui_ox + 202, ui_oy + 418, 556, translate_status_label(i18n,social_notice), 1, {255, 194, 172, 255});
                 for(std::size_t i=0;i<social_players.size() && i<32;++i) {
                     const auto& p=social_players[i];
-                    const int px=200+int(i/16)*284, py=104+int(i%16)*19;
+                    const int px=ui_ox+200+int(i/16)*284, py=ui_oy+104+int(i%16)*19;
                     rect(renderer, px, py - 2, 274, 16, (p.id == self_id) ? SDL_Color{34, 72, 60, 185} : SDL_Color{18, 36, 42, 145});
                     text_fit(renderer, px + 6, py + 2, 262,
                              p.nickname + (p.id==self_id?(" "+i18n.str("hud.you")):"") + "   " + (p.ping<0?"--":std::to_string(p.ping)+" MS"),
@@ -2467,19 +3095,20 @@ int main(int argc, char** argv) {
             // Minecraft-style two-column F3 diagnostic overlay with crisp per-line dark strips!
             auto fmt1=[](double d) { char b[48]; std::snprintf(b,sizeof(b),"%.1f",d); return std::string(b); };
             auto fmt2=[](double d) { char b[48]; std::snprintf(b,sizeof(b),"%.2f",d); return std::string(b); };
+            const int max_dbg_col_w = std::max(220, ui_w / 2 - 14);
             auto draw_dbg_left=[&](int row, const std::string& line, SDL_Color col={232,240,236,255}) {
                 if(line.empty()) return;
                 const int ly = 6 + row * 12;
-                const int lw = std::min(466, measure_ui_text_width(line, 1) + 6);
+                const int lw = std::min(max_dbg_col_w + 6, measure_ui_text_width(line, 1) + 6);
                 rect(renderer, 4, ly - 2, lw, 11, {12, 16, 20, 148});
-                text_fit(renderer, 7, ly, 460, line, 1, col);
+                text_fit(renderer, 7, ly, max_dbg_col_w, line, 1, col);
             };
             auto draw_dbg_right=[&](int row, const std::string& line, SDL_Color col={232,240,236,255}) {
                 if(line.empty()) return;
                 const int ly = 6 + row * 12;
-                const int tw = std::min(460, measure_ui_text_width(line, 1));
-                rect(renderer, 956 - tw - 6, ly - 2, tw + 6, 11, {12, 16, 20, 148});
-                text_fit(renderer, 953 - tw, ly, tw + 2, line, 1, col);
+                const int tw = std::min(max_dbg_col_w, measure_ui_text_width(line, 1));
+                rect(renderer, ui_w - 4 - tw - 6, ly - 2, tw + 6, 11, {12, 16, 20, 148});
+                text_fit(renderer, ui_w - 7 - tw, ly, tw + 2, line, 1, col);
             };
 
             const auto addr = address_of(pos);
@@ -2566,50 +3195,60 @@ int main(int argc, char** argv) {
         if(loading) {
             const double load_t = std::chrono::duration<double>(now - started).count();
             draw_menu_backdrop(renderer, load_t);
-            ui_panel(renderer, 200, 146, 560, 248);
-            text_centered(renderer, 216, 528, 172, i18n.str("loading.title"), 4, {166, 244, 200, 255});
-            text_centered(renderer, 216, 528, 234, i18n.str(have_spawn ? "loading.nearby_chunks" : "loading.connecting"), 2, {226, 244, 232, 255});
-            text_centered(renderer, 216, 528, 272, i18n.str("loading.chunks") + " " + std::to_string(loading_count) + " / " + std::to_string(loading_total), 2, {194, 232, 210, 255});
-            rect(renderer, 263, 308, 434, 20, {10, 20, 25, 245});
-            rect_outline(renderer, 263, 308, 434, 20, {68, 118, 108, 215});
+            ui_panel(renderer, ui_ox + 200, ui_oy + 146, 560, 248);
+            text_centered(renderer, ui_ox + 216, 528, ui_oy + 172, i18n.str("loading.title"), 4, {166, 244, 200, 255});
+            text_centered(renderer, ui_ox + 216, 528, ui_oy + 234, i18n.str(have_spawn ? "loading.nearby_chunks" : "loading.connecting"), 2, {226, 244, 232, 255});
+            text_centered(renderer, ui_ox + 216, 528, ui_oy + 272, i18n.str("loading.chunks") + " " + std::to_string(loading_count) + " / " + std::to_string(loading_total), 2, {194, 232, 210, 255});
+            rect(renderer, ui_ox + 263, ui_oy + 308, 434, 20, {10, 20, 25, 245});
+            rect_outline(renderer, ui_ox + 263, ui_oy + 308, 434, 20, {68, 118, 108, 215});
             if(loading_total > 0 && loading_count > 0) {
                 const int bar_w = std::clamp(430 * loading_count / loading_total, 0, 430);
-                hgrad_rect(renderer, 265, 310, bar_w, 16, {64, 158, 116, 255}, {144, 242, 188, 255});
+                hgrad_rect(renderer, ui_ox + 265, ui_oy + 310, bar_w, 16, {64, 158, 116, 255}, {144, 242, 188, 255});
             }
-            text_centered(renderer, 216, 528, 352, i18n.str("loading.status") + " " + localized_status + "  /  " + i18n.str("loading.esc_cancel"), 1, {174, 208, 192, 255});
+            text_centered(renderer, ui_ox + 216, 528, ui_oy + 352, i18n.str("loading.status") + " " + localized_status + "  /  " + i18n.str("loading.esc_cancel"), 1, {174, 208, 192, 255});
         }
         if(paused && !loading) {
-            vgrad_rect(renderer, 0, 0, 960, 540, {4, 10, 15, 178}, {6, 16, 20, 206});
+            vgrad_rect(renderer, 0, 0, ui_w, ui_h, {4, 10, 15, 178}, {6, 16, 20, 206});
             if (!draw_unified_options(ui_mx, ui_my)) {
-                // Quick language cycle pill in top-right corner of Pause screen
-                ui_button(renderer, 700, 48, 244, 36, i18n.str("menu.language") + ": " + i18n.language_name(), 1,
-                          UiBtnStyle::accent, pt_in_rect(ui_mx, ui_my, 700, 48, 244, 36));
+                const int ox = ui_ox, oy = ui_oy;
+                ui_panel(renderer, ox + 220, oy + 110, 520, 308);
+                text_centered(renderer, ox + 240, 480, oy + 124, "VOXGIE", 2, {126, 214, 172, 225});
+                text_centered(renderer, ox + 240, 480, oy + 146, i18n.str("pause.title"), 2, {238, 250, 242, 255});
+                hgrad_rect(renderer, ox + 280, oy + 172, 200, 1, {96, 188, 148, 0}, {132, 228, 182, 145});
+                hgrad_rect(renderer, ox + 480, oy + 172, 200, 1, {132, 228, 182, 145}, {96, 188, 148, 0});
 
-                ui_panel(renderer, 300, 120, 360, 396);
-                text_centered(renderer, 310, 340, 144, "VOXGIE", 2, {126, 214, 172, 225});
-                text_centered(renderer, 310, 340, 172, i18n.str("pause.title"), 3, {238, 250, 242, 255});
-                hgrad_rect(renderer, 330, 208, 150, 1, {96, 188, 148, 0}, {132, 228, 182, 145});
-                hgrad_rect(renderer, 480, 208, 150, 1, {132, 228, 182, 145}, {96, 188, 148, 0});
-                text_centered(renderer, 310, 340, 222, i18n.str("pause.server_running"), 1, {168, 208, 188, 255});
+                // [1.1] Return to Game
+                ui_button(renderer, ox + 250, oy + 184, 460, 40, i18n.str("pause.return_to_game"), 2, UiBtnStyle::primary,
+                          pt_in_rect(ui_mx, ui_my, ox + 250, oy + 184, 460, 40));
 
-                ui_button(renderer, 350, 260, 260, 40, i18n.str("pause.resume"), 2, UiBtnStyle::primary,
-                          pt_in_rect(ui_mx, ui_my, 350, 260, 260, 40));
-                ui_button(renderer, 350, 316, 260, 40, i18n.str("pause.options"), 2, UiBtnStyle::secondary,
-                          pt_in_rect(ui_mx, ui_my, 350, 316, 260, 40));
-                ui_button(renderer, 350, 372, 260, 40, i18n.str("pause.quit"), 2, UiBtnStyle::danger,
-                          pt_in_rect(ui_mx, ui_my, 350, 372, 260, 40));
-                if(!external) {
+                // [2.1] Achievements (LOCKED) | [2.2] Statistics (LOCKED)
+                ui_button(renderer, ox + 250, oy + 232, 224, 40, i18n.str("pause.achievements"), 1, UiBtnStyle::locked, false, false);
+                ui_button(renderer, ox + 486, oy + 232, 224, 40, i18n.str("pause.statistics"),   1, UiBtnStyle::locked, false, false);
+
+                // [3.1] Settings | [3.2] Open to LAN
+                ui_button(renderer, ox + 250, oy + 280, 224, 40, i18n.str("pause.settings_btn"), 2, UiBtnStyle::secondary,
+                          pt_in_rect(ui_mx, ui_my, ox + 250, oy + 280, 224, 40));
+                if (!external) {
                     const UiBtnStyle lan_style = (lan.status == 1) ? UiBtnStyle::accent
                                                : lan_confirm       ? UiBtnStyle::danger
                                                                    : UiBtnStyle::secondary;
-                    ui_button(renderer, 350, 422, 260, 40,
+                    ui_button(renderer, ox + 486, oy + 280, 224, 40,
                               i18n.str(lan.status == 1 ? "pause.close_lan" : lan_confirm ? "pause.confirm_lan" : "pause.open_lan"),
-                              2, lan_style, pt_in_rect(ui_mx, ui_my, 350, 422, 260, 40), lan.status == 1);
-                    text_centered(renderer, 312, 336, 478,
+                              1, lan_style, pt_in_rect(ui_mx, ui_my, ox + 486, oy + 280, 224, 40), lan.status == 1);
+                } else {
+                    ui_button(renderer, ox + 486, oy + 280, 224, 40, i18n.str("pause.open_lan"), 1, UiBtnStyle::locked, false, false);
+                }
+
+                // [4.1] Save and Quit
+                ui_button(renderer, ox + 250, oy + 328, 460, 40, i18n.str("pause.save_and_quit"), 2, UiBtnStyle::danger,
+                          pt_in_rect(ui_mx, ui_my, ox + 250, oy + 328, 460, 40));
+
+                if (!external) {
+                    text_centered(renderer, ox + 240, 480, oy + 384,
                                   i18n.str(lan.status == -1 ? "pause.lan_busy" : lan.status == 1 ? "pause.lan_open_info" : "pause.lan_warn"),
                                   1, (lan.status == 1) ? SDL_Color{164, 232, 255, 255} : SDL_Color{255, 194, 170, 255});
                 } else {
-                    text_centered(renderer, 312, 336, 478, i18n.str("pause.esc_hint"), 1, {180, 212, 196, 255});
+                    text_centered(renderer, ox + 240, 480, oy + 384, i18n.str("pause.esc_hint"), 1, {180, 212, 196, 255});
                 }
             }
         }
@@ -2691,7 +3330,18 @@ int main(int argc, char** argv) {
                 frame_stats={};last_frame_log=present_end;
             }
         }
-        SDL_Delay(paused || loading ? 1 : 0);
+        if (!settings.vsync && settings.fps_cap > 0) {
+            const auto target_end = now + std::chrono::duration_cast<Clock::duration>(
+                std::chrono::duration<double>(1.0 / double(settings.fps_cap)));
+            const auto cur_t = Clock::now();
+            if (cur_t < target_end) {
+                const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(target_end - cur_t).count();
+                if (rem_ms > 1) SDL_Delay(static_cast<Uint32>(rem_ms - 1));
+                while (Clock::now() < target_end) std::this_thread::yield();
+            }
+        } else {
+            SDL_Delay(paused || loading ? 1 : 0);
+        }
     }
     }
     server_running=false;

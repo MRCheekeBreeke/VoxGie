@@ -441,14 +441,42 @@ int main(int argc, char** argv) {
         CHECK(std::sqrt(mus_sq / double(6 * 24000 * 2)) > 0.003);
     }
 
-    // 10. Verify audio volume settings persistence (including music slider!)
+    // 10. Verify audio volume settings persistence (including music and players sliders)
+    //     and independent VoiceCategory::player vs VoiceCategory::world bus routing!
     {
+        auto mix_rms = [&](bool as_player) {
+            std::vector<float> flush_buf(48000 * 2, 0.0f);
+            for (int k = 0; k < 3; ++k) engine.mix_stereo(flush_buf.data(), 48000);
+            SoundPlayParams sp{};
+            sp.spatial = false;
+            sp.gain = 0.85f;
+            engine.play_voxel_action(granite,
+                                     as_player ? MaterialSoundAction::footstep_walk : MaterialSoundAction::dig_hit,
+                                     sp);
+            std::vector<float> buf(6000 * 2, 0.0f);
+            engine.mix_stereo(buf.data(), 6000);
+            double sq = 0.0;
+            for (float v : buf) sq += double(v) * double(v);
+            return std::sqrt(sq / double(buf.size()));
+        };
+
+        AudioVolumeSettings v_world_only{1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f}; // world=1, players=0
+        engine.set_volumes(v_world_only);
+        CHECK(mix_rms(false) > 0.01);
+        CHECK(mix_rms(true) < 1e-6);
+
+        AudioVolumeSettings v_players_only{1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f}; // world=0, players=1
+        engine.set_volumes(v_players_only);
+        CHECK(mix_rms(false) < 1e-6);
+        CHECK(mix_rms(true) > 0.01);
+
         const auto cfg_path = std::filesystem::temp_directory_path() / "voxgie_audio_settings_test.cfg";
         GraphicsSettings s;
         s.audio_master_pct = 77;
         s.audio_music_pct = 93;
         s.audio_world_pct = 110;
         s.audio_ambience_pct = 62;
+        s.audio_players_pct = 48;
         s.audio_ui_pct = 45;
         std::string err;
         CHECK(save_settings(cfg_path, s, err));
@@ -457,6 +485,7 @@ int main(int argc, char** argv) {
         CHECK(loaded.audio_music_pct == 93);
         CHECK(loaded.audio_world_pct == 110);
         CHECK(loaded.audio_ambience_pct == 62);
+        CHECK(loaded.audio_players_pct == 48);
         CHECK(loaded.audio_ui_pct == 45);
         std::error_code ec;
         std::filesystem::remove(cfg_path, ec);

@@ -469,7 +469,8 @@ struct SoundBank {
 enum class VoiceCategory : std::uint8_t {
     world = 0,
     ui = 1,
-    ambience_event = 2
+    ambience_event = 2,
+    player = 3
 };
 
 struct QueuedVoiceCmd {
@@ -974,6 +975,7 @@ void AudioEngine::set_volumes(const AudioVolumeSettings& volumes) noexcept {
     impl_->volumes_.ambience = std::clamp(volumes.ambience, 0.0f, 1.5f);
     impl_->volumes_.ui       = std::clamp(volumes.ui,       0.0f, 1.5f);
     impl_->volumes_.music    = std::clamp(volumes.music,    0.0f, 1.5f);
+    impl_->volumes_.players  = std::clamp(volumes.players,  0.0f, 1.5f);
 }
 
 AudioVolumeSettings AudioEngine::volumes() const noexcept {
@@ -1053,7 +1055,13 @@ void AudioEngine::play_material_action(AcousticMaterial family,
     SoundPlayParams p = params;
     p.pitch = std::clamp(p.pitch * micro_pitch, 0.45f, 2.25f);
     p.gain  = std::clamp(p.gain * micro_gain, 0.0f, 3.0f);
-    impl_->enqueue_clip(&vars[pick], p, VoiceCategory::world, 1.0f);
+    const bool is_player_action = (action == MaterialSoundAction::footstep_walk ||
+                                   action == MaterialSoundAction::footstep_sprint ||
+                                   action == MaterialSoundAction::footstep_sneak ||
+                                   action == MaterialSoundAction::jump_takeoff ||
+                                   action == MaterialSoundAction::land_light ||
+                                   action == MaterialSoundAction::land_heavy);
+    impl_->enqueue_clip(&vars[pick], p, is_player_action ? VoiceCategory::player : VoiceCategory::world, 1.0f);
 }
 
 void AudioEngine::play_effect(WorldSoundEffect effect,
@@ -1072,6 +1080,9 @@ void AudioEngine::play_effect(WorldSoundEffect effect,
     if (vars.empty()) return;
 
     const bool is_ui = (effect >= WorldSoundEffect::ui_hover && effect <= WorldSoundEffect::ui_world_enter);
+    const bool is_amb = (effect >= WorldSoundEffect::ambience_bird_call && effect <= WorldSoundEffect::ambience_cave_drip);
+    const bool is_player_fx = (effect >= WorldSoundEffect::player_cloth_rustle && effect <= WorldSoundEffect::player_flight_toggle) ||
+                              (effect >= WorldSoundEffect::water_enter_small && effect <= WorldSoundEffect::water_emerge);
     std::size_t pick = 0;
     float micro_pitch = 1.0f;
     {
@@ -1088,7 +1099,11 @@ void AudioEngine::play_effect(WorldSoundEffect effect,
 
     SoundPlayParams p = params;
     p.pitch = std::clamp(p.pitch * micro_pitch, 0.45f, 2.25f);
-    impl_->enqueue_clip(&vars[pick], p, is_ui ? VoiceCategory::ui : VoiceCategory::world, 1.0f);
+    const VoiceCategory cat = is_ui        ? VoiceCategory::ui
+                            : is_amb       ? VoiceCategory::ambience_event
+                            : is_player_fx ? VoiceCategory::player
+                                           : VoiceCategory::world;
+    impl_->enqueue_clip(&vars[pick], p, cat, 1.0f);
 }
 
 void AudioEngine::play_ui(WorldSoundEffect ui_effect, float gain, float pitch) {
@@ -1297,8 +1312,12 @@ void AudioEngine::mix_stereo(float* out_interleaved_lr, std::size_t frames) noex
             float target_itd_l = 0.0f;
             float target_itd_r = 0.0f;
 
+            const float cat_vol = (v.category == VoiceCategory::ui)             ? vols.ui
+                                : (v.category == VoiceCategory::ambience_event) ? vols.ambience
+                                : (v.category == VoiceCategory::player)         ? vols.players
+                                                                                : vols.world;
             if (!v.params.spatial || v.category == VoiceCategory::ui) {
-                const float g = v.params.gain * (v.category == VoiceCategory::ui ? vols.ui : vols.world) * 0.7071f;
+                const float g = v.params.gain * cat_vol * 0.7071f;
                 target_gl = g;
                 target_gr = g;
                 target_rev = g * 0.06f * v.params.reverb_send;
@@ -1336,12 +1355,12 @@ void AudioEngine::mix_stereo(float* out_interleaved_lr, std::size_t frames) noex
                 const float pan_ang = (azimuth * 0.86f + 1.0f) * (dsp::kPi * 0.25f);
                 const float occ = std::clamp(v.params.occlusion, 0.0f, 1.0f);
                 const float direct_occ = 1.0f - 0.68f * occ;
-                const float base_g = v.params.gain * vols.world * dist_att * direct_occ;
+                const float base_g = v.params.gain * cat_vol * dist_att * direct_occ;
                 target_gl = base_g * std::cos(pan_ang);
                 target_gr = base_g * std::sin(pan_ang);
 
                 const float rev_dist = std::sqrt(dist_att) * edge_fade;
-                target_rev = v.params.gain * vols.world * rev_dist * (1.0f - 0.35f * occ) * 0.32f * v.params.reverb_send;
+                target_rev = v.params.gain * cat_vol * rev_dist * (1.0f - 0.35f * occ) * 0.32f * v.params.reverb_send;
 
                 constexpr float kMaxItdSamples = 27.0f;
                 if (azimuth >= 0.0f) {

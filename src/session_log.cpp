@@ -109,7 +109,17 @@ SessionLog::SessionLog(std::string_view role,bool enabled) {
     }
 }
 SessionLog::~SessionLog() {
-    if(started_) {write("session_end");std::lock_guard lock(mutex_);if(file_)std::fclose(file_);}
+    if(started_) {
+        if(runtime_enabled_.load(std::memory_order_relaxed)) write("session_end");
+        std::lock_guard lock(mutex_);
+        flush_batch_locked();
+        if(file_) std::fclose(file_);
+    }
+}
+void SessionLog::set_runtime_enabled(bool enabled) noexcept {
+    std::lock_guard lock(mutex_);
+    if(!enabled && batch_count_) flush_batch_locked();
+    runtime_enabled_.store(enabled, std::memory_order_relaxed);
 }
 bool SessionLog::rotate_locked() {
     if(segment_+1>=max_segments_)return false;
@@ -152,6 +162,15 @@ void SessionLog::flush_batch_locked() {
     batch_entries_.clear();batch_count_=0;emit_locked(line);
 }
 void SessionLog::write(std::string_view event,std::initializer_list<std::pair<std::string_view,std::string_view>> fields) {
+    if(!runtime_enabled_.load(std::memory_order_relaxed)) return;
+    const std::uint32_t mask = category_mask_.load(std::memory_order_relaxed);
+    std::uint32_t req_bit = (1u << 0);
+    if(event == "frame_timing") req_bit = (1u << 1);
+    else if(event == "connect" || event == "disconnect" || event == "request" || event == "request_batch") req_bit = (1u << 2);
+    else if(event == "local_chunk_snapshot" || event == "local_chunk_snapshot_batch") req_bit = (1u << 3);
+    else if(event == "error" || event == "fatal_exception" || event == "protocol_error") req_bit = (1u << 4);
+    if((mask & req_bit) == 0u) return;
+
     std::lock_guard lock(mutex_);if(!file_ || capped_)return;
     flush_batch_locked();
     std::string line="{\"time\":"+json(timestamp())+",\"event\":"+json(event);
@@ -159,6 +178,8 @@ void SessionLog::write(std::string_view event,std::initializer_list<std::pair<st
     line+="}\n";emit_locked(line);
 }
 void SessionLog::request(std::string_view direction,std::string_view peer,std::string_view command,std::string_view response) {
+    if(!runtime_enabled_.load(std::memory_order_relaxed)) return;
+    if((category_mask_.load(std::memory_order_relaxed) & (1u << 2)) == 0u) return;
     const auto separator=command.find(' ');auto verb=command.substr(0,separator);
     // Allowlist only. In particular, never record future auth tokens or passwords.
     constexpr std::string_view allowed[]={"HELLO","WORLD_INFO","JOIN","STATE","STATE_ENTITY","GET","SET","PLACE","BREAK","CHUNK","CHUNK_IF","CHUNK_PACK","CHUNK_ENTITY","CHUNK_SKY_ENTITY","REVISION","CHANGES","SKY","SKY2","WATER","STATS","ENTITY_LIST","ENTITY_PAGE","ENTITY_BREAK","NICK","CHAT","CHAT_SINCE","PLAYERS","PING","SOCIAL_NICK","SOCIAL_CHAT","SOCIAL_POLL"};
@@ -209,6 +230,8 @@ void SessionLog::request(std::string_view direction,std::string_view peer,std::s
 
 }
 void SessionLog::local_chunk_snapshot(std::string_view role,std::int64_t x,std::int64_t y,std::int64_t z,std::int64_t known,std::int64_t revision,std::string_view result,bool sky) {
+    if(!runtime_enabled_.load(std::memory_order_relaxed)) return;
+    if((category_mask_.load(std::memory_order_relaxed) & (1u << 3)) == 0u) return;
     if(result!="ok" && result!="same") {
         write("local_chunk_snapshot",{{"role",role},{"x",std::to_string(x)},{"y",std::to_string(y)},{"z",std::to_string(z)},{"known",std::to_string(known)},{"revision",std::to_string(revision)},{"result",result},{"sky",sky?"yes":"no"}});return;
     }

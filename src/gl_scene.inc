@@ -148,6 +148,7 @@ class GLScene {
     GLint sky_fog_color_=-1, sun_light_color_=-1, ambient_floor_=-1;
     GLint fullbright_mode_=-1, cave_enclosure_=-1;
     GLint eye_rel_origin_=-1, sun_world_dir_=-1, water_time_=-1;
+    GLint smooth_lighting_loc_=-1, color_grade_loc_=-1;
     GLint view_to_world_rot_=-1, sun_shadow_mvp_=-1, shadow_map_loc_=-1, has_shadow_map_=-1, shadow_texel_=-1;
     GLint num_point_lights_=-1;
     std::array<GLint,8> point_light_pos_{-1,-1,-1,-1,-1,-1,-1,-1};
@@ -160,6 +161,11 @@ class GLScene {
     GLint cloud_viewport_loc_=-1, cloud_proj_params_loc_=-1, cloud_forward_loc_=-1;
     GLint cloud_lit_color_=-1, cloud_shade_color_=-1, cloud_fog_color_=-1;
     int cloud_mode_=3;
+    double fov_y_slope_=0.65;
+    int lighting_quality_=1;
+    int entity_shadow_mode_=2;
+    float brightness_gain_=1.0f;
+    float contrast_gain_=1.0f;
     static constexpr int biome_tex_size=256;
     static constexpr std::int64_t biome_tex_step=512;
     bool biome_map_valid_=false;
@@ -981,6 +987,8 @@ public:
         cave_enclosure_=uniform_location_(program_,"cave_enclosure");
         sun_world_dir_=uniform_location_(program_,"sun_world_dir");
         water_time_=uniform_location_(program_,"water_time");
+        smooth_lighting_loc_=uniform_location_(program_,"smooth_lighting");
+        color_grade_loc_=uniform_location_(program_,"color_grade");
         view_to_world_rot_=uniform_location_(program_,"view_to_world_rot");
         sun_shadow_mvp_=uniform_location_(program_,"sun_shadow_mvp");
         shadow_map_loc_=uniform_location_(program_,"shadow_map");
@@ -1206,6 +1214,19 @@ public:
     }
     void set_cloud_mode(int mode) noexcept { cloud_mode_ = std::clamp(mode, 0, 3); }
     int cloud_mode() const noexcept { return cloud_mode_; }
+    void set_fov_degrees(double deg) noexcept {
+        const double clamped = std::clamp(deg, 25.0, 125.0);
+        fov_y_slope_ = std::tan(clamped * (3.14159265358979323846 / 360.0));
+    }
+    double fov_y_slope() const noexcept { return fov_y_slope_; }
+    void set_lighting_quality(int q) noexcept { lighting_quality_ = std::clamp(q, 0, 1); }
+    int lighting_quality() const noexcept { return lighting_quality_; }
+    void set_entity_shadow_mode(int m) noexcept { entity_shadow_mode_ = std::clamp(m, 0, 2); }
+    int entity_shadow_mode() const noexcept { return entity_shadow_mode_; }
+    void set_color_grading(int brightness_pct, int contrast_pct) noexcept {
+        brightness_gain_ = float(std::clamp(brightness_pct, 50, 150)) * 0.01f;
+        contrast_gain_ = float(std::clamp(contrast_pct, 50, 150)) * 0.01f;
+    }
     std::size_t native_worker_threads() const noexcept { return worker_ ? worker_->worker_count() : 0; }
     std::size_t lod_worker_threads() const noexcept { return lod_worker_ ? lod_worker_->worker_count() : 0; }
     std::size_t mesh_count() const { return meshes_.size(); }
@@ -1835,7 +1856,7 @@ public:
                         lod_last_frustum_fwd_=cam_fwd;
                         lod_frustum_fwd_valid_=true;
                     }
-                    const ChunkFrustum prio_frustum(std::max(maxdist*1.08+256.0,1024.0),960.0/540.0);
+                    const ChunkFrustum prio_frustum(std::max(maxdist*1.08+256.0,1024.0),960.0/540.0,fov_y_slope_);
                     auto cell_in_frustum=[&](const LodCell& cell) noexcept {
                         const double sc=double(std::int64_t{1}<<cell.level);
                         const double ox=(double(cell.coord.x)+0.5)*16.0*sc-eye.x;
@@ -2051,6 +2072,14 @@ public:
             sky_b=0.56f*uw_scale;
             fog_maxdist=std::min(fog_maxdist,420.0);
         }
+        const bool has_color_grade=(std::abs(brightness_gain_-1.0f)+std::abs(contrast_gain_-1.0f))>0.002f;
+        auto grade_channel=[&](float c) noexcept -> float {
+            if(!has_color_grade) return c;
+            return std::clamp((c*brightness_gain_-0.5f)*contrast_gain_+0.5f,0.0f,1.0f);
+        };
+        const float disp_sky_r=grade_channel(sky_r);
+        const float disp_sky_g=grade_channel(sky_g);
+        const float disp_sky_b=grade_channel(sky_b);
 
         const bool enable_biome_tint=(use_unified_fog && (terrain_version==TerrainVersion::biomes || terrain_version==TerrainVersion::realistic || terrain_version==TerrainVersion::islands) && biome_texture_!=0);
         if(enable_biome_tint)ensure_biome_map(eye.x,eye.z,terrain_version,world_seed);
@@ -2213,7 +2242,8 @@ public:
             }
             if(shadow_chunk_offset_>=0) uniform3f_(shadow_chunk_offset_,0.0f,0.0f,0.0f);
 
-            // Dynamic 6-DOF & hinged entities cast real-time moving shadows onto terrain and trees!
+            // Dynamic 6-DOF & hinged entities cast real-time moving shadows onto terrain and trees in Fancy mode!
+            if(entity_shadow_mode_==2) {
             for(const auto& e:entities) {
                 auto it=entity_meshes_.find(e->id());
                 if(it==entity_meshes_.end() || !it->second.buffer || it->second.count<=0) continue;
@@ -2273,6 +2303,7 @@ public:
                     extra.clear();
                 }
             }
+            }
 
             bind_(GL_ARRAY_BUFFER,0);
             use_(0);
@@ -2289,14 +2320,14 @@ public:
         glMatrixMode_(GL_PROJECTION); glPushMatrix_(); glLoadIdentity_();
         const double n=render_maxdist>32768.0?0.85:(render_maxdist>2048.0?0.5:0.2);
         const double f=std::max(render_maxdist*1.45+512.0,use_unified_fog?240000.0:256.0);
-        glFrustum_(-aspect*.65*n,aspect*.65*n,-.65*n,.65*n,n,f);
+        glFrustum_(-aspect*fov_y_slope_*n,aspect*fov_y_slope_*n,-fov_y_slope_*n,fov_y_slope_*n,n,f);
         GLdouble view[]={right.x,up.x,-forward.x,0,right.y,up.y,-forward.y,0,right.z,up.z,-forward.z,0,-dot(right,rebased_eye),-dot(up,rebased_eye),dot(forward,rebased_eye),1};
         glMatrixMode_(GL_MODELVIEW); glPushMatrix_(); glLoadMatrixd_(view);
         glViewport_(0,0,vw,vh);
         glDisable_(GL_SCISSOR_TEST); glDisable_(GL_TEXTURE_2D);
         glDisable_(GL_BLEND); glDisable_(GL_CULL_FACE); glDisable_(GL_LIGHTING); glDisable_(GL_ALPHA_TEST); glEnable_(GL_DEPTH_TEST);
-        glDepthMask_(GL_TRUE); glDepthFunc_(GL_LEQUAL); glClearColor_(sky_r,sky_g,sky_b,1); glClear_(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
-        glEnable_(GL_FOG); glFogi_(GL_FOG_MODE,GL_LINEAR); GLfloat fog[]={sky_r,sky_g,sky_b,1}; glFogfv_(GL_FOG_COLOR,fog);
+        glDepthMask_(GL_TRUE); glDepthFunc_(GL_LEQUAL); glClearColor_(disp_sky_r,disp_sky_g,disp_sky_b,1); glClear_(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+        glEnable_(GL_FOG); glFogi_(GL_FOG_MODE,GL_LINEAR); GLfloat fog[]={disp_sky_r,disp_sky_g,disp_sky_b,1}; glFogfv_(GL_FOG_COLOR,fog);
         glFogf_(GL_FOG_START,float(fog_maxdist*(use_unified_fog?0.78:0.50)));
         glFogf_(GL_FOG_END,float(fog_maxdist*(use_unified_fog?0.99:1.00)));
         // The +Z-forward camera reflects the view basis, so outward terrain
@@ -2326,8 +2357,10 @@ public:
         if(eye_rel_origin_>=0)uniform3f_(eye_rel_origin_,float(rebased_eye.x),float(rebased_eye.y),float(rebased_eye.z));
         if(sun_world_dir_>=0)uniform3f_(sun_world_dir_,float(sun_dir.x),float(sun_dir.y),float(sun_dir.z));
         if(water_time_>=0)uniform1f_(water_time_,float(std::fmod(cloud_time,10000.0)));
+        if(smooth_lighting_loc_>=0)uniform1f_(smooth_lighting_loc_,lighting_quality_>0?1.0f:0.0f);
+        if(color_grade_loc_>=0)uniform3f_(color_grade_loc_,brightness_gain_,contrast_gain_,0.0f);
         if(pitch_trig_>=0)uniform3f_(pitch_trig_,float(std::sin(pitch)),float(std::cos(pitch)),0.0f);
-        if(pixel_world_scale_>=0)uniform1f_(pixel_world_scale_,float(1.30/double(std::max(vh,1))));
+        if(pixel_world_scale_>=0)uniform1f_(pixel_world_scale_,float(float(fov_y_slope_*2.0)/double(std::max(vh,1))));
         if(unified_fog_>=0)uniform1f_(unified_fog_,use_unified_fog?1.0f:0.0f);
         if(lod_scale_>=0)uniform1f_(lod_scale_,0.0f);
         if(view_to_world_rot_>=0 && uniform_mat3_)uniform_mat3_(view_to_world_rot_,1,GL_FALSE,view_to_world_mat);
@@ -2395,7 +2428,7 @@ public:
         if(timing)phase_start=Clock::now();
         frame_water_draws_.clear();
         const double frustum_far=use_unified_fog?(render_maxdist*1.06+256.0):render_maxdist;
-        const ChunkFrustum frustum(frustum_far,aspect);
+        const ChunkFrustum frustum(frustum_far,aspect,fov_y_slope_);
         const bool can_fog_cull=use_unified_fog && (eye.y<7500.0);
         const double fog_cull_base=fog_maxdist*0.995;
         const double native_fog_r2=(fog_cull_base+14.0)*(fog_cull_base+14.0);
@@ -2765,6 +2798,67 @@ public:
             if(!extra.empty()) { temp_draw(extra); extra.clear(); }
         }
 
+        // Fast projected contact blob shadows when entity_shadow_mode_ == 1 ("Быстро")
+        if(entity_shadow_mode_==1 && cache_snapshot && (!players.empty() || shadow_self!=nullptr || !entities.empty())) {
+            auto append_blob_shadow=[&](double wx,double wy,double wz,double radius,float max_alpha) {
+                const double dx_e=wx-eye.x, dy_e=wy-eye.y, dz_e=wz-eye.z;
+                if(dx_e*dx_e+dy_e*dy_e+dz_e*dz_e>260.0*260.0) return;
+                const std::int64_t ix=static_cast<std::int64_t>(std::floor(wx));
+                const std::int64_t iz=static_cast<std::int64_t>(std::floor(wz));
+                const std::int64_t start_y=static_cast<std::int64_t>(std::floor(wy+1.5));
+                std::int64_t ground_y=start_y-64;
+                bool hit_ground=false;
+                for(int dy=0;dy<=28;++dy) {
+                    const Voxel gv=material_of(sample(cache,Vec3{ix,start_y-dy,iz},false));
+                    if(gv!=air && gv!=water) {
+                        ground_y=start_y-dy+1;
+                        hit_ground=true;
+                        break;
+                    }
+                }
+                if(!hit_ground) return;
+                const double h_above=std::max(0.0,wy-double(ground_y));
+                const float fade=float(std::clamp(1.0-h_above/24.0,0.0,1.0));
+                if(fade<=0.02f) return;
+                const float r_out=float(radius*(1.0+0.15*std::min(h_above,8.0)));
+                const float alpha=max_alpha*fade*fade;
+                const float cx=float(wx-x_origin), cy=float(double(ground_y)-y_origin+0.045), cz=float(wz-z_origin);
+                constexpr int segs=8;
+                for(int s=0;s<segs;++s) {
+                    const float a0=float(s)*(6.2831853f/float(segs));
+                    const float a1=float(s+1)*(6.2831853f/float(segs));
+                    extra.push_back({cx,cy,cz,0.0f,0.0f,0.0f,alpha,0,1,0});
+                    extra.push_back({cx+std::cos(a1)*r_out,cy,cz+std::sin(a1)*r_out,0.0f,0.0f,0.0f,0.0f,0,1,0});
+                    extra.push_back({cx+std::cos(a0)*r_out,cy,cz+std::sin(a0)*r_out,0.0f,0.0f,0.0f,0.0f,0,1,0});
+                }
+            };
+            for(const auto& pl:players) append_blob_shadow(pl.position.x,pl.position.y,pl.position.z,3.4,0.44f);
+            if(shadow_self) append_blob_shadow(shadow_self->position.x,shadow_self->position.y,shadow_self->position.z,3.2,0.36f);
+            std::size_t ent_blobs=0;
+            for(const auto& e:entities) {
+                if(++ent_blobs>64) break;
+                if(const auto& p6=e->pose6d()) {
+                    append_blob_shadow(p6->com_pos.x,p6->com_pos.y-1.5,p6->com_pos.z,3.8,0.38f);
+                } else {
+                    const Vec3 bmin=e->world_min(), bmax=e->world_max();
+                    const double cx=(double(bmin.x)+double(bmax.x)+1.0)*0.5;
+                    const double cz=(double(bmin.z)+double(bmax.z)+1.0)*0.5;
+                    const double rad=std::clamp(std::max(double(bmax.x-bmin.x+1),double(bmax.z-bmin.z+1))*0.45,1.6,9.0);
+                    append_blob_shadow(cx,double(bmin.y),cz,rad,0.38f);
+                }
+            }
+            if(!extra.empty()) {
+                glEnable_(GL_BLEND);
+                glBlendFunc_(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+                glDisable_(GL_CULL_FACE);
+                glDepthMask_(GL_FALSE);
+                temp_draw(extra);
+                extra.clear();
+                glDepthMask_(GL_TRUE);
+                glDisable_(GL_BLEND);
+            }
+        }
+
         // Pass 2: Translucent shimmering rivers, lakes, and alpine tarns BEFORE volumetric clouds,
         // writing water surface depth so clouds captured via scene_depth_texture_ properly occlude distant water!
         if(!frame_water_draws_.empty()) {
@@ -2924,7 +3018,7 @@ public:
             if(cloud_forward_loc_>=0)uniform3f_(cloud_forward_loc_,float(forward.x),float(forward.y),float(forward.z));
             if(cloud_eye_rel_>=0)uniform3f_(cloud_eye_rel_,ex,ey,ez);
             if(cloud_sun_dir_>=0)uniform3f_(cloud_sun_dir_,float(sun_dir.x),float(sun_dir.y),float(sun_dir.z));
-            if(cloud_fog_color_>=0)uniform3f_(cloud_fog_color_,sky_r,sky_g,sky_b);
+            if(cloud_fog_color_>=0)uniform3f_(cloud_fog_color_,disp_sky_r,disp_sky_g,disp_sky_b);
             glEnable_(GL_BLEND);glBlendFunc_(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
             if(depth_tex_ok) glDisable_(GL_DEPTH_TEST);
 
@@ -2963,6 +3057,8 @@ public:
                 const float tw_cloud=float(high_tw*0.78);
                 lit_r+=(1.00f-lit_r)*tw_cloud; lit_g+=(0.69f-lit_g)*tw_cloud; lit_b+=(0.44f-lit_b)*tw_cloud;
                 shd_r+=(0.52f-shd_r)*tw_cloud; shd_g+=(0.34f-shd_g)*tw_cloud; shd_b+=(0.42f-shd_b)*tw_cloud;
+                lit_r=grade_channel(lit_r); lit_g=grade_channel(lit_g); lit_b=grade_channel(lit_b);
+                shd_r=grade_channel(shd_r); shd_g=grade_channel(shd_g); shd_b=grade_channel(shd_b);
 
                 extra.clear();
                 if(!depth_tex_ok && (eye.y<d.y_bot-6.0 || eye.y>deck_y_top+6.0)) {
