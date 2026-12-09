@@ -21,6 +21,9 @@ uniform vec3 eye_rel_origin;
 uniform mat3 view_to_world_rot;
 uniform mat4 sun_shadow_mvp;
 uniform float no_sharp_cubes;
+uniform float lod_scale;
+uniform float dynamic_leaves;
+uniform vec4 leaf_wind_params;
 varying vec4 v_pos_mat;
 varying vec4 v_norm_dist;
 varying vec4 v_wnorm_amb;
@@ -30,16 +33,39 @@ varying vec4 shadow_coord;
 varying vec2 biome_uv;
 void main() {
     vec4 local_position=vec4(gl_Vertex.xyz+chunk_offset,1.0);
-    gl_Position=gl_ModelViewProjectionMatrix*local_position;
+    vec3 eye_pos=(gl_ModelViewMatrix*local_position).xyz;
+    vec3 w_rel_eye=view_to_world_rot*eye_pos;
+    vec3 w_pos_rel=eye_rel_origin+w_rel_eye;
+    int mat_id=int(floor(gl_Color.a*255.0+0.5));
+    bool is_leaf=(mat_id==8 || mat_id==11 || mat_id==14 || mat_id==17 || mat_id==20 ||
+                  mat_id==40 || mat_id==43 || mat_id==46 || mat_id==49 || mat_id==52 ||
+                  mat_id==53 || (mat_id>=56 && mat_id<=58));
+    if(dynamic_leaves>0.5 && lod_scale<1.5 && is_leaf) {
+        vec3 wp=w_pos_rel+leaf_wind_params.yzw;
+        float wt=leaf_wind_params.x;
+        float gust=0.72+0.28*sin(wp.x*0.03+wp.z*0.02-wt*0.85);
+        float sway1=sin(wp.x*0.09+wp.z*0.07+wp.y*0.05+wt*1.75);
+        float sway2=cos(wp.z*0.11-wp.x*0.06+wp.y*0.08+wt*1.42);
+        float flutter=sin(wp.x*0.38-wp.z*0.34+wp.y*0.46+wt*3.65)*0.32;
+        vec3 w_disp=vec3((sway1+flutter)*0.24*gust,
+                         (sway1*sway2+flutter*0.5)*0.09*gust,
+                         (sway2-flutter*0.7)*0.22*gust);
+        vec3 eye_disp=vec3(dot(view_to_world_rot[0],w_disp),
+                           dot(view_to_world_rot[1],w_disp),
+                           dot(view_to_world_rot[2],w_disp));
+        eye_pos+=eye_disp;
+        w_rel_eye+=w_disp;
+        w_pos_rel+=w_disp;
+        gl_Position=gl_ProjectionMatrix*vec4(eye_pos,1.0);
+    } else {
+        gl_Position=gl_ModelViewProjectionMatrix*local_position;
+    }
     vec3 q_normal=(no_sharp_cubes>0.5)
         ?normalize(gl_Normal+vec3(0.0,1.0e-5,0.0))
         :(sign(gl_Normal)*step(vec3(0.5),abs(gl_Normal)));
     float lg_q=floor((gl_MultiTexCoord0.x+0.25)*0.0625);
     float lr_q=gl_MultiTexCoord0.x-lg_q*16.0;
     vec3 block_light=vec3(lr_q,lg_q,gl_MultiTexCoord0.y)*(1.0/15.0);
-    vec3 eye_pos=(gl_ModelViewMatrix*local_position).xyz;
-    vec3 w_rel_eye=view_to_world_rot*eye_pos;
-    vec3 w_pos_rel=eye_rel_origin+w_rel_eye;
     vec3 w_norm=normalize(view_to_world_rot*(gl_NormalMatrix*q_normal));
     v_pos_mat=vec4(gl_Vertex.xyz+phase,gl_Color.a*255.0);
     v_norm_dist=vec4(q_normal,length(eye_pos));
@@ -61,6 +87,7 @@ uniform float biome_tint_strength;
 uniform float max_distance;
 uniform float pixel_world_scale;
 uniform float unified_fog;
+uniform float fog_enabled;
 uniform float lod_scale;
 uniform vec3 sky_fog_color;
 uniform vec3 sun_light_color;
@@ -187,7 +214,7 @@ float sample_sun_shadow(vec3 sc, float ndotl, float far_lit) {
 }
 void main() {
     float distance_to_eye=v_norm_dist.w;
-    if(unified_fog>0.5) {
+    if(fog_enabled>0.5 && unified_fog>0.5) {
         if(distance_to_eye>=max_distance*0.992) {
             gl_FragColor=vec4(sky_fog_color,1.0);
             return;
@@ -405,27 +432,29 @@ R"GLSL(
         float side_face=(abs(normal.y)<0.5)?0.82:1.0;
         out_alpha=clamp((0.66+fresnel*0.26)*side_face,0.54,0.92);
     }
-    float fog;
+    float fog=0.0;
     vec3 final_fog_color=sky_fog_color;
     if(unified_fog>0.5) {
         // Gentle filmic highlight shoulder roll-off above 0.86 so snow, sand & birch bark never clip to flat white
         vec3 hi_over=max(color-vec3(0.86),vec3(0.0));
         color=min(color,vec3(0.86))+hi_over/(vec3(1.0)+hi_over*4.5);
 
-        float eff_d=distance_to_eye;
-        float d_norm=clamp(eff_d/max(max_distance,1.0),0.0,1.0);
-        // Never tint zero-sunlight subterranean rock walls with blue surface aerial haze!
-        float sky_exposure=clamp(sunlight*2.2*(1.0-cave_enclosure*0.92),0.0,1.0);
-        float aerial=smoothstep(0.18,0.90,d_norm)*0.24*sky_exposure;
-        float horizon=smoothstep(0.84,0.992,d_norm);
-        fog=clamp(aerial+horizon*(1.0-aerial),0.0,1.0);
-        vec3 deep_cave_fog=vec3(0.007,0.008,0.011);
-        final_fog_color=mix(deep_cave_fog,sky_fog_color,clamp(max(sunlight*1.8,1.0-cave_enclosure),0.0,1.0));
-        if(fog>0.002 && sun_world_dir.y>-0.04 && sky_exposure>0.05) {
-            float mie_align=pow(max(dot(normalize(world_rel_eye),sun_world_dir),0.0),6.0)*smoothstep(-0.04,0.16,sun_world_dir.y);
-            final_fog_color=mix(final_fog_color,mix(final_fog_color,sun_light_color,0.38),mie_align*0.26*sky_exposure);
+        if(fog_enabled>0.5) {
+            float eff_d=distance_to_eye;
+            float d_norm=clamp(eff_d/max(max_distance,1.0),0.0,1.0);
+            // Never tint zero-sunlight subterranean rock walls with blue surface aerial haze!
+            float sky_exposure=clamp(sunlight*2.2*(1.0-cave_enclosure*0.92),0.0,1.0);
+            float aerial=smoothstep(0.18,0.90,d_norm)*0.24*sky_exposure;
+            float horizon=smoothstep(0.84,0.992,d_norm);
+            fog=clamp(aerial+horizon*(1.0-aerial),0.0,1.0);
+            vec3 deep_cave_fog=vec3(0.007,0.008,0.011);
+            final_fog_color=mix(deep_cave_fog,sky_fog_color,clamp(max(sunlight*1.8,1.0-cave_enclosure),0.0,1.0));
+            if(fog>0.002 && sun_world_dir.y>-0.04 && sky_exposure>0.05) {
+                float mie_align=pow(max(dot(normalize(world_rel_eye),sun_world_dir),0.0),6.0)*smoothstep(-0.04,0.16,sun_world_dir.y);
+                final_fog_color=mix(final_fog_color,mix(final_fog_color,sun_light_color,0.38),mie_align*0.26*sky_exposure);
+            }
         }
-    } else {
+    } else if(fog_enabled>0.5) {
         fog=clamp((distance_to_eye-max_distance*0.5)/(max_distance*0.5),0.0,1.0)*0.8;
     }
     if(id==25) out_alpha=mix(out_alpha,1.0,fog);

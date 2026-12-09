@@ -3050,15 +3050,29 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
         std::sort(seeds.begin(),seeds.end(),[](Vec3 a,Vec3 b){if(a.y!=b.y)return a.y<b.y;if(a.z!=b.z)return a.z<b.z;return a.x<b.x;});
         structural_check_frontier_.clear();
         std::unordered_map<Vec3,Chunk,Vec3Hash> st_changed;
+        Vec3 st_mru_coord{std::numeric_limits<std::int64_t>::max(),0,0};
+        const Chunk* st_mru_read=nullptr;
+        Chunk* st_mru_write=nullptr;
         auto st_read=[&](Vec3 p)->Voxel {
             auto a=address_of(p);
-            auto it=st_changed.find(a.chunk);if(it!=st_changed.end())return it->second[index(a.x,a.y,a.z)];
-            return world_.chunk_ref(a.chunk)[index(a.x,a.y,a.z)];
+            if(!(a.chunk==st_mru_coord) || !st_mru_read) {
+                st_mru_coord=a.chunk;
+                auto it=st_changed.find(a.chunk);
+                if(it!=st_changed.end()) { st_mru_write=&it->second; st_mru_read=st_mru_write; }
+                else { st_mru_write=nullptr; st_mru_read=&world_.chunk_ref(a.chunk); }
+            }
+            return (*st_mru_read)[index(a.x,a.y,a.z)];
         };
         auto st_write=[&](Vec3 p,Voxel v) {
             auto a=address_of(p);
-            auto it=st_changed.find(a.chunk);if(it==st_changed.end())it=st_changed.emplace(a.chunk,world_.chunk_ref(a.chunk)).first;
-            it->second[index(a.x,a.y,a.z)]=v;
+            if(!(a.chunk==st_mru_coord) || !st_mru_write) {
+                auto it=st_changed.find(a.chunk);
+                if(it==st_changed.end()) it=st_changed.emplace(a.chunk,world_.chunk_ref(a.chunk)).first;
+                st_mru_coord=a.chunk;
+                st_mru_write=&it->second;
+                st_mru_read=st_mru_write;
+            }
+            (*st_mru_write)[index(a.x,a.y,a.z)]=v;
         };
         auto st_chunk_mod=[&](Vec3 ck) noexcept {
             return st_changed.contains(ck) || world_.has_chunk(ck);
@@ -3281,15 +3295,29 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
         std::sort(sfront.begin(),sfront.end(),[](Vec3 a,Vec3 b){if(a.y!=b.y)return a.y<b.y;if(a.z!=b.z)return a.z<b.z;return a.x<b.x;});
         std::unordered_set<Vec3,Vec3Hash> next_soil;
         std::unordered_map<Vec3,Chunk,Vec3Hash> sl_changed;
+        Vec3 sl_mru_coord{std::numeric_limits<std::int64_t>::max(),0,0};
+        const Chunk* sl_mru_read=nullptr;
+        Chunk* sl_mru_write=nullptr;
         auto sl_read=[&](Vec3 p)->Voxel {
             auto a=address_of(p);
-            auto it=sl_changed.find(a.chunk);if(it!=sl_changed.end())return it->second[index(a.x,a.y,a.z)];
-            return world_.chunk_ref(a.chunk)[index(a.x,a.y,a.z)];
+            if(!(a.chunk==sl_mru_coord) || !sl_mru_read) {
+                sl_mru_coord=a.chunk;
+                auto it=sl_changed.find(a.chunk);
+                if(it!=sl_changed.end()) { sl_mru_write=&it->second; sl_mru_read=sl_mru_write; }
+                else { sl_mru_write=nullptr; sl_mru_read=&world_.chunk_ref(a.chunk); }
+            }
+            return (*sl_mru_read)[index(a.x,a.y,a.z)];
         };
         auto sl_write=[&](Vec3 p,Voxel v) {
             auto a=address_of(p);
-            auto it=sl_changed.find(a.chunk);if(it==sl_changed.end())it=sl_changed.emplace(a.chunk,world_.chunk_ref(a.chunk)).first;
-            it->second[index(a.x,a.y,a.z)]=v;
+            if(!(a.chunk==sl_mru_coord) || !sl_mru_write) {
+                auto it=sl_changed.find(a.chunk);
+                if(it==sl_changed.end()) it=sl_changed.emplace(a.chunk,world_.chunk_ref(a.chunk)).first;
+                sl_mru_coord=a.chunk;
+                sl_mru_write=&it->second;
+                sl_mru_read=sl_mru_write;
+            }
+            (*sl_mru_write)[index(a.x,a.y,a.z)]=v;
         };
         auto sl_open=[&](Vec3 p)->bool {
             if(!valid_voxel_position(p) || world_.has_body_voxel(p) || external_blocked(p))return false;
@@ -3665,15 +3693,29 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
         });
         std::unordered_set<Vec3,Vec3Hash> next_frontier;
         std::unordered_map<Vec3,Chunk,Vec3Hash> sw_changed;
+        Vec3 sw_mru_coord{std::numeric_limits<std::int64_t>::max(),0,0};
+        const Chunk* sw_mru_read=nullptr;
+        Chunk* sw_mru_write=nullptr;
         auto sw_read=[&](Vec3 p)->Voxel {
             auto a=address_of(p);
-            auto it=sw_changed.find(a.chunk);if(it!=sw_changed.end())return it->second[index(a.x,a.y,a.z)];
-            return world_.chunk_ref(a.chunk)[index(a.x,a.y,a.z)];
+            if(!(a.chunk==sw_mru_coord) || !sw_mru_read) {
+                sw_mru_coord=a.chunk;
+                auto it=sw_changed.find(a.chunk);
+                if(it!=sw_changed.end()) { sw_mru_write=&it->second; sw_mru_read=sw_mru_write; }
+                else { sw_mru_write=nullptr; sw_mru_read=&world_.chunk_ref(a.chunk); }
+            }
+            return (*sw_mru_read)[index(a.x,a.y,a.z)];
         };
         auto sw_write=[&](Vec3 p,Voxel v) {
             auto a=address_of(p);
-            auto it=sw_changed.find(a.chunk);if(it==sw_changed.end())it=sw_changed.emplace(a.chunk,world_.chunk_ref(a.chunk)).first;
-            it->second[index(a.x,a.y,a.z)]=v;
+            if(!(a.chunk==sw_mru_coord) || !sw_mru_write) {
+                auto it=sw_changed.find(a.chunk);
+                if(it==sw_changed.end()) it=sw_changed.emplace(a.chunk,world_.chunk_ref(a.chunk)).first;
+                sw_mru_coord=a.chunk;
+                sw_mru_write=&it->second;
+                sw_mru_read=sw_mru_write;
+            }
+            (*sw_mru_write)[index(a.x,a.y,a.z)]=v;
         };
         auto sw_free_air=[&](Vec3 p)->bool {
             return valid_voxel_position(p) && sw_read(p)==air && !world_.has_body_voxel(p) && !external_blocked(p);

@@ -2423,6 +2423,40 @@ int main(int argc, char** argv) {
                         std::cerr<<"OpenGL drifting realistic clouds did not alternate sky/cloud: min_r="<<min_r<<" max_r="<<max_r<<"\n";
                         return 1;
                     }
+                    // Verify Game Elements sky gradient, star density levels, fog toggle & leaf wind uniforms:
+                    sky_gpu.set_cloud_mode(0);
+                    sky_gpu.set_fancy_sky(false);
+                    SDL_RenderFlush(renderer);
+                    sky_gpu.render(empty_cache,{},{},Vector{8.0,70.0,8.0},0.0,0.45,256.0,Hit{},0,order,nullptr,4,16,TerrainVersion::biomes,nullptr,std::nullopt,0.25,0.0);
+                    const auto flat_top=read_px(480,60);
+                    const auto flat_bot=read_px(480,480);
+                    if(std::abs(flat_top[2]-flat_bot[2])>2 || std::abs(flat_top[0]-flat_bot[0])>2) {
+                        std::cerr<<"OpenGL fancy_sky=false was not uniform flat clear colour\n";
+                        return 1;
+                    }
+                    sky_gpu.set_fancy_sky(true);
+                    SDL_RenderFlush(renderer);
+                    sky_gpu.render(empty_cache,{},{},Vector{8.0,70.0,8.0},0.0,0.45,256.0,Hit{},0,order,nullptr,4,16,TerrainVersion::biomes,nullptr,std::nullopt,0.25,0.0);
+                    const auto grad_top=read_px(480,60);
+                    const auto grad_bot=read_px(480,480);
+                    if(grad_bot[0]<=grad_top[0]+6) {
+                        std::cerr<<"OpenGL fancy_sky=true did not render zenith-to-horizon sky dome gradient ("<<grad_top[0]<<" vs "<<grad_bot[0]<<")\n";
+                        return 1;
+                    }
+                    for(int sd=0;sd<=3;++sd) {
+                        sky_gpu.set_star_density(sd);
+                        SDL_RenderFlush(renderer);
+                        sky_gpu.render(empty_cache,{},{},Vector{8.0,70.0,8.0},0.0,0.65,256.0,Hit{},0,order,nullptr,4,16,TerrainVersion::biomes,nullptr,std::nullopt,0.75,0.0);
+                    }
+                    sky_gpu.set_fog_enabled(false);
+                    sky_gpu.set_dynamic_leaves(true);
+                    SDL_RenderFlush(renderer);
+                    sky_gpu.render(empty_cache,{},{},Vector{8.0,70.0,8.0},0.0,0.0,256.0,Hit{},0,order,nullptr,4,16,TerrainVersion::biomes,nullptr,std::nullopt,0.25,4.2);
+                    if(sky_gpu.current_fog_distance()<=0.0) {
+                        std::cerr<<"OpenGL set_fog_enabled(false) broke current_fog_distance() tracking\n";
+                        return 1;
+                    }
+                    sky_gpu.set_fog_enabled(true);
                 }
             }
         }

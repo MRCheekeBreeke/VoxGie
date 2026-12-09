@@ -643,7 +643,7 @@ void draw_voxgie_hero(SDL_Renderer* r, int y, double t, std::string_view splash_
     // Version badge pill on the upper-left shoulder of the logo
     rect(r, tx - 58, y + 4, 50, 15, {18, 42, 48, 225});
     rect_outline(r, tx - 58, y + 4, 50, 15, {88, 172, 148, 195});
-    text_centered(r, tx - 58, 50, y + 8, "0.0.7b", 1, {178, 238, 210, 255});
+    text_centered(r, tx - 58, 50, y + 8, "0.0.8", 1, {178, 238, 210, 255});
 
     // Classic voxel-sandbox tilted pulsing splash near the right side of the logo!
     if (show_splash && !splash_text.empty()) {
@@ -657,6 +657,61 @@ void draw_voxgie_hero(SDL_Renderer* r, int y, double t, std::string_view splash_
         const float splash_cy = float(y + 48);
         text_rotated(r, splash_cx, splash_cy, splash_text, base_scale * pulse, -0.215f, {255, 230, 88, 255});
     }
+}
+
+// Smooth radial gameplay vignette rendered in a single hardware triangle batch (zero texture lifecycle overhead)
+void draw_gameplay_vignette(SDL_Renderer* r) {
+    int lw = 960, lh = 540;
+    SDL_RenderGetLogicalSize(r, &lw, &lh);
+    if (lw <= 0 || lh <= 0) { lw = 960; lh = 540; }
+
+    static constexpr int kCols = 10;
+    static constexpr int kRows = 8;
+    static constexpr int kVerts = (kCols + 1) * (kRows + 1);
+    static constexpr int kIndices = kCols * kRows * 6;
+    struct GridLut {
+        std::array<float, kVerts> u{};
+        std::array<float, kVerts> v{};
+        std::array<Uint8, kVerts> alpha{};
+        std::array<int, kIndices> indices{};
+        GridLut() noexcept {
+            for (int ry = 0; ry <= kRows; ++ry) {
+                const float fv = float(ry) / float(kRows);
+                const float ny = fv * 2.0f - 1.0f;
+                for (int cx = 0; cx <= kCols; ++cx) {
+                    const float fu = float(cx) / float(kCols);
+                    const float nx = fu * 2.0f - 1.0f;
+                    const int vi = ry * (kCols + 1) + cx;
+                    u[vi] = fu;
+                    v[vi] = fv;
+                    const float rad = std::sqrt(nx * nx * 0.88f + ny * ny * 1.05f);
+                    const float t = std::clamp((rad - 0.58f) / (1.39f - 0.58f), 0.0f, 1.0f);
+                    const float s = t * t * (3.0f - 2.0f * t);
+                    alpha[vi] = static_cast<Uint8>(std::lround(s * 124.0f));
+                }
+            }
+            int ii = 0;
+            for (int ry = 0; ry < kRows; ++ry) {
+                for (int cx = 0; cx < kCols; ++cx) {
+                    const int v00 = ry * (kCols + 1) + cx;
+                    const int v10 = v00 + 1;
+                    const int v01 = v00 + (kCols + 1);
+                    const int v11 = v01 + 1;
+                    indices[ii++] = v00; indices[ii++] = v10; indices[ii++] = v11;
+                    indices[ii++] = v00; indices[ii++] = v11; indices[ii++] = v01;
+                }
+            }
+        }
+    };
+    static const GridLut kLut{};
+
+    SDL_Vertex verts[kVerts];
+    const float fw = float(lw), fh = float(lh);
+    for (int i = 0; i < kVerts; ++i) {
+        verts[i] = {{kLut.u[i] * fw, kLut.v[i] * fh}, {4, 9, 14, kLut.alpha[i]}, {0.f, 0.f}};
+    }
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+    SDL_RenderGeometry(r, nullptr, verts, kVerts, kLut.indices.data(), kIndices);
 }
 
 // Compact, unobtrusive 9x9 crosshair with subtle 1px dark contrast shadow

@@ -157,6 +157,13 @@ struct GraphicsSettings {
     bool lod_distant_x2 = false; // experimental 2x distant LOD horizon multiplier
     bool no_sharp_cubes = false; // experimental non-voxel organic geometry & shading smoothing (visual only)
     int cloud_mode = static_cast<int>(CloudMode::fancy_realistic); // 0=Off, 1=Fast 2D, 2=Balanced Voxel, 3=Fancy Realistic
+    bool dynamic_leaves = true;  // Game Elements: false = Static, true = Dynamic wind sway (visual only)
+    bool particles_3d = false;   // Game Elements: 3D particles (reserved/locked)
+    bool weather_effects = false;// Game Elements: Weather effects (reserved/locked)
+    bool fog_enabled = true;     // Game Elements: Atmospheric fog toggle
+    bool vignette = true;        // Game Elements: Subtle screen-space gameplay vignette
+    bool fancy_sky = true;       // Game Elements: Atmospheric sky gradient & stars (false = solid color by time of day)
+    int star_density = 2;        // Game Elements: 0=None, 1=Low, 2=Normal, 3=High (locked when fancy_sky is off)
     int resolution = 320; // raycast fixture width, 240/320/400
     int window_width = 960;
     int window_height = 540;
