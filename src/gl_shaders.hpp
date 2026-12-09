@@ -484,16 +484,16 @@ float eval_realistic_cirrus_3d(vec3 p3, float h_frac) {
 
 // Drifting continuous cloud density field sampled at stationary 3D world-voxel centers (Mode 2: Balanced):
 float eval_voxel_cloud_field(vec3 p3, float h_frac) {
-    float raw_cov=eval_cumulus_cov_above(p3.xz,0.44);
-    if(raw_cov<=0.44) return 0.0;
-    float cov=smoothstep(0.44,0.74,raw_cov);
+    float raw_cov=eval_cumulus_cov_above(p3.xz,0.40);
+    if(raw_cov<=0.40) return 0.0;
+    float cov=smoothstep(0.40,0.72,raw_cov);
     float dome=worley2(p3.xz*6.5+vec2(23.0,61.0));
-    float top_h=clamp(mix(0.26,0.95,cov)*(0.74+0.32*dome),0.18,1.0);
+    float top_h=clamp(mix(0.30,0.96,cov)*(0.76+0.30*dome),0.20,1.0);
     if(h_frac>=top_h) return 0.0;
-    float v_prof=smoothstep(0.0,0.14,h_frac)*(1.0-smoothstep(top_h*0.48,top_h,h_frac));
+    float v_prof=smoothstep(0.0,0.06,h_frac)*(1.0-smoothstep(top_h*0.52,top_h,h_frac));
     vec2 pw=perlin_worley3(p3*2.8+cloud_morph*0.35);
-    float body=cov*v_prof-(1.0-mix(pw.x,pw.y,0.55))*0.22;
-    return clamp(body*1.65,0.0,1.0);
+    float body=cov*v_prof-(1.0-mix(pw.x,pw.y,0.58))*0.14;
+    return clamp(body*1.85,0.0,1.0);
 }
 
 float hg_phase(float cos_theta, float g) {
@@ -609,7 +609,7 @@ R"GLSL(
         vec2 qa=cloud_anchor.xz+rd.xz*((t0+0.22*span)*inv_scale);
         vec2 qb=cloud_anchor.xz+rd.xz*((t0+0.52*span)*inv_scale);
         vec2 qc=cloud_anchor.xz+rd.xz*((t0+0.82*span)*inv_scale);
-        float c_thr=0.41-0.65*total_qxz;
+        float c_thr=0.39-0.68*total_qxz;
         if(max(eval_cumulus_cov_above(qa,c_thr),
            max(eval_cumulus_cov_above(qb,c_thr),eval_cumulus_cov_above(qc,c_thr)))<c_thr) {
             discard;
@@ -671,24 +671,24 @@ R"GLSL(
                 if(dens_v>0.015) {
                     // Stationary voxel opacity smoothly fades in & out as the cloud field passes through it:
                     float path_norm=clamp(seg_len/260.0,0.22,1.35);
-                    float vox_alpha=clamp(smoothstep(0.015,0.58,dens_v)*0.68*path_norm,0.0,0.88);
+                    float vox_alpha=clamp(smoothstep(0.015,0.52,dens_v)*0.78*path_norm,0.0,0.92);
 
-                    // Check stationary neighbor voxel above for authentic cubic roof shadow:
+                    // Check stationary neighbor voxel above for soft translucent cloud roof occlusion:
                     float up_h=clamp((cell.y+1.5)/max(n_layers_y,1.0),0.0,1.0);
                     float up_dens=(cell.y+1.0<n_layers_y)
                         ?eval_voxel_cloud_field(q_cell+vec3(0.0,240.0*inv_scale,0.0),up_h):0.0;
-                    float sun_occ=1.0-0.46*smoothstep(0.05,0.55,up_dens);
+                    float sun_occ=1.0-0.24*smoothstep(0.08,0.62,up_dens);
 
-                    // Crisp cubic voxel face shading (+Y bright top, +-X/+-Z directional sides, -Y cool shadow base):
-                    float face_dir=0.78;
+                    // Crisp cubic voxel face shading (+Y bright top, +-X/+-Z directional sides, -Y luminous silver base):
+                    float face_dir=0.86;
                     if(face_n.y>0.5) face_dir=1.04;
-                    else if(face_n.y<-0.5) face_dir=0.56;
-                    else if(abs(face_n.x)>0.5) face_dir=0.88;
-                    else face_dir=0.76;
-                    float n_sun=max(dot(face_n,cloud_sun_dir),0.0)*0.22;
-                    float shade_t=clamp((0.28+0.52*h_cell+n_sun)*face_dir*sun_occ,0.06,1.06);
+                    else if(face_n.y<-0.5) face_dir=0.78;
+                    else if(abs(face_n.x)>0.5) face_dir=0.92;
+                    else face_dir=0.86;
+                    float n_sun=max(dot(face_n,cloud_sun_dir),0.0)*0.18;
+                    float shade_t=clamp((0.68+0.34*h_cell+n_sun)*face_dir*sun_occ,0.44,1.06);
 
-                    vec3 vox_col=mix(cloud_shade_color*0.92,cloud_lit_color,clamp(shade_t,0.0,1.0));
+                    vec3 vox_col=mix(cloud_shade_color,cloud_lit_color,clamp(shade_t,0.0,1.0));
                     if(shade_t>1.0) vox_col+=cloud_lit_color*(shade_t-1.0)*0.35;
 
                     float w_v=trans_v*vox_alpha;
