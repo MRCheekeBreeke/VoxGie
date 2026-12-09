@@ -2957,9 +2957,9 @@ public:
                 float lit_r=float(0.090+(0.995-0.090)*day_f);
                 float lit_g=float(0.125+(0.992-0.125)*day_f);
                 float lit_b=float(0.200+(1.000-0.200)*day_f);
-                float shd_r=float(0.042+(0.485-0.042)*day_f);
-                float shd_g=float(0.064+(0.585-0.064)*day_f);
-                float shd_b=float(0.118+(0.740-0.118)*day_f);
+                float shd_r=float(0.042+(0.605-0.042)*day_f);
+                float shd_g=float(0.064+(0.688-0.064)*day_f);
+                float shd_b=float(0.118+(0.812-0.118)*day_f);
                 const float tw_cloud=float(high_tw*0.78);
                 lit_r+=(1.00f-lit_r)*tw_cloud; lit_g+=(0.69f-lit_g)*tw_cloud; lit_b+=(0.44f-lit_b)*tw_cloud;
                 shd_r+=(0.52f-shd_r)*tw_cloud; shd_g+=(0.34f-shd_g)*tw_cloud; shd_b+=(0.42f-shd_b)*tw_cloud;
