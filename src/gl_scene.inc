@@ -2066,11 +2066,11 @@ public:
                         lod_plan_inflight_=true;
                         lod_planner_.request(std::move(job));
                     }
-                } else if(lod_worker_ && desired_layout.max_level>2 && !force_all_lod_levels) {
-                    // Cold-start / setting-change fast path: build near L1..L2 rings immediately (~2 ms) so
-                    // foreground terrain meshes on frame 1, while LodTargetPlanner builds L3..L7 asynchronously!
+                } else if(lod_worker_ && desired_layout.max_level>=5 && !force_all_lod_levels) {
+                    // Cold-start / setting-change fast path: build near L1..L3 rings immediately (~3 ms) so
+                    // foreground terrain meshes on frame 1, while LodTargetPlanner builds L4..L7 asynchronously!
                     lod_planner_.invalidate();
-                    const int sync_max=std::min(2,desired_layout.max_level);
+                    const int sync_max=std::min(3,desired_layout.max_level);
                     for(int lvl=1;lvl<=sync_max;++lvl) {
                         const bool ring_changed = rebuild_every_level ||
                             !(desired_layout.boxes[lvl]==prev_layout.boxes[lvl]) ||
@@ -2318,7 +2318,7 @@ public:
                             const auto& ring=lod_level_targets_[lvl];
                             const int quota=(lvl==1)?8:((lvl==2)?6:4);
                             int sent_lvl=0;
-                            while(lod_frustum_cursors_[lvl]<ring.size() && sent_lvl<quota && frustum_probed<4096 && !lod_capacity.full()) {
+                            while(lod_frustum_cursors_[lvl]<ring.size() && sent_lvl<quota && frustum_probed<8192 && !lod_capacity.full()) {
                                 const auto& tgt=ring[lod_frustum_cursors_[lvl]++];
                                 ++frustum_probed;
                                 any_vis=true;
