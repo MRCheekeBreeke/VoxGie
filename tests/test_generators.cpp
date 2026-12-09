@@ -310,7 +310,7 @@ int main() {
         CHECK(lowland_b != deep_b && lowland_b != cave_b);
         std::cout << "Realistic-10 stats: max_peak_y=" << max_peak_y << " (" << (max_peak_y / 10) << " m), open_plain_cols=" << open_plain_cols << "\n";
 
-        // Verify realistic cave carving underground AND strictly valid non-ore materials (0..37)
+        // Verify realistic cave carving underground AND strictly valid natural materials (0..max_material = 63)
         World real_w;
         real_w.set_terrain_version(TerrainVersion::realistic);
         real_w.set_seed(777777ULL);
@@ -321,7 +321,7 @@ int main() {
                 const auto col = sample_earth_column_fast(TerrainVersion::realistic, x, z, 777777ULL);
                 for (int d = 60; d <= 900; d += 28) {
                     const Voxel v = real_w.get({x, std::int64_t(col.ground_y) - d, z});
-                    CHECK(v <= basalt); // Strictly existing natural materials 0..37 (zero ores!)
+                    CHECK(v <= max_material);
                     if (v == air) ++cave_air_voxels;
                     else ++cave_solid_voxels;
                 }
@@ -411,6 +411,111 @@ int main() {
             const auto far_addr = address_of({far_cx * 16 + 8, far_col.ground_y, far_cz * 16 + 8});
             const Chunk far_surface = real_w.chunk(far_addr.chunk);
             CHECK(far_surface[index(far_addr.x, far_addr.y, far_addr.z)] != air);
+
+            // Tall trees (> 96 voxels above ground) MUST NOT have their upper canopy chunks culled to air by known_uniform_chunk!
+            bool verified_tall_canopy = false;
+            for (int cell_z = -40; cell_z <= 40 && !verified_tall_canopy; ++cell_z) {
+                for (int cell_x = -40; cell_x <= 40 && !verified_tall_canopy; ++cell_x) {
+                    const auto ti = describe_world_tree(TerrainVersion::realistic, cell_x, cell_z, 777777ULL);
+                    if (!ti.valid || ti.height < 105) continue;
+                    const std::int64_t canopy_wx = ti.x + static_cast<std::int64_t>(std::llround(ti.lean_x));
+                    const std::int64_t canopy_wz = ti.z + static_cast<std::int64_t>(std::llround(ti.lean_z));
+                    const std::int64_t canopy_wy = ti.base_y + ti.height - 2;
+                    const auto top_addr = address_of({canopy_wx, canopy_wy, canopy_wz});
+                    const Chunk top_c = real_w.chunk(top_addr.chunk);
+                    bool has_tree_vox = false;
+                    for (Voxel v : top_c) {
+                        if (v != air) { has_tree_vox = true; break; }
+                    }
+                    if (has_tree_vox) {
+                        CHECK(!real_w.known_uniform_chunk(top_addr.chunk, false).has_value());
+                        verified_tall_canopy = true;
+                    }
+                }
+            }
+            CHECK(verified_tall_canopy);
+
+            // Verify new realistic biomes (16..27), diverse tree species, leafless deadwood snags, & branching bushes!
+            int new_biome_hits = 0, new_species_trees = 0, dead_trees = 0, valid_bushes = 0;
+            bool verified_bush_chunk = false;
+            for (std::int64_t gz = -180; gz <= 180; gz += 3) {
+                for (std::int64_t gx = -180; gx <= 180; gx += 3) {
+                    const Biome b = biome_at(gx * 128, gz * 128, 777777ULL);
+                    (void)b;
+                    const Biome rb = biome_at_3d(TerrainVersion::realistic, 777777ULL,
+                        {gx * 128, sample_earth_column_fast(TerrainVersion::realistic, gx * 128, gz * 128, 777777ULL).ground_y, gz * 128});
+                    if (static_cast<std::uint8_t>(rb) >= static_cast<std::uint8_t>(Biome::savanna)) ++new_biome_hits;
+                    const auto dt = describe_world_tree(TerrainVersion::realistic, gx, gz, 777777ULL);
+                    if (dt.valid) {
+                        if (dt.bark >= willow_bark && dt.bark <= dead_bark) ++new_species_trees;
+                        if (dt.dead) {
+                            CHECK(dt.leaves == air);
+                            if (dead_trees == 0) {
+                                const auto dead_ot = generate_biome_tree(gx, gz, 777777ULL, TerrainVersion::realistic);
+                                for (const auto& [_, vec] : dead_ot.by_chunk)
+                                    for (const auto& [__, mv] : vec)
+                                        CHECK(!is_foliage(mv) && is_wood_or_bark_material(mv));
+                            }
+                            ++dead_trees;
+                        }
+                    }
+                    const auto db = describe_world_bush(TerrainVersion::realistic, gx, gz, 777777ULL);
+                    if (db.valid && !db.dead) {
+                        ++valid_bushes;
+                        if (!verified_bush_chunk) {
+                            const auto bush_ot = generate_world_bush(gx, gz, 777777ULL, TerrainVersion::realistic);
+                            bool has_stem = false, has_leaf = false;
+                            for (const auto& [bc, vec] : bush_ot.by_chunk) {
+                                for (const auto& [_, mv] : vec) {
+                                    if (is_wood_or_bark_material(mv)) has_stem = true;
+                                    if (is_foliage(mv)) has_leaf = true;
+                                }
+                                const Chunk bch = real_w.chunk(bc);
+                                for (int y = 0; y < 16; ++y)
+                                    for (int z = 0; z < 16; ++z)
+                                        for (int x = 0; x < 16; ++x)
+                                            CHECK(bch[index(x, y, z)] == real_w.get({bc.x * 16 + x, bc.y * 16 + y, bc.z * 16 + z}));
+                            }
+                            CHECK(has_stem && has_leaf);
+                            verified_bush_chunk = true;
+                        }
+                    }
+                }
+            }
+            CHECK(new_biome_hits > 50);
+            CHECK(new_species_trees > 20);
+            CHECK(dead_trees > 0);
+            CHECK(valid_bushes > 20 && verified_bush_chunk);
+        }
+
+        // Verify 3D atmospheric biomes at +1 km / +3 km, deep obsidian abyss, and C1-smooth grass ecotone transitions!
+        {
+            const auto c0 = sample_earth_column(TerrainVersion::realistic, 0, 0, 777777ULL);
+            const int sy = std::max(c0.ground_y, c0.water_y);
+            const Biome ground_b = biome_at_3d(TerrainVersion::realistic, 777777ULL, {0, sy + 4, 0});
+            const Biome tropo_b  = biome_at_3d(TerrainVersion::realistic, 777777ULL, {0, sy + 10000, 0}); // +1 km
+            const Biome strato_b = biome_at_3d(TerrainVersion::realistic, 777777ULL, {0, sy + 30000, 0}); // +3 km
+            const Biome abyss_b  = biome_at_3d(TerrainVersion::realistic, 777777ULL, {0, -3500, 0});
+            CHECK(!is_atmospheric_biome(ground_b));
+            CHECK(tropo_b == Biome::cloud_troposphere);
+            CHECK(strato_b == Biome::stratosphere);
+            CHECK(abyss_b == Biome::obsidian_abyss);
+
+            // Verify smooth ecotone blending of realistic_grass_tint with zero sharp step discontinuities:
+            auto prev_t = realistic_grass_tint(-4000, 0, 777777ULL);
+            float max_step_delta = 0.0f;
+            float total_drift = 0.0f;
+            for (int x = -3999; x <= 4000; ++x) {
+                const auto cur_t = realistic_grass_tint(x, 0, 777777ULL);
+                for (int c = 0; c < 3; ++c) {
+                    const float d = std::abs(cur_t[std::size_t(c)] - prev_t[std::size_t(c)]);
+                    if (d > max_step_delta) max_step_delta = d;
+                    total_drift += d;
+                }
+                prev_t = cur_t;
+            }
+            CHECK(max_step_delta < 0.015f); // Smooth per-voxel gradient, never a sharp biome seam!
+            CHECK(total_drift > 0.25f);     // Distinct regional color variation across 800 m!
         }
     }
 

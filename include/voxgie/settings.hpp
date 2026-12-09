@@ -73,6 +73,14 @@ inline constexpr std::array<const char*, control_action_count> control_action_ke
     "bind_debug"
 };
 
+enum class CloudMode : int {
+    off = 0,            // 1) Disabled
+    fast_2d = 1,        // 2) Fast (2D Texture)
+    balanced_voxel = 2, // 3) Balanced (Volumetric, Static World Voxels fading opacity)
+    fancy_realistic = 3 // 4) Fancy (Hyper-realistic multi-scattering clouds)
+};
+constexpr bool valid_cloud_mode(int m) noexcept { return m >= 0 && m <= 3; }
+
 struct GraphicsSettings {
     std::string nickname; // empty: server assigns a unique name
     std::string language = "en"; // UI language code: en, ru, de, es, zh, zoomer
@@ -80,6 +88,7 @@ struct GraphicsSettings {
     int distance = 4; // native-detail chunk radius around player (capped at max_effective_distance)
     int total_distance = 4; // overall render distance in chunks (extended beyond native radius via LOD)
     bool lod_distant_x2 = false; // experimental 2x distant LOD horizon multiplier
+    int cloud_mode = static_cast<int>(CloudMode::fancy_realistic); // 0=Off, 1=Fast 2D, 2=Balanced Voxel, 3=Fancy Realistic
     int resolution = 320; // raycast width, 240/320/400
     bool fullscreen = false;
 #ifdef VOXGIE_HEADLESS_TEST
@@ -95,9 +104,12 @@ struct GraphicsSettings {
 #endif
     int mouse_sensitivity_pct = 100; // 15..300%
     int audio_master_pct = 90;       // 0..125%
+    int audio_music_pct = 85;        // 0..125%
     int audio_world_pct = 100;       // 0..125%
     int audio_ambience_pct = 85;     // 0..125%
     int audio_ui_pct = 80;           // 0..125%
+    int hotbar_slot = 5;             // 0..8
+    std::array<std::uint8_t, 9> hotbar = {1, 3, 7, 8, 4, 22, 23, 24, 25};
     std::array<std::int32_t, control_action_count> controls = default_control_bindings;
 
     std::int32_t binding(ControlAction a) const noexcept {
@@ -112,6 +124,7 @@ struct GraphicsSettings {
     }
     void reset_audio() noexcept {
         audio_master_pct = 90;
+        audio_music_pct = 85;
         audio_world_pct = 100;
         audio_ambience_pct = 85;
         audio_ui_pct = 80;

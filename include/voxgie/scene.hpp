@@ -64,6 +64,7 @@ private:
     std::uint64_t grain_tick_=0;
     std::uint64_t next_geometry_revision_=1;
     std::unordered_map<std::uint64_t,EntityGeometry> entity_geometry_;
+    std::unordered_map<std::uint64_t,std::uint64_t> entity_geom_stamps_;
     struct ColliderCacheEntry {std::uint64_t revision{};BodyCollider6D collider;};
     std::unordered_map<std::uint64_t,ColliderCacheEntry> collider_cache_;
     struct OccupancyCache {

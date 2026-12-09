@@ -48,7 +48,7 @@ public:
     static constexpr std::size_t kLayerHeight = 64;
     static constexpr std::size_t kLayerPixels = kLayerWidth * kLayerHeight;
     static constexpr std::size_t kLayerBytes = kLayerPixels * 4;
-    static constexpr std::size_t kDefaultLayers = 37;
+    static constexpr std::size_t kDefaultLayers = 63;
 
     MaterialAtlas();
 

@@ -150,6 +150,27 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::cout << "All 6 languages, 12x12 CJK font, 37 PNG assets, splashes, and resourcepack overrides verified\n";
+    // 7. Verify all 33 3D biomes and 4 cloud modes are localized in all 6 languages
+    CHECK(biome_count == 33);
+    for (const char* code : {"ru", "en", "de", "es", "zh", "zoomer"}) {
+        Localization loc;
+        loc.load(code, assets_dir);
+        for (const char* ck : {"settings.clouds_off", "settings.clouds_fast", "settings.clouds_balanced", "settings.clouds_fancy",
+                               "biome.dripstone_caverns", "biome.flooded_aquifers", "biome.obsidian_abyss",
+                               "biome.cloud_troposphere", "biome.stratosphere"}) {
+            const std::string val = loc.str(ck);
+            CHECK(!val.empty() && val != ck);
+            for (std::size_t idx = 0; idx < val.size();) {
+                CHECK(voxgie::has_ui_glyph(voxgie::next_utf8_codepoint(val, idx)));
+            }
+        }
+        // At 1 km (+10,000 voxels) above ground, biome_name must report Cloud Troposphere, not ground biome:
+        const std::string ground_lbl = loc.biome_name(static_cast<std::uint8_t>(TerrainVersion::realistic), {0, 40, 0}, 777777ULL);
+        const std::string sky1km_lbl = loc.biome_name(static_cast<std::uint8_t>(TerrainVersion::realistic), {0, 10200, 0}, 777777ULL);
+        CHECK(!ground_lbl.empty() && !sky1km_lbl.empty() && ground_lbl != sky1km_lbl);
+        CHECK(sky1km_lbl == loc.str("biome.cloud_troposphere"));
+    }
+
+    std::cout << "All 6 languages, 33 3D biomes, 4 cloud modes, 12x12 CJK font, 63 PNG assets, splashes, and resourcepack overrides verified\n";
     return 0;
 }

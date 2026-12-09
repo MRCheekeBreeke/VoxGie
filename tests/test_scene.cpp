@@ -163,20 +163,21 @@ int main() {
     fs::remove(impact_recovery/"bodies.vgo");
     {World w;Storage s(impact_recovery);s.load(w);Scene scene(w,s);CHECK(scene.bodies().size()==2);
         std::size_t total=0;for(const auto& b:scene.bodies())total+=b.body.cells().size();CHECK(total==2);}
-    // If too many pieces would exceed the scene budget, do not publish a
-    // partial split or drop any material.
+    // Uncapped >64 piece fracture splits cleanly into all 71 components without dropping any material.
     auto load_capacity=dir/"load-capacity";fs::create_directories(load_capacity);
     {
         World w;Storage s(load_capacity);s.load(w);std::string error;std::vector<BodyCell> cells;
         for(int x=0;x<20;++x)for(int z=0;z<14;++z)cells.push_back({{x,0,z},red_lamp});
         for(int x=0;x<20;x+=2)for(int z=0;z<14;z+=2)for(int y=1;y<=50;++y)cells.push_back({{x,y,z},stone});
         auto body=VoxelBody::create({800,200,0},cells);CHECK(body && s.set_scene(w,{},{{1,*body}},error));Scene scene(w,s);
-        auto revision=scene.entity_geometry(1)->revision;
         auto floor=[](Vec3 p){return p.y==199 && p.x>=800 && p.x<820 && p.z>=0 && p.z<14;};
         auto overloaded=plan_static_load(*body,floor,default_voxel_mass_grams,default_bond_strength);
         CHECK(overloaded.status==LoadStatus::split && overloaded.components.size()==71);
-        scene.tick(.05,floor,true);CHECK(scene.bodies().size()==1 && scene.bodies()[0].body.cells()==body->cells());
-        CHECK(scene.entity_geometry(1)->revision==revision && !scene.has_rotation() && !s.poisoned());
+        scene.tick(.05,floor,true);
+        CHECK(scene.bodies().size()==71 && !s.poisoned());
+        std::size_t split_cells=0;
+        for(const auto& sb:scene.bodies())split_cells+=sb.body.cells().size();
+        CHECK(split_cells==body->cells().size());
     }
     // A failed publication after the load fracture journal must recover the
     // complete split before serving, with no partial or lost geometry.
@@ -281,10 +282,14 @@ int main() {
     auto wet_limit=dir/"water-limit";fs::create_directories(wet_limit);
     {
         World w;Storage s(wet_limit);s.load(w);std::string error;
-        auto a=w.chunk({10,20,0}),b=w.chunk({11,20,0});a.fill(make_water(8));b.fill(make_water(8));
-        CHECK(s.set_scene(w,{{{10,20,0},a},{{11,20,0},b}},{},error));CHECK(w.water_units()==max_water_units);
-        CHECK(handle_request(w,"PLACE 200 320 0 25",&s)=="ERR capacity\n");
-        auto c=w.chunk({12,20,0});c[0]=make_water(1);CHECK(!s.set_chunks(w,{{{12,20,0},c}},error) && error=="capacity");
+        constexpr std::int64_t full_chunk_units = static_cast<std::int64_t>(chunk_volume * 8u);
+        constexpr std::int64_t fill_chunks = static_cast<std::int64_t>(max_water_units / static_cast<std::uint64_t>(full_chunk_units));
+        Chunk full{};full.fill(make_water(8));
+        std::vector<std::pair<Vec3,Chunk>> batch;batch.reserve(static_cast<std::size_t>(fill_chunks));
+        for(std::int64_t i=0;i<fill_chunks;++i)batch.push_back({{10+i,20,0},full});
+        CHECK(s.set_scene(w,batch,{},error));CHECK(w.water_units()==max_water_units);
+        CHECK(handle_request(w,"PLACE 500 320 0 25",&s)=="ERR capacity\n");
+        auto c=w.chunk({10+fill_chunks,20,0});c[0]=make_water(1);CHECK(!s.set_chunks(w,{{{10+fill_chunks,20,0},c}},error) && error=="capacity");
         CHECK(w.water_units()==max_water_units);
     }
     // A cut while moving uses the current visible grid position; no voxel is

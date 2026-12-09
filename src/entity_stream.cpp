@@ -1,9 +1,12 @@
 #include "voxgie/entity_stream.hpp"
+#include "voxgie/body_storage.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <charconv>
 #include <cmath>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace voxgie {
 namespace {
@@ -40,22 +43,41 @@ bool same_pose6d(const EntityPose6D& a,const EntityPose6D& b) noexcept {
 }
 }
 bool EntityStream::apply_list(std::string_view response) {
-    if(response.size()>65536)return false;
+    if(response.size()>4194304)return false;
+    if(!refresh_needed_ && !last_list_payload_.empty() && response==last_list_payload_)return true;
     std::string_view rest=response,tag,count_tok,extra;
     std::size_t n=0;
-    if(!next_token(rest,tag) || tag!="OK" || !next_token(rest,count_tok) || !integer(count_tok,n) || n>64)return false;
+    if(!next_token(rest,tag) || tag!="OK" || !next_token(rest,count_tok) || !integer(count_tok,n) || n>max_stored_bodies)return false;
     if(n==0) {
         if(next_token(rest,extra))return false;
         if(download_) {
             if(download_->outstanding)download_->cancelled=true;
             else download_.reset();
         }
-        records_.clear();refresh_needed_=false;return true;
+        records_.clear();refresh_needed_=false;
+        last_list_payload_.assign(response.data(),response.size());
+        return true;
     }
+
+    std::unordered_map<std::uint64_t,const Record*> old_by_id;
+    if(records_.size()>24) {
+        old_by_id.reserve(records_.size()*2);
+        for(const auto& rec:records_)old_by_id.emplace(rec.id,&rec);
+    }
+    auto find_old=[&](std::uint64_t id)->const Record* {
+        if(!old_by_id.empty()) {
+            auto it=old_by_id.find(id);
+            return it==old_by_id.end()?nullptr:it->second;
+        }
+        auto it=std::find_if(records_.begin(),records_.end(),[&](const auto& a){return a.id==id;});
+        return it==records_.end()?nullptr:&(*it);
+    };
 
     if(mode_==EntityProtocolMode::v12_rigid6d) {
         std::vector<Record> next;next.reserve(n);
-        std::array<std::uint64_t,64> seen_ids{};
+        std::array<std::uint64_t,64> seen_small{};
+        std::unordered_set<std::uint64_t> seen_large;
+        if(n>64)seen_large.reserve(n*2);
         for(std::size_t i=0;i<n;++i) {
             std::array<std::string_view,19> t{};
             for(std::size_t k=0;k<19;++k)if(!next_token(rest,t[k]))return false;
@@ -74,12 +96,15 @@ bool EntityStream::apply_list(std::string_view response) {
                std::abs(pose.com_pos.z)>double(coordinate_limit)+512.0 ||
                std::abs(pose.com_pos.y)>double(vertical_coordinate_limit)+512.0)return false;
             pose.orient=pose.orient.normalized();
-            for(std::size_t k=0;k<i;++k)if(seen_ids[k]==r.id)return false;
-            seen_ids[i]=r.id;
+            if(n<=64) {
+                for(std::size_t k=0;k<i;++k)if(seen_small[k]==r.id)return false;
+                seen_small[i]=r.id;
+            } else {
+                if(!seen_large.insert(r.id).second)return false;
+            }
             r.pose6d=pose;
 
-            auto old=std::find_if(records_.begin(),records_.end(),[&](const auto& a){return a.id==r.id;});
-            if(old!=records_.end()) {
+            if(const Record* old=find_old(r.id)) {
                 if(old->revision==r.revision) {
                     if(old->count!=r.count)return false;
                     if(old->ready) {
@@ -98,8 +123,6 @@ bool EntityStream::apply_list(std::string_view response) {
                         if(updated->set_pose6d(fb))r.fallback_ready=std::move(updated);
                     }
                 } else {
-                    // Revision changed: keep previous ready mesh aligned to the new 6-DOF pose
-                    // so the body never blinks/vanishes during the single RTT of page streaming!
                     const auto prev=old->ready?old->ready:old->fallback_ready;
                     if(prev && prev->pose6d()) {
                         auto updated=std::make_shared<EntityReplica>(*prev);
@@ -120,13 +143,17 @@ bool EntityStream::apply_list(std::string_view response) {
                 else download_.reset();
             }
         }
-        records_=std::move(next);refresh_needed_=false;return true;
+        records_=std::move(next);refresh_needed_=false;
+        last_list_payload_.assign(response.data(),response.size());
+        return true;
     }
 
     const bool angular=(mode_==EntityProtocolMode::v11_angular);
     const std::size_t width=angular?14:8;
     std::vector<Record> next;next.reserve(n);
-    std::array<std::uint64_t,64> seen_ids{};
+    std::array<std::uint64_t,64> seen_small{};
+    std::unordered_set<std::uint64_t> seen_large;
+    if(n>64)seen_large.reserve(n*2);
     for(std::size_t i=0;i<n;++i) {
         std::array<std::string_view,14> t{};
         for(std::size_t k=0;k<width;++k)if(!next_token(rest,t[k]))return false;
@@ -137,8 +164,12 @@ bool EntityStream::apply_list(std::string_view response) {
            !valid_voxel_position(r.origin) || !number(t[5],r.offset) || r.offset<0 || r.offset>=1 ||
            !number(t[6],r.velocity) || r.velocity < -100 || r.velocity>0 ||
            !integer(t[7],r.count) || !r.count || r.count>VoxelBody::max_voxels)return false;
-        for(std::size_t k=0;k<i;++k)if(seen_ids[k]==r.id)return false;
-        seen_ids[i]=r.id;
+        if(n<=64) {
+            for(std::size_t k=0;k<i;++k)if(seen_small[k]==r.id)return false;
+            seen_small[i]=r.id;
+        } else {
+            if(!seen_large.insert(r.id).second)return false;
+        }
         if(angular) {
             int axis=0,sign=0;Vec3 pivot{};
             if(!integer(t[8],axis) || !integer(t[9],sign) ||
@@ -155,9 +186,9 @@ bool EntityStream::apply_list(std::string_view response) {
                 r.pivot=RotationPivot{axis,sign,pivot};
             }
         }
-        auto old=std::find_if(records_.begin(),records_.end(),[&](const auto& a){return a.id==r.id;});
-        if(old==records_.end()) {r.first_origin=r.origin;r.first_offset=r.offset;r.new_entity=true;}
-        if(old!=records_.end() && old->revision==r.revision) {
+        const Record* old=find_old(r.id);
+        if(!old) {r.first_origin=r.origin;r.first_offset=r.offset;r.new_entity=true;}
+        if(old && old->revision==r.revision) {
             r.first_origin=old->first_origin;r.first_offset=old->first_offset;r.new_entity=old->new_entity;
             if(old->count!=r.count)return false;
             if(old->ready) {
@@ -184,7 +215,9 @@ bool EntityStream::apply_list(std::string_view response) {
             else download_.reset();
         }
     }
-    records_=std::move(next);refresh_needed_=false;return true;
+    records_=std::move(next);refresh_needed_=false;
+    last_list_payload_.assign(response.data(),response.size());
+    return true;
 }
 std::optional<std::string> EntityStream::next_page() {
     if(refresh_needed_ || (download_ && download_->outstanding))return std::nullopt;
@@ -199,9 +232,9 @@ std::optional<std::string> EntityStream::next_page() {
     return "ENTITY_PAGE "+std::to_string(download_->id)+" "+std::to_string(download_->revision)+" "+std::to_string(download_->cells.size())+" "+std::to_string(page_cap);
 }
 bool EntityStream::apply_page(std::string_view response) {
-    if(!download_ || !download_->outstanding || response.size()>65536)return false;
+    if(!download_ || !download_->outstanding || response.size()>4194304)return false;
     if(download_->cancelled) {download_.reset();return true;}
-    if(response=="ERR stale" || response=="ERR entity") {download_.reset();refresh_needed_=true;return true;}
+    if(response=="ERR stale" || response=="ERR entity") {download_.reset();refresh_needed_=true;last_list_payload_.clear();return true;}
     std::string_view rest=response,h[6],extra;
     for(auto& tok:h)if(!next_token(rest,tok))return false;
     std::uint64_t id=0,rev=0;std::size_t start=0,n=0,total=0;

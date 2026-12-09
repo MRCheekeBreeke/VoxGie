@@ -150,10 +150,13 @@ inline void srv_append_int(std::string& dst, Int v) {
     if (ec == std::errc{}) dst.append(buf, static_cast<std::size_t>(ptr - buf));
 }
 inline void srv_append_double(std::string& dst, double v, int prec) {
+    if (std::abs(v) < 1e-12) { dst.push_back('0'); return; }
+    if (std::abs(v - 1.0) < 1e-12) { dst.push_back('1'); return; }
+    if (std::abs(v + 1.0) < 1e-12) { dst.append("-1"); return; }
     char buf[48];
     auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v, std::chars_format::general, prec);
     if (ec == std::errc{}) dst.append(buf, static_cast<std::size_t>(ptr - buf));
-    else dst.append("0");
+    else dst.push_back('0');
 }
 inline void srv_append_fixed6(std::string& dst, double v) {
     char buf[48];
@@ -203,7 +206,7 @@ std::string player_request(Client& client, const std::vector<Client>& clients, c
                 int y_hi = 472, y_lo = -96;
                 if(world.terrain_version()==voxgie::TerrainVersion::realistic) {
                     const auto col = voxgie::sample_earth_column_fast(voxgie::TerrainVersion::realistic, x, z, world.seed());
-                    y_hi = (world.modified_chunks() == 0) ? (col.ground_y + 96) : std::max(472, col.ground_y + 196);
+                    y_hi = (world.modified_chunks() == 0) ? (col.ground_y + 224) : std::max(472, col.ground_y + 224);
                     y_lo = std::min(-96, col.ground_y - 32);
                 }
                 for(int y=y_hi;y>=y_lo;--y) {
@@ -245,6 +248,22 @@ std::string player_request(Client& client, const std::vector<Client>& clients, c
     if (x < -double(voxgie::coordinate_limit) || x >= double(voxgie::coordinate_limit) || z < -double(voxgie::coordinate_limit) || z >= double(voxgie::coordinate_limit) || y < -double(voxgie::vertical_coordinate_limit) || y >= double(voxgie::vertical_coordinate_limit)) return "ERR range\n";
     const auto now_tp=std::chrono::steady_clock::now();
     if (tc == 10) {
+        // Server-side sanity clamp for v12 player movement: enforce world barrier and cap extreme single-packet teleports
+        constexpr double kBarrier = static_cast<double>(voxgie::player_coordinate_barrier);
+        x = std::clamp(x, -kBarrier, kBarrier);
+        z = std::clamp(z, -kBarrier, kBarrier);
+        if (client.has_pose && client.last_state_tp != std::chrono::steady_clock::time_point{}) {
+            const double dt = std::clamp(std::chrono::duration<double>(now_tp - client.last_state_tp).count(), 0.0, 5.0);
+            const double max_step = std::max(512.0, dt * 1600.0);
+            const double dx = x - client.x, dy = y - client.y, dz = z - client.z;
+            const double dist2 = dx * dx + dy * dy + dz * dz;
+            if (dist2 > max_step * max_step) {
+                const double s = max_step / std::sqrt(dist2);
+                x = client.x + dx * s;
+                y = client.y + dy * s;
+                z = client.z + dz * s;
+            }
+        }
         client.yaw=yaw; client.pitch=pitch;
         client.vx=vx; client.vy=vy; client.vz=vz;
         client.anim_flags=flags | voxgie::avatar_flag_oriented;
@@ -302,6 +321,7 @@ std::string player_request(Client& client, const std::vector<Client>& clients, c
 }
 struct SocialRoom {std::uint64_t sequence=0;std::deque<voxgie::SocialMessage> messages;};
 std::string social_request(Client& client,const std::vector<Client>& clients,SocialRoom& room,const std::string& line) {
+    if(!line.starts_with("SOCIAL_"))return {};
     std::istringstream in(line);std::string cmd,arg,extra;in>>cmd;
     if(cmd!="SOCIAL_NICK" && cmd!="SOCIAL_CHAT" && cmd!="SOCIAL_POLL")return {};
     if(!client.joined)return "ERR join\n";
@@ -334,7 +354,7 @@ std::string social_request(Client& client,const std::vector<Client>& clients,Soc
     for(const auto& m:room.messages)if(m.sequence>cursor) {++mc;messages+=" "+std::to_string(m.sequence)+" "+std::to_string(m.id)+" "+voxgie::social_hex(m.nickname)+" "+voxgie::social_hex(m.text);}
     return "OK "+std::to_string(room.sequence)+" "+(reset?"1":"0")+" "+std::to_string(pc)+players+" "+std::to_string(mc)+messages+"\n";
 }
-std::string entity_request(voxgie::Scene& scene,const std::string& line,bool enabled,bool angular=false,bool rigid6d=false) {
+std::string entity_request(voxgie::Scene& scene,const std::string& line,bool enabled,bool angular=false,bool rigid6d=false,const Client* viewer=nullptr) {
     std::array<std::string_view, 8> t{};
     const std::size_t tc = srv_split_tokens(line, t);
     if(tc==0 || !t[0].starts_with("ENTITY_"))return {};
@@ -343,6 +363,10 @@ std::string entity_request(voxgie::Scene& scene,const std::string& line,bool ena
     if(t[0]=="ENTITY_LIST") {
         if(tc!=1)return "ERR arguments\n";
         if(scene.bodies().empty()) return "OK 0\n";
+        const bool use_aoi = rigid6d && viewer && viewer->joined &&
+                             viewer->last_state_tp != std::chrono::steady_clock::time_point{} &&
+                             scene.bodies().size() > 32;
+        constexpr double kAoiRadiusSq = 3072.0 * 3072.0; // 307.2 m = 192 chunks horizontal AOI for sleeping bodies
         struct CachedEntityList {
             const voxgie::Scene* scene_ptr = nullptr;
             std::uint64_t epoch = 0;
@@ -352,15 +376,19 @@ std::string entity_request(voxgie::Scene& scene,const std::string& line,bool ena
         const int slot_idx = rigid6d ? 2 : (angular ? 1 : 0);
         thread_local std::array<CachedEntityList, 3> list_cache{};
         auto& ce = list_cache[static_cast<std::size_t>(slot_idx)];
-        if(ce.scene_ptr == &scene && ce.epoch == scene.entity_list_epoch() && ce.phys == scene.physics_enabled() && !ce.payload.empty()) {
+        if(!use_aoi && ce.scene_ptr == &scene && ce.epoch == scene.entity_list_epoch() && ce.phys == scene.physics_enabled() && !ce.payload.empty()) {
             return ce.payload;
         }
         if(rigid6d) {
-            std::string out;
-            out.reserve(16 + scene.bodies().size() * 196);
-            out.append("OK ");
-            srv_append_int(out, scene.bodies().size());
+            std::string body_tokens;
+            body_tokens.reserve(scene.bodies().size() * 144);
+            std::size_t emitted = 0;
             for(const auto& b:scene.bodies()) {
+                if(use_aoi && b.rigid6d && b.rigid6d->sleeping) {
+                    const double dx = b.rigid6d->com_pos.x - viewer->x;
+                    const double dz = b.rigid6d->com_pos.z - viewer->z;
+                    if(dx * dx + dz * dz > kAoiRadiusSq) continue;
+                }
                 auto g=scene.entity_geometry(b.id);if(!g)return "ERR entity\n";
                 voxgie::RigidState6D st{};
                 if(b.rigid6d) {
@@ -382,28 +410,36 @@ std::string entity_request(voxgie::Scene& scene,const std::string& line,bool ena
                     }
                 }
                 if(!scene.physics_enabled()) {st.lin_vel={};st.ang_vel={};}
-                out.push_back(' '); srv_append_int(out, b.id);
-                out.push_back(' '); srv_append_int(out, g->revision);
-                out.push_back(' '); srv_append_double(out, st.com_pos.x, 12);
-                out.push_back(' '); srv_append_double(out, st.com_pos.y, 12);
-                out.push_back(' '); srv_append_double(out, st.com_pos.z, 12);
-                out.push_back(' '); srv_append_double(out, st.local_com.x, 12);
-                out.push_back(' '); srv_append_double(out, st.local_com.y, 12);
-                out.push_back(' '); srv_append_double(out, st.local_com.z, 12);
-                out.push_back(' '); srv_append_double(out, st.orient.w, 12);
-                out.push_back(' '); srv_append_double(out, st.orient.x, 12);
-                out.push_back(' '); srv_append_double(out, st.orient.y, 12);
-                out.push_back(' '); srv_append_double(out, st.orient.z, 12);
-                out.push_back(' '); srv_append_double(out, st.lin_vel.x, 12);
-                out.push_back(' '); srv_append_double(out, st.lin_vel.y, 12);
-                out.push_back(' '); srv_append_double(out, st.lin_vel.z, 12);
-                out.push_back(' '); srv_append_double(out, st.ang_vel.x, 12);
-                out.push_back(' '); srv_append_double(out, st.ang_vel.y, 12);
-                out.push_back(' '); srv_append_double(out, st.ang_vel.z, 12);
-                out.push_back(' '); srv_append_int(out, g->cells.size());
+                body_tokens.push_back(' '); srv_append_int(body_tokens, b.id);
+                body_tokens.push_back(' '); srv_append_int(body_tokens, g->revision);
+                body_tokens.push_back(' '); srv_append_double(body_tokens, st.com_pos.x, 12);
+                body_tokens.push_back(' '); srv_append_double(body_tokens, st.com_pos.y, 12);
+                body_tokens.push_back(' '); srv_append_double(body_tokens, st.com_pos.z, 12);
+                body_tokens.push_back(' '); srv_append_double(body_tokens, st.local_com.x, 12);
+                body_tokens.push_back(' '); srv_append_double(body_tokens, st.local_com.y, 12);
+                body_tokens.push_back(' '); srv_append_double(body_tokens, st.local_com.z, 12);
+                body_tokens.push_back(' '); srv_append_double(body_tokens, st.orient.w, 12);
+                body_tokens.push_back(' '); srv_append_double(body_tokens, st.orient.x, 12);
+                body_tokens.push_back(' '); srv_append_double(body_tokens, st.orient.y, 12);
+                body_tokens.push_back(' '); srv_append_double(body_tokens, st.orient.z, 12);
+                body_tokens.push_back(' '); srv_append_double(body_tokens, st.lin_vel.x, 12);
+                body_tokens.push_back(' '); srv_append_double(body_tokens, st.lin_vel.y, 12);
+                body_tokens.push_back(' '); srv_append_double(body_tokens, st.lin_vel.z, 12);
+                body_tokens.push_back(' '); srv_append_double(body_tokens, st.ang_vel.x, 12);
+                body_tokens.push_back(' '); srv_append_double(body_tokens, st.ang_vel.y, 12);
+                body_tokens.push_back(' '); srv_append_double(body_tokens, st.ang_vel.z, 12);
+                body_tokens.push_back(' '); srv_append_int(body_tokens, g->cells.size());
+                ++emitted;
             }
+            std::string out;
+            out.reserve(16 + body_tokens.size());
+            out.append("OK ");
+            srv_append_int(out, emitted);
+            out.append(body_tokens);
             out.push_back('\n');
-            ce = {&scene, scene.entity_list_epoch(), scene.physics_enabled(), out};
+            if(!use_aoi || emitted == scene.bodies().size()) {
+                ce = {&scene, scene.entity_list_epoch(), scene.physics_enabled(), out};
+            }
             return out;
         }
         std::string out;
@@ -500,7 +536,7 @@ std::string entity_request(voxgie::Scene& scene,const std::string& line,bool ena
     }
     return "ERR command\n";
 }
-bool viewer_allowed(const std::string& command) {
+bool viewer_allowed(std::string_view command) {
     static const std::array<std::string_view,19> allowed={"HELLO","WORLD_INFO","JOIN","STATE","STATE_ENTITY","SOCIAL_NICK","SOCIAL_CHAT","SOCIAL_POLL","REVISION","CHANGES","GET","WATER","CHUNK","CHUNK_IF","CHUNK_PACK","CHUNK_ENTITY","CHUNK_SKY_ENTITY","ENTITY_LIST","ENTITY_PAGE"};
     if(command=="SKY" || command=="SKY2" || command=="STATS")return true;
     return std::find(allowed.begin(),allowed.end(),command)!=allowed.end();
@@ -513,7 +549,7 @@ double request_cost(const std::string& line) {
     if(cmd=="ENTITY_PAGE" || cmd=="CHUNK_ENTITY" || cmd=="JOIN")return 2;
     return 1;
 }
-constexpr std::size_t max_clients = 32, max_line = 256, max_output = 65536;
+constexpr std::size_t max_clients = 32, max_line = 256, max_output = 4194304;
 }
 int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                        const std::function<bool()>& should_run, std::promise<ServerStart>* ready, LanControl* lan, std::shared_ptr<LocalTransport> local, bool enable_log, std::shared_ptr<SecureConfig> secure, bool enable_physics) {
@@ -623,71 +659,90 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         if(response.empty())response=social_request(c,clients,social,c.input);
         if(response.empty()) {
             if(c.input.starts_with("ENTITY_BREAK"))sync_rigid6d_state();
-            response=entity_request(*scene,c.input,c.entity_mode,c.angular_mode,c.rigid6d_mode);
+            response=entity_request(*scene,c.input,c.entity_mode,c.angular_mode,c.rigid6d_mode,&c);
         }
-        if(response.empty()) {
-            std::istringstream query(c.input);std::string cmd;query>>cmd;
-            if(cmd=="STATE_ENTITY") {
+        std::array<std::string_view, 8> dtoks{};
+        const std::size_t dtc = response.empty() ? srv_split_tokens(c.input, dtoks) : 0u;
+        const std::string_view dcmd = dtc > 0 ? dtoks[0] : std::string_view{};
+        if(response.empty() && !dcmd.empty()) {
+            auto rest_after_cmd = [&]() -> std::string_view {
+                const std::size_t off = static_cast<std::size_t>((dcmd.data() - c.input.data()) + dcmd.size());
+                return std::string_view(c.input).substr(off);
+            };
+            if(dcmd=="STATE_ENTITY") {
                 if(!c.entity_mode)response="ERR protocol\n";
                 else {
-                    std::string rest;std::getline(query,rest);
-                    auto entities=entity_request(*scene,"ENTITY_LIST",true,c.angular_mode,c.rigid6d_mode);
-                    if(entities.starts_with("ERR "))response=entities;
-                    else if(entities.empty() || entities.back()!='\n')response="ERR internal\n";
+                    std::string state_cmd;
+                    const auto rest=rest_after_cmd();
+                    state_cmd.reserve(5+rest.size());
+                    state_cmd.append("STATE");
+                    state_cmd.append(rest);
+                    auto state=player_request(c,clients,state_cmd,next_id,world,scene.get());
+                    if(state.starts_with("ERR "))response=state;
+                    else if(state.empty() || state.back()!='\n')response="ERR internal\n";
                     else {
-                        auto state=player_request(c,clients,"STATE"+rest,next_id,world,scene.get());
-                        if(state.starts_with("ERR "))response=state;
-                        else if(state.empty() || state.back()!='\n')response="ERR internal\n";
+                        auto entities=entity_request(*scene,"ENTITY_LIST",true,c.angular_mode,c.rigid6d_mode,&c);
+                        if(entities.starts_with("ERR "))response=entities;
+                        else if(entities.empty() || entities.back()!='\n')response="ERR internal\n";
                         else {
                             state.pop_back();entities.pop_back();
-                            response="P "+state+" | "+entities+"\n";
+                            response.reserve(state.size()+entities.size()+6);
+                            response.append("P ");response.append(state);response.append(" | ");response.append(entities);response.push_back('\n');
                             if(response.size()>max_output)response="ERR capacity\n";
                         }
                     }
                 }
-            }
-            if(cmd=="CHUNK_SKY_ENTITY") {
+            } else if(dcmd=="CHUNK_SKY_ENTITY") {
                 if(!c.entity_mode)response="ERR protocol\n";
+                else if(dtc!=5)response="ERR arguments\n";
                 else {
-                    std::string x,y,z,rev,extra;
-                    if(!(query>>x>>y>>z>>rev) || (query>>extra))response="ERR arguments\n";
+                    std::string cp_cmd;
+                    cp_cmd.reserve(16+dtoks[1].size()+dtoks[2].size()+dtoks[3].size()+dtoks[4].size());
+                    cp_cmd.append("CHUNK_PACK ");cp_cmd.append(dtoks[1]);cp_cmd.push_back(' ');
+                    cp_cmd.append(dtoks[2]);cp_cmd.push_back(' ');cp_cmd.append(dtoks[3]);cp_cmd.push_back(' ');cp_cmd.append(dtoks[4]);
+                    auto chunk=voxgie::handle_request(world,cp_cmd,storage.get(),false);
+                    if(chunk.starts_with("ERR "))response=std::move(chunk);
                     else {
-                        auto chunk=voxgie::handle_request(world,"CHUNK_PACK "+x+" "+y+" "+z+" "+rev,storage.get(),false);
-                        if(chunk.starts_with("ERR "))response=chunk;
+                        std::string sky_cmd;
+                        sky_cmd.reserve(8+dtoks[1].size()+dtoks[3].size());
+                        sky_cmd.append("SKY2 ");sky_cmd.append(dtoks[1]);sky_cmd.push_back(' ');sky_cmd.append(dtoks[3]);
+                        auto sky=voxgie::handle_request(world,sky_cmd,storage.get(),false);
+                        if(sky.starts_with("ERR ")) {response=std::move(sky);return response;}
+                        auto entities=entity_request(*scene,"ENTITY_LIST",true,c.angular_mode,c.rigid6d_mode,&c);
+                        if(chunk.empty() || sky.empty() || entities.empty() || chunk.back()!='\n' || sky.back()!='\n' || entities.back()!='\n')response="ERR internal\n";
                         else {
-                            auto sky=voxgie::handle_request(world,"SKY2 "+x+" "+z,storage.get(),false);
-                            if(sky.starts_with("ERR ")) {response=sky;return response;}
-                            auto entities=entity_request(*scene,"ENTITY_LIST",true,c.angular_mode,c.rigid6d_mode);
-                            if(chunk.empty() || sky.empty() || entities.empty() || chunk.back()!='\n' || sky.back()!='\n' || entities.back()!='\n')response="ERR internal\n";
-                            else {
-                                chunk.pop_back();sky.pop_back();entities.pop_back();
-                                response="B "+chunk+" | "+sky+" | "+entities+"\n";
-                                if(response.size()>max_output)response="ERR capacity\n";
-                            }
+                            chunk.pop_back();sky.pop_back();entities.pop_back();
+                            response.reserve(chunk.size()+sky.size()+entities.size()+10);
+                            response.append("B ");response.append(chunk);response.append(" | ");response.append(sky);response.append(" | ");response.append(entities);response.push_back('\n');
+                            if(response.size()>max_output)response="ERR capacity\n";
                         }
                     }
                 }
-            }
-            if(cmd=="CHUNK_ENTITY") {
+            } else if(dcmd=="CHUNK_ENTITY") {
                 if(!c.entity_mode)response="ERR protocol\n";
                 else {
-                    std::string rest;std::getline(query,rest);
-                    auto chunk=voxgie::handle_request(world,"CHUNK_PACK"+rest,storage.get(),false);
-                    auto entities=entity_request(*scene,"ENTITY_LIST",true,c.angular_mode,c.rigid6d_mode);
+                    const auto rest=rest_after_cmd();
+                    std::string cp_cmd;
+                    cp_cmd.reserve(10+rest.size());
+                    cp_cmd.append("CHUNK_PACK");cp_cmd.append(rest);
+                    auto chunk=voxgie::handle_request(world,cp_cmd,storage.get(),false);
+                    auto entities=entity_request(*scene,"ENTITY_LIST",true,c.angular_mode,c.rigid6d_mode,&c);
                     if(chunk.empty() || entities.empty() || chunk.back()!='\n' || entities.back()!='\n')response="ERR internal\n";
-                    else {chunk.pop_back();entities.pop_back();response="C "+chunk+" | "+entities+"\n";}
+                    else {
+                        chunk.pop_back();entities.pop_back();
+                        response.reserve(chunk.size()+entities.size()+6);
+                        response.append("C ");response.append(chunk);response.append(" | ");response.append(entities);response.push_back('\n');
+                    }
                 }
-            }
-        }
-        if(response.empty()) {
-            std::istringstream input(c.input);std::string cmd,sx,sy,sz,sr,extra;
-            input>>cmd;std::int64_t x=0,y=0,z=0,r=0;
-            auto parse=[](const std::string& s,std::int64_t& value){auto [end,ec]=std::from_chars(s.data(),s.data()+s.size(),value);return ec==std::errc{} && end==s.data()+s.size();};
-            if(cmd=="BREAK" && input>>sx>>sy>>sz>>sr && !(input>>extra) && parse(sx,x) && parse(sy,y) && parse(sz,z) && parse(sr,r)) {
-                if(r<0 || r>voxgie::max_brush_radius)response="ERR radius\n";
-                else {
-                    sync_rigid6d_state();
-                    response=scene->break_blocks({x,y,z},static_cast<int>(r),!c.entity_mode);
+            } else if(dcmd=="BREAK" && dtc==5) {
+                auto parse_sv=[](std::string_view s,std::int64_t& value){auto [end,ec]=std::from_chars(s.data(),s.data()+s.size(),value);return ec==std::errc{} && end==s.data()+s.size();};
+                std::int64_t x=0,y=0,z=0,r=0;
+                if(parse_sv(dtoks[1],x) && parse_sv(dtoks[2],y) && parse_sv(dtoks[3],z) && parse_sv(dtoks[4],r)) {
+                    if(r<0 || r>voxgie::max_brush_radius)response="ERR radius\n";
+                    else {
+                        sync_rigid6d_state();
+                        response=scene->break_blocks({x,y,z},static_cast<int>(r),!c.entity_mode);
+                    }
                 }
             }
         }
@@ -697,27 +752,23 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         voxgie::Vec3 place_pos{};
         int place_radius=0;
         std::vector<voxgie::PlayerBlockBox> place_player_boxes;
-        if(response.empty()) {
-            std::array<std::string_view, 8> ptoks{};
-            const std::size_t ptc = srv_split_tokens(c.input, ptoks);
-            if(ptc > 0 && (ptoks[0]=="SET" || ptoks[0]=="PLACE")) {
-                std::string error;if(!scene->checkpoint(error))response="ERR storage\n";
-                if(ptoks[0]=="PLACE" && (ptc==5 || ptc==6)) {
-                    auto p_i64=[](std::string_view s, std::int64_t& n){
-                        auto [ep,ec]=std::from_chars(s.data(),s.data()+s.size(),n);
-                        return ec==std::errc{} && ep==s.data()+s.size();
-                    };
-                    std::int64_t px=0,py=0,pz=0,pm=0,pr=0;
-                    if(p_i64(ptoks[1],px) && p_i64(ptoks[2],py) && p_i64(ptoks[3],pz) && p_i64(ptoks[4],pm) &&
-                       (ptc==5 || p_i64(ptoks[5],pr))) {
-                        is_place=true;
-                        place_pos={px,py,pz};
-                        place_radius=static_cast<int>(std::clamp<std::int64_t>(pr,0,voxgie::max_brush_radius));
-                        if(place_radius > 0 && pm != voxgie::water) {
-                            for(const auto& cl:clients) {
-                                if(cl.joined && cl.alive && !cl.read_closed) {
-                                    place_player_boxes.push_back(voxgie::make_player_block_box(cl.x, cl.y, cl.z));
-                                }
+        if(response.empty() && (dcmd=="SET" || dcmd=="PLACE")) {
+            std::string error;if(!scene->checkpoint(error))response="ERR storage\n";
+            if(dcmd=="PLACE" && (dtc==5 || dtc==6)) {
+                auto p_i64=[](std::string_view s, std::int64_t& n){
+                    auto [ep,ec]=std::from_chars(s.data(),s.data()+s.size(),n);
+                    return ec==std::errc{} && ep==s.data()+s.size();
+                };
+                std::int64_t px=0,py=0,pz=0,pm=0,pr=0;
+                if(p_i64(dtoks[1],px) && p_i64(dtoks[2],py) && p_i64(dtoks[3],pz) && p_i64(dtoks[4],pm) &&
+                   (dtc==5 || p_i64(dtoks[5],pr))) {
+                    is_place=true;
+                    place_pos={px,py,pz};
+                    place_radius=static_cast<int>(std::clamp<std::int64_t>(pr,0,voxgie::max_brush_radius));
+                    if(place_radius > 0 && pm != voxgie::water) {
+                        for(const auto& cl:clients) {
+                            if(cl.joined && cl.alive && !cl.read_closed) {
+                                place_player_boxes.push_back(voxgie::make_player_block_box(cl.x, cl.y, cl.z));
                             }
                         }
                     }
@@ -737,7 +788,9 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
     auto dispatch=[&](Client& c) {
         std::string response;
         if(c.tls) {
-            std::istringstream command_stream(c.input);std::string command;command_stream>>command;
+            std::array<std::string_view, 2> ctoks{};
+            const std::size_t ctc = srv_split_tokens(c.input, ctoks);
+            const std::string_view command = ctc > 0 ? ctoks[0] : std::string_view{};
             if(!c.can_edit && !viewer_allowed(command))response="ERR forbidden\n";
             else if(command=="SET" || command=="PLACE" || command=="BREAK" || command=="ENTITY_BREAK") {
                 auto now=std::chrono::steady_clock::now();
@@ -763,7 +816,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             if(revision>static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))reply.error="ERR range";
             else {
                 reply.revision=static_cast<std::int64_t>(revision);
-                reply.entities=entity_request(*scene,"ENTITY_LIST",true,c.angular_mode,c.rigid6d_mode);
+                reply.entities=entity_request(*scene,"ENTITY_LIST",true,c.angular_mode,c.rigid6d_mode,&c);
                 if(reply.entities.empty() || reply.entities.back()!='\n')reply.error="ERR internal";
                 else if(reply.entities.starts_with("ERR ")) {reply.entities.pop_back();reply.error=std::move(reply.entities);}
                 else {
@@ -804,7 +857,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         }
         if(!c.entity_mode) {out.error="ERR protocol";return out;}
         if(batch.items.empty() || batch.items.size()>128) {out.error="ERR arguments";return out;}
-        out.entities=entity_request(*scene,"ENTITY_LIST",true,c.angular_mode,c.rigid6d_mode);
+        out.entities=entity_request(*scene,"ENTITY_LIST",true,c.angular_mode,c.rigid6d_mode,&c);
         if(out.entities.empty() || out.entities.back()!='\n') {out.error="ERR internal";return out;}
         if(out.entities.starts_with("ERR ")) {out.entities.pop_back();out.error=std::move(out.entities);return out;}
         out.entities.pop_back();
@@ -1101,10 +1154,11 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                 return false;
             },angular_enabled,small_angular_only?4096:voxgie::VoxelBody::max_rotating_voxels);
           } catch(const std::exception& e) {log.write("error",{{"message","scene tick failed"},{"detail",e.what()}});std::cerr<<"Scene tick failed: "<<e.what()<<std::endl;result=1;break;}
-            next_tick=now+tick_period;
-            if(!scene->has_activity() || now-last_checkpoint>=std::chrono::seconds(1)) {
+            const auto after_tick=SimClock::now();
+            next_tick=std::max(now+tick_period,after_tick+std::chrono::milliseconds(2));
+            if(!scene->has_activity() || after_tick-last_checkpoint>=std::chrono::seconds(1)) {
                 std::string error;if(!scene->checkpoint(error)){log.write("error",{{"message","body checkpoint failed"},{"detail",error}});std::cerr<<"Body checkpoint failed: "<<error<<std::endl;result=1;break;}
-                last_checkpoint=now;
+                last_checkpoint=SimClock::now();
             }
         } else if(!scene->has_activity()) {
             last_tick_tp=now;

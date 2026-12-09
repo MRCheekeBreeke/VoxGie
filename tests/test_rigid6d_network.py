@@ -197,6 +197,19 @@ with tempfile.TemporaryDirectory() as directory:
                 assert req(client_c, sc, f"SOCIAL_NICK {'Alex6D'.encode().hex()}") == "OK"
                 # Position remote v12 avatar directly in front of client #1's spawn (18, y, 8) along +Z!
                 assert req(client_c, sc, "STATE 18.0 40.0 24.0 3.14159 0.15 18.0 0.0 0.0 9").startswith("OK ")
+                # Verify server-side teleport clamp on v12 10-token STATE (a 1,000,000-voxel spoof jump in one tick is clamped):
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as probe_sock:
+                    ps = probe_sock.makefile("rb")
+                    assert req(probe_sock, ps, "HELLO 12") == "OK VOXGIE 12"
+                    assert req(probe_sock, ps, "JOIN").startswith("OK ")
+                    assert req(client_c, sc, "STATE 1000000.0 40.0 24.0 3.14159 0.15 18.0 0.0 0.0 9").startswith("OK ")
+                    obs = req(probe_sock, ps, "STATE 20.0 40.0 20.0 0.0 0.0 0.0 0.0 0.0 1").split()
+                    assert obs[0] == "OK" and int(obs[1]) >= 1
+                    clamped_x = float(obs[3])
+                    assert 200.0 < clamped_x < 5000.0, f"expected spoofed 1M teleport to be rubberband-clamped, got {clamped_x}"
+                    # Restore Alex6D right in front of camera for F5 third-person screenshot test!
+                    for _ in range(6):
+                        req(client_c, sc, "STATE 18.0 40.0 24.0 3.14159 0.15 18.0 0.0 0.0 9")
                 f5_ppm = Path(directory, "f5_third_person.ppm")
                 res = subprocess.run(
                     [sys.argv[2], "--port", str(port), "--smoke", str(f5_ppm), "--fly-smoke", "--third-person-smoke"],

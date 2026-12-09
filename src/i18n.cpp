@@ -180,10 +180,14 @@ std::string Localization::block_name(Voxel v) const {
 std::string Localization::biome_name(int terrain_version, Vec3 pos, std::uint64_t world_seed) const {
     if (terrain_version <= 0) return str("biome.unknown");
     const auto tv = static_cast<TerrainVersion>(terrain_version);
+    const Biome b = biome_at_3d(tv, world_seed, pos);
+    if (is_atmospheric_biome(b)) {
+        return (b == Biome::stratosphere) ? str("biome.stratosphere") : str("biome.cloud_troposphere");
+    }
     if (tv == TerrainVersion::flat) return str("biome.flat");
-    if (tv == TerrainVersion::islands) return str("biome.islands");
-    if (tv != TerrainVersion::biomes && tv != TerrainVersion::realistic) return str("biome.legacy");
-    switch (biome_at_3d(tv, world_seed, pos)) {
+    if (tv == TerrainVersion::islands && b == Biome::temperate) return str("biome.islands");
+    if (tv != TerrainVersion::biomes && tv != TerrainVersion::realistic && tv != TerrainVersion::islands) return str("biome.legacy");
+    switch (b) {
         case Biome::temperate: return str("biome.temperate");
         case Biome::forest: return str("biome.forest");
         case Biome::taiga: return str("biome.taiga");
@@ -200,6 +204,23 @@ std::string Localization::biome_name(int terrain_version, Vec3 pos, std::uint64_
         case Biome::lush_caverns: return str("biome.lush_caverns");
         case Biome::ice_caverns: return str("biome.ice_caverns");
         case Biome::basalt_depths: return str("biome.basalt_depths");
+        case Biome::savanna: return str("biome.savanna");
+        case Biome::tropical_rainforest: return str("biome.tropical_rainforest");
+        case Biome::redwood_forest: return str("biome.redwood_forest");
+        case Biome::cherry_blossom_grove: return str("biome.cherry_blossom_grove");
+        case Biome::larch_taiga: return str("biome.larch_taiga");
+        case Biome::willow_fen: return str("biome.willow_fen");
+        case Biome::volcanic_wastes: return str("biome.volcanic_wastes");
+        case Biome::red_desert: return str("biome.red_desert");
+        case Biome::shrubland: return str("biome.shrubland");
+        case Biome::autumn_woodland: return str("biome.autumn_woodland");
+        case Biome::oasis: return str("biome.oasis");
+        case Biome::dead_forest: return str("biome.dead_forest");
+        case Biome::dripstone_caverns: return str("biome.dripstone_caverns");
+        case Biome::flooded_aquifers: return str("biome.flooded_aquifers");
+        case Biome::obsidian_abyss: return str("biome.obsidian_abyss");
+        case Biome::cloud_troposphere: return str("biome.cloud_troposphere");
+        case Biome::stratosphere: return str("biome.stratosphere");
     }
     return str("biome.unknown");
 }

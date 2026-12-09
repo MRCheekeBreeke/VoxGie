@@ -511,6 +511,7 @@ OrganicTree build_island_tree(const IslandTreePlan& plan) {
         const auto a = address_of(pos);
         tree.by_chunk[a.chunk].emplace_back(index(a.x, a.y, a.z), v);
     }
+    tree.finalize_index();
     return tree;
 }
 

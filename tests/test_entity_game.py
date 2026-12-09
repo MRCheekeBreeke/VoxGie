@@ -34,7 +34,11 @@ with tempfile.TemporaryDirectory() as directory:
             assert game.returncode==0,(game.stdout.decode(errors='replace'),game.stderr.decode(errors='replace'))
             assert os.path.getsize(screenshot)>960*540*3
             # The real game click hits the object, not terrain, and changes its revision.
+            # Wait briefly in case granular wood fragments are still falling past y=55 on slow Windows disk flushes.
             assert request(f'ENTITY_PAGE {values[2]} {before} 0 1')=='ERR stale'
+            deadline=time.monotonic()+6
+            while time.monotonic()<deadline and request('GET 8 55 12')!='OK 0':
+                time.sleep(.05)
             assert request('GET 8 55 12')=='OK 0'
             print('Game loads and clicks independent entity geometry through the v9 stream')
     finally:

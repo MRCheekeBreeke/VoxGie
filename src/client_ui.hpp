@@ -323,65 +323,131 @@ void ui_slider(SDL_Renderer* r, int x, int y, int w, int h, int track_x, int tra
     rect(r, knob_x - 1, cy - 5, 2, 10, {32, 78, 58, 210});
 }
 
-// Render an isometric 3D voxel block icon directly from MaterialAtlas pixels!
+// Render an isometric 3D voxel block icon directly from MaterialAtlas pixels
+// using precomputed unit-cube geometry, static index buffer, and cached per-material face colors!
 void draw_voxel_iso_icon(SDL_Renderer* r, float cx, float cy, float radius,
                          const MaterialAtlas& atlas, Voxel mat, std::uint8_t alpha = 255) {
     const Voxel mv = material_of(mat);
-    if (mv == air) return;
+    if (mv == air || mv > max_material) return;
 
-    auto sample_color = [&](int gx, int gy, float shade) -> SDL_Color {
-        if (mv == water || is_water(mat)) {
-            const int wave = ((gx + gy) & 1) ? 12 : 0;
-            return {
-                static_cast<Uint8>(std::clamp(int((42 + wave) * shade), 0, 255)),
-                static_cast<Uint8>(std::clamp(int((138 + wave) * shade), 0, 255)),
-                static_cast<Uint8>(std::clamp(int((226 + wave / 2) * shade), 0, 255)),
-                static_cast<Uint8>(std::min<int>(alpha, 232))
-            };
-        }
-        const std::size_t layer = static_cast<std::size_t>(std::clamp<int>(int(mv) - 1, 0, int(atlas.layer_count()) - 1));
-        const std::uint32_t* px = atlas.layer_pixels(layer);
-        if (!px) return {180, 180, 180, alpha};
-        const int sx = std::clamp(gx * 16 + 7, 0, 63);
-        const int sy = std::clamp(gy * 16 + 7, 0, 63);
-        const std::uint32_t rgba = px[std::size_t(sy) * 64u + std::size_t(sx)];
-        const int rr = int(rgba & 0xFFu);
-        const int gg = int((rgba >> 8) & 0xFFu);
-        const int bb = int((rgba >> 16) & 0xFFu);
-        return {
-            static_cast<Uint8>(std::clamp(int(rr * shade), 0, 255)),
-            static_cast<Uint8>(std::clamp(int(gg * shade), 0, 255)),
-            static_cast<Uint8>(std::clamp(int(bb * shade), 0, 255)),
-            alpha
+    struct UnitQuad {
+        SDL_FPoint p[4];
+    };
+    struct IsoGeomTable {
+        std::array<std::array<UnitQuad, 16>, 3> sub{};
+        std::array<UnitQuad, 3> full{};
+        std::array<int, 48 * 6> indices{};
+    };
+    static const IsoGeomTable kGeom = []() {
+        IsoGeomTable g{};
+        constexpr float dx = 0.866f, dy = 0.50f, dz = 0.96f;
+        auto pt_top = [](float u, float v) -> SDL_FPoint {
+            return {(u - v) * dx, -dz + (u + v) * dy};
         };
+        auto pt_left = [](float u, float v) -> SDL_FPoint {
+            return {-dx + u * dx, -dz + dy + u * dy + v * dz};
+        };
+        auto pt_right = [](float u, float v) -> SDL_FPoint {
+            return {u * dx, -dz + 2.0f * dy - u * dy + v * dz};
+        };
+        g.full[0] = {{pt_top(0.f, 0.f),   pt_top(1.f, 0.f),   pt_top(1.f, 1.f),   pt_top(0.f, 1.f)}};
+        g.full[1] = {{pt_left(0.f, 0.f),  pt_left(1.f, 0.f),  pt_left(1.f, 1.f),  pt_left(0.f, 1.f)}};
+        g.full[2] = {{pt_right(0.f, 0.f), pt_right(1.f, 0.f), pt_right(1.f, 1.f), pt_right(0.f, 1.f)}};
+        constexpr int N = 4;
+        constexpr float invN = 1.0f / float(N);
+        for (int j = 0; j < N; ++j) {
+            for (int i = 0; i < N; ++i) {
+                const float u0 = float(i) * invN, u1 = float(i + 1) * invN;
+                const float v0 = float(j) * invN, v1 = float(j + 1) * invN;
+                const std::size_t k = static_cast<std::size_t>(j * N + i);
+                g.sub[0][k] = {{pt_top(u0, v0),   pt_top(u1, v0),   pt_top(u1, v1),   pt_top(u0, v1)}};
+                g.sub[1][k] = {{pt_left(u0, v0),  pt_left(u1, v0),  pt_left(u1, v1),  pt_left(u0, v1)}};
+                g.sub[2][k] = {{pt_right(u0, v0), pt_right(u1, v0), pt_right(u1, v1), pt_right(u0, v1)}};
+            }
+        }
+        for (int q = 0; q < 48; ++q) {
+            const int b = q * 4;
+            const std::size_t o = static_cast<std::size_t>(q * 6);
+            g.indices[o + 0] = b;     g.indices[o + 1] = b + 1; g.indices[o + 2] = b + 2;
+            g.indices[o + 3] = b;     g.indices[o + 4] = b + 2; g.indices[o + 5] = b + 3;
+        }
+        return g;
+    }();
+
+    struct CachedFaceColors {
+        std::array<std::array<SDL_Color, 16>, 3> cols{};
+        std::array<bool, 3> uniform{{false, false, false}};
     };
-
-    // Isometric basis vectors (4x4 sub-quads per visible cube face = 48 mini-quads)
-    const float dx = radius * 0.866f;
-    const float dy = radius * 0.50f;
-    const float dz = radius * 0.96f;
-
-    thread_local std::vector<SDL_Vertex> verts;
-    thread_local std::vector<int> idx;
-    verts.clear();
-    idx.clear();
-
-    auto push_quad = [&](SDL_FPoint p0, SDL_FPoint p1, SDL_FPoint p2, SDL_FPoint p3, SDL_Color c) {
-        const int b = static_cast<int>(verts.size());
-        verts.push_back({p0, c, {0.f, 0.f}});
-        verts.push_back({p1, c, {0.f, 0.f}});
-        verts.push_back({p2, c, {0.f, 0.f}});
-        verts.push_back({p3, c, {0.f, 0.f}});
-        idx.push_back(b); idx.push_back(b + 1); idx.push_back(b + 2);
-        idx.push_back(b); idx.push_back(b + 2); idx.push_back(b + 3);
+    struct CachedAtlasIcons {
+        const std::uint32_t* data_ptr = nullptr;
+        std::size_t data_size = 0;
+        std::uint64_t checksum = 0;
+        std::array<CachedFaceColors, max_material + 1> mats{};
     };
+    thread_local CachedAtlasIcons icon_cache{};
+
+    const auto& packed = atlas.packed_pixels();
+    std::uint64_t cur_sum = static_cast<std::uint64_t>(atlas.external_layers_loaded()) * 0x9e3779b97f4a7c15ULL
+                          ^ static_cast<std::uint64_t>(atlas.pack_overrides_loaded());
+    if (!packed.empty()) {
+        const std::size_t n_layers = atlas.layer_count();
+        for (std::size_t l = 0; l < n_layers; ++l) {
+            if (const std::uint32_t* lp = atlas.layer_pixels(l)) {
+                cur_sum = (cur_sum * 1099511628211ULL) ^ lp[7 * 64 + 7] ^ (std::uint64_t(lp[39 * 64 + 23]) << 32);
+            }
+        }
+    }
+    if (icon_cache.data_ptr != packed.data() || icon_cache.data_size != packed.size() || icon_cache.checksum != cur_sum) {
+        icon_cache.data_ptr = packed.data();
+        icon_cache.data_size = packed.size();
+        icon_cache.checksum = cur_sum;
+        for (int m = 1; m <= int(max_material); ++m) {
+            const Voxel vmat = static_cast<Voxel>(m);
+            const bool em = (vmat == red_lamp || vmat == green_lamp || vmat == blue_lamp);
+            const float shades[3] = {em ? 1.12f : 1.06f, em ? 0.95f : 0.80f, em ? 0.82f : 0.62f};
+            auto& dst = icon_cache.mats[static_cast<std::size_t>(m)];
+            for (int f = 0; f < 3; ++f) {
+                const float sh = shades[f];
+                for (int j = 0; j < 4; ++j) {
+                    for (int i = 0; i < 4; ++i) {
+                        SDL_Color c{180, 180, 180, 255};
+                        if (vmat == water) {
+                            const int wave = ((i + j) & 1) ? 12 : 0;
+                            c = {
+                                static_cast<Uint8>(std::clamp(int((42 + wave) * sh), 0, 255)),
+                                static_cast<Uint8>(std::clamp(int((138 + wave) * sh), 0, 255)),
+                                static_cast<Uint8>(std::clamp(int((226 + wave / 2) * sh), 0, 255)),
+                                232
+                            };
+                        } else if (atlas.layer_count() > 0) {
+                            const std::size_t layer = static_cast<std::size_t>(std::clamp<int>(m - 1, 0, int(atlas.layer_count()) - 1));
+                            if (const std::uint32_t* px = atlas.layer_pixels(layer)) {
+                                const int sx = i * 16 + 7;
+                                const int sy = j * 16 + 7;
+                                const std::uint32_t rgba = px[static_cast<std::size_t>(sy) * 64u + static_cast<std::size_t>(sx)];
+                                c = {
+                                    static_cast<Uint8>(std::clamp(int((rgba & 0xFFu) * sh), 0, 255)),
+                                    static_cast<Uint8>(std::clamp(int(((rgba >> 8) & 0xFFu) * sh), 0, 255)),
+                                    static_cast<Uint8>(std::clamp(int(((rgba >> 16) & 0xFFu) * sh), 0, 255)),
+                                    255
+                                };
+                            }
+                        }
+                        dst.cols[static_cast<std::size_t>(f)][static_cast<std::size_t>(j * 4 + i)] = c;
+                    }
+                }
+                const SDL_Color c0 = dst.cols[static_cast<std::size_t>(f)][0];
+                bool same = true;
+                for (std::size_t k = 1; k < 16; ++k) {
+                    const SDL_Color ck = dst.cols[static_cast<std::size_t>(f)][k];
+                    if (ck.r != c0.r || ck.g != c0.g || ck.b != c0.b || ck.a != c0.a) { same = false; break; }
+                }
+                dst.uniform[static_cast<std::size_t>(f)] = same;
+            }
+        }
+    }
 
     const bool emissive = (mv == red_lamp || mv == green_lamp || mv == blue_lamp);
-    const float s_top   = emissive ? 1.12f : 1.06f;
-    const float s_left  = emissive ? 0.95f : 0.80f;
-    const float s_right = emissive ? 0.82f : 0.62f;
-
-    // Soft glow behind lamp blocks
     if (emissive) {
         SDL_Color glow = (mv == red_lamp) ? SDL_Color{255, 90, 75, 55}
                        : (mv == green_lamp) ? SDL_Color{85, 255, 140, 55}
@@ -390,33 +456,26 @@ void draw_voxel_iso_icon(SDL_Renderer* r, float cx, float cy, float radius,
         rect(r, int(cx) - gr, int(cy) - gr, gr * 2, gr * 2, glow);
     }
 
-    const SDL_FPoint top_origin{cx, cy - dz};
-    constexpr int N = 4;
-    const float invN = 1.0f / float(N);
-    for (int j = 0; j < N; ++j) {
-        for (int i = 0; i < N; ++i) {
-            const float u0 = float(i) * invN, u1 = float(i + 1) * invN;
-            const float v0 = float(j) * invN, v1 = float(j + 1) * invN;
-            // Top face: P(u,v) = top_origin + u*(dx, dy) + v*(-dx, dy)
-            auto pt_top = [&](float u, float v) -> SDL_FPoint {
-                return {top_origin.x + (u - v) * dx, top_origin.y + (u + v) * dy};
-            };
-            push_quad(pt_top(u0, v0), pt_top(u1, v0), pt_top(u1, v1), pt_top(u0, v1), sample_color(i, j, s_top));
-
-            // Left face: P(u,v) = (cx - dx, cy - dz + dy) + u*(dx, dy) + v*(0, dz)
-            auto pt_left = [&](float u, float v) -> SDL_FPoint {
-                return {cx - dx + u * dx, cy - dz + dy + u * dy + v * dz};
-            };
-            push_quad(pt_left(u0, v0), pt_left(u1, v0), pt_left(u1, v1), pt_left(u0, v1), sample_color(i, j, s_left));
-
-            // Right face: P(u,v) = (cx, cy - dz + 2*dy) + u*(dx, -dy) + v*(0, dz)
-            auto pt_right = [&](float u, float v) -> SDL_FPoint {
-                return {cx + u * dx, cy - dz + 2.0f * dy - u * dy + v * dz};
-            };
-            push_quad(pt_right(u0, v0), pt_right(u1, v0), pt_right(u1, v1), pt_right(u0, v1), sample_color(i, j, s_right));
+    const auto& entry = icon_cache.mats[static_cast<std::size_t>(mv)];
+    const Uint8 eff_alpha = (mv == water || is_water(mat)) ? static_cast<Uint8>(std::min<int>(alpha, 232)) : alpha;
+    SDL_Vertex verts[48 * 4];
+    int vcount = 0;
+    auto emit_unit_quad = [&](const UnitQuad& uq, SDL_Color col) noexcept {
+        col.a = eff_alpha;
+        for (int vi = 0; vi < 4; ++vi) {
+            verts[vcount++] = {{cx + uq.p[vi].x * radius, cy + uq.p[vi].y * radius}, col, {0.f, 0.f}};
+        }
+    };
+    for (std::size_t f = 0; f < 3; ++f) {
+        if (entry.uniform[f]) {
+            emit_unit_quad(kGeom.full[f], entry.cols[f][0]);
+        } else {
+            for (std::size_t k = 0; k < 16; ++k) {
+                emit_unit_quad(kGeom.sub[f][k], entry.cols[f][k]);
+            }
         }
     }
-    SDL_RenderGeometry(r, nullptr, verts.data(), static_cast<int>(verts.size()), idx.data(), static_cast<int>(idx.size()));
+    SDL_RenderGeometry(r, nullptr, verts, vcount, kGeom.indices.data(), (vcount >> 2) * 6);
 }
 
 // Animated voxel-horizon diorama backdrop for the Main Menu & Loading Screens

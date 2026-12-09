@@ -9,6 +9,8 @@ bool less(Vec3 a,Vec3 b) {if(a.y!=b.y)return a.y<b.y;if(a.z!=b.z)return a.z<b.z;
 std::uint64_t default_voxel_mass_grams(Voxel material) noexcept {
     switch(material) {
     case grass: case dirt:return 1400;
+    case dry_grass:return 1350;
+    case loam:return 1500;
     case podzol:return 1200;
     case peat:return 900;
     case moss:return 550;
@@ -18,16 +20,25 @@ std::uint64_t default_voxel_mass_grams(Voxel material) noexcept {
     case limestone:return 2400;
     case sandstone:return 2250;
     case terracotta:return 2300;
+    case tuff:return 1950;
+    case obsidian:return 2550;
     case slate:return 2700;
     case granite:return 2750;
     case basalt:return 2900;
     case ice:return 920;
-    case sand:return 1600;
+    case sand: case red_sand:return 1600;
     case gravel:return 1700;
     case snow:return 300;
-    case oak_bark: case oak_wood: case birch_bark: case birch_wood: case maple_bark: case maple_wood:return 600;
+    case oak_bark: case oak_wood: case birch_bark: case birch_wood: case maple_bark: case maple_wood:
+    case cherry_bark: case cherry_wood: case jungle_bark: case jungle_wood:return 600;
+    case acacia_bark: case acacia_wood:return 680;
+    case willow_bark: case willow_wood: case redwood_bark: case redwood_wood:
     case spruce_bark: case spruce_wood: case pine_bark: case pine_wood:return 500;
-    case oak_leaves: case spruce_leaves: case pine_leaves: case birch_leaves: case maple_leaves:return 100;
+    case dead_bark: case dead_wood:return 460;
+    case oak_leaves: case spruce_leaves: case pine_leaves: case birch_leaves: case maple_leaves:
+    case willow_leaves: case acacia_leaves: case redwood_leaves: case cherry_leaves:
+    case jungle_leaves: case larch_leaves:
+    case bush_leaves: case flowering_bush_leaves: case berry_bush_leaves:return 100;
     case red_lamp: case green_lamp: case blue_lamp:return 1200;
     default:return 0;
     }

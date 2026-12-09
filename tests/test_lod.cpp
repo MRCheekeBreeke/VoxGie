@@ -1,6 +1,21 @@
 #include "voxgie/lod.hpp"
+#include "voxgie/ambient.hpp"
+#include "voxgie/chunk_order.hpp"
+#include "voxgie/entity_mesh.hpp"
+#include "voxgie/entity_replica.hpp"
 #include "voxgie/frustum.hpp"
+#include "voxgie/generators.hpp"
+#include "voxgie/light.hpp"
+#include "voxgie/mesh.hpp"
+#include "voxgie/protocol.hpp"
 #include "voxgie/settings.hpp"
+using namespace voxgie;
+#include "client_world_cache.hpp"
+namespace {
+struct Vector { double x = 0, y = 0, z = 0; };
+using EntitySnapshot = std::vector<std::shared_ptr<const EntityReplica>>;
+}
+#include "client_workers.hpp"
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -49,6 +64,157 @@ int main(int argc, char** argv) {
             const double elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - b0).count();
             std::cout << "LOD " << level << " (S=" << s << "): " << (elapsed_ms * 1000.0 / built)
                       << " us/cell, avg quads=" << (double(quads) / built) << '\n';
+        }
+        return 0;
+    }
+
+    if (argc == 2 && std::strcmp(argv[1], "--perf-suite") == 0) {
+        using Clock = std::chrono::steady_clock;
+        constexpr std::uint64_t bench_seed = 0x9E3779B97F4A7C15ULL;
+
+        // 1. Realistic chunk generation (surface + caves + mountains) + exact voxel hash
+        {
+            std::uint64_t vhash = 1469598103934665603ULL;
+            Chunk ch{};
+            auto t0 = Clock::now();
+            int n_chunks = 0;
+            for (int cz = -4; cz < 4; ++cz) {
+                for (int cx = -4; cx < 4; ++cx) {
+                    const int gy = realistic_chunk_max_surf_y(cx * 9, cz * 9, bench_seed);
+                    const int cy_surf = int(fdiv_i64(gy, 16));
+                    for (int dy : {-4, -2, -1, 0, 1}) {
+                        generate_realistic_chunk({cx * 9, cy_surf + dy, cz * 9}, bench_seed, ch);
+                        for (std::size_t i = 0; i < chunk_volume; i += 7) {
+                            vhash = (vhash ^ std::uint64_t(ch[i])) * 1099511628211ULL;
+                        }
+                        ++n_chunks;
+                    }
+                }
+            }
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            std::cout << "[TPS] generate_realistic_chunk (" << n_chunks << " chunks): "
+                      << ms << " ms (" << (ms * 1000.0 / n_chunks) << " us/chunk, hash=" << vhash << ")\n";
+        }
+
+        // 2. Server World sky_layers + CHUNK_PACK/SKY2 serialization
+        {
+            World w(1024);
+            w.set_terrain_version(TerrainVersion::realistic);
+            w.set_seed(bench_seed + 1);
+            auto t0 = Clock::now();
+            std::uint64_t shash = 1469598103934665603ULL;
+            int n_sky = 0;
+            for (int cz = -8; cz < 8; ++cz) {
+                for (int cx = -8; cx < 8; ++cx) {
+                    const auto sk = w.compute_procedural_sky_layers(cx * 5, cz * 5);
+                    shash = (shash ^ std::uint64_t(sk.all[0] + sk.solid[137])) * 1099511628211ULL;
+                    ++n_sky;
+                }
+            }
+            const double sky_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            std::cout << "[TPS] compute_procedural_sky_layers (" << n_sky << " cols): "
+                      << sky_ms << " ms (" << (sky_ms * 1000.0 / n_sky) << " us/col, hash=" << shash << ")\n";
+
+            auto t1 = Clock::now();
+            std::size_t bytes = 0;
+            int n_pack = 0;
+            for (int cz = -4; cz < 4; ++cz) {
+                for (int cx = -4; cx < 4; ++cx) {
+                    const int gy = realistic_chunk_max_surf_y(cx, cz, bench_seed + 1);
+                    const int cy = int(fdiv_i64(gy, 16));
+                    const std::string cmd = "CHUNK_PACK " + std::to_string(cx) + " " + std::to_string(cy) + " " + std::to_string(cz) + " -1";
+                    bytes += handle_request(w, cmd, nullptr, false).size();
+                    bytes += handle_request(w, "SKY2 " + std::to_string(cx) + " " + std::to_string(cz), nullptr, false).size();
+                    ++n_pack;
+                }
+            }
+            const double pack_ms = std::chrono::duration<double, std::milli>(Clock::now() - t1).count();
+            std::cout << "[TPS] handle_request CHUNK_PACK+SKY2 (" << n_pack << " pairs): "
+                      << pack_ms << " ms (" << (pack_ms * 1000.0 / n_pack) << " us/pair, bytes=" << bytes << ")\n";
+        }
+
+        // 3. Cold + Warm LOD target building & seam-heavy LOD 1..6 meshing (Realistic & Biomes)
+        {
+            const auto layout = LodLayout::compute({12, 3, -7}, 16, 2048);
+            auto tb0 = Clock::now();
+            const auto tgt_b = build_lod_targets(layout, TerrainVersion::biomes, nullptr, bench_seed + 2);
+            const double tb_cold_ms = std::chrono::duration<double, std::milli>(Clock::now() - tb0).count();
+            auto tr0 = Clock::now();
+            const auto tgt_r = build_lod_targets(layout, TerrainVersion::realistic, nullptr, bench_seed + 2);
+            const double tr_cold_ms = std::chrono::duration<double, std::milli>(Clock::now() - tr0).count();
+            std::cout << "[LOD] cold build_lod_targets(R=2048): biomes=" << tb_cold_ms
+                      << " ms (" << tgt_b.size() << "), realistic=" << tr_cold_ms
+                      << " ms (" << tgt_r.size() << ")\n";
+
+            auto ml0 = Clock::now();
+            std::size_t total_q = 0;
+            int total_cells = 0;
+            for (int lvl = 1; lvl <= 6; ++lvl) {
+                const std::int64_t s = std::int64_t{1} << lvl;
+                for (int z = -3; z < 3; ++z) {
+                    for (int x = -3; x < 3; ++x) {
+                        const auto col = sample_earth_column_fast(TerrainVersion::realistic, x * 16 * s + 8 * s, z * 16 * s + 8 * s, bench_seed + 3);
+                        const std::int64_t ly = fdiv_i64(col.ground_y, 16 * s);
+                        const std::uint16_t bmask = ((x == -3) ? 1u : 0u) | ((z == -3) ? (1u << 4) : 0u) | (1u << 2);
+                        total_q += build_lod_mesh(TerrainVersion::realistic, lvl, {x, ly, z}, bmask, nullptr, bench_seed + 3).size();
+                        ++total_cells;
+                    }
+                }
+            }
+            const double ml_ms = std::chrono::duration<double, std::milli>(Clock::now() - ml0).count();
+            std::cout << "[LOD] build_lod_mesh realistic L1..L6 seam-heavy (" << total_cells << " cells): "
+                      << ml_ms << " ms (" << (ml_ms * 1000.0 / total_cells) << " us/cell, quads=" << total_q << ")\n";
+        }
+
+        // 4. Client native chunk meshing + sky BFS + block light + AO
+        {
+            World w(1024);
+            w.set_terrain_version(TerrainVersion::realistic);
+            w.set_seed(bench_seed + 4);
+            // Place a few lamps to exercise block-light propagation too:
+            w.set({4, 34, 4}, red_lamp);
+            w.set({-12, 20, 8}, blue_lamp);
+            Cache cache;
+            for (int cz = -4; cz <= 4; ++cz) {
+                for (int cx = -4; cx <= 4; ++cx) {
+                    auto sk = std::make_shared<SkyColumn>();
+                    const auto sl = w.sky_layers(cx, cz);
+                    sk->heights = sl->all;
+                    sk->solid = sl->solid;
+                    sk->filtered = true;
+                    cache.set_sky({cx, 0, cz}, sk);
+                    for (int cy = -3; cy <= 4; ++cy) {
+                        auto cc = std::make_shared<CachedChunk>();
+                        cc->blocks = w.view_chunk({cx, cy, cz});
+                        cc->empty = std::all_of(cc->blocks.begin(), cc->blocks.end(), [](Voxel v) { return v == air; });
+                        cc->index_lamps();
+                        cache.set({cx, cy, cz}, cc);
+                    }
+                }
+            }
+            // Benchmark cold-memo full world-view meshing of all 294 chunks:
+            auto tm0 = Clock::now();
+            Cache mesh_cache = cache;
+            std::uint64_t mhash = 1469598103934665603ULL;
+            std::size_t n_quads = 0;
+            int meshed = 0;
+            for (int cy = -2; cy <= 3; ++cy) {
+                for (int cz = -3; cz <= 3; ++cz) {
+                    for (int cx = -3; cx <= 3; ++cx) {
+                        const auto quads = build_terrain_mesh(mesh_cache, {cx, cy, cz});
+                        n_quads += quads.size();
+                        for (const auto& q : quads) {
+                            mhash = (mhash ^ std::uint64_t(q.material) ^ (std::uint64_t(q.light_key) << 8) ^
+                                     (std::uint64_t(q.ambient[0] + q.ambient[2] * 4) << 24)) * 1099511628211ULL;
+                        }
+                        ++meshed;
+                    }
+                }
+            }
+            const double tm_ms = std::chrono::duration<double, std::milli>(Clock::now() - tm0).count();
+            std::cout << "[FPS] build_terrain_mesh+SkyBFS+Light+AO (" << meshed << " chunks): "
+                      << tm_ms << " ms (" << (tm_ms * 1000.0 / meshed) << " us/chunk, quads=" << n_quads
+                      << ", hash=" << mhash << ")\n";
         }
         return 0;
     }
@@ -425,6 +591,159 @@ int main(int argc, char** argv) {
             } else {
                 CHECK(far_targets[i].cell.level > far_targets[i - 1].cell.level);
             }
+        }
+
+        // 1. Regression for Photo 1 (subterranean hollow-mountain B0 boundary inside alpine cave):
+        // Seed 4603899938602067733, XYZ = (-10993.90, 8947.00, 25464.38), D = 12, LOD 4096.
+        {
+            constexpr std::uint64_t cave_seed = 4603899938602067733ULL;
+            const Vec3 eye_chunk{fdiv_i64(-10994, 16), fdiv_i64(8947, 16), fdiv_i64(25464, 16)};
+            const auto cave_layout = LodLayout::compute(eye_chunk, 12, 256);
+            const auto l1_targets = build_lod_level_targets(cave_layout, 1, TerrainVersion::realistic, nullptr, cave_seed);
+            const std::int64_t cave_ly = fdiv_i64(eye_chunk.y, 2);
+            std::size_t sub_cap_cells = 0;
+            std::size_t sub_cap_quads = 0;
+            for (const auto& t : l1_targets) {
+                if (t.cell.coord.y == cave_ly && (t.border_mask & 0x003Fu) != 0u) {
+                    ++sub_cap_cells;
+                    const auto qlist = build_lod_mesh(TerrainVersion::realistic, 1, t.cell.coord, t.border_mask, nullptr, cave_seed);
+                    CHECK(!qlist.empty());
+                    for (const auto& q : qlist) {
+                        // Subterranean boundary cap faces must be dark cave stone (no daylight seam skirt!)
+                        CHECK((q.light_key & lod_seam_skirt_flag) == 0u);
+                        CHECK((q.light_key & 15u) <= 2u);
+                    }
+                    sub_cap_quads += qlist.size();
+                }
+            }
+            CHECK(sub_cap_cells >= 24);
+            CHECK(sub_cap_quads >= sub_cap_cells);
+        }
+
+        // 2. Regression for Photo 2 & Photo 6 (steep alpine LOD vertical bounds + B0 LOD 1 fallback targets):
+        // Seed 4603899938602067733, XYZ = (-11583.34, 12089.83, 27803.13), D = 12, LOD 4096.
+        {
+            constexpr std::uint64_t mtn_seed = 4603899938602067733ULL;
+            const Vec3 mtn_chunk{fdiv_i64(-11583, 16), fdiv_i64(12090, 16), fdiv_i64(27803, 16)};
+            const auto mtn_layout = LodLayout::compute(mtn_chunk, 12, 256);
+            const auto b0_fb = build_lod_b0_fallback_targets(mtn_layout, TerrainVersion::realistic, nullptr, mtn_seed);
+            CHECK(!b0_fb.empty());
+            for (std::size_t i = 0; i < b0_fb.size(); ++i) {
+                CHECK(mtn_layout.contains_b0_fallback_cell(b0_fb[i].cell));
+                CHECK(!mtn_layout.contains_lod_cell(b0_fb[i].cell));
+                CHECK((b0_fb[i].border_mask & lod_b0_fallback_mask_flag) != 0u);
+                if (i > 0) CHECK(b0_fb[i].approx_horiz_dist + 1e-3f >= b0_fb[i - 1].approx_horiz_dist);
+            }
+            // Verify realistic_region_vertical_bounds encloses sampled terrain heights across steep alpine cells:
+            for (int dz = -2; dz <= 2; ++dz) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    const std::int64_t rx0 = -11583 + dx * 1024;
+                    const std::int64_t rz0 = 27803 + dz * 1024;
+                    int bmin = 0, bmax = 0;
+                    realistic_region_vertical_bounds(rx0, rz0, 1024, mtn_seed, bmin, bmax);
+                    for (int sz = 0; sz <= 4; ++sz) {
+                        for (int sx = 0; sx <= 4; ++sx) {
+                            const int h = terrain_ground_height(TerrainVersion::realistic,
+                                                                rx0 + sx * 256, rz0 + sz * 256, mtn_seed);
+                            CHECK(h >= bmin && h <= bmax);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Regression for CachedChunk::face_connectivity & ChunkVisibilityCuller (Photo 1 & Photo 6):
+        {
+            CachedChunk empty_ch{};
+            empty_ch.empty = true;
+            empty_ch.index_lamps();
+            CHECK(empty_ch.effective_face_connectivity() == 0x7FFFu);
+
+            CachedChunk unif_stone{};
+            unif_stone.empty = false;
+            unif_stone.uniform = int(stone);
+            unif_stone.blocks.fill(stone);
+            CHECK(unif_stone.effective_face_connectivity() == 0u);
+
+            CachedChunk unif_water{};
+            unif_water.empty = false;
+            unif_water.uniform = int(water);
+            unif_water.blocks.fill(water);
+            CHECK(unif_water.effective_face_connectivity() == 0x7FFFu);
+
+            // L-shaped tunnel connecting -X (face 0) to +Z (face 5), plus isolated pocket touching +Y (face 3):
+            CachedChunk tunnel_ch{};
+            tunnel_ch.empty = false;
+            tunnel_ch.blocks.fill(stone);
+            for (int x = 0; x <= 8; ++x) tunnel_ch.blocks[index(x, 8, 8)] = air;
+            for (int z = 8; z <= 15; ++z) tunnel_ch.blocks[index(8, 8, z)] = air;
+            tunnel_ch.blocks[index(3, 15, 3)] = air; // dead-end pocket on +Y face
+            tunnel_ch.index_lamps();
+            CHECK(tunnel_ch.effective_face_connectivity() == chunk_face_pair_bit(0, 5));
+
+            // Mountain occlusion grid: camera at (0, 2, 0) in open air; solid rock slab at y = 0..-1;
+            // sealed cavern at (4, -3, 4) must be culled, while open sky chunk (4, 3, 4) & L-tunnel entrance remain visible!
+            std::unordered_map<Vec3, const CachedChunk*, Vec3Hash> mock_world;
+            for (int y = -5; y <= 0; ++y)
+                for (int z = -8; z <= 8; ++z)
+                    for (int x = -8; x <= 8; ++x)
+                        mock_world[{x, y, z}] = &unif_stone;
+            // Carve sealed underground cavern at (4, -3, 4) and (5, -3, 4):
+            mock_world[{4, -3, 4}] = &empty_ch;
+            mock_world[{5, -3, 4}] = &empty_ch;
+            // Carve open vertical shaft at (-3, 0, 0) -> (-3, -1, 0) -> (-3, -2, 0):
+            mock_world[{-3, 0, 0}] = &empty_ch;
+            mock_world[{-3, -1, 0}] = &empty_ch;
+            mock_world[{-3, -2, 0}] = &empty_ch;
+
+            ChunkVisibilityCuller culler;
+            culler.update({0, 2, 0}, 8.0, 40.0, 8.0, 8, 1ULL, [&](Vec3 c) noexcept -> const CachedChunk* {
+                auto it = mock_world.find(c);
+                return (it != mock_world.end()) ? it->second : &empty_ch;
+            });
+            CHECK(culler.is_visible({4, 3, 4}));     // open sky chunk
+            CHECK(culler.is_visible({-3, 0, 0}));    // open shaft mouth
+            CHECK(culler.is_visible({-3, -2, 0}));   // visible down open shaft
+            CHECK(!culler.is_visible({4, -3, 4}));   // sealed subterranean cave is 100% culled!
+            CHECK(!culler.is_visible({5, -3, 4}));   // adjacent sealed cave room also culled!
+        }
+
+        // 4. Regression for isotropic near-camera 3D chunk streaming sphere (Photo 6):
+        {
+            const auto& ord = *detail::ordered_offsets(16, true);
+            std::size_t worst_near_idx = 0;
+            std::size_t far_horiz_idx = ord.size();
+            for (std::size_t i = 0; i < ord.size(); ++i) {
+                const auto& v = ord[i];
+                if (v.x * v.x + v.y * v.y + v.z * v.z <= 36) worst_near_idx = std::max(worst_near_idx, i);
+                if (v.x == 14 && v.y == 0 && v.z == 0) far_horiz_idx = std::min(far_horiz_idx, i);
+            }
+            CHECK(worst_near_idx < far_horiz_idx);
+        }
+
+        // 5. Regression for Photo 4 & Photo 5 (cliff cave portals carved & shaded in LOD 1..3):
+        // Seed 13632829997576124252, cliff & cave mouth around (-2382.73, 104.00, 4821.94).
+        {
+            constexpr std::uint64_t cliff_seed = 13632829997576124252ULL;
+            const std::int64_t lx_c = fdiv_i64(-2383, 32);
+            const std::int64_t ly_c = fdiv_i64(104, 32);
+            const std::int64_t lz_c = fdiv_i64(4822, 32);
+            bool saw_shaded_lod_cave_portal = false;
+            for (int dz = -2; dz <= 2 && !saw_shaded_lod_cave_portal; ++dz) {
+                for (int dx = -2; dx <= 2 && !saw_shaded_lod_cave_portal; ++dx) {
+                    for (int dy = -1; dy <= 1 && !saw_shaded_lod_cave_portal; ++dy) {
+                        const auto mq = build_lod_mesh(TerrainVersion::realistic, 1,
+                                                       {lx_c + dx, ly_c + dy, lz_c + dz}, 0u, nullptr, cliff_seed);
+                        for (const auto& q : mq) {
+                            if ((q.light_key & lod_seam_skirt_flag) == 0u && (q.light_key & 15u) <= 5u) {
+                                saw_shaded_lod_cave_portal = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            CHECK(saw_shaded_lod_cave_portal);
         }
     }
 

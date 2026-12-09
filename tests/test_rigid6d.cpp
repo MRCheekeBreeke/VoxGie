@@ -947,6 +947,189 @@ int main() {
         CHECK(scene.bodies()[0].rigid6d->com_pos.y < 193.0);
     }
 
+    // 18. Regression: No Floor Tunneling Through Crushed Foliage, Clean Sleep Idle With Nearby Player,
+    //     & Zero-Freeze Grain Avalanche + Log Drop on Untouched Biomes Terrain
+    {
+        const auto reg_dir = base_dir / "perf_and_tunnel_reg";
+        fs::create_directories(reg_dir);
+        World w(2048);
+        Storage s(reg_dir);
+        s.load(w);
+        w.set_terrain_version(TerrainVersion::biomes);
+        s.set_fast_io(true);
+        std::string err;
+
+        // Build a solid 3-layer stone slab at y = 188..190, covered by a soft leaf cushion at y = 191,
+        // and a heavy 4x4x4 stone boulder perched on a single sacrificial wood prop at y = 212.
+        std::unordered_map<Vec3, Chunk, Vec3Hash> init_chunks;
+        auto fast_put = [&](Vec3 p, Voxel v) {
+            const auto a = address_of(p);
+            auto it = init_chunks.find(a.chunk);
+            if (it == init_chunks.end()) it = init_chunks.emplace(a.chunk, w.chunk_ref(a.chunk)).first;
+            it->second[index(a.x, a.y, a.z)] = v;
+        };
+        const int base_gy = terrain_ground_height(TerrainVersion::biomes, -8, -8, w.seed());
+        for (int y = base_gy; y <= 190; ++y)
+            for (int px = -9; px <= -7; ++px)
+                for (int pz = -9; pz <= -7; ++pz)
+                    fast_put({px, y, pz}, stone);
+        for (int y = 188; y <= 190; ++y)
+            for (int x = -10; x <= 10; ++x)
+                for (int z = -10; z <= 10; ++z)
+                    fast_put({x, y, z}, stone);
+        for (int x = -5; x <= 5; ++x)
+            for (int z = -5; z <= 5; ++z)
+                fast_put({x, 191, z}, oak_leaves);
+        fast_put({0, 211, 0}, oak_wood);
+        for (int y = 212; y <= 215; ++y)
+            for (int x = -1; x <= 2; ++x)
+                for (int z = -1; z <= 2; ++z)
+                    fast_put({x, y, z}, stone);
+
+        // Also seed 800 falling grains above untouched natural Biomes terrain around (80, ground_y + 6, 80)
+        const int bg_y = terrain_ground_height(TerrainVersion::biomes, 80, 80, w.seed());
+        for (int dx = 0; dx < 20; ++dx) {
+            for (int dz = 0; dz < 20; ++dz) {
+                fast_put({70 + dx, bg_y + 12, 70 + dz}, make_grain(sand));
+                fast_put({70 + dx, bg_y + 14, 70 + dz}, make_grain(oak_leaves));
+            }
+        }
+
+        std::vector<std::pair<Vec3, Chunk>> batch(init_chunks.begin(), init_chunks.end());
+        CHECK(s.stage_fast_chunks(w, batch, err));
+
+        Scene scene(w, s);
+        scene.set_rigid6d_mode(true);
+        // Release the heavy 4x4x4 stone boulder onto the leaf-covered stone floor!
+        CHECK(scene.break_blocks({0, 211, 0}, 0, false).starts_with("OK "));
+        CHECK(scene.bodies().size() == 1);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        double min_boulder_y = 999.0;
+        for (int step = 0; step < 95; ++step) {
+            scene.tick(0.025, [](Vec3) { return false; });
+            if (!scene.bodies().empty() && scene.bodies()[0].rigid6d) {
+                min_boulder_y = std::min(min_boulder_y, scene.bodies()[0].rigid6d->com_pos.y);
+            }
+        }
+        const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        // 95 ticks of boulder impact + 800 grains rolling on untouched Biomes hills must finish well under 450 ms!
+        CHECK(total_ms < 450.0);
+        CHECK(!scene.bodies().empty() && scene.bodies()[0].rigid6d.has_value());
+        // Must NEVER tunnel through the solid y=190 stone slab after crushing the y=191 foliage layer!
+        CHECK(min_boulder_y > 191.2);
+        CHECK(scene.bodies()[0].rigid6d->com_pos.y > 191.5 && scene.bodies()[0].rigid6d->com_pos.y < 194.5);
+
+        // Drain any remaining grain motion and verify the boulder enters clean sleep and stays idle
+        // even when a stationary player stands nearby on the slab!
+        scene.set_player_actors({{{8.0, 191.0, 0.0}, {0.0, 0.0, 0.0}, 3.0, 18.0}});
+        for (int step = 0; step < 80; ++step) {
+            scene.tick(0.025, [](Vec3) { return false; });
+        }
+        CHECK(scene.bodies()[0].rigid6d->sleeping);
+        CHECK(!scene.has_activity());
+    }
+
+    // 13. Uncapped >100 Simultaneous 6-DOF Bodies (No 64-body "ERR capacity") + 100% Tall Tree Collapse (Zero Floating Crown)
+    {
+        const auto tall_dir = base_dir / "uncapped_and_tall_tree";
+        fs::create_directories(tall_dir);
+        World w;
+        Storage s(tall_dir);
+        s.load(w);
+        s.set_fast_io(true);
+        w.set_terrain_version(TerrainVersion::flat);
+        std::string err;
+
+        // Spawn 105 independent 4x3x3 tuff boulders (36 voxels each > 32 grain threshold) anchored via 1 red_lamp at y=1
+        for (int i = 0; i < 105; ++i) {
+            const int bx = (i % 15) * 7 - 56;
+            const int bz = (i / 15) * 7 - 21;
+            CHECK(s.set(w, {bx, 1, bz}, red_lamp, err));
+            for (int dx = 0; dx < 4; ++dx)
+                for (int dy = 1; dy <= 3; ++dy)
+                    for (int dz = 0; dz < 3; ++dz)
+                        CHECK(s.set(w, {bx + dx, 1 + dy, bz + dz}, tuff, err));
+        }
+
+        // Also build a towering 94-voxel redwood tree at (80, 1..94, 0) standing directly on natural flat ground (y=0)
+        for (int y = 1; y <= 88; ++y) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                for (int dz = -1; dz <= 1; ++dz) {
+                    if (y > 60 && (std::abs(dx) + std::abs(dz) > 1)) continue;
+                    const Voxel m = (dx == 0 && dz == 0) ? redwood_wood : redwood_bark;
+                    CHECK(s.set(w, {80 + dx, y, dz}, m, err));
+                }
+            }
+            if (y >= 42 && (y % 8) == 0) {
+                const int br = (y < 72) ? 9 : 5;
+                for (int r = 1; r <= br; ++r) {
+                    CHECK(s.set(w, {80 + r, y, 0}, redwood_bark, err));
+                    CHECK(s.set(w, {80 - r, y, 0}, redwood_bark, err));
+                    CHECK(s.set(w, {80, y, r}, redwood_bark, err));
+                    CHECK(s.set(w, {80, y, -r}, redwood_bark, err));
+                }
+                for (int lx = -br - 3; lx <= br + 3; ++lx) {
+                    for (int lz = -br - 3; lz <= br + 3; ++lz) {
+                        if (lx * lx + lz * lz > (br + 3) * (br + 3)) continue;
+                        for (int ly = -1; ly <= 2; ++ly) {
+                            if (w.get({80 + lx, y + ly, lz}) == air)
+                                CHECK(s.set(w, {80 + lx, y + ly, lz}, redwood_leaves, err));
+                        }
+                    }
+                }
+            }
+        }
+        for (int y = 89; y <= 94; ++y) {
+            for (int lx = -2; lx <= 2; ++lx)
+                for (int lz = -2; lz <= 2; ++lz)
+                    if (lx * lx + lz * lz <= 5 && w.get({80 + lx, y, lz}) == air)
+                        CHECK(s.set(w, {80 + lx, y, lz}, redwood_leaves, err));
+        }
+
+        Scene scene(w, s);
+        scene.set_rigid6d_mode(true);
+        for (int i = 0; i < 105; ++i) {
+            const int bx = (i % 15) * 7 - 56;
+            const int bz = (i / 15) * 7 - 21;
+            CHECK(scene.break_blocks({bx, 1, bz}, 0, false) == "OK 1\n");
+        }
+        CHECK(scene.bodies().size() == 105);
+
+        // Verify EntityStream v12 cleanly accepts > 100 simultaneous entities!
+        std::ostringstream list_ss;
+        list_ss << "OK " << scene.bodies().size();
+        for (const auto& b : scene.bodies()) {
+            const auto& st = *b.rigid6d;
+            list_ss << ' ' << b.id << " 1 "
+                    << st.com_pos.x << ' ' << st.com_pos.y << ' ' << st.com_pos.z << ' '
+                    << st.local_com.x << ' ' << st.local_com.y << ' ' << st.local_com.z << ' '
+                    << st.orient.w << ' ' << st.orient.x << ' ' << st.orient.y << ' ' << st.orient.z << ' '
+                    << st.lin_vel.x << ' ' << st.lin_vel.y << ' ' << st.lin_vel.z << ' '
+                    << st.ang_vel.x << ' ' << st.ang_vel.y << ' ' << st.ang_vel.z << ' '
+                    << b.body.cells().size();
+        }
+        EntityStream stream_large(EntityProtocolMode::v12_rigid6d);
+        CHECK(stream_large.apply_list(list_ss.str()));
+
+        // Sever the base of the 94-voxel tall redwood at y=3 with brush radius 2 (cuts y=1..5 cleanly above y=0 ground):
+        // 100% of the upper trunk, branches, spire, and crown foliage MUST detach with ZERO static voxels left floating!
+        const std::string tree_cut = scene.break_blocks({80, 3, 0}, 2, false);
+        CHECK(tree_cut.starts_with("OK "));
+        CHECK(scene.bodies().size() >= 106);
+
+        int floating_static_tree_voxels = 0;
+        for (int y = 8; y <= 96; ++y) {
+            for (int z = -15; z <= 15; ++z) {
+                for (int x = 65; x <= 95; ++x) {
+                    const Voxel v = w.get({x, y, z});
+                    if (v != air && !is_grain(v)) ++floating_static_tree_voxels;
+                }
+            }
+        }
+        CHECK(floating_static_tree_voxels == 0);
+    }
+
     fs::remove_all(base_dir);
     std::cout << "6-DOF rigid body physics, granular tree crumbling, VGO03 persistence, v12 streaming and articulated avatars verified\n";
     return 0;

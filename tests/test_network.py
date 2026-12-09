@@ -72,13 +72,13 @@ with tempfile.TemporaryDirectory() as directory:
             assert request('STATE_ENTITY 1 2 3')=='ERR join'
         with socket.create_connection(('127.0.0.1', pn), timeout=2) as lamp:
             lamp.settimeout(3); f=lamp.makefile('rb')
-            lamp.sendall(b'PLACE 15 1000000 16 22\nPLACE 15 1000000 16 23\nPLACE 16 1000000 16 24\nPLACE 17 1000000 16 3\nPLACE 18 1000000 16 0\nPLACE 18 1000000 16 38\nGET 15 1000000 16\nGET 16 1000000 16\nGET 17 1000000 16\n')
+            lamp.sendall(b'PLACE 15 1000000 16 22\nPLACE 15 1000000 16 23\nPLACE 16 1000000 16 24\nPLACE 17 1000000 16 3\nPLACE 18 1000000 16 0\nPLACE 18 1000000 16 64\nGET 15 1000000 16\nGET 16 1000000 16\nGET 17 1000000 16\n')
             assert [f.readline() for _ in range(9)] == [b'OK\n', b'ERR occupied\n', b'OK\n', b'OK\n', b'ERR material\n', b'ERR material\n', b'OK 22\n', b'OK 24\n', b'OK 3\n']
             lamp.sendall(b'PLACE 40 1000000 40 35 2\nGET 42 1000000 40\nGET 43 1000000 40\nPLACE 40 1000000 40 35 11\n')
             assert [f.readline() for _ in range(4)] == [b'OK\n', b'OK 35\n', b'OK 0\n', b'ERR radius\n']
         with socket.create_connection(('127.0.0.1', pn), timeout=2) as palette:
             palette.settimeout(3); f=palette.makefile('rb')
-            for material in range(4,25):
+            for material in list(range(4,25)) + list(range(26,64)):
                 palette.sendall(f'SET {material} 1000000 0 {material}\n'.encode()); assert f.readline()==b'OK\n'
             palette.sendall(b'SET 0 -1000000 0 0\n'); assert f.readline()==b'OK\n'
         with socket.create_connection(('127.0.0.1', pn), timeout=2) as editor:
@@ -119,7 +119,7 @@ with tempfile.TemporaryDirectory() as directory:
             c.sendall(b'GET -17 100 32\nGET 17 -100 15\nGET 15 1000000 16\nGET 16 1000000 16\n'); f=c.makefile('rb')
             assert f.readline() == b'OK 3\n'; assert f.readline()==b'OK 0\n'; assert f.readline()==b'OK 22\n'; assert f.readline()==b'OK 24\n'
             c.sendall(b'GET 4398046511088 100 -4398046511104\n'); assert f.readline()==b'OK 3\n'
-            for material in range(4,25):
+            for material in list(range(4,25)) + list(range(26,64)):
                 c.sendall(f'GET {material} 1000000 0\n'.encode()); assert f.readline()==f'OK {material}\n'.encode()
             c.sendall(b'GET 0 -1000000 0\n'); assert f.readline()==b'OK 0\n'
     finally: stop(p)

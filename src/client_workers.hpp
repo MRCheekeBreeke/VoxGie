@@ -25,6 +25,18 @@ std::string biome_label(int version,Vec3 pos) {
         case Biome::lush_caverns:return "LUSH CAVERNS";
         case Biome::ice_caverns:return "ICE CAVERNS";
         case Biome::basalt_depths:return "BASALT DEPTHS";
+        case Biome::savanna:return "SAVANNA";
+        case Biome::tropical_rainforest:return "TROPICAL RAINFOREST";
+        case Biome::redwood_forest:return "REDWOOD FOREST";
+        case Biome::cherry_blossom_grove:return "CHERRY BLOSSOM GROVE";
+        case Biome::larch_taiga:return "LARCH TAIGA";
+        case Biome::willow_fen:return "WILLOW FEN";
+        case Biome::volcanic_wastes:return "VOLCANIC WASTES";
+        case Biome::red_desert:return "RED DESERT";
+        case Biome::shrubland:return "SHRUBLAND";
+        case Biome::autumn_woodland:return "AUTUMN WOODLAND";
+        case Biome::oasis:return "OASIS";
+        case Biome::dead_forest:return "DEAD FOREST";
     }
     return "UNKNOWN";
 }
@@ -67,6 +79,32 @@ const char* voxel_material_label(Voxel v) noexcept {
         case granite: return "GRANITE";
         case basalt: return "BASALT";
         case ice: return "ICE";
+        case willow_bark: return "WILLOW BARK";
+        case willow_wood: return "WILLOW WOOD";
+        case willow_leaves: return "WILLOW LEAVES";
+        case acacia_bark: return "ACACIA BARK";
+        case acacia_wood: return "ACACIA WOOD";
+        case acacia_leaves: return "ACACIA LEAVES";
+        case redwood_bark: return "REDWOOD BARK";
+        case redwood_wood: return "REDWOOD WOOD";
+        case redwood_leaves: return "REDWOOD LEAVES";
+        case cherry_bark: return "CHERRY BARK";
+        case cherry_wood: return "CHERRY WOOD";
+        case cherry_leaves: return "CHERRY LEAVES";
+        case jungle_bark: return "JUNGLE BARK";
+        case jungle_wood: return "JUNGLE WOOD";
+        case jungle_leaves: return "JUNGLE LEAVES";
+        case larch_leaves: return "LARCH LEAVES";
+        case dead_bark: return "DEAD BARK";
+        case dead_wood: return "DEAD WOOD";
+        case bush_leaves: return "BUSH LEAVES";
+        case flowering_bush_leaves: return "FLOWERING BUSH LEAVES";
+        case berry_bush_leaves: return "BERRY BUSH LEAVES";
+        case dry_grass: return "DRY GRASS";
+        case red_sand: return "RED SAND";
+        case loam: return "LOAM";
+        case tuff: return "TUFF";
+        case obsidian: return "OBSIDIAN";
         default: return "BLOCK";
     }
 }

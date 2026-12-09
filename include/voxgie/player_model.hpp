@@ -275,6 +275,8 @@ struct AvatarPose {
     double right_leg_pitch = 0.0;
     double left_leg_pitch = 0.0;
     double crouch_amount = 0.0;
+    double swim_amount = 0.0;
+    double swim_body_pitch = 0.0;
     bool swimming = false;
     bool oriented = false;
 
@@ -293,7 +295,8 @@ struct AvatarPose {
                right_arm_pitch == o.right_arm_pitch && right_arm_roll == o.right_arm_roll &&
                left_arm_pitch == o.left_arm_pitch && left_arm_roll == o.left_arm_roll &&
                right_leg_pitch == o.right_leg_pitch && left_leg_pitch == o.left_leg_pitch &&
-               crouch_amount == o.crouch_amount && swimming == o.swimming &&
+               crouch_amount == o.crouch_amount && swim_amount == o.swim_amount &&
+               swim_body_pitch == o.swim_body_pitch && swimming == o.swimming &&
                oriented == o.oriented;
     }
 };
@@ -306,24 +309,51 @@ inline double wrap_angle_rad(double a) noexcept {
     return a - pi;
 }
 
+// Unified biomechanical gait cadence (radians of walk_phase per second):
+//   - sneak (~14.5 vox/s): ~3.44 rad/s -> 0.91 s per step (~66 steps/min)
+//   - walk  (~38.0 vox/s): ~5.70 rad/s -> 0.55 s per step (~109 steps/min)
+//   - sprint(~64.0 vox/s): ~8.19 rad/s -> 0.38 s per step (~157 steps/min)
+inline double avatar_walk_cadence(double horiz_speed, bool swimming = false) noexcept {
+    if (swimming) {
+        return std::clamp(3.6 + horiz_speed * 0.11, 3.8, 7.6);
+    }
+    return std::clamp(2.05 + horiz_speed * 0.096, 2.6, 8.6);
+}
+
+// Detects exact foot-strike instants on a [0, 2*pi) walk_phase cycle:
+//   returns +1 when right boot lands (walk_phase crosses pi/2: cos goes + -> -),
+//   returns -1 when left boot lands  (walk_phase crosses 3*pi/2: cos goes - -> +),
+//   returns  0 otherwise (never false-triggers on 2*pi -> 0 wrap or idle phase relaxation).
+inline int detect_avatar_footstrike(double prev_cos, double cur_cos, double cur_sin) noexcept {
+    if (prev_cos >= 0.0 && cur_cos < 0.0 && cur_sin > 0.35) return +1;
+    if (prev_cos <= 0.0 && cur_cos > 0.0 && cur_sin < -0.35) return -1;
+    return 0;
+}
+
 inline AvatarPose evaluate_avatar_kinematics(std::uint64_t id, Point pos, double yaw, double pitch,
                                              double horiz_speed, double vy, bool grounded,
                                              double walk_phase, double swing_progress,
                                              double& io_body_yaw, double dt, bool oriented = true,
-                                             bool crouching = false, bool swimming = false) noexcept {
+                                             bool crouching = false, bool swimming = false,
+                                             double swim_blend_override = -1.0) noexcept {
     AvatarPose pose{};
     pose.id = id;
     pose.position = pos;
     pose.oriented = oriented;
-    pose.crouch_amount = crouching ? 1.0 : 0.0;
-    pose.swimming = swimming;
+    const double swim_amt = (swim_blend_override >= 0.0)
+        ? std::clamp(swim_blend_override, 0.0, 1.0)
+        : (swimming ? 1.0 : 0.0);
+    pose.crouch_amount = (crouching ? 1.0 : 0.0) * (1.0 - swim_amt);
+    pose.swim_amount = swim_amt;
+    pose.swimming = swimming || (swim_amt > 0.05);
     if (!oriented) return pose;
 
-    // Smooth torso follow: aligns quickly while moving, allows +/-42 deg head look when standing still
+    // Smooth torso follow: aligns quickly while moving/swimming, allows +/-42 deg head look when standing still
     double diff = wrap_angle_rad(yaw - io_body_yaw);
     constexpr double max_head_twist = 0.75; // ~43 deg
-    if (horiz_speed > 1.5) {
-        const double rate = std::clamp(dt * 12.0, 0.0, 1.0);
+    if (horiz_speed > 1.5 || swim_amt > 0.25) {
+        const double align_speed = (swim_amt > 0.25) ? 9.5 : 12.0;
+        const double rate = std::clamp(dt * align_speed, 0.0, 1.0);
         io_body_yaw = wrap_angle_rad(io_body_yaw + diff * rate);
         diff = wrap_angle_rad(yaw - io_body_yaw);
     }
@@ -347,41 +377,98 @@ inline AvatarPose evaluate_avatar_kinematics(std::uint64_t id, Point pos, double
     const double speed_norm = std::clamp(horiz_speed / 44.0, 0.0, 1.35);
     const double s = std::sin(walk_phase);
     const double c = std::cos(walk_phase);
-    if (swimming) {
-        // Rhythmic breaststroke / freestyle water treading & swimming motion
-        const double swim_act = std::clamp(0.35 + speed_norm * 0.85 + std::abs(vy) / 55.0, 0.35, 1.25);
-        pose.right_leg_pitch =  s * 0.52 * swim_act - 0.14;
-        pose.left_leg_pitch  = -s * 0.52 * swim_act - 0.14;
-        pose.right_arm_pitch =  0.72 * swim_act + s * 0.68 * swim_act;
-        pose.left_arm_pitch  =  0.72 * swim_act - s * 0.68 * swim_act;
-        pose.right_arm_roll  =  0.22 + 0.18 * std::max(0.0, c);
-        pose.left_arm_roll   = -0.22 - 0.18 * std::max(0.0, -c);
-    } else if (grounded) {
+
+    double dry_r_leg = 0.0, dry_l_leg = 0.0;
+    double dry_r_arm_p = 0.0, dry_l_arm_p = 0.0;
+    double dry_r_arm_r = 0.0, dry_l_arm_r = 0.0;
+    if (grounded) {
         const double crouch_scale = crouching ? 0.68 : 1.0;
         const double leg_amp = 0.72 * std::min(speed_norm, 1.15) * crouch_scale;
         const double arm_amp = 0.62 * std::min(speed_norm, 1.15) * crouch_scale;
-        pose.right_leg_pitch =  s * leg_amp + (crouching ? -0.18 : 0.0);
-        pose.left_leg_pitch  = -s * leg_amp + (crouching ? -0.18 : 0.0);
-        pose.right_arm_pitch = -s * arm_amp + (crouching ?  0.34 : 0.0);
-        pose.left_arm_pitch  =  s * arm_amp + (crouching ?  0.34 : 0.0);
-        pose.right_arm_roll  =  0.04 + (crouching ? 0.06 : 0.0);
-        pose.left_arm_roll   = -0.04 - (crouching ? 0.06 : 0.0);
+        dry_r_leg   =  s * leg_amp + (crouching ? -0.18 : 0.0);
+        dry_l_leg   = -s * leg_amp + (crouching ? -0.18 : 0.0);
+        dry_r_arm_p = -s * arm_amp + (crouching ?  0.34 : 0.0);
+        dry_l_arm_p =  s * arm_amp + (crouching ?  0.34 : 0.0);
+        dry_r_arm_r =  0.04 + (crouching ? 0.06 : 0.0);
+        dry_l_arm_r = -0.04 - (crouching ? 0.06 : 0.0);
     } else {
-        // Natural airborne / jump / fall posture
         const double air_k = std::clamp(std::abs(vy) / 60.0, 0.25, 1.0);
-        pose.right_leg_pitch =  0.26 * air_k + 0.14 * s * std::min(speed_norm, 1.0);
-        pose.left_leg_pitch  = -0.22 * air_k - 0.14 * s * std::min(speed_norm, 1.0);
-        pose.right_arm_pitch =  0.28 * air_k;
-        pose.left_arm_pitch  =  0.28 * air_k;
-        pose.right_arm_roll  =  0.16 * air_k;
-        pose.left_arm_roll   = -0.16 * air_k;
+        dry_r_leg   =  0.26 * air_k + 0.14 * s * std::min(speed_norm, 1.0);
+        dry_l_leg   = -0.22 * air_k - 0.14 * s * std::min(speed_norm, 1.0);
+        dry_r_arm_p =  0.28 * air_k;
+        dry_l_arm_p =  0.28 * air_k;
+        dry_r_arm_r =  0.16 * air_k;
+        dry_l_arm_r = -0.16 * air_k;
+    }
+
+    if (swim_amt > 1e-4) {
+        // Full articulated swimmer kinematics:
+        //   - Water treading at rest (~32 deg lean, gentle sculling arms & scissor kick)
+        //   - Smooth breaststroke glide & wide sweep at normal swim speed (~73 deg horizontal streamline)
+        //   - Energetic alternating freestyle crawl + flutter kick when sprint-swimming!
+        const double streamline = std::clamp(horiz_speed / 22.0 + std::abs(vy) / 65.0, 0.0, 1.0);
+        const double dive_tilt = std::clamp(pose.head_pitch * 0.52 + vy / 95.0, -0.44, 0.44);
+        const double undulate = -0.055 * c * streamline;
+        const double wet_body_pitch = (-0.56 + (-0.72 + dive_tilt) * streamline + undulate);
+        pose.swim_body_pitch = wet_body_pitch * swim_amt;
+
+        const double freestyle = std::clamp((horiz_speed - 31.0) / 14.0, 0.0, 1.0);
+        const double reach = 0.5 + 0.5 * s;
+        const double sweep_out = std::max(0.0, -c);
+
+        // Breaststroke symmetric reach-forward -> wide lateral catch -> pull-back
+        const double bs_pitch = 0.88 + 1.72 * reach;
+        const double bs_roll  = 0.12 + 0.60 * sweep_out;
+
+        // Freestyle alternating overhead crawl
+        const double fs_r_pitch = 1.62 + 1.12 * s;
+        const double fs_l_pitch = 1.62 - 1.12 * s;
+        const double fs_r_roll  =  0.22 + 0.36 * std::max(0.0, -c);
+        const double fs_l_roll  = -0.22 - 0.36 * std::max(0.0,  c);
+
+        const double stroke_r_p = bs_pitch * (1.0 - freestyle) + fs_r_pitch * freestyle;
+        const double stroke_l_p = bs_pitch * (1.0 - freestyle) + fs_l_pitch * freestyle;
+        const double stroke_r_r =  bs_roll * (1.0 - freestyle) + fs_r_roll  * freestyle;
+        const double stroke_l_r = -bs_roll * (1.0 - freestyle) + fs_l_roll  * freestyle;
+
+        // Upright-angled water-treading scull when stationary in water
+        const double tread_r_p = 1.24 + 0.34 * s;
+        const double tread_l_p = 1.24 - 0.34 * s;
+        const double tread_r_r =  0.38 + 0.22 * c;
+        const double tread_l_r = -0.38 - 0.22 * c;
+
+        const double wet_r_arm_p = tread_r_p + (stroke_r_p - tread_r_p) * streamline;
+        const double wet_l_arm_p = tread_l_p + (stroke_l_p - tread_l_p) * streamline;
+        const double wet_r_arm_r = tread_r_r + (stroke_r_r - tread_r_r) * streamline;
+        const double wet_l_arm_r = tread_l_r + (stroke_l_r - tread_l_r) * streamline;
+
+        const double kick_phase = walk_phase * (1.0 + freestyle);
+        const double kick_s = std::sin(kick_phase);
+        const double kick_amp = 0.28 + 0.34 * streamline;
+        const double wet_r_leg =  kick_s * kick_amp - 0.08;
+        const double wet_l_leg = -kick_s * kick_amp - 0.08;
+
+        pose.right_leg_pitch = dry_r_leg   * (1.0 - swim_amt) + wet_r_leg   * swim_amt;
+        pose.left_leg_pitch  = dry_l_leg   * (1.0 - swim_amt) + wet_l_leg   * swim_amt;
+        pose.right_arm_pitch = dry_r_arm_p * (1.0 - swim_amt) + wet_r_arm_p * swim_amt;
+        pose.left_arm_pitch  = dry_l_arm_p * (1.0 - swim_amt) + wet_l_arm_p * swim_amt;
+        pose.right_arm_roll  = dry_r_arm_r * (1.0 - swim_amt) + wet_r_arm_r * swim_amt;
+        pose.left_arm_roll   = dry_l_arm_r * (1.0 - swim_amt) + wet_l_arm_r * swim_amt;
+    } else {
+        pose.right_leg_pitch = dry_r_leg;
+        pose.left_leg_pitch  = dry_l_leg;
+        pose.right_arm_pitch = dry_r_arm_p;
+        pose.left_arm_pitch  = dry_l_arm_p;
+        pose.right_arm_roll  = dry_r_arm_r;
+        pose.left_arm_roll   = dry_l_arm_r;
     }
 
     // Break / place / attack right-arm swing arc
     if (swing_progress > 0.0 && swing_progress < 1.0) {
         constexpr double pi = 3.14159265358979323846;
         const double arc = std::sin(std::pow(swing_progress, 0.72) * pi);
-        pose.right_arm_pitch = pose.right_arm_pitch * (1.0 - arc) + (1.35 + 0.30 * pose.head_pitch) * arc;
+        const double swing_target = (1.35 + 0.30 * pose.head_pitch) + 0.85 * swim_amt;
+        pose.right_arm_pitch = pose.right_arm_pitch * (1.0 - arc) + swing_target * arc;
         pose.right_arm_roll -= 0.28 * arc;
     }
     return pose;
@@ -990,89 +1077,105 @@ struct PlayerVoxelModel {
             return out;
         }
 
-        // Joint pivot & local rotation angles in avatar space (front = -Z, right arm = -X, up = +Y)
-        const double crouch = std::clamp(pose.crouch_amount, 0.0, 1.0);
-        const double swim   = pose.swimming ? 1.0 : 0.0;
+        // Joint pivot & local rotation angles in avatar torso space (front = -Z, right arm = -X, up = +Y)
+        const double swim   = (pose.swim_amount > 0.0) ? std::clamp(pose.swim_amount, 0.0, 1.0) : (pose.swimming ? 1.0 : 0.0);
+        const double crouch = std::clamp(pose.crouch_amount, 0.0, 1.0) * (1.0 - swim);
+        const double body_swim_p = (std::abs(pose.swim_body_pitch) > 1e-5) ? pose.swim_body_pitch : (-0.96 * swim);
         double px = 0.0, py = 0.0, pz = 0.0;
         double shift_y = 0.0, shift_z = 0.0;
         double pitch_a = 0.0, roll_z = 0.0, yaw_y = 0.0;
         switch (src.anim_group) {
             case 1u: // Head + HairOuter
                 px = 0.0; py = 14.5; pz = 0.0;
-                shift_y = -2.2 * crouch - 2.6 * swim;
-                shift_z = -1.6 * crouch - 2.4 * swim;
-                pitch_a = pose.head_pitch;
+                shift_y = -2.2 * crouch;
+                shift_z = -1.6 * crouch;
+                // Lift neck upward against horizontal swim body pitch so the swimmer gazes forward along the water!
+                pitch_a = pose.head_pitch - body_swim_p * 0.78;
                 yaw_y = pose.head_yaw_rel;
                 break;
             case 2u: // RightArm
                 px = -2.25; py = 12.6; pz = 0.0;
-                shift_y = -1.8 * crouch - 2.1 * swim;
-                shift_z = -1.1 * crouch - 1.8 * swim;
+                shift_y = -1.8 * crouch;
+                shift_z = -1.1 * crouch;
                 pitch_a = pose.right_arm_pitch;
                 roll_z = pose.right_arm_roll;
                 break;
             case 3u: // LeftArm
                 px = 2.25; py = 12.6; pz = 0.0;
-                shift_y = -1.8 * crouch - 2.1 * swim;
-                shift_z = -1.1 * crouch - 1.8 * swim;
+                shift_y = -1.8 * crouch;
+                shift_z = -1.1 * crouch;
                 pitch_a = pose.left_arm_pitch;
                 roll_z = pose.left_arm_roll;
                 break;
             case 4u: // RightLeg
                 px = -0.80; py = 7.8; pz = 0.0;
-                shift_y = -0.4 * crouch - 0.8 * swim;
-                shift_z =  1.1 * crouch + 1.4 * swim;
+                shift_y = -0.4 * crouch;
+                shift_z =  1.1 * crouch;
                 pitch_a = pose.right_leg_pitch;
                 break;
             case 5u: // LeftLeg
                 px = 0.80; py = 7.8; pz = 0.0;
-                shift_y = -0.4 * crouch - 0.8 * swim;
-                shift_z =  1.1 * crouch + 1.4 * swim;
+                shift_y = -0.4 * crouch;
+                shift_z =  1.1 * crouch;
                 pitch_a = pose.left_leg_pitch;
                 break;
             default: // Torso + Neck
                 px = 0.0; py = 11.0; pz = 0.0;
-                shift_y = -1.5 * crouch - 1.9 * swim;
-                shift_z = -0.4 * crouch - 0.9 * swim;
-                pitch_a = -0.44 * crouch - 0.52 * swim; // lean forward when sneaking or breaststroke swimming!
+                shift_y = -1.5 * crouch;
+                shift_z = -0.4 * crouch;
+                pitch_a = -0.44 * crouch;
                 break;
         }
 
         const double cp = std::cos(pitch_a), sp = std::sin(pitch_a);
         const double cr = std::cos(roll_z),  sr = std::sin(roll_z);
         const double cy_h = std::cos(yaw_y), sy_h = std::sin(yaw_y);
+        const double cb_sw = std::cos(body_swim_p), sb_sw = std::sin(body_swim_p);
         const double cb = std::cos(pose.body_yaw), sb = std::sin(pose.body_yaw);
+        constexpr double chest_py = 10.8;
+        const double swim_drop_y = -2.2 * swim;
 
-        auto rot_vec = [&](double vx, double vy, double vz) noexcept -> std::array<double, 3> {
-            // 1. Local pitch around X (front -Z tilts +Y when pitch_a > 0)
+        auto rot_local = [&](double vx, double vy, double vz) noexcept -> std::array<double, 3> {
+            // 1. Limb pitch around X (front -Z tilts +Y when pitch_a > 0)
             double y1 = vy * cp - vz * sp;
             double z1 = vy * sp + vz * cp;
             double x1 = vx;
-            // 2. Local roll around Z (outward arm abduction)
+            // 2. Limb roll around Z (outward arm abduction)
             double x2 = x1 * cr - y1 * sr;
             double y2 = x1 * sr + y1 * cr;
             double z2 = z1;
-            // 3. Head relative yaw around Y:
-            //    When yaw increases (turning camera right), face at local z2 = -1 must map to +sin(yaw) in world X!
+            // 3. Head relative yaw around Y
             double x3 =  x2 * cy_h + z2 * sy_h;
             double z3 = -x2 * sy_h + z2 * cy_h;
-            // 4. Body yaw to world (det = +1: local -Z -> +look(body_yaw), local -X -> +right(body_yaw))
-            double wx = -x3 * cb - z3 * sb;
-            double wz =  x3 * sb - z3 * cb;
-            return {wx, y2, wz};
+            return {x3, y2, z3};
+        };
+
+        auto rot_vec = [&](double vx, double vy, double vz) noexcept -> std::array<double, 3> {
+            const auto l = rot_local(vx, vy, vz);
+            // 4. Whole-body swimmer pitch around chest X axis (keeps shoulders, neck & hips seamlessly joined!)
+            const double ys = l[1] * cb_sw - l[2] * sb_sw;
+            const double zs = l[1] * sb_sw + l[2] * cb_sw;
+            // 5. Body yaw to world (det = +1: local -Z -> +look(body_yaw), local -X -> +right(body_yaw))
+            const double wx = -l[0] * cb - zs * sb;
+            const double wz =  l[0] * sb - zs * cb;
+            return {wx, ys, wz};
         };
 
         auto rot_point = [&](double lx, double ly, double lz) noexcept -> std::array<float, 3> {
-            const auto d = rot_vec(lx - px, ly - py, lz - pz);
-            // Transform shifted pivot by body_yaw
-            const double spx = px;
-            const double spz = pz + shift_z;
-            const double pwx = -spx * cb - spz * sb;
-            const double pwz =  spx * sb - spz * cb;
+            const auto d = rot_local(lx - px, ly - py, lz - pz);
+            const double tx = px + d[0];
+            const double ty = py + shift_y + d[1];
+            const double tz = pz + shift_z + d[2];
+            // Hierarchical whole-body pitch around chest buoyancy centre (0, chest_py, 0):
+            const double dy_c = ty - chest_py;
+            const double ry = chest_py + swim_drop_y + (dy_c * cb_sw - tz * sb_sw);
+            const double rz = dy_c * sb_sw + tz * cb_sw;
+            const double pwx = -tx * cb - rz * sb;
+            const double pwz =  tx * sb - rz * cb;
             return {
-                static_cast<float>(ox + pwx + d[0]),
-                static_cast<float>(oy + py + shift_y + d[1]),
-                static_cast<float>(oz + pwz + d[2])
+                static_cast<float>(ox + pwx),
+                static_cast<float>(oy + ry),
+                static_cast<float>(oz + pwz)
             };
         };
 
@@ -1100,7 +1203,7 @@ struct PlayerVoxelModel {
             return trace_ray(ox, oy, oz, dx, dy, dz, pose.position, limit,
                              out_distance, out_nx, out_ny, out_nz, out_rgba);
         }
-        // Broad-phase sphere/cylinder reject around avatar
+        // Broad-phase sphere/cylinder reject around avatar (widened when horizontal swimming!)
         const double rcx = pose.position.x - ox;
         const double rcy = (pose.position.y + 9.0) - oy;
         const double rcz = pose.position.z - oz;
@@ -1108,7 +1211,8 @@ struct PlayerVoxelModel {
         const double ex = ox + dx * t_closest - pose.position.x;
         const double ey = oy + dy * t_closest - (pose.position.y + 9.0);
         const double ez = oz + dz * t_closest - pose.position.z;
-        if (ex * ex + ez * ez > 64.0 || ey * ey > 144.0) return false;
+        const double max_r2 = (pose.swimming || pose.swim_amount > 0.05) ? 196.0 : 64.0;
+        if (ex * ex + ez * ez > max_r2 || ey * ey > 144.0) return false;
 
         bool hit = false;
         double best_t = limit;

@@ -98,11 +98,55 @@ enum class WorldSoundEffect : std::uint8_t {
     ui_brush_step,
     ui_chat_message,
     ui_world_enter,
+
+    ambience_bird_call,
+    ambience_woodpecker,
+    ambience_cricket,
+    ambience_cave_drip,
     count
 };
 
 inline constexpr std::size_t world_sound_effect_count =
     static_cast<std::size_t>(WorldSoundEffect::count);
+
+enum class AmbienceLoop : std::uint8_t {
+    wind_valley = 0,
+    wind_ridge,
+    forest_leaves,
+    brook_water,
+    cave_air,
+    underwater,
+    count
+};
+
+inline constexpr std::size_t ambience_loop_count =
+    static_cast<std::size_t>(AmbienceLoop::count);
+
+// Official debut soundtrack album — composed during the Pre-Alpha era of VoxGie.
+inline constexpr const char* kSoundtrackAlbumTitle = "VoxGie - Volume 0: Pre-Alpha (Sketches Before the Horizon)";
+
+enum class MusicTrack : std::uint8_t {
+    pre_alpha_overture = 0, // 01. "Zero Point (Pre-Alpha Overture)"  — Main menu & dawn (Bb Lydian)
+    wooden_hearth,          // 02. "Warmth of Timber & Rain"          — Main menu, cabin & rain (Db Major 3/4)
+    morning_meadows,        // 03. "Morning Dew on Silent Hills"      — Sunlit meadows & hills (F Lydian 4/4)
+    birch_breeze,           // 04. "Sunbeams Through Birch Leaves"    — Woodlands & groves (A Major 4/4)
+    ripples_on_water,       // 05. "Ripples on Still Water"           — Rivers, lakes & shores (Eb Major 6/4)
+    amber_sandstone,        // 06. "Amber Wind Over Sandstone"        — Canyons, dunes & warm wind (D Mixolydian 4/4)
+    starlight_valley,       // 07. "Drifting Beneath Quiet Stars"     — Twilight & starry night I (E Major / C#m9 4/4)
+    lunar_lanterns,         // 08. "Lanterns on Sleeping Water"       — Quiet moonlit night II (Ab Major / Fm9 3/4)
+    crystal_caverns,        // 09. "Echoes in Deep Stone"             — Underground caverns I (A Dorian 6/8)
+    ancient_depths,         // 10. "Glowworms in Basalt Vaults"       — Deep stone & basalt vaults II (C Dorian 4/4)
+    snowfall_peaks,         // 11. "Where Clouds Touch the Pines"     — Snowy peaks & ridges I (G Major / Em 4/4)
+    aurora_glacier,         // 12. "Aurora Over Frozen Pines"         — Glaciers, frost & high sky II (D Major / Bm 6/8)
+    count
+};
+
+inline constexpr std::size_t music_track_count =
+    static_cast<std::size_t>(MusicTrack::count);
+
+const char* music_track_slug(MusicTrack track) noexcept;
+const char* music_track_filename(MusicTrack track) noexcept; // e.g. "01_pre_alpha_overture.wav"
+const char* music_track_title(MusicTrack track) noexcept;
 
 enum class ReverbPreset : std::uint8_t {
     open_air = 0,
@@ -145,6 +189,7 @@ struct AudioEnvironmentState {
     float humidity = 0.55f;           // 0 = bone-dry desert, 1 = lush wetland/forest
     float player_air_speed = 0.0f;    // voxel/s speed for aerodynamic wind rush in ears
     bool volcanic_depths = false;     // basalt_depths underground rumble
+    bool in_main_menu = false;        // true on title/menu screens (plays menu music, mutes world ambience)
     ReverbPreset reverb = ReverbPreset::open_air;
 };
 
@@ -153,6 +198,7 @@ struct AudioVolumeSettings {
     float world = 1.0f;     // footsteps, blocks, water, 6-DOF physics
     float ambience = 0.85f; // wind, forest rustle, rivers, caves, birds/crickets
     float ui = 0.85f;       // tactile menu/HUD clicks
+    float music = 0.85f;    // peaceful ambient soundtrack
 };
 
 struct SoundPlayParams {
@@ -193,12 +239,12 @@ public:
     AudioEngine(const AudioEngine&) = delete;
     AudioEngine& operator=(const AudioEngine&) = delete;
 
-    // Synthesizes the multi-variation physical modeling sound bank across worker threads
-    // and overlays any optional .wav overrides from assets_dir/sounds and pack_dir/sounds.
+    // Loads the default .wav sound bank from assets_dir/sounds (materials/, effects/, ambience/)
+    // and overlays any custom .wav overrides from pack_dir/sounds.
     void init(const std::filesystem::path& assets_dir = {},
               const std::filesystem::path& pack_dir = {});
 
-    // Reloads external .wav overrides when switching resource packs.
+    // Reloads custom .wav overrides from pack_dir/sounds when switching resource packs.
     void reload_overrides(const std::filesystem::path& assets_dir,
                           const std::filesystem::path& pack_dir);
 
@@ -231,6 +277,12 @@ public:
     // Convenience non-spatial UI trigger.
     void play_ui(WorldSoundEffect ui_effect, float gain = 1.0f, float pitch = 1.0f);
 
+    // Music playback control & offline studio renderer (for tests & WAV soundtrack export).
+    void trigger_music_track(MusicTrack track);
+    bool is_music_playing() const noexcept;
+    MusicTrack current_music_track() const noexcept;
+    static AudioClip render_music_track_offline(MusicTrack track, float max_seconds = 0.0f);
+
     // Real-time lock-free stereo render callback (interleaved L, R float32 in [-1, 1]).
     // Safe to call from SDL_AudioCallback or unit tests with zero heap allocations.
     void mix_stereo(float* out_interleaved_lr, std::size_t frames) noexcept;
@@ -238,12 +290,16 @@ public:
     // Diagnostic & test inspection helpers.
     std::size_t active_voice_count() const noexcept;
     std::size_t total_clips_generated() const noexcept;
+    std::size_t music_tracks_in_bank() const noexcept;
     std::size_t external_wav_overrides_loaded() const noexcept;
     const AudioClip* inspect_material_clip(AcousticMaterial family,
                                            MaterialSoundAction action,
                                            std::size_t variation = 0) const noexcept;
     const AudioClip* inspect_effect_clip(WorldSoundEffect effect,
                                          std::size_t variation = 0) const noexcept;
+    const AudioClip* inspect_ambience_loop(AmbienceLoop loop) const noexcept;
+    std::filesystem::path inspect_music_track_path(MusicTrack track) const;
+    bool has_music_pack_override(MusicTrack track) const noexcept;
 
 private:
     struct Impl;

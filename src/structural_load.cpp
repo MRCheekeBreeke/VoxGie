@@ -15,17 +15,24 @@ BondStrength default_bond_strength(Voxel v) noexcept {
     // Weight-equivalent prototype thresholds. Not a measurement or calibrated
     // physical model; shear is deliberately weaker than vertical bonds.
     switch(v) {
-    case grass: case dirt: case podzol: return {3000000,1500000};
+    case grass: case dry_grass: case dirt: case loam: case podzol: return {3000000,1500000};
     case clay: case silt: return {3500000,1750000};
     case peat: case moss: return {1800000,900000};
-    case stone: case slate: case granite: case basalt: return {50000000,25000000};
-    case limestone: case sandstone: case terracotta: return {35000000,17500000};
+    case stone: case slate: case granite: case basalt: case obsidian: return {50000000,25000000};
+    case limestone: case sandstone: case terracotta: case tuff: return {35000000,17500000};
     case ice: return {8000000,4000000};
-    case sand: case gravel: return {1000000,500000};
+    case sand: case red_sand: case gravel: return {1000000,500000};
     case snow: return {300000,150000};
     case oak_bark: case oak_wood: case birch_bark: case birch_wood: case maple_bark: case maple_wood:
-    case spruce_bark: case spruce_wood: case pine_bark: case pine_wood: return {10000000,5000000};
-    case oak_leaves: case spruce_leaves: case pine_leaves: case birch_leaves: case maple_leaves: return {1000000,500000};
+    case spruce_bark: case spruce_wood: case pine_bark: case pine_wood:
+    case willow_bark: case willow_wood: case acacia_bark: case acacia_wood:
+    case redwood_bark: case redwood_wood: case cherry_bark: case cherry_wood:
+    case jungle_bark: case jungle_wood: return {10000000,5000000};
+    case dead_bark: case dead_wood: return {6500000,3200000};
+    case oak_leaves: case spruce_leaves: case pine_leaves: case birch_leaves: case maple_leaves:
+    case willow_leaves: case acacia_leaves: case redwood_leaves: case cherry_leaves:
+    case jungle_leaves: case larch_leaves:
+    case bush_leaves: case flowering_bush_leaves: case berry_bush_leaves: return {1000000,500000};
     case red_lamp: case green_lamp: case blue_lamp: return {100000,50000};
     default:return {};
     }
@@ -34,20 +41,30 @@ BondStrength realistic_bond_strength(Voxel raw) noexcept {
     switch(material_of(raw)) {
     case snow: return {3600, 700};
     case oak_leaves: case spruce_leaves: case pine_leaves: case birch_leaves: case maple_leaves:
+    case willow_leaves: case acacia_leaves: case redwood_leaves: case cherry_leaves:
+    case jungle_leaves: case larch_leaves:
+    case bush_leaves: case flowering_bush_leaves: case berry_bush_leaves:
         return {22000, 11000};
     case peat: case moss: return {7500, 1800};
-    case sand: case gravel: case silt: return {18000, 1500};
-    case grass: case dirt: case podzol: return {28000, 3200};
+    case sand: case red_sand: case gravel: case silt: return {18000, 1500};
+    case grass: case dry_grass: case dirt: case loam: case podzol: return {28000, 3200};
     case clay: return {38000, 5600};
     case red_lamp: case green_lamp: case blue_lamp: return {36000, 9600};
     case ice: return {65000, 14000};
+    case dead_bark: case dead_wood:
+        return {115000, 46000};
     case birch_bark: case birch_wood: case spruce_bark: case spruce_wood: case pine_bark: case pine_wood:
+    case willow_bark: case willow_wood: case redwood_bark: case redwood_wood:
         return {160000, 65000};
     case oak_bark: case oak_wood: case maple_bark: case maple_wood:
+    case acacia_bark: case acacia_wood: case cherry_bark: case cherry_wood:
+    case jungle_bark: case jungle_wood:
         return {185000, 74000};
+    case tuff:
+        return {950000, 220000};
     case limestone: case sandstone: case terracotta:
         return {1400000, 320000};
-    case stone: case slate: case granite: case basalt:
+    case stone: case slate: case granite: case basalt: case obsidian:
         return {2400000, 520000};
     default: return {};
     }

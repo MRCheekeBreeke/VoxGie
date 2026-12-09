@@ -300,5 +300,25 @@ int main() {
         CHECK(underground_root_trees>20 && surface_root_trees>12);
         CHECK(sky_giant_voxels>0);
     }
-    std::cout<<"12 biomes, 12 new geological blocks, static hydrology, cave-free planetary relief & trees verified\n";
+
+    // 7. Full 3D vertical biome stratification across all generators:
+    //    Climbing 1 km (+10,000 voxels) above ground NEVER reports the ground biome far below,
+    //    and descending underground transitions into 3D subterranean biomes!
+    for(const TerrainVersion tv : {TerrainVersion::biomes, TerrainVersion::realistic, TerrainVersion::islands, TerrainVersion::flat}) {
+        const auto col = sample_earth_column(tv, 160, -240, 424242ULL);
+        const int surf_y = std::max(col.ground_y, col.water_y);
+        const Biome surf_b = biome_at_3d(tv, 424242ULL, {160, surf_y + 2, -240});
+        const Biome sky_1km = biome_at_3d(tv, 424242ULL, {160, surf_y + 10000, -240});
+        const Biome sky_3km = biome_at_3d(tv, 424242ULL, {160, surf_y + 30000, -240});
+        const Biome deep_cave = biome_at_3d(tv, 424242ULL, {160, col.ground_y - 900, -240});
+        CHECK(!is_atmospheric_biome(surf_b));
+        CHECK(is_atmospheric_biome(sky_1km));
+        CHECK(sky_1km == Biome::cloud_troposphere);
+        CHECK(is_atmospheric_biome(sky_3km));
+        CHECK(sky_3km == Biome::stratosphere);
+        CHECK(sky_1km != surf_b && sky_3km != surf_b);
+        CHECK(deep_cave != surf_b && !is_atmospheric_biome(deep_cave));
+    }
+
+    std::cout<<"33 3D biomes, atmospheric altitude zones, 12 geological blocks, hydrology & trees verified\n";
 }

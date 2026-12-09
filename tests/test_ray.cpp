@@ -2369,9 +2369,41 @@ int main(int argc, char** argv) {
                     }
                 }
 
-                // 4) High-altitude 2D clouds drift across the sky dome over time.
+                // 4) Clouds across all 4 CloudMode settings (Off, Fast 2D, Balanced Static-Voxel, Fancy Realistic).
                 {
                     GLScene sky_gpu(win);if(!sky_gpu.init())return 1;
+                    // Mode 0 (Off): sky must stay completely clear across cloud_time!
+                    sky_gpu.set_cloud_mode(0);
+                    int off_min=255,off_max=0;
+                    for(int step=0;step<4;++step) {
+                        SDL_RenderFlush(renderer);
+                        sky_gpu.render(empty_cache,{},{},Vector{8.0,70.0,8.0},0.0,0.65,256.0,Hit{},0,order,nullptr,4,16,TerrainVersion::biomes,nullptr,std::nullopt,0.25,double(step)*120.0);
+                        const auto p=read_px(480,270);
+                        off_min=std::min(off_min,p[0]);
+                        off_max=std::max(off_max,p[0]);
+                    }
+                    if(off_max-off_min>2) {
+                        std::cerr<<"OpenGL clouds Off mode was not static clear sky\n";
+                        return 1;
+                    }
+                    // Modes 1 (Fast 2D) and 2 (Balanced Static-World Voxels) render cleanly and modulate opacity over time:
+                    for(int cm:{1,2}) {
+                        sky_gpu.set_cloud_mode(cm);
+                        int cm_min=255,cm_max=0;
+                        for(int step=0;step<12;++step) {
+                            SDL_RenderFlush(renderer);
+                            sky_gpu.render(empty_cache,{},{},Vector{8.0,70.0,8.0},0.0,0.65,256.0,Hit{},0,order,nullptr,4,16,TerrainVersion::biomes,nullptr,std::nullopt,0.25,double(step)*80.0);
+                            const auto p=read_px(480,270);
+                            cm_min=std::min(cm_min,p[0]);
+                            cm_max=std::max(cm_max,p[0]);
+                        }
+                        if(cm_max-cm_min<15) {
+                            std::cerr<<"OpenGL cloud mode "<<cm<<" did not animate opacity over time\n";
+                            return 1;
+                        }
+                    }
+                    // Mode 3 (Default Fancy Hyper-Realistic):
+                    sky_gpu.set_cloud_mode(3);
                     int min_r=255,max_r=0;
                     for(int step=0;step<12;++step) {
                         SDL_RenderFlush(renderer);
@@ -2381,7 +2413,7 @@ int main(int argc, char** argv) {
                         max_r=std::max(max_r,p[0]);
                     }
                     if(min_r>170 || max_r<200 || max_r-min_r<40) {
-                        std::cerr<<"OpenGL drifting 2D clouds did not alternate sky/cloud: min_r="<<min_r<<" max_r="<<max_r<<"\n";
+                        std::cerr<<"OpenGL drifting realistic clouds did not alternate sky/cloud: min_r="<<min_r<<" max_r="<<max_r<<"\n";
                         return 1;
                     }
                 }
@@ -3134,6 +3166,55 @@ int main(int argc, char** argv) {
         if (!all_synced) {
             std::cerr << "Spherical PLACE brush radius > 0 failed to persist or sync across chunk boundaries\n";
             return 1;
+        }
+    }
+
+    // Verify stationary world-locked macro-voxel rebasing invariant for Balanced Clouds (CloudMode::balanced_voxel):
+    // World-space voxel bounds and sampled density coordinates at any world point P must remain invariant
+    // across arbitrary camera positions (including millions of voxels from origin) and depend on cloud_time ONLY via opacity!
+    {
+        constexpr double vox_xz = 320.0;
+        constexpr double y_bot = 9600.0;
+        constexpr double inv_scale = 1.0 / 4800.0;
+        auto wrap_q = [](double v) noexcept {
+            double m = std::fmod(v, 1024.0);
+            return m < 0.0 ? m + 1024.0 : m;
+        };
+        const Vector world_pt{1234567.8, 10200.0, -987654.2};
+        const std::int64_t ref_wx = static_cast<std::int64_t>(std::floor(world_pt.x / vox_xz));
+        const std::int64_t ref_wy = static_cast<std::int64_t>(std::floor((world_pt.y - y_bot) / 240.0));
+        const std::int64_t ref_wz = static_cast<std::int64_t>(std::floor(world_pt.z / vox_xz));
+        for (double cam_shift : {-5120.0, -319.9, 0.0, 145.3, 4800.0}) {
+            for (double ct : {0.0, 37.5, 420.0}) {
+                const Vector eye{world_pt.x + cam_shift, 120.0, world_pt.z - cam_shift * 0.5};
+                const double cell_ox = std::floor(eye.x / vox_xz) * vox_xz;
+                const double cell_oz = std::floor(eye.z / vox_xz) * vox_xz;
+                const float vox_ex = float(eye.x - cell_ox);
+                const float vox_ey = float(eye.y - y_bot);
+                const float vox_ez = float(eye.z - cell_oz);
+                const Vector rel{world_pt.x - eye.x, world_pt.y - eye.y, world_pt.z - eye.z};
+                const double px = double(vox_ex) + rel.x;
+                const double py = double(vox_ey) + rel.y;
+                const double pz = double(vox_ez) + rel.z;
+                const std::int64_t cell_x = static_cast<std::int64_t>(std::floor(px / vox_xz));
+                const std::int64_t cell_y = static_cast<std::int64_t>(std::floor(py / 240.0));
+                const std::int64_t cell_z = static_cast<std::int64_t>(std::floor(pz / vox_xz));
+                // Stationary world voxel index (cell_ox/320 + cell_x) NEVER moves with cloud_time or camera motion!
+                if (static_cast<std::int64_t>(std::llround(cell_ox / vox_xz)) + cell_x != ref_wx ||
+                    cell_y != ref_wy ||
+                    static_cast<std::int64_t>(std::llround(cell_oz / vox_xz)) + cell_z != ref_wz) {
+                    std::cerr << "Balanced voxel cloud grid drifted in world space!\n";
+                    return 1;
+                }
+                const float vox_ax = float(wrap_q((cell_ox + ct * 114.4) * inv_scale));
+                const float qx = vox_ax + float((double(cell_x) + 0.5) * vox_xz * inv_scale);
+                const float ref_qx = float(wrap_q(((double(ref_wx) + 0.5) * vox_xz + ct * 114.4) * inv_scale));
+                const float dq = std::abs(std::fmod(qx - ref_qx + 1536.0f, 1024.0f) - 512.0f);
+                if (dq > 1e-3f) {
+                    std::cerr << "Balanced voxel cloud density anchor mismatch across camera cells: dq=" << dq << "\n";
+                    return 1;
+                }
+            }
         }
     }
     std::cout<<"25000 optimized rays and corner ties match reference traversal\n";
