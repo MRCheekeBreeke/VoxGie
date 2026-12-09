@@ -40,9 +40,26 @@ public:
         const int ey = std::clamp(static_cast<int>(std::floor(eye_y)) - static_cast<int>(eye_chunk.y * chunk_edge), 0, chunk_edge - 1);
         const int ez = std::clamp(static_cast<int>(std::floor(eye_z)) - static_cast<int>(eye_chunk.z * chunk_edge), 0, chunk_edge - 1);
 
-        if (valid_ && centre_ == eye_chunk && radius_ == eff_r && epoch_ == cache_epoch &&
-            eye_local_x_ == ex && eye_local_y_ == ey && eye_local_z_ == ez) {
-            return;
+        if (valid_ && centre_ == eye_chunk && radius_ == eff_r && epoch_ == cache_epoch) {
+            if (eye_local_x_ == ex && eye_local_y_ == ey && eye_local_z_ == ez) {
+                return;
+            }
+            std::uint8_t moved_root_exits = 0x3Fu;
+            if (const CachedChunk* root_ch = get_chunk(eye_chunk)) {
+                moved_root_exits = root_ch->reachable_faces_from_box(ex - 1, ey - 1, ez - 1, ex + 1, ey + 1, ez + 1);
+            }
+            if (moved_root_exits == root_exits_) {
+                eye_local_x_ = ex;
+                eye_local_y_ = ey;
+                eye_local_z_ = ez;
+                return;
+            }
+        }
+
+        std::uint8_t root_exits = 0x3Fu;
+        if (const CachedChunk* root_ch = get_chunk(eye_chunk)) {
+            // Seed flood-fill from a 3x3x3 voxel box around the eye for sub-voxel grazing stability.
+            root_exits = root_ch->reachable_faces_from_box(ex - 1, ey - 1, ez - 1, ex + 1, ey + 1, ez + 1);
         }
 
         centre_ = eye_chunk;
@@ -52,10 +69,12 @@ public:
         eye_local_x_ = ex;
         eye_local_y_ = ey;
         eye_local_z_ = ez;
+        root_exits_ = root_exits;
 
         const std::size_t total = static_cast<std::size_t>(side_) * static_cast<std::size_t>(side_) * static_cast<std::size_t>(side_);
         entered_faces_.assign(total, 0u);
         visible_.assign(total, 0u);
+        conn_cache_.assign(total, 0xFFFFu);
         queue_.clear();
         if (queue_.capacity() < std::min<std::size_t>(total * 2u, 65536u)) {
             queue_.reserve(std::min<std::size_t>(total * 2u, 65536u));
@@ -75,12 +94,6 @@ public:
                     }
                 }
             }
-        }
-
-        std::uint8_t root_exits = 0x3Fu;
-        if (const CachedChunk* root_ch = get_chunk(eye_chunk)) {
-            // Seed flood-fill from a 3x3x3 voxel box around the eye for sub-voxel grazing stability.
-            root_exits = root_ch->reachable_faces_from_box(ex - 1, ey - 1, ez - 1, ex + 1, ey + 1, ez + 1);
         }
 
         static constexpr std::array<int, 6> step_dx = {-1, 1, 0, 0, 0, 0};
@@ -111,11 +124,16 @@ public:
         std::size_t qh = 0;
         while (qh < queue_.size()) {
             const QueueItem cur = queue_[qh++];
-            const Vec3 wc{centre_.x + cur.dx, centre_.y + cur.dy, centre_.z + cur.dz};
-            const CachedChunk* ch = get_chunk(wc);
-            // Unloaded chunks (`nullptr`) conservatively pass sight rays so progressive streaming never flickers;
-            // loaded solid chunks (`conn == 0`) and surface crusts (`+Y` disconnected from `-Y`) seal everything behind them!
-            const std::uint16_t conn = ch ? ch->effective_face_connectivity() : 0x7FFFu;
+            const std::size_t cidx = grid_idx(cur.dx, cur.dy, cur.dz);
+            std::uint16_t conn = conn_cache_[cidx];
+            if (conn == 0xFFFFu) {
+                const Vec3 wc{centre_.x + cur.dx, centre_.y + cur.dy, centre_.z + cur.dz};
+                const CachedChunk* ch = get_chunk(wc);
+                // Unloaded chunks (`nullptr`) conservatively pass sight rays so progressive streaming never flickers;
+                // loaded solid chunks (`conn == 0`) and surface crusts (`+Y` disconnected from `-Y`) seal everything behind them!
+                conn = ch ? ch->effective_face_connectivity() : 0x7FFFu;
+                conn_cache_[cidx] = conn;
+            }
             if (conn == 0u) continue;
 
             // Monotone ray constraint: a straight ray at offset (dx, dy, dz) can never reverse sign along any axis.
@@ -166,8 +184,10 @@ private:
     int eye_local_x_ = -1;
     int eye_local_y_ = -1;
     int eye_local_z_ = -1;
+    std::uint8_t root_exits_ = 0xFFu;
     std::vector<std::uint8_t> entered_faces_;
     std::vector<std::uint8_t> visible_;
+    std::vector<std::uint16_t> conn_cache_;
     std::vector<QueueItem> queue_;
 };
 

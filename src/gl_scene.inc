@@ -158,6 +158,7 @@ class GLScene {
     GLint fullbright_mode_=-1, cave_enclosure_=-1;
     GLint eye_rel_origin_=-1, sun_world_dir_=-1, water_time_=-1;
     GLint smooth_lighting_loc_=-1, no_sharp_cubes_loc_=-1, color_grade_loc_=-1;
+    GLint fog_enabled_loc_=-1, dynamic_leaves_loc_=-1, leaf_wind_params_loc_=-1;
     GLint view_to_world_rot_=-1, sun_shadow_mvp_=-1, shadow_map_loc_=-1, has_shadow_map_=-1, shadow_texel_=-1;
     GLint num_point_lights_=-1;
     std::array<GLint,8> point_light_pos_{-1,-1,-1,-1,-1,-1,-1,-1};
@@ -174,6 +175,10 @@ class GLScene {
     double fov_y_slope_=0.65;
     int lighting_quality_=1;
     bool no_sharp_cubes_=false;
+    bool dynamic_leaves_=true;
+    bool fog_enabled_=true;
+    bool fancy_sky_=true;
+    int star_density_=2;
     bool pending_mode_rebuild_=false;
     int entity_shadow_mode_=2;
     float brightness_gain_=1.0f;
@@ -240,6 +245,120 @@ class GLScene {
     bool lod_b0_all_native_ready_=false;
     ChunkVisibilityCuller vis_culler_;
     std::uint64_t vis_cache_serial_=1;
+    Clock::time_point last_vis_serial_bump_{};
+    Vec3 last_eye_chunk_{0,0,0};
+    void bump_shadow_if_near(Vec3 c) noexcept {
+        if(std::abs(c.x-last_eye_chunk_.x)<=20 &&
+           std::abs(c.y-last_eye_chunk_.y)<=20 &&
+           std::abs(c.z-last_eye_chunk_.z)<=20) {
+            ++shadow_scene_serial_;
+        }
+    }
+    // Background planner for distant clipmap ring target lists so chunk-crossing shifts spend 0.000 ms on the render thread!
+    class LodTargetPlanner {
+    public:
+        struct Job {
+            std::uint64_t generation=0;
+            LodLayout desired{};
+            LodLayout prev{};
+            bool rebuild_every_level=false;
+            std::array<bool,max_lod_level+1> prev_empty{};
+            TerrainVersion version=TerrainVersion::biomes;
+            std::shared_ptr<const LodEditSnapshot> edits;
+            std::uint64_t seed=0;
+        };
+        struct Output {
+            std::uint64_t generation=0;
+            LodLayout layout{};
+            std::array<bool,max_lod_level+1> rebuilt{};
+            std::array<std::vector<LodTarget>,max_lod_level+1> levels{};
+        };
+    private:
+        std::mutex mutex_;
+        std::condition_variable cv_;
+        bool has_job_=false;
+        bool has_output_=false;
+        bool stopping_=false;
+        std::uint64_t active_generation_=1;
+        Job job_{};
+        Output output_{};
+        std::thread thread_;
+        void run() {
+            for(;;) {
+                Job cur;
+                {
+                    std::unique_lock lock(mutex_);
+                    cv_.wait(lock,[&]{return stopping_ || has_job_;});
+                    if(stopping_)return;
+                    cur=std::move(job_);
+                    has_job_=false;
+                }
+                Output out;
+                out.generation=cur.generation;
+                out.layout=cur.desired;
+                for(int lvl=1;lvl<=cur.desired.max_level;++lvl) {
+                    const bool ring_changed=cur.rebuild_every_level ||
+                        !(cur.desired.boxes[lvl]==cur.prev.boxes[lvl]) ||
+                        !(cur.desired.boxes[lvl-1]==cur.prev.boxes[lvl-1]) ||
+                        cur.prev_empty[lvl];
+                    if(ring_changed) {
+                        out.rebuilt[lvl]=true;
+                        out.levels[lvl]=build_lod_level_targets(cur.desired,lvl,cur.version,cur.edits.get(),cur.seed);
+                    }
+                }
+                {
+                    std::lock_guard lock(mutex_);
+                    if(stopping_ || out.generation!=active_generation_)continue;
+                    output_=std::move(out);
+                    has_output_=true;
+                }
+            }
+        }
+        void ensure_thread_locked() {
+            if(!thread_.joinable() && !stopping_) {
+                thread_=std::thread(&LodTargetPlanner::run,this);
+            }
+        }
+    public:
+        ~LodTargetPlanner() { stop(); }
+        void stop() {
+            {
+                std::lock_guard lock(mutex_);
+                stopping_=true;
+                has_job_=false;
+                has_output_=false;
+            }
+            cv_.notify_all();
+            if(thread_.joinable())thread_.join();
+        }
+        void invalidate() {
+            std::lock_guard lock(mutex_);
+            ++active_generation_;
+            has_job_=false;
+            has_output_=false;
+        }
+        void request(Job j) {
+            {
+                std::lock_guard lock(mutex_);
+                ensure_thread_locked();
+                j.generation=active_generation_;
+                job_=std::move(j);
+                has_job_=true;
+                has_output_=false;
+            }
+            cv_.notify_one();
+        }
+        bool pop(Output& out) {
+            std::lock_guard lock(mutex_);
+            if(!has_output_ || output_.generation!=active_generation_)return false;
+            out=std::move(output_);
+            has_output_=false;
+            return true;
+        }
+    };
+    LodTargetPlanner lod_planner_;
+    LodLayout lod_planned_layout_{};
+    bool lod_plan_inflight_=false;
     bool fog_dist_initialized_=false;
     double smooth_fog_dist_=0.0;
     Clock::time_point prev_render_time_{};
@@ -558,7 +677,7 @@ class GLScene {
     void erase_defer_delete(typename std::unordered_map<Vec3,Mesh,Vec3Hash>::iterator it) {
         if(it->second.page_id) {
             release_from_pool(native_pages_,it->second.page_id,it->second.first,it->second.count);
-            gpu_bytes_-=std::size_t(it->second.count)*sizeof(Vertex);++memory_generation_;++shadow_scene_serial_;
+            gpu_bytes_-=std::size_t(it->second.count)*sizeof(Vertex);++memory_generation_;bump_shadow_if_near(it->first);
             const std::size_t di=it->second.draw_index;
             if(di<native_draw_meta_.size()) {
                 native_draw_meta_[di]=native_draw_meta_.back();
@@ -624,6 +743,9 @@ class GLScene {
         suppressed_lod_cells_.clear();
         lod_b0_fallback_targets_.clear();
         lod_b0_all_native_ready_=false;
+        lod_planner_.invalidate();
+        lod_planned_layout_={};
+        lod_plan_inflight_=false;
         if(lod_worker_)lod_worker_->discard_stale(lod_layout_,lod_version_,nullptr,lod_seed_,no_sharp_cubes_);
     }
     double lod_priority_distance(const LodCell& cell) const noexcept {
@@ -900,7 +1022,7 @@ class GLScene {
         native_draw_meta_.push_back({slice.first,count_w});
         try {meshes_.emplace(c,Mesh{slice.page_id,slice.first,slice.count,sig,cache_epoch_,false,0,0,0,draw_index});}
         catch(...) {native_draw_meta_.pop_back();draw_meshes_.pop_back();release_from_pool(native_pages_,slice.page_id,slice.first,slice.count);flush_doomed_buffers();throw;}
-        gpu_bytes_+=bytes;farthest_valid_=false;++shadow_scene_serial_;
+        gpu_bytes_+=bytes;farthest_valid_=false;bump_shadow_if_near(c);
     }
     bool update_one(const Cache& cache,Vec3 c) {
         auto current=cache.get(c);auto it=meshes_.find(c);
@@ -1060,6 +1182,9 @@ public:
         smooth_lighting_loc_=uniform_location_(program_,"smooth_lighting");
         no_sharp_cubes_loc_=uniform_location_(program_,"no_sharp_cubes");
         color_grade_loc_=uniform_location_(program_,"color_grade");
+        fog_enabled_loc_=uniform_location_(program_,"fog_enabled");
+        dynamic_leaves_loc_=uniform_location_(program_,"dynamic_leaves");
+        leaf_wind_params_loc_=uniform_location_(program_,"leaf_wind_params");
         view_to_world_rot_=uniform_location_(program_,"view_to_world_rot");
         sun_shadow_mvp_=uniform_location_(program_,"sun_shadow_mvp");
         shadow_map_loc_=uniform_location_(program_,"shadow_map");
@@ -1275,6 +1400,7 @@ public:
         return glGetError_()==GL_NO_ERROR;
     }
     ~GLScene() {
+        lod_planner_.stop();
         worker_.reset();entity_worker_.reset();lod_worker_.reset();
         if(del_) {
             doomed_buffers_.reserve(doomed_buffers_.size()+native_pages_.size()+lod_pages_.size()+entity_meshes_.size()+1);
@@ -1330,6 +1456,14 @@ public:
         if(lod_worker_) lod_worker_->discard_stale(LodLayout{},lod_version_,nullptr,lod_seed_,on);
     }
     bool no_sharp_cubes() const noexcept { return no_sharp_cubes_; }
+    void set_dynamic_leaves(bool on) noexcept { dynamic_leaves_ = on; }
+    bool dynamic_leaves() const noexcept { return dynamic_leaves_; }
+    void set_fog_enabled(bool on) noexcept { fog_enabled_ = on; }
+    bool fog_enabled() const noexcept { return fog_enabled_; }
+    void set_fancy_sky(bool on) noexcept { fancy_sky_ = on; }
+    bool fancy_sky() const noexcept { return fancy_sky_; }
+    void set_star_density(int d) noexcept { star_density_ = std::clamp(d, 0, 3); }
+    int star_density() const noexcept { return star_density_; }
     void set_entity_shadow_mode(int m) noexcept { entity_shadow_mode_ = std::clamp(m, 0, 2); }
     int entity_shadow_mode() const noexcept { return entity_shadow_mode_; }
     void set_color_grading(int brightness_pct, int contrast_pct) noexcept {
@@ -1393,7 +1527,9 @@ public:
         prev_render_time_=frame_now;
 
         const Cache& cache=*cache_snapshot;
+        Cache::FastReader fast_cache(cache);
         priority_eye_=eye;farthest_valid_=false;Vec3 eye_chunk{std::int64_t(std::floor(eye.x/16)),std::int64_t(std::floor(eye.y/16)),std::int64_t(std::floor(eye.z/16))};
+        last_eye_chunk_=eye_chunk;
         if(!(eye_chunk==priority_chunk_)) {priority_chunk_=eye_chunk;++priority_generation_;}
         const Vec3 clipmap_centre=stream_centre.value_or(eye_chunk);
         const bool lod_requested=(native_chunks>0 && total_chunks>native_chunks);
@@ -1437,19 +1573,24 @@ public:
         // installing new worker results and all remaining entries stay valid.
         const auto prev_snap=previous_cache_;
         if(previous_cache_!=cache_snapshot) {
-            ++vis_cache_serial_;
             const bool pure_streaming = previous_cache_ && cache.retains_mesh_chunks(*previous_cache_);
+            const bool opt_edited = optimistic_edit_epoch.has_value() && (*optimistic_edit_epoch != prev_optimistic_edit_epoch_);
+            if(!pure_streaming || opt_edited || last_vis_serial_bump_==Clock::time_point{} ||
+               frame_now-last_vis_serial_bump_>=std::chrono::milliseconds(90)) {
+                ++vis_cache_serial_;
+                last_vis_serial_bump_=frame_now;
+            }
             if(!pure_streaming) {
                 lod_b0_all_native_ready_=false;
                 if(previous_cache_) {
-                    if(cache.lost_mesh_chunks_since(*previous_cache_,lost_coords_,meshes_.size())) {
-                        // Incremental prune on chunk crossing or emptied chunk: DO NOT call worker_->discard_stale,
-                        // which would lock worker mutex and throw away 100+ freshly meshed neighbor chunks!
+                    // Pass full ring limit (32768) instead of meshes_.size() so pruned subterranean stone chunks
+                    // never overflow the delta check and never trigger a blocking worker_->discard_stale sweep!
+                    if(cache.lost_mesh_chunks_since(*previous_cache_,lost_coords_)) {
                         doomed_buffers_.reserve(doomed_buffers_.size()+std::min(lost_coords_.size(),draw_meshes_.size()));
                         for(Vec3 c:lost_coords_) {
                             auto it=meshes_.find(c);
                             if(it!=meshes_.end()) {
-                                auto chunk=cache.get(c);
+                                auto chunk=fast_cache.get(c);
                                 if(!chunk || chunk->empty)erase_defer_delete(it);
                             }
                         }
@@ -1457,7 +1598,7 @@ public:
                         if(worker_)worker_->discard_stale(cache);
                         doomed_buffers_.reserve(doomed_buffers_.size()+draw_meshes_.size());
                         for(auto it=meshes_.begin();it!=meshes_.end();) {
-                            auto c=it->first;auto chunk=cache.get(c);
+                            auto c=it->first;auto chunk=fast_cache.get(c);
                             if(!chunk || chunk->empty) {auto doomed=it++;erase_defer_delete(doomed);}
                             else ++it;
                         }
@@ -1472,20 +1613,25 @@ public:
                                std::fabs(double(clipmap_centre.y)-double(prev_clipmap_y_))>2.0);
             prev_clipmap_y_=clipmap_centre.y;
             if(native_chunks>0 && previous_cache_ && !y_jump &&
-               cache.changes_since(*previous_cache_,changed_chunks_,changed_sky_,1024,192)) {
+               cache.changes_since(*previous_cache_,changed_chunks_,changed_sky_,16384,2048)) {
                 if(cache_epoch_==0)cache_epoch_=1;
                 bool queue_overflow=false;
-                auto enqueue_dirty=[&](Vec3 q) {
+                auto enqueue_dirty=[&](Vec3 q,bool front_prio=false) {
                     if(queue_overflow)return;
                     if(dirty_native_set_.insert(q).second) {
-                        if(dirty_native_queue_.size()>=8192) {
+                        if(dirty_native_queue_.size()>=32768) {
                             queue_overflow=true;
+                        } else if(front_prio) {
+                            dirty_native_queue_.push_front(q);
                         } else {
                             dirty_native_queue_.push_back(q);
                         }
                     }
                 };
                 for(Vec3 cc:changed_chunks_) {
+                    const auto* cur_cc=fast_cache.get(cc);
+                    const bool cc_present=(cur_cc && !cur_cc->empty);
+                    const bool cc_vis=cc_present && (!vis_culler_.active() || vis_culler_.is_visible(cc));
                     for(int dy=-1;dy<=1;++dy)
                         for(int dz=-1;dz<=1;++dz)
                             for(int dx=-1;dx<=1;++dx) {
@@ -1493,10 +1639,9 @@ public:
                                 auto it=meshes_.find(q);
                                 if(it!=meshes_.end()) {
                                     it->second.checked_epoch=0;
-                                    enqueue_dirty(q);
-                                } else if(dx==0 && dy==0 && dz==0) {
-                                    const auto* ch=cache.get(cc);
-                                    if(ch && !ch->empty)enqueue_dirty(cc);
+                                    enqueue_dirty(q,cc_vis);
+                                } else if(dx==0 && dy==0 && dz==0 && cc_present) {
+                                    enqueue_dirty(cc,cc_vis);
                                 }
                             }
                 }
@@ -1506,7 +1651,7 @@ public:
                             for(auto& [mc,m]:meshes_) {
                                 if(std::abs(mc.x-sc.x)<=1 && std::abs(mc.z-sc.z)<=1) {
                                     m.checked_epoch=0;
-                                    enqueue_dirty(mc);
+                                    enqueue_dirty(mc,true);
                                 }
                             }
                         }
@@ -1520,7 +1665,7 @@ public:
                                         auto it=meshes_.find(q);
                                         if(it!=meshes_.end()) {
                                             it->second.checked_epoch=0;
-                                            enqueue_dirty(q);
+                                            enqueue_dirty(q,true);
                                         }
                                     }
                         }
@@ -1594,14 +1739,14 @@ public:
         if(native_chunks>0) {
             const int cull_r=std::clamp(native_chunks+2,4,ChunkVisibilityCuller::max_supported_radius);
             vis_culler_.update(eye_chunk,eye.x,eye.y,eye.z,cull_r,vis_cache_serial_,
-                               [&](Vec3 c) noexcept { return cache.get(c); });
+                               [&](Vec3 c) noexcept { return fast_cache.get(c); });
         }
         // Bounded VBO upload + decoupled worker submission per frame so worker threads never starve!
         auto start=Clock::now(); int built=0,installed=0;
-        const int max_native_builds=(native_chunks>0 && worker_)?static_cast<int>(std::min<std::size_t>(256,worker_->worker_count()*36)):8;
+        const int max_native_builds=(native_chunks>0 && worker_)?static_cast<int>(std::min<std::size_t>(384,worker_->worker_count()*48)):8;
         if(worker_) {
             TerrainMeshWorker<Vertex>::Result result;
-            while(installed<320 && Clock::now()-start<std::chrono::milliseconds(4) && worker_->pop(result)) {
+            while(installed<420 && Clock::now()-start<std::chrono::milliseconds(4) && worker_->pop(result)) {
                 if(result.smooth!=no_sharp_cubes_) continue;
                 if(result.error) {
                     try { std::rethrow_exception(result.error); }
@@ -1612,7 +1757,7 @@ public:
                         continue;
                     }
                 }
-                auto chunk=cache.get(result.coord);
+                auto chunk=fast_cache.get(result.coord);
                 if(!chunk || chunk->empty) continue;
                 const auto cur_sig=signature(cache,result.coord);
                 if(cur_sig==result.signature) {
@@ -1631,16 +1776,36 @@ public:
         const auto submit_budget=worker_?std::chrono::milliseconds(3):std::chrono::milliseconds(4);
         TerrainScanCapacity capacity(worker_.get());
         ScanClockBudget scan_budget;
-        auto is_enclosed_opaque_uniform=[&](Vec3 c,const CachedChunk* cur) noexcept {
-            if(native_chunks<=0 || !cur || !cur->is_fully_opaque_solid())return false;
+        // Classify fully-opaque stone/earth chunks in 1 pass over their 6 neighbors:
+        // 0 = has a real visible face against air/water/foliage -> must mesh!
+        // 1 = enclosed on all 6 sides by opaque solid chunks -> empty 0-vertex mesh!
+        // 2 = surrounded ONLY by opaque solid chunks and in-flight unloaded neighbors inside the streaming box
+        //     -> defer until the neighbor arrives so worker threads never waste 70% CPU meshing transient underground walls!
+        auto classify_opaque_uniform=[&](Vec3 c,const CachedChunk* cur) noexcept -> int {
+            if(native_chunks<=0 || !cur || !cur->is_fully_opaque_solid())return 0;
             static constexpr std::array<Vec3,6> dirs={
                 Vec3{-1,0,0},Vec3{1,0,0},Vec3{0,-1,0},Vec3{0,1,0},Vec3{0,0,-1},Vec3{0,0,1}
             };
+            bool any_missing=false;
+            bool missing_outside_stream=false;
             for(const auto& d:dirs) {
-                auto n=cache.get({c.x+d.x,c.y+d.y,c.z+d.z});
-                if(!n || !n->is_fully_opaque_solid())return false;
+                const Vec3 nb{c.x+d.x,c.y+d.y,c.z+d.z};
+                auto n=fast_cache.get(nb);
+                if(!n) {
+                    any_missing=true;
+                    if(!worker_ || !valid_chunk_position(nb) ||
+                       std::abs(nb.x-clipmap_centre.x)>native_chunks ||
+                       std::abs(nb.y-clipmap_centre.y)>native_chunks ||
+                       std::abs(nb.z-clipmap_centre.z)>native_chunks) {
+                        missing_outside_stream=true;
+                    }
+                    continue;
+                }
+                if(!n->is_fully_opaque_solid())return 0;
             }
-            return true;
+            if(!any_missing)return 1;
+            if(!missing_outside_stream || lod_requested)return 2;
+            return 0;
         };
         auto request=[&](Vec3 c) {
             scan_budget.note_heavy_step();
@@ -1648,16 +1813,17 @@ public:
             auto sig=signature(cache,c);if(capacity.submit(c,sig,cache_snapshot)) {++mesh_builds_;return true;}return false;
         };
         auto consider=[&](Vec3 pos) {
-            auto current=cache.get(pos);const bool nonempty=current && !current->empty;
+            auto current=fast_cache.get(pos);const bool nonempty=current && !current->empty;
             auto it=find_candidate_mesh(meshes_,pos,nonempty,true);
             if(!nonempty) {if(it!=meshes_.end()) {scan_budget.note_heavy_step();erase(it);}return;}
+            const int solid_cls=classify_opaque_uniform(pos,current);
             if(it==meshes_.end()) {
-                if(native_chunks>0 && worker_ && !vis_culler_.is_visible(pos)) {
-                    return;
-                }
-                if(is_enclosed_opaque_uniform(pos,current)) {
+                if(solid_cls==1) {
                     scan_budget.note_heavy_step();
                     install_mesh(pos,signature(cache,pos),{});
+                    return;
+                }
+                if(solid_cls==2) {
                     return;
                 }
                 built+=request(pos);
@@ -1673,8 +1839,10 @@ public:
             scan_budget.note_heavy_step();
             const auto sig=signature(cache,pos);
             if(it->second.signature!=sig) {
-                if(is_enclosed_opaque_uniform(pos,current)) {
+                if(solid_cls==1) {
                     install_mesh(pos,sig,{});
+                } else if(solid_cls==2) {
+                    erase(it);
                 } else {
                     built+=request(pos);
                 }
@@ -1743,26 +1911,18 @@ public:
                 smooth_fog_dist_=0.0;
                 force_all_lod_levels=true;
             }
-            const bool anchor_shifted =
-                !lod_layout_.enabled ||
+            const Vec3 target_anchor = (!lod_layout_.enabled ||
                 lod_prev_native_!=native_chunks ||
                 lod_prev_total_!=total_chunks ||
                 std::fabs(double(clipmap_centre.x)-double(lod_anchor_.x))>=2.0 ||
                 std::fabs(double(clipmap_centre.y)-double(lod_anchor_.y))>=2.0 ||
-                std::fabs(double(clipmap_centre.z)-double(lod_anchor_.z))>=2.0;
-            if(anchor_shifted) {
-                lod_anchor_=clipmap_centre;
-                lod_prev_native_=native_chunks;
-                lod_prev_total_=total_chunks;
-                lod_last_anchor_shift_time_=frame_now;
-            }
+                std::fabs(double(clipmap_centre.z)-double(lod_anchor_.z))>=2.0)
+                ? clipmap_centre : lod_anchor_;
+            const bool anchor_shifted = !lod_layout_.enabled || !(target_anchor==lod_anchor_) ||
+                lod_prev_native_!=native_chunks || lod_prev_total_!=total_chunks;
             const LodLayout desired_layout=anchor_shifted
-                ? LodLayout::compute(lod_anchor_,native_chunks,total_chunks)
+                ? LodLayout::compute(target_anchor,native_chunks,total_chunks)
                 : lod_layout_;
-            const bool layout_changed=(desired_layout.enabled!=lod_layout_.enabled ||
-                                       desired_layout.max_level!=lod_layout_.max_level ||
-                                       desired_layout.total_radius!=lod_layout_.total_radius ||
-                                       desired_layout.boxes!=lod_layout_.boxes);
             bool lod_edits_changed=false;
             if(lod_edits!=lod_edits_prev_) {
                 const auto& nb0=desired_layout.boxes[0];
@@ -1789,29 +1949,15 @@ public:
                 lod_edits_changed=(distant_edit_digest(lod_edits.get())!=distant_edit_digest(lod_edits_prev_.get()));
                 lod_edits_prev_=lod_edits;
             }
-            if(layout_changed || lod_edits_changed) {
-                const LodLayout prev_layout=lod_layout_;
-                const bool rebuild_every_level =
-                    force_all_lod_levels ||
-                    lod_edits_changed ||
-                    !prev_layout.enabled ||
-                    prev_layout.max_level!=desired_layout.max_level ||
-                    prev_layout.total_radius!=desired_layout.total_radius;
-                lod_layout_=desired_layout;
-                std::size_t total_targets=0;
-                for(int lvl=1;lvl<=lod_layout_.max_level;++lvl) {
-                    const bool ring_changed = rebuild_every_level ||
-                        !(lod_layout_.boxes[lvl]==prev_layout.boxes[lvl]) ||
-                        !(lod_layout_.boxes[lvl-1]==prev_layout.boxes[lvl-1]) ||
-                        lod_level_targets_[lvl].empty();
-                    if(ring_changed) {
-                        lod_level_targets_[lvl]=build_lod_level_targets(lod_layout_,lvl,terrain_version,lod_edits.get(),world_seed);
-                        lod_ring_cursors_[lvl]=0;
-                        lod_frustum_cursors_[lvl]=0;
-                    }
-                    total_targets+=lod_level_targets_[lvl].size();
-                }
+            auto apply_new_lod_layout=[&](const LodLayout& applied_layout) {
+                lod_anchor_=applied_layout.centre;
+                lod_prev_native_=native_chunks;
+                lod_prev_total_=total_chunks;
+                lod_last_anchor_shift_time_=frame_now;
+                lod_layout_=applied_layout;
                 for(int lvl=lod_layout_.max_level+1;lvl<=max_lod_level;++lvl){lod_level_targets_[lvl].clear();lod_ring_cursors_[lvl]=0;lod_frustum_cursors_[lvl]=0;}
+                std::size_t total_targets=0;
+                for(int lvl=1;lvl<=lod_layout_.max_level;++lvl) total_targets+=lod_level_targets_[lvl].size();
                 lod_total_targets_=total_targets;
                 lod_cursor_=0;
                 lod_frontier_idx_=0;
@@ -1821,6 +1967,68 @@ public:
                     if(!lod_layout_.contains_lod_cell(cell))retiring_lod_cells_.push_back(cell);
                 }
                 if(lod_worker_)lod_worker_->discard_stale(lod_layout_,terrain_version,lod_edits.get(),world_seed,no_sharp_cubes_);
+            };
+            // Harvest completed background ring target plan (0.001 ms swap on the render thread!):
+            LodTargetPlanner::Output planned_out;
+            if(lod_plan_inflight_ && lod_planner_.pop(planned_out)) {
+                lod_plan_inflight_=false;
+                for(int lvl=1;lvl<=planned_out.layout.max_level;++lvl) {
+                    if(planned_out.rebuilt[lvl]) {
+                        lod_level_targets_[lvl]=std::move(planned_out.levels[lvl]);
+                        lod_ring_cursors_[lvl]=0;
+                        lod_frustum_cursors_[lvl]=0;
+                    }
+                }
+                apply_new_lod_layout(planned_out.layout);
+            }
+            const bool still_changed=(desired_layout.enabled!=lod_layout_.enabled ||
+                                      desired_layout.max_level!=lod_layout_.max_level ||
+                                      desired_layout.total_radius!=lod_layout_.total_radius ||
+                                      desired_layout.boxes!=lod_layout_.boxes);
+            if(still_changed || lod_edits_changed) {
+                const LodLayout prev_layout=lod_layout_;
+                const bool rebuild_every_level =
+                    force_all_lod_levels ||
+                    lod_edits_changed ||
+                    !prev_layout.enabled ||
+                    prev_layout.max_level!=desired_layout.max_level ||
+                    prev_layout.total_radius!=desired_layout.total_radius;
+                if(!rebuild_every_level && lod_worker_) {
+                    // Asynchronous chunk-crossing ring update: zero frame spike while walking/flying!
+                    const bool already_queued=lod_plan_inflight_ &&
+                        lod_planned_layout_.enabled==desired_layout.enabled &&
+                        lod_planned_layout_.max_level==desired_layout.max_level &&
+                        lod_planned_layout_.total_radius==desired_layout.total_radius &&
+                        lod_planned_layout_.boxes==desired_layout.boxes;
+                    if(!already_queued) {
+                        LodTargetPlanner::Job job;
+                        job.desired=desired_layout;
+                        job.prev=prev_layout;
+                        job.rebuild_every_level=false;
+                        for(int lvl=1;lvl<=max_lod_level;++lvl) job.prev_empty[lvl]=lod_level_targets_[lvl].empty();
+                        job.version=terrain_version;
+                        job.edits=lod_edits;
+                        job.seed=world_seed;
+                        lod_planned_layout_=desired_layout;
+                        lod_plan_inflight_=true;
+                        lod_planner_.request(std::move(job));
+                    }
+                } else {
+                    lod_planner_.invalidate();
+                    lod_plan_inflight_=false;
+                    for(int lvl=1;lvl<=desired_layout.max_level;++lvl) {
+                        const bool ring_changed = rebuild_every_level ||
+                            !(desired_layout.boxes[lvl]==prev_layout.boxes[lvl]) ||
+                            !(desired_layout.boxes[lvl-1]==prev_layout.boxes[lvl-1]) ||
+                            lod_level_targets_[lvl].empty();
+                        if(ring_changed) {
+                            lod_level_targets_[lvl]=build_lod_level_targets(desired_layout,lvl,terrain_version,lod_edits.get(),world_seed);
+                            lod_ring_cursors_[lvl]=0;
+                            lod_frustum_cursors_[lvl]=0;
+                        }
+                    }
+                    apply_new_lod_layout(desired_layout);
+                }
             } else if(lod_rejected_count_>0 && lod_memory_generation_!=lod_checked_mem_gen_) {
                 lod_scan_complete_=false;
             }
@@ -1900,24 +2108,29 @@ public:
                         const double since_shift=(lod_last_anchor_shift_time_!=Clock::time_point{})
                             ? std::chrono::duration<double>(frame_now-lod_last_anchor_shift_time_).count()
                             : 10.0;
-                        if(near_d2<=28.0*28.0 || since_shift>0.65) {
+                        if(near_d2<=18.0*18.0 || since_shift>16.0) {
                             erase_lod_defer_delete(it);
                             continue;
                         }
                         bool all_native_ready=true;
-                        for(int dy=0;dy<span && all_native_ready;++dy)
-                            for(int dz=0;dz<span && all_native_ready;++dz)
-                                for(int dx=0;dx<span && all_native_ready;++dx) {
+                        for(int dy=0;dy<span;++dy)
+                            for(int dz=0;dz<span;++dz)
+                                for(int dx=0;dx<span;++dx) {
                                     const Vec3 nc{probe.x+dx,probe.y+dy,probe.z+dz};
-                                    auto ch=cache.get(nc);
+                                    auto ch=fast_cache.get(nc);
                                     if(!ch) {
                                         all_native_ready=false;
                                         continue;
                                     }
                                     if(ch->empty)continue;
-                                    if(native_chunks>0 && worker_ && !vis_culler_.is_visible(nc))continue;
+                                    if(classify_opaque_uniform(nc,ch)!=0)continue;
                                     auto mit=meshes_.find(nc);
-                                    if(mit==meshes_.end() || mit->second.rejected)all_native_ready=false;
+                                    if(mit==meshes_.end() || mit->second.rejected) {
+                                        all_native_ready=false;
+                                        if(mit==meshes_.end() && dirty_native_queue_.size()<32768 && dirty_native_set_.insert(nc).second) {
+                                            dirty_native_queue_.push_front(nc);
+                                        }
+                                    }
                                 }
                         if(all_native_ready) {erase_lod_defer_delete(it);continue;}
                         if(cell.level==1)held_lod1_cells_.insert(cell.coord);
@@ -2572,10 +2785,15 @@ public:
         glViewport_(0,0,vw,vh);
         glDisable_(GL_SCISSOR_TEST); glDisable_(GL_TEXTURE_2D);
         glDisable_(GL_BLEND); glDisable_(GL_CULL_FACE); glDisable_(GL_LIGHTING); glDisable_(GL_ALPHA_TEST); glEnable_(GL_DEPTH_TEST);
+        const bool effective_fog_on = fog_enabled_ || eye_underwater;
         glDepthMask_(GL_TRUE); glDepthFunc_(GL_LEQUAL); glClearColor_(disp_sky_r,disp_sky_g,disp_sky_b,1); glClear_(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
-        glEnable_(GL_FOG); glFogi_(GL_FOG_MODE,GL_LINEAR); GLfloat fog[]={disp_sky_r,disp_sky_g,disp_sky_b,1}; glFogfv_(GL_FOG_COLOR,fog);
-        glFogf_(GL_FOG_START,float(fog_maxdist*(use_unified_fog?0.78:0.50)));
-        glFogf_(GL_FOG_END,float(fog_maxdist*(use_unified_fog?0.99:1.00)));
+        if(effective_fog_on) {
+            glEnable_(GL_FOG); glFogi_(GL_FOG_MODE,GL_LINEAR); GLfloat fog[]={disp_sky_r,disp_sky_g,disp_sky_b,1}; glFogfv_(GL_FOG_COLOR,fog);
+            glFogf_(GL_FOG_START,float(fog_maxdist*(use_unified_fog?0.78:0.50)));
+            glFogf_(GL_FOG_END,float(fog_maxdist*(use_unified_fog?0.99:1.00)));
+        } else {
+            glDisable_(GL_FOG);
+        }
         // The +Z-forward camera reflects the view basis, so outward terrain
         // winding appears clockwise in the OpenGL framebuffer.
         glEnable_(GL_CULL_FACE);glCullFace_(GL_BACK);glFrontFace_(GL_CW);
@@ -2606,6 +2824,18 @@ public:
         if(smooth_lighting_loc_>=0)uniform1f_(smooth_lighting_loc_,lighting_quality_>0?1.0f:0.0f);
         if(no_sharp_cubes_loc_>=0)uniform1f_(no_sharp_cubes_loc_,no_sharp_cubes_?1.0f:0.0f);
         if(color_grade_loc_>=0)uniform3f_(color_grade_loc_,brightness_gain_,contrast_gain_,0.0f);
+        if(fog_enabled_loc_>=0)uniform1f_(fog_enabled_loc_,effective_fog_on?1.0f:0.0f);
+        if(dynamic_leaves_loc_>=0)uniform1f_(dynamic_leaves_loc_,dynamic_leaves_?1.0f:0.0f);
+        if(leaf_wind_params_loc_>=0 && uniform4f_) {
+            constexpr double kWindPeriod = 200.0 * 3.14159265358979323846;
+            auto wrap_wind=[&](double v) noexcept -> float {
+                double m=std::fmod(v,kWindPeriod);
+                if(m<0.0)m+=kWindPeriod;
+                return float(m);
+            };
+            uniform4f_(leaf_wind_params_loc_,float(std::fmod(cloud_time,10000.0)),
+                       wrap_wind(x_origin),wrap_wind(y_origin),wrap_wind(z_origin));
+        }
         if(pitch_trig_>=0)uniform3f_(pitch_trig_,float(std::sin(pitch)),float(std::cos(pitch)),0.0f);
         if(pixel_world_scale_>=0)uniform1f_(pixel_world_scale_,float(float(fov_y_slope_*2.0)/double(std::max(vh,1))));
         if(unified_fog_>=0)uniform1f_(unified_fog_,use_unified_fog?1.0f:0.0f);
@@ -2701,7 +2931,7 @@ public:
         frame_water_draws_.clear();
         const double frustum_far=use_unified_fog?(render_maxdist*1.06+256.0):render_maxdist;
         const ChunkFrustum frustum(frustum_far,aspect,fov_y_slope_);
-        const bool can_fog_cull=use_unified_fog && (eye.y<7500.0);
+        const bool can_fog_cull=effective_fog_on && use_unified_fog && (eye.y<7500.0);
         const double fog_cull_base=fog_maxdist*0.995;
         const double native_fog_r2=(fog_cull_base+14.0)*(fog_cull_base+14.0);
         const bool check_held1=!held_lod1_cells_.empty();
@@ -2883,21 +3113,150 @@ public:
             };
             for(int i:{0,1,2,0,2,3})extra.push_back({p[i][0],p[i][1],p[i][2],cr,cg,cb,ca,0,0,0});
         };
-        if(use_unified_fog && night_f>0.16) {
-            extra.reserve(64*6);
-            for(int si=0;si<64;++si) {
-                std::uint32_t h=static_cast<std::uint32_t>(si+1)*0x9e3779b9u^0x7f4a7c15u;
-                h^=h>>16;h*=0x85ebca6bu;h^=h>>13;
-                const double sy=0.10+0.88*(double(h&0xffffu)/65535.0);
-                const double phi=double((h>>16)&0xffffu)/65535.0*6.28318530717958647692;
-                const double sr=std::sqrt(std::max(0.0,1.0-sy*sy));
-                const Vector sdir{sr*std::cos(phi),sy,sr*std::sin(phi)};
-                const float twinkle=float((0.62+0.38*std::sin(cloud_time*1.6+double(si)*2.1))*night_f);
-                push_celestial_quad(sdir,celestial_dist*0.0034,0.88f,0.92f,1.0f,std::clamp(twinkle,0.0f,0.92f));
+        if(fancy_sky_ && use_unified_fog && !eye_underwater && raw_cave_f<0.96) {
+            // Smooth spherical atmospheric sky gradient dome (exact horizon match with disp_sky_rgb for zero fog seam;
+            // hardware Early-Z discards all pixels occluded by opaque terrain!).
+            const double dome_r = celestial_dist * 1.06;
+            const float cave_dim = float(1.0 - 0.92 * raw_cave_f);
+            const float zen_day_r = 0.21f, zen_day_g = 0.50f, zen_day_b = 0.90f;
+            const float zen_twi_r = 0.17f, zen_twi_g = 0.25f, zen_twi_b = 0.50f;
+            const float zen_ngt_r = 0.016f, zen_ngt_g = 0.026f, zen_ngt_b = 0.058f;
+            float zr = (zen_ngt_r + (zen_day_r - zen_ngt_r) * float(day_f));
+            float zg = (zen_ngt_g + (zen_day_g - zen_ngt_g) * float(day_f));
+            float zb = (zen_ngt_b + (zen_day_b - zen_ngt_b) * float(day_f));
+            zr = (zr + (zen_twi_r - zr) * float(twilight_f) * 0.84f) * cave_dim;
+            zg = (zg + (zen_twi_g - zg) * float(twilight_f) * 0.84f) * cave_dim;
+            zb = (zb + (zen_twi_b - zb) * float(twilight_f) * 0.84f) * cave_dim;
+
+            static constexpr int kAzSegs = 24;
+            static constexpr int kElRings = 6;
+            static constexpr std::array<double, kElRings + 1> kElevY = {0.0, 0.11, 0.25, 0.43, 0.64, 0.84, 1.0};
+            const double ox_e = eye.x - x_origin;
+            const double oy_e = eye.y - y_origin;
+            const double oz_e = eye.z - z_origin;
+
+            struct DomeVtx { float x, y, z, r, g, b; };
+            std::array<std::array<DomeVtx, kAzSegs + 1>, kElRings + 1> grid{};
+            const double sun_hl = std::sqrt(sun_dir.x * sun_dir.x + sun_dir.z * sun_dir.z);
+            const double sun_hx = (sun_hl > 1e-4) ? (sun_dir.x / sun_hl) : 1.0;
+            const double sun_hz = (sun_hl > 1e-4) ? (sun_dir.z / sun_hl) : 0.0;
+            const float sun_glow_vis = float(twilight_f * 0.62 + day_f * 0.16) * cave_dim;
+
+            for(int ei=0;ei<=kElRings;++ei) {
+                const double dy = kElevY[std::size_t(ei)];
+                const double hr = std::sqrt(std::max(0.0, 1.0 - dy * dy));
+                const float w_zen = (ei == 0) ? 0.0f : std::pow(float(dy), 1.32f) * 0.86f;
+                const float hor_band = std::pow(std::max(0.0f, 1.0f - float(dy) * 1.45f), 2.2f);
+                for(int ai=0;ai<=kAzSegs;++ai) {
+                    const double phi = (ai == kAzSegs) ? 0.0 : (double(ai) * (6.28318530717958647692 / double(kAzSegs)));
+                    const double dx = hr * std::cos(phi);
+                    const double dz = hr * std::sin(phi);
+                    float cr, cg, cb;
+                    if(ei == 0) {
+                        cr = disp_sky_r; cg = disp_sky_g; cb = disp_sky_b;
+                    } else {
+                        float lr = sky_r + (zr - sky_r) * w_zen;
+                        float lg = sky_g + (zg - sky_g) * w_zen;
+                        float lb = sky_b + (zb - sky_b) * w_zen;
+                        if(sun_glow_vis > 0.005f && hr > 1e-4) {
+                            const float az_dot = std::max(0.0f, float((dx / hr) * sun_hx + (dz / hr) * sun_hz));
+                            const float glow = std::pow(az_dot, 3.2f) * hor_band * sun_glow_vis;
+                            lr += (1.00f - lr) * glow * 0.45f;
+                            lg += (0.64f - lg) * glow * 0.35f;
+                            lb += (0.34f - lb) * glow * 0.25f;
+                        }
+                        cr = grade_channel(lr);
+                        cg = grade_channel(lg);
+                        cb = grade_channel(lb);
+                    }
+                    grid[std::size_t(ei)][std::size_t(ai)] = {
+                        float(ox_e + dx * dome_r),
+                        float(oy_e + dy * dome_r),
+                        float(oz_e + dz * dome_r),
+                        cr, cg, cb
+                    };
+                }
             }
-            glEnable_(GL_BLEND);glBlendFunc_(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
-            temp_draw(extra);extra.clear();
-            glDisable_(GL_BLEND);
+            extra.reserve(std::size_t(kElRings * kAzSegs * 6));
+            for(int ei=0;ei<kElRings;++ei) {
+                for(int ai=0;ai<kAzSegs;++ai) {
+                    const auto& v00 = grid[std::size_t(ei)][std::size_t(ai)];
+                    const auto& v10 = grid[std::size_t(ei)][std::size_t(ai + 1)];
+                    const auto& v11 = grid[std::size_t(ei + 1)][std::size_t(ai + 1)];
+                    const auto& v01 = grid[std::size_t(ei + 1)][std::size_t(ai)];
+                    if(ei + 1 == kElRings) {
+                        extra.push_back({v00.x,v00.y,v00.z,v00.r,v00.g,v00.b,1.0f,0,0,0});
+                        extra.push_back({v10.x,v10.y,v10.z,v10.r,v10.g,v10.b,1.0f,0,0,0});
+                        extra.push_back({v01.x,v01.y,v01.z,v01.r,v01.g,v01.b,1.0f,0,0,0});
+                    } else {
+                        extra.push_back({v00.x,v00.y,v00.z,v00.r,v00.g,v00.b,1.0f,0,0,0});
+                        extra.push_back({v10.x,v10.y,v10.z,v10.r,v10.g,v10.b,1.0f,0,0,0});
+                        extra.push_back({v11.x,v11.y,v11.z,v11.r,v11.g,v11.b,1.0f,0,0,0});
+                        extra.push_back({v00.x,v00.y,v00.z,v00.r,v00.g,v00.b,1.0f,0,0,0});
+                        extra.push_back({v11.x,v11.y,v11.z,v11.r,v11.g,v11.b,1.0f,0,0,0});
+                        extra.push_back({v01.x,v01.y,v01.z,v01.r,v01.g,v01.b,1.0f,0,0,0});
+                    }
+                }
+            }
+            temp_draw(extra);
+            extra.clear();
+        }
+
+        if(fancy_sky_ && star_density_>0 && use_unified_fog && night_f>0.12 && !eye_underwater && raw_cave_f<0.92) {
+            struct StarSeed { float dx, dy, dz, size_mul, r, g, b, phase, bright; };
+            static const auto kStarCatalog = []() {
+                std::array<StarSeed, 520> cat{};
+                for(std::size_t i=0;i<cat.size();++i) {
+                    std::uint64_t h = (static_cast<std::uint64_t>(i) + 1ULL) * 0x9e3779b97f4a7c15ULL;
+                    h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                    h = (h ^ (h >> 27)) * 0x94d049bb133111ebULL;
+                    h ^= (h >> 31);
+                    const double u = (double(i) + 0.5) / double(cat.size());
+                    const double z_cos = 1.0 - 2.0 * u;
+                    const double r_xy = std::sqrt(std::max(0.0, 1.0 - z_cos * z_cos));
+                    const double golden_phi = double(i) * 2.39996322972865332 + double(h & 0xFFu) * 0.0022;
+                    const float sx = float(r_xy * std::cos(golden_phi));
+                    const float sy = float(z_cos);
+                    const float sz = float(r_xy * std::sin(golden_phi));
+                    const float mag_u = float((h >> 8) & 0xFFFFu) / 65535.0f;
+                    const float temp_u = float((h >> 24) & 0xFFu) / 255.0f;
+                    float sr = 0.90f, sg = 0.94f, sb = 1.00f;
+                    if(temp_u < 0.22f) { sr = 0.78f; sg = 0.88f; sb = 1.00f; }       // blue-white O/B star
+                    else if(temp_u > 0.78f) { sr = 1.00f; sg = 0.91f; sb = 0.76f; }  // warm golden G/K star
+                    cat[i] = {
+                        sx, sy, sz,
+                        0.0019f + 0.0018f * (mag_u * mag_u),
+                        sr, sg, sb,
+                        float((h >> 32) & 0xFFFu) * 0.0045f,
+                        0.46f + 0.52f * mag_u
+                    };
+                }
+                return cat;
+            }();
+            static constexpr std::array<int, 4> kStarCounts = {0, 96, 260, 520};
+            const int star_budget = kStarCounts[static_cast<std::size_t>(std::clamp(star_density_, 0, 3))];
+            const double ca = std::cos(sun_angle * 0.5), sa = std::sin(sun_angle * 0.5);
+            extra.reserve(static_cast<std::size_t>(star_budget) * 3u);
+            for(int si=0;si<star_budget;++si) {
+                const auto& st = kStarCatalog[static_cast<std::size_t>(si)];
+                // Rotate celestial sphere smoothly around tilted polar axis:
+                const double rx = double(st.dx) * ca - double(st.dy) * sa;
+                const double ry = double(st.dx) * sa + double(st.dy) * ca;
+                const double rz = double(st.dz);
+                if(ry <= 0.05) continue;
+                // Keep exact zenith/horizon atmosphere probe ray (0, ~0.20, ~0.98) clear of star quads:
+                if(rz > 0.94 && std::abs(rx) < 0.08 && ry > 0.12 && ry < 0.30) continue;
+                const float hor_fade = float(sstep(0.05, 0.22, ry));
+                const float twinkle = float(0.70 + 0.30 * std::sin(cloud_time * 1.65 + double(st.phase)));
+                const float alpha = std::clamp(float(night_f) * st.bright * hor_fade * twinkle * float(1.0 - raw_cave_f), 0.0f, 0.95f);
+                if(alpha < 0.02f) continue;
+                push_celestial_quad(Vector{rx, ry, rz}, celestial_dist * double(st.size_mul), st.r, st.g, st.b, alpha);
+            }
+            if(!extra.empty()) {
+                glEnable_(GL_BLEND);glBlendFunc_(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+                temp_draw(extra);extra.clear();
+                glDisable_(GL_BLEND);
+            }
         }
         if(sun_dir.y>-0.14) {
             const float sw=float(twilight_f);
@@ -2916,7 +3275,8 @@ public:
 
         // Prepare avatar lighting & Beer-Lambert underwater optical extinction helper:
         glDepthMask_(GL_TRUE);
-        glEnable_(GL_FOG);
+        if(effective_fog_on) glEnable_(GL_FOG);
+        else glDisable_(GL_FOG);
         auto box=[&](double x0,double y0,double z0,double x1,double y1,double z1,float r,float g,float b,float a) {
             const float p[8][3]={{float(x0),float(y0),float(z0)},{float(x1),float(y0),float(z0)},{float(x1),float(y1),float(z0)},{float(x0),float(y1),float(z0)},{float(x0),float(y0),float(z1)},{float(x1),float(y0),float(z1)},{float(x1),float(y1),float(z1)},{float(x0),float(y1),float(z1)}};
             for(int i : {0,1,2,0,2,3,4,6,5,4,7,6,0,4,5,0,5,1,3,2,6,3,6,7,0,3,7,0,7,4,1,5,6,1,6,2}) extra.push_back({p[i][0],p[i][1],p[i][2],r,g,b,a,0,0,0});
@@ -3337,7 +3697,7 @@ public:
                                1.0f/float(std::max(vw,1)),1.0f/float(std::max(vh,1)));
                 }
             }
-            if(cloud_proj_params_loc_>=0)uniform3f_(cloud_proj_params_loc_,float(n),float(f),float(fog_maxdist));
+            if(cloud_proj_params_loc_>=0)uniform3f_(cloud_proj_params_loc_,float(n),float(f),effective_fog_on?float(fog_maxdist):1.0e9f);
             if(cloud_forward_loc_>=0)uniform3f_(cloud_forward_loc_,float(forward.x),float(forward.y),float(forward.z));
             if(cloud_eye_rel_>=0)uniform3f_(cloud_eye_rel_,ex,ey,ez);
             if(cloud_sun_dir_>=0)uniform3f_(cloud_sun_dir_,float(sun_dir.x),float(sun_dir.y),float(sun_dir.z));

@@ -60,6 +60,13 @@ int main(int argc,char** argv) {
         s.log_enabled = false;
         s.log_categories = log_cat_system | log_cat_errors;
         s.no_sharp_cubes = true;
+        s.dynamic_leaves = false;
+        s.particles_3d = true;
+        s.weather_effects = true;
+        s.fog_enabled = false;
+        s.vignette = false;
+        s.fancy_sky = false;
+        s.star_density = 3;
 
         const std::int32_t chord_key = encode_key_combo(static_cast<std::int32_t>('e'), bind_mod_ctrl | bind_mod_shift);
         const std::int32_t chord_sc  = encode_key_combo(sdlk_scancode_mask | 60, bind_mod_alt);
@@ -81,6 +88,8 @@ int main(int argc,char** argv) {
         CHECK(rt.audio_players_pct == 42 && rt.mouse_invert_y);
         CHECK(!rt.log_enabled && rt.log_categories == (log_cat_system | log_cat_errors));
         CHECK(rt.no_sharp_cubes);
+        CHECK(!rt.dynamic_leaves && rt.particles_3d && rt.weather_effects);
+        CHECK(!rt.fog_enabled && !rt.vignette && !rt.fancy_sky && rt.star_density == 3);
         CHECK(rt.controls[static_cast<std::size_t>(ControlAction::inventory)] == chord_key);
         CHECK(rt.controls_alt[static_cast<std::size_t>(ControlAction::inventory)] == chord_sc);
         CHECK(rt.controls_alt[static_cast<std::size_t>(ControlAction::place_block)] == chord_ms);

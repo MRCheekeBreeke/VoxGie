@@ -52,6 +52,37 @@ private:
     bool stop_ = false;
     std::vector<std::thread> threads_;
 
+    void execute_work() {
+        if (sky_jobs_) {
+            for (;;) {
+                const std::size_t sk = next_sky_.fetch_add(1, std::memory_order_relaxed);
+                if (sk >= sky_jobs_->size()) break;
+                auto& sj = (*sky_jobs_)[sk];
+                sj.result = std::make_shared<const voxgie::SkyOccluders>(
+                    world_->compute_procedural_sky_layers(sj.key.x, sj.key.z));
+            }
+        }
+        if (indices_) {
+            for (;;) {
+                const std::size_t k = next_.fetch_add(1, std::memory_order_relaxed);
+                if (k >= indices_->size()) break;
+                const std::size_t idx = (*indices_)[k];
+                const auto coord = (*reqs_)[idx].coord;
+                auto& rep = (*reps_)[idx];
+                auto blocks = world_->generate_procedural_chunk(coord);
+                if (std::all_of(blocks.begin() + 1, blocks.end(), [&](voxgie::Voxel v) { return v == blocks[0]; })) {
+                    rep.uniform = blocks[0];
+                } else {
+                    auto chunk = std::make_shared<voxgie::CachedChunk>();
+                    chunk->blocks = std::move(blocks);
+                    chunk->empty = false;
+                    chunk->index_lamps();
+                    rep.chunk = std::move(chunk);
+                }
+            }
+        }
+    }
+
     void worker_loop() {
         std::uint64_t seen_job = 0;
         for (;;) {
@@ -61,34 +92,7 @@ private:
                 if (stop_) return;
                 seen_job = job_id_;
             }
-            if (sky_jobs_) {
-                for (;;) {
-                    const std::size_t sk = next_sky_.fetch_add(1, std::memory_order_relaxed);
-                    if (sk >= sky_jobs_->size()) break;
-                    auto& sj = (*sky_jobs_)[sk];
-                    sj.result = std::make_shared<const voxgie::SkyOccluders>(
-                        world_->compute_procedural_sky_layers(sj.key.x, sj.key.z));
-                }
-            }
-            if (indices_) {
-                for (;;) {
-                    const std::size_t k = next_.fetch_add(1, std::memory_order_relaxed);
-                    if (k >= indices_->size()) break;
-                    const std::size_t idx = (*indices_)[k];
-                    const auto coord = (*reqs_)[idx].coord;
-                    auto& rep = (*reps_)[idx];
-                    auto blocks = world_->generate_procedural_chunk(coord);
-                    if (std::all_of(blocks.begin() + 1, blocks.end(), [&](voxgie::Voxel v) { return v == blocks[0]; })) {
-                        rep.uniform = blocks[0];
-                    } else {
-                        auto chunk = std::make_shared<voxgie::CachedChunk>();
-                        chunk->blocks = std::move(blocks);
-                        chunk->empty = false;
-                        chunk->index_lamps();
-                        rep.chunk = std::move(chunk);
-                    }
-                }
-            }
+            execute_work();
             {
                 std::lock_guard lock(m_);
                 if (--remaining_ == 0) cv_done_.notify_one();
@@ -97,7 +101,7 @@ private:
     }
 public:
     explicit BatchGenPool(int nthreads) {
-        nthreads = std::clamp(nthreads, 1, 10);
+        nthreads = std::clamp(nthreads, 1, 8);
         threads_.reserve(static_cast<std::size_t>(nthreads));
         for (int i = 0; i < nthreads; ++i) threads_.emplace_back([this] { worker_loop(); });
     }
@@ -112,17 +116,34 @@ public:
              std::vector<voxgie::LocalChunkBatchItemReply>& reps,
              std::vector<SkyJob>& sky_jobs) {
         if (indices.empty() && sky_jobs.empty()) return;
-        std::unique_lock lock(m_);
-        world_ = &world;
-        reqs_ = &reqs;
-        indices_ = &indices;
-        reps_ = &reps;
-        sky_jobs_ = &sky_jobs;
-        next_sky_.store(0, std::memory_order_relaxed);
-        next_.store(0, std::memory_order_relaxed);
-        remaining_ = threads_.size();
-        ++job_id_;
+        // Fast inline path for tiny single-chunk/edit batches without condition-variable wake overhead:
+        if (indices.size() + sky_jobs.size() <= 2) {
+            world_ = &world;
+            reqs_ = &reqs;
+            indices_ = &indices;
+            reps_ = &reps;
+            sky_jobs_ = &sky_jobs;
+            next_sky_.store(0, std::memory_order_relaxed);
+            next_.store(0, std::memory_order_relaxed);
+            execute_work();
+            return;
+        }
+        {
+            std::lock_guard lock(m_);
+            world_ = &world;
+            reqs_ = &reqs;
+            indices_ = &indices;
+            reps_ = &reps;
+            sky_jobs_ = &sky_jobs;
+            next_sky_.store(0, std::memory_order_relaxed);
+            next_.store(0, std::memory_order_relaxed);
+            remaining_ = threads_.size();
+            ++job_id_;
+        }
         cv_work_.notify_all();
+        // Calling server thread participates directly instead of idling on cv_done_!
+        execute_work();
+        std::unique_lock lock(m_);
         cv_done_.wait(lock, [&] { return remaining_ == 0; });
     }
 };
@@ -1013,6 +1034,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             if(local->closed()) c.alive=false;
             else {
                 for(int local_burst=0; local_burst<16 && c.alive; ++local_burst) {
+                    if(local_burst>0 && physics_enabled && scene->has_activity() && SimClock::now()>=next_tick) break;
                     LocalRequest command;
                     if(!local->take(command)) break;
                     if(auto text=std::get_if<std::string>(&command)) {

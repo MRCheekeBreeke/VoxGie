@@ -38,6 +38,13 @@ GraphicsSettings load_settings(const std::filesystem::path& path) {
         else if (key=="lod_distant_x2" && (value==0 || value==1)) s.lod_distant_x2=value!=0;
         else if (key=="no_sharp_cubes" && (value==0 || value==1)) s.no_sharp_cubes=value!=0;
         else if (key=="clouds" && valid_cloud_mode(value)) s.cloud_mode=value;
+        else if (key=="dynamic_leaves" && (value==0 || value==1)) s.dynamic_leaves=value!=0;
+        else if (key=="particles_3d" && (value==0 || value==1)) s.particles_3d=value!=0;
+        else if (key=="weather_effects" && (value==0 || value==1)) s.weather_effects=value!=0;
+        else if (key=="fog_enabled" && (value==0 || value==1)) s.fog_enabled=value!=0;
+        else if (key=="vignette" && (value==0 || value==1)) s.vignette=value!=0;
+        else if (key=="fancy_sky" && (value==0 || value==1)) s.fancy_sky=value!=0;
+        else if (key=="star_density" && value>=0 && value<=3) s.star_density=value;
         else if (key=="resolution" && (value==240 || value==320 || value==400)) s.resolution=value;
         else if (key=="window_width" && value>=480 && value<=7680) s.window_width=value;
         else if (key=="window_height" && value>=270 && value<=4320) s.window_height=value;
@@ -113,6 +120,13 @@ bool save_settings(const std::filesystem::path& path, const GraphicsSettings& s,
             << "\nlod_distant_x2 " << s.lod_distant_x2
             << "\nno_sharp_cubes " << s.no_sharp_cubes
             << "\nclouds " << std::clamp(s.cloud_mode,0,3)
+            << "\ndynamic_leaves " << s.dynamic_leaves
+            << "\nparticles_3d " << s.particles_3d
+            << "\nweather_effects " << s.weather_effects
+            << "\nfog_enabled " << s.fog_enabled
+            << "\nvignette " << s.vignette
+            << "\nfancy_sky " << s.fancy_sky
+            << "\nstar_density " << std::clamp(s.star_density,0,3)
             << "\nresolution " << s.resolution
             << "\nwindow_width " << std::clamp(s.window_width,480,7680)
             << "\nwindow_height " << std::clamp(s.window_height,270,4320)

@@ -919,7 +919,7 @@ class Network {
 
             // Fast batched in-process chunk streaming & immediate multi-chunk edit reconciliation:
             if (local_ && entity_mode && local_->batch_supported()) {
-                const std::size_t target_batch_cap = (chunks.size() < 64) ? 48u : ((chunks.size() < 512) ? 128u : 256u);
+                const std::size_t target_batch_cap = (chunks.size() < 64) ? 32u : ((chunks.size() < 512) ? 64u : 96u);
                 LocalChunkBatchRequest batch_req;
                 batch_req.items.reserve(editing ? edit_sync_chunks.size() : target_batch_cap);
                 std::unordered_set<Vec3,Vec3Hash> batch_sky_cols;

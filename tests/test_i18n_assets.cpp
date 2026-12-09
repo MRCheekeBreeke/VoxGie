@@ -51,6 +51,17 @@ int main(int argc, char** argv) {
         CHECK(fb_i18n.str("exp.no_sharp_cubes_on") == ext_i18n.str("exp.no_sharp_cubes_on"));
         CHECK(fb_i18n.str("exp.no_sharp_cubes_off") == ext_i18n.str("exp.no_sharp_cubes_off"));
         CHECK(fb_i18n.str("exp.no_sharp_cubes_desc") == ext_i18n.str("exp.no_sharp_cubes_desc"));
+        for (const char* elem_key : {
+                "elements.clouds", "elements.clouds_off", "elements.clouds_fast",
+                "elements.clouds_balanced", "elements.clouds_fancy",
+                "elements.leaves", "elements.leaves_static", "elements.leaves_dynamic",
+                "elements.particles_3d", "elements.weather_fx",
+                "elements.fog", "elements.vignette", "elements.fancy_sky",
+                "elements.stars", "elements.stars_none", "elements.stars_low",
+                "elements.stars_normal", "elements.stars_high"}) {
+            CHECK(ext_i18n.str(elem_key) != elem_key && !ext_i18n.str(elem_key).empty());
+            CHECK(fb_i18n.str(elem_key) == ext_i18n.str(elem_key));
+        }
 
         // Scan every line of assets/lang/<code>.lang and verify 100% glyph coverage!
         std::ifstream in(assets_dir / "lang" / (code + ".lang"), std::ios::binary);
