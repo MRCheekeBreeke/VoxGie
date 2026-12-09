@@ -1519,19 +1519,22 @@ Voxel resolve_realistic_subsurface_or_cave(const EarthColumn& col,
         if (depth >= 28) {
             eff_void = double(t_val) - std::max(0.0, double(44 - depth) * 1.4);
         }
-    } else if (col.slope >= 5 && col.ground_y >= 16) {
-        // Hillsides, mountain flanks, cliffs & canyon walls: natural cave portals open organically onto slopes!
-        const double portal_rim = (depth < 4) ? double(4 - depth) * 0.9 : 0.0;
-        eff_void = double(t_val) - portal_rim;
     } else {
-        // Flat plains & meadows: solid caprock roof guarantees ZERO holes in flat grass,
-        // while allowing rare wide-mouthed natural karst cavern entrances in karst uplands!
-        if (col.biome != Biome::karst && depth < 12) {
+        // Smooth C1 transition between flat plains (thick >= 24-voxel caprock -> ZERO holes in flat grass!)
+        // and slopes / karst uplands (natural cave portals & sinkholes), with loose topsoil (< 6 voxels)
+        // slumping cleanly open so thin 1-3 voxel turf sheets NEVER hang unsupported over cave air!
+        const double karst_w = (col.biome == Biome::karst && col.ground_y >= 40) ? 0.88 : 0.0;
+        const double slope_w = (col.ground_y >= 12) ? smoothstep(2.0, 8.0, double(col.slope)) : 0.0;
+        const double portal_open = std::max(karst_w, slope_w);
+        if (portal_open <= 0.001 && depth < 14) {
             return base_solid;
         }
-        const int roof_cap = (col.biome == Biome::karst && col.ground_y >= 48) ? 8 : 28;
-        const double roof_atten = (depth < roof_cap) ? double(roof_cap - depth) * 4.2 : 0.0;
-        eff_void = double(t_val) - roof_atten;
+        const double cap_depth = 24.0 - 18.0 * portal_open; // 24 voxels on flat plains -> 6 voxels on steep slopes
+        const double atten_rate = 3.85 - 2.35 * portal_open;
+        const double d_clamped = std::max(6.0, double(depth));
+        const double roof_atten = (d_clamped < cap_depth) ? (cap_depth - d_clamped) * atten_rate : 0.0;
+        const double soil_flare = (depth < 6) ? (6.0 - double(depth)) * 0.45 : 0.0;
+        eff_void = double(t_val) - roof_atten + soil_flare;
     }
 
     // Smooth horizontal limestone bedding-plane ledges (continuous 3D waves -> ZERO floating 1-2 voxel crumbs!):
@@ -1569,8 +1572,8 @@ Voxel resolve_realistic_subsurface_or_cave(const EarthColumn& col,
         return air;
     }
 
-    // Coherent 3D cave wall, ceiling & floor geology (-5.5 <= eff_void <= 0.0):
-    if (depth >= 12 && eff_void >= -5.5) {
+    // Coherent 3D cave wall, portal arch, ceiling & floor geology (-5.5 <= eff_void <= 0.0):
+    if (depth >= 4 && eff_void >= -5.5) {
         const Biome cb = eval_subterranean_biome_fast(col.ground_y, x, y, z, sm);
         const bool is_floor = (dt_dy > 1.35f && eff_void >= -3.2);
         const bool is_ceiling = (dt_dy < -1.35f && eff_void >= -2.8);
@@ -1941,7 +1944,7 @@ EarthColumn sample_realistic_lod_cell(std::int64_t wx0, std::int64_t wz0, std::i
     std::array<RawRealisticHeight, 3> raws{};
     std::int64_t h_sum = 0;
     int h_max = -2000000, h_min = 2000000;
-    int wet_count = 0, best_wet_idx = -1, max_water_y = -2000000;
+    int wet_count = 0, frozen_wet_count = 0, best_wet_idx = -1, max_water_y = -2000000;
     for (int i = 0; i < 3; ++i) {
         raws[std::size_t(i)] = eval_realistic_height(pts[std::size_t(i)].first, pts[std::size_t(i)].second, true, seed);
         const int gh = raws[std::size_t(i)].ground_y;
@@ -1950,6 +1953,7 @@ EarthColumn sample_realistic_lod_cell(std::int64_t wx0, std::int64_t wz0, std::i
         h_min = std::min(h_min, gh);
         if (raws[std::size_t(i)].water_y > gh) {
             ++wet_count;
+            if ((raws[std::size_t(i)].flags & 64u) != 0u) ++frozen_wet_count;
             max_water_y = std::max(max_water_y, raws[std::size_t(i)].water_y);
             if (best_wet_idx < 0 || gh < raws[std::size_t(best_wet_idx)].ground_y) best_wet_idx = i;
         }
@@ -1962,6 +1966,8 @@ EarthColumn sample_realistic_lod_cell(std::int64_t wx0, std::int64_t wz0, std::i
         out.ground_y = std::min(int(std::floor(h_avg)), max_water_y - 2);
         out.water_y = max_water_y;
         out.flags = r.flags;
+        if (frozen_wet_count * 2 >= wet_count) out.flags |= 64u;
+        else out.flags = static_cast<std::uint8_t>(out.flags & ~64u);
         out.lithology = r.lithology;
         out.biome = classify_surface_biome_at_elevation(
             r.climate, double(pts[std::size_t(best_wet_idx)].first), double(pts[std::size_t(best_wet_idx)].second),
@@ -2114,7 +2120,21 @@ Voxel sample_realistic_voxel_with_climate(const EarthColumn& col, std::int64_t x
     }
 
     const std::uint64_t sm = world_seed_mix(seed);
-    const Voxel solid = eval_solid_stratum(col, x, y, z, sm, nullptr, col_clim);
+    ColClimateCompact fallback_clim{};
+    const ColClimateCompact* eff_clim = col_clim;
+    if (eff_clim == nullptr && (std::int64_t(col.ground_y) - y) <= 14) {
+        // Fast O(1) MacroTile climate + zone_warp lookup so coarse LOD 1..7 cells preserve
+        // exact organic inter-biome ecotone voxel dithering across ring boundaries!
+        const MacroNode mf = sample_macro_fields(x, z, sm);
+        const double zw = fbm2(double(x), double(z), 720.0, 2, sm ^ 0xB301ULL) * 1450.0 +
+                          vnoise2(double(x), double(z), 180.0, sm ^ 0xB302ULL) * 420.0;
+        fallback_clim = ColClimateCompact{
+            mf.temp, mf.moisture, mf.karst_prov, mf.mesa_prov, mf.birch_prov,
+            static_cast<float>(zw)
+        };
+        eff_clim = &fallback_clim;
+    }
+    const Voxel solid = eval_solid_stratum(col, x, y, z, sm, nullptr, eff_clim);
     // surface_hint is used exclusively by coarse LOD shell meshing & LOD target probing:
     // skip 8x 3D cave lattice evaluations per LOD surface quad!
     if (surface_hint) {
@@ -2307,6 +2327,136 @@ void realistic_region_vertical_bounds(std::int64_t min_x, std::int64_t min_z, in
         b_shard.slots[b_base + way] = built;
     }
     tls_bounds[tls_b_hand++ & 15u] = built;
+}
+
+bool realistic_box_may_have_cave(std::int64_t wx0, std::int64_t wy0, std::int64_t wz0,
+                                 std::int64_t span_xz, std::int64_t span_y,
+                                 std::uint64_t seed) noexcept {
+    if (wy0 + span_y <= realistic_stone_floor + 96 || wy0 >= realistic_max_summit_y - 32) {
+        return false;
+    }
+    struct CaveBoxMemo {
+        std::int64_t wx0 = 0x7fffffffffffffffLL, wy0 = 0x7fffffffffffffffLL, wz0 = 0x7fffffffffffffffLL;
+        std::int32_t sxz = 0, sy = 0;
+        std::uint64_t seed = 0;
+        std::uint8_t state = 0; // 0 = invalid, 1 = no cave, 2 = may have cave
+    };
+    thread_local std::array<CaveBoxMemo, 512> tls_cbox{};
+    const std::int32_t sxz32 = static_cast<std::int32_t>(std::clamp<std::int64_t>(span_xz, 1, 65536));
+    const std::int32_t sy32 = static_cast<std::int32_t>(std::clamp<std::int64_t>(span_y, 1, 65536));
+    const std::uint64_t mh = mix64(static_cast<std::uint64_t>(wx0) * 0x9E3779B185EBCA87ULL ^
+                                   static_cast<std::uint64_t>(wy0) * 0xC2B2AE3D27D4EB4FULL ^
+                                   static_cast<std::uint64_t>(wz0) * 0x165667B19E3779F9ULL ^
+                                   (static_cast<std::uint64_t>(sxz32) << 16) ^
+                                   static_cast<std::uint64_t>(sy32) ^ seed);
+    auto& slot = tls_cbox[mh & 511u];
+    if (slot.state != 0u && slot.wx0 == wx0 && slot.wy0 == wy0 && slot.wz0 == wz0 &&
+        slot.sxz == sxz32 && slot.sy == sy32 && slot.seed == seed) {
+        return slot.state == 2u;
+    }
+
+    const std::uint64_t sm = world_seed_mix(seed);
+    const int nxz = (span_xz <= 72) ? 2 : ((span_xz <= 144) ? 3 : 4);
+    const int ny  = (span_y  <= 72) ? 2 : ((span_y  <= 144) ? 3 : 4);
+    const float margin = (span_xz <= 72) ? -9.5f : ((span_xz <= 144) ? -13.5f : -18.0f);
+    VNoise2CellMemo reg_memo(2600.0, sm ^ 0xCA01ULL);
+    VNoise2CellMemo bed_memo(380.0, sm ^ 0xCA15ULL);
+    bool found = false;
+    for (int iz = 0; iz <= nxz && !found; ++iz) {
+        const double wz = double(wz0) + double(span_xz) * (double(iz) / double(nxz));
+        for (int ix = 0; ix <= nxz && !found; ++ix) {
+            const double wx = double(wx0) + double(span_xz) * (double(ix) / double(nxz));
+            const double region = 0.58 + 0.42 * reg_memo.eval(wx, wz);
+            const double bedding_n = bed_memo.eval(wx, wz);
+            for (int iy = 0; iy <= ny; ++iy) {
+                const double wy = double(wy0) + double(span_y) * (double(iy) / double(ny));
+                const auto v = eval_cave_lattice_node_with_2d(wx, wy, wz, sm, region, bedding_n);
+                if (v.tunnel_and_hall > margin) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+    }
+    slot = {wx0, wy0, wz0, sxz32, sy32, seed, static_cast<std::uint8_t>(found ? 2u : 1u)};
+    return found;
+}
+
+void init_realistic_lod_cave_grid(RealisticLodCaveGrid& grid,
+                                  Vec3 origin, std::int64_t s,
+                                  std::uint64_t seed) noexcept {
+    grid.base_wx = origin.x - s;
+    grid.base_wy = origin.y - s;
+    grid.base_wz = origin.z - s;
+    const double total_span = 18.0 * double(s);
+    const double step = total_span * 0.25;
+    grid.inv_step = 4.0 / total_span;
+    grid.seed = seed;
+    grid.sm = world_seed_mix(seed);
+    grid.max_void = -48.0f;
+
+    if (origin.y + 17 * s <= realistic_stone_floor + 96 ||
+        origin.y - s >= realistic_max_summit_y - 32) {
+        for (int kz = 0; kz < 5; ++kz)
+            for (int ky = 0; ky < 5; ++ky)
+                for (int kx = 0; kx < 5; ++kx)
+                    grid.lat[kz][ky][kx] = -48.0f;
+        return;
+    }
+
+    VNoise2CellMemo reg_memo(2600.0, grid.sm ^ 0xCA01ULL);
+    VNoise2CellMemo bed_memo(380.0, grid.sm ^ 0xCA15ULL);
+    for (int kz = 0; kz < 5; ++kz) {
+        const double wz = double(grid.base_wz) + double(kz) * step;
+        for (int kx = 0; kx < 5; ++kx) {
+            const double wx = double(grid.base_wx) + double(kx) * step;
+            const double region = 0.58 + 0.42 * reg_memo.eval(wx, wz);
+            const double bedding_n = bed_memo.eval(wx, wz);
+            for (int ky = 0; ky < 5; ++ky) {
+                const double wy = double(grid.base_wy) + double(ky) * step;
+                const float val = eval_cave_lattice_node_with_2d(wx, wy, wz, grid.sm, region, bedding_n).tunnel_and_hall;
+                grid.lat[kz][ky][kx] = val;
+                grid.max_void = std::max(grid.max_void, val);
+            }
+        }
+    }
+}
+
+Voxel eval_realistic_lod_cave_voxel(const RealisticLodCaveGrid& grid,
+                                    const EarthColumn& col,
+                                    std::int64_t wx, std::int64_t wy, std::int64_t wz,
+                                    Voxel base_solid,
+                                    double atten_bias) noexcept {
+    if (wy <= realistic_stone_floor + 96) return base_solid;
+    const double ux = std::clamp(double(wx - grid.base_wx) * grid.inv_step, 0.0, 3.9999);
+    const double uy = std::clamp(double(wy - grid.base_wy) * grid.inv_step, 0.0, 3.9999);
+    const double uz = std::clamp(double(wz - grid.base_wz) * grid.inv_step, 0.0, 3.9999);
+    const int bx = static_cast<int>(ux);
+    const int by = static_cast<int>(uy);
+    const int bz = static_cast<int>(uz);
+    const float fx = static_cast<float>(ux - double(bx));
+    const float fy = static_cast<float>(uy - double(by));
+    const float fz = static_cast<float>(uz - double(bz));
+
+    const float c000 = grid.lat[bz][by][bx];
+    const float c100 = grid.lat[bz][by][bx + 1];
+    const float c010 = grid.lat[bz][by + 1][bx];
+    const float c110 = grid.lat[bz][by + 1][bx + 1];
+    const float c001 = grid.lat[bz + 1][by][bx];
+    const float c101 = grid.lat[bz + 1][by][bx + 1];
+    const float c011 = grid.lat[bz + 1][by + 1][bx];
+    const float c111 = grid.lat[bz + 1][by + 1][bx + 1];
+
+    const float tx00 = c000 + (c100 - c000) * fx;
+    const float tx10 = c010 + (c110 - c010) * fx;
+    const float tx01 = c001 + (c101 - c001) * fx;
+    const float tx11 = c011 + (c111 - c011) * fx;
+    const float ty0 = tx00 + (tx10 - tx00) * fy;
+    const float ty1 = tx01 + (tx11 - tx01) * fy;
+    const float t_val = static_cast<float>(double(ty0 + (ty1 - ty0) * fz) - atten_bias);
+    const float raw_dt_dy = (tx10 - tx00) + ((tx11 - tx01) - (tx10 - tx00)) * fz;
+    const float dt_dy = raw_dt_dy * static_cast<float>(4.0 * grid.inv_step);
+    return resolve_realistic_subsurface_or_cave(col, wx, wy, wz, t_val, dt_dy, base_solid, grid.seed, grid.sm);
 }
 
 void generate_realistic_chunk(Vec3 c, std::uint64_t seed, Chunk& out) {

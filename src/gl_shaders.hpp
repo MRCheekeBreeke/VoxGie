@@ -237,24 +237,26 @@ R"GLSL(
     float sh_vis=1.0;
     if(unified_fog>0.5) {
         vec3 wn=normalize(world_normal);
-        bool is_soft_turf=(id==1 || id==2 || id==4 || id==21 || id==28 || id==29 || id==30 || id==31 || id==32 || id==59 || id==60 || id==61);
+        bool is_soft_turf=(id==1 || id==2 || id==4 || id==5 || id==21 || id==26 || id==27 ||
+                           (id>=28 && id<=33) || id==37 || (id>=59 && id<=62));
+        bool soft_lod_riser=(lod_scale>=1.5 && is_soft_turf && abs(wn.y)<0.5);
         if(seam_blend>0.5) {
             if(is_soft_turf) {
-                float sk_t=(lod_scale>=1.5)?clamp((lod_scale-1.0)/9.0,0.62,0.88):0.76;
+                float sk_t=(lod_scale>=1.5)?clamp((lod_scale-1.0)/7.0,0.88,0.96):0.92;
                 wn=normalize(mix(wn,vec3(0.0,1.0,0.0),sk_t));
-                ambient=mix(ambient,1.0,0.82);
+                ambient=mix(ambient,1.0,0.94);
             } else {
                 // Steep rock cliffs & mountains: preserve true rock slope normal & skylight so ring seams never glow!
-                ambient=mix(ambient,0.94,0.45);
+                ambient=mix(ambient,0.96,0.52);
             }
-        } else if(lod_scale>=1.5 && is_soft_turf && abs(wn.y)<0.5) {
-            // Smooth quantization risers on distant plains, steppes, snowfields, and dunes (preserves sharp rock cliffs!)
-            float smooth_t=clamp((lod_scale-1.0)/9.0,0.48,0.88);
+        } else if(soft_lod_riser) {
+            // Smooth quantization risers on distant plains, steppes, snowfields, gravel shores, and dunes!
+            float smooth_t=clamp((lod_scale-1.0)/8.0,0.62,0.92);
             wn=normalize(mix(wn,vec3(0.0,1.0,0.0),smooth_t));
-            ambient=mix(ambient,1.0,smooth_t*0.78);
+            ambient=mix(ambient,1.0,smooth_t*0.86);
         }
         float hemi_shade=0.70+0.30*clamp(wn.y*0.5+0.5,0.0,1.0);
-        if(abs(wn.x)>0.5 && !(seam_blend>0.5 && is_soft_turf)) hemi_shade*=0.94;
+        if(abs(wn.x)>0.5 && !((seam_blend>0.5 || soft_lod_riser) && is_soft_turf)) hemi_shade*=0.94;
         color*=hemi_shade*ambient;
 
         float sun_above=smoothstep(-0.04,0.14,sun_world_dir.y);
@@ -264,6 +266,11 @@ R"GLSL(
         // Analytic distant slope & valley self-shadowing beyond the near shadow map cascade:
         float far_lit=clamp(smoothstep(0.02,0.28,eff_ndotl)*mix(0.62,1.0,clamp(sunlight,0.0,1.0)),0.0,1.0);
         sh_vis=(sun_above>0.01 && eff_ndotl>0.005)?sample_sun_shadow(shadow_coord.xyz,eff_ndotl,far_lit):0.0;
+        if(is_soft_turf && sunlight>0.72) {
+            // Eliminate artificial 1-step ring-skirt shadow lines across open sunlit turf, snow, and shorelines:
+            if(seam_blend>0.5) sh_vis=max(sh_vis,far_lit*0.95);
+            else if(soft_lod_riser) sh_vis=mix(sh_vis,max(sh_vis,far_lit*0.92),0.65);
+        }
         // Sky dome fill (cool ambient daylight even in shadow) + crisp moving directional sun beam (calibrated to ~1.04 peak, zero blowout)!
         float sky_dome=sunlight*mix(1.0,0.38,sun_above);
         float sun_beam=sunlight*sun_above*sh_vis*(0.08+0.58*eff_ndotl);
@@ -665,55 +672,77 @@ R"GLSL(
         float w_sum_v=0.0;
         float avg_h_v=0.0;
         float t_cur=t0+0.25;
+        float prev_dens=0.0;
+        if(t0<=0.01 && cell.y>=0.0 && cell.y<n_layers_y) {
+            float h_init=clamp((cell.y+0.5)/max(n_layers_y,1.0),0.0,1.0);
+            prev_dens=smoothstep(0.02,0.56,eval_voxel_cloud_field(cloud_vox_anchor+((cell+0.5)*vox_size)*inv_scale,h_init));
+        }
 
-        for(int step_i=0;step_i<26;++step_i) {
-            if(t_cur>=t1 || trans_v<0.02) break;
+        float cos_sun_v=dot(rd,cloud_sun_dir);
+        float phase_v=mix(hg_phase(cos_sun_v,0.45),hg_phase(cos_sun_v,-0.18),0.32)*0.12;
+
+        for(int step_i=0;step_i<48;++step_i) {
+            if(t_cur>=t1 || trans_v<0.015) break;
             float t_next=min(t_max.x,min(t_max.y,t_max.z));
             float seg_end=min(t_next,t1);
             float seg_len=max(seg_end-t_cur,0.0);
 
-            if(cell.y>=0.0 && cell.y<n_layers_y && seg_len>0.5) {
+            if(cell.y>=0.0 && cell.y<n_layers_y && seg_len>0.25) {
+                float t_mid=0.5*(t_cur+seg_end);
+                float horiz_mid=length(rd.xz)*t_mid;
+                float dist_smooth=smoothstep(0.24,0.80,horiz_mid/max_ext)*0.72;
+
                 float h_cell=clamp((cell.y+0.5)/max(n_layers_y,1.0),0.0,1.0);
                 vec3 cell_center=(cell+0.5)*vox_size;
-                vec3 q_cell=cloud_vox_anchor+cell_center*inv_scale;
-                float dens_v=eval_voxel_cloud_field(q_cell,h_cell);
+                vec3 p_mid=cloud_vox_eye+rd*t_mid;
+                float h_cont=clamp((p_mid.y-(cloud_vox_eye.y+dy_bot))/slab_h,0.0,1.0);
+                vec3 q_cell=cloud_vox_anchor+mix(cell_center,p_mid,dist_smooth)*inv_scale;
+                float h_eval=mix(h_cell,h_cont,dist_smooth);
+                float dens_v=eval_voxel_cloud_field(q_cell,h_eval);
 
                 float terr_w=1.0;
                 if(has_terrain_hit) {
-                    float cd=t_scene-0.5*(t_cur+seg_end);
-                    terr_w=(cd<=0.0)?terrain_fog_tail:mix(smoothstep(0.0,120.0,cd),1.0,terrain_fog_tail);
+                    float cd=t_scene-t_mid;
+                    terr_w=(cd<=0.0)?terrain_fog_tail:mix(smoothstep(0.0,140.0,cd),1.0,terrain_fog_tail);
                 }
                 dens_v*=terr_w;
+                float eff_dens=smoothstep(0.02,0.56,dens_v);
 
-                if(dens_v>0.015) {
-                    // Stationary voxel opacity smoothly fades in & out as the cloud field passes through it:
-                    float path_norm=clamp(seg_len/260.0,0.22,1.35);
-                    float vox_alpha=clamp(smoothstep(0.015,0.52,dens_v)*0.78*path_norm,0.0,0.92);
+                if(eff_dens>0.004) {
+                    // Exact Beer-Lambert optical attenuation proportional to true segment length:
+                    // eliminates diagonal/concentric grid-plane streaks on grazing corner intersections!
+                    float vox_alpha=clamp(1.0-exp(-eff_dens*(seg_len*(1.0/195.0))),0.0,0.94);
 
-                    // Check stationary neighbor voxel above for soft translucent cloud roof occlusion:
-                    float up_h=clamp((cell.y+1.5)/max(n_layers_y,1.0),0.0,1.0);
+                    // Check neighbor voxel above for soft translucent cloud roof occlusion:
+                    float up_h=clamp(h_eval+240.0/slab_h,0.0,1.0);
                     float up_dens=(cell.y+1.0<n_layers_y)
                         ?eval_voxel_cloud_field(q_cell+vec3(0.0,240.0*inv_scale,0.0),up_h):0.0;
-                    float sun_occ=1.0-0.24*smoothstep(0.08,0.62,up_dens);
+                    float sun_occ=1.0-0.22*smoothstep(0.08,0.62,up_dens);
 
-                    // Crisp cubic voxel face shading (+Y bright top, +-X/+-Z directional sides, -Y luminous silver base):
-                    float face_dir=0.86;
-                    if(face_n.y>0.5) face_dir=1.04;
-                    else if(face_n.y<-0.5) face_dir=0.78;
-                    else if(abs(face_n.x)>0.5) face_dir=0.92;
-                    else face_dir=0.86;
-                    float n_sun=max(dot(face_n,cloud_sun_dir),0.0)*0.18;
-                    float shade_t=clamp((0.68+0.34*h_cell+n_sun)*face_dir*sun_occ,0.44,1.06);
+                    // Apply sculpted cubic face bevel ONLY on exterior air->cloud shell transitions,
+                    // keeping cloud interiors smoothly unified without internal venetian-blind walls!
+                    float boundary_w=clamp((eff_dens-prev_dens*0.92)*3.4,0.0,1.0)*(1.0-dist_smooth*0.75);
+                    float raw_face=0.92;
+                    if(face_n.y>0.5) raw_face=1.03;
+                    else if(face_n.y<-0.5) raw_face=0.84;
+                    else if(abs(face_n.x)>0.5) raw_face=0.95;
+                    else raw_face=0.90;
+                    float face_dir=mix(0.95,raw_face,boundary_w);
+                    float n_sun=max(dot(face_n,cloud_sun_dir),0.0)*0.15*boundary_w;
+                    float shade_t=clamp((0.70+0.32*h_eval+n_sun+phase_v)*face_dir*sun_occ,0.46,1.06);
 
                     vec3 vox_col=mix(cloud_shade_color,cloud_lit_color,clamp(shade_t,0.0,1.0));
-                    if(shade_t>1.0) vox_col+=cloud_lit_color*(shade_t-1.0)*0.35;
+                    if(shade_t>1.0) vox_col+=cloud_lit_color*(shade_t-1.0)*0.32;
 
                     float w_v=trans_v*vox_alpha;
                     accum_v+=vox_col*w_v;
-                    avg_h_v+=length(rd.xz)*(0.5*(t_cur+seg_end))*w_v;
+                    avg_h_v+=horiz_mid*w_v;
                     w_sum_v+=w_v;
                     trans_v*=(1.0-vox_alpha);
                 }
+                prev_dens=eff_dens;
+            } else if(seg_len>0.25) {
+                prev_dens=0.0;
             }
 
             t_cur=t_next;

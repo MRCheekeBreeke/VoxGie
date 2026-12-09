@@ -71,6 +71,25 @@ int realistic_chunk_max_surf_y(std::int64_t cx, std::int64_t cz, std::uint64_t s
 int realistic_chunk_min_ground_y(std::int64_t cx, std::int64_t cz, std::uint64_t seed = 0) noexcept;
 void realistic_region_vertical_bounds(std::int64_t min_x, std::int64_t min_z, int span,
                                       std::uint64_t seed, int& out_min_y, int& out_max_y) noexcept;
+bool realistic_box_may_have_cave(std::int64_t wx0, std::int64_t wy0, std::int64_t wz0,
+                                 std::int64_t span_xz, std::int64_t span_y,
+                                 std::uint64_t seed = 0) noexcept;
+struct RealisticLodCaveGrid {
+    float lat[5][5][5]{};
+    float max_void = -48.0f;
+    std::int64_t base_wx = 0, base_wy = 0, base_wz = 0;
+    double inv_step = 1.0;
+    std::uint64_t seed = 0;
+    std::uint64_t sm = 0;
+};
+void init_realistic_lod_cave_grid(RealisticLodCaveGrid& grid,
+                                  Vec3 origin, std::int64_t s,
+                                  std::uint64_t seed = 0) noexcept;
+Voxel eval_realistic_lod_cave_voxel(const RealisticLodCaveGrid& grid,
+                                    const EarthColumn& col,
+                                    std::int64_t wx, std::int64_t wy, std::int64_t wz,
+                                    Voxel base_solid,
+                                    double atten_bias = 0.0) noexcept;
 void generate_realistic_chunk(Vec3 chunk_coord, std::uint64_t seed, Chunk& out);
 Voxel sample_realistic_world_voxel(Vec3 p, std::uint64_t seed = 0);
 

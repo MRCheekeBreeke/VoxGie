@@ -2011,15 +2011,22 @@ public:
         const bool eye_underwater=(sample(cache,Vec3{eye_ix,eye_iy,eye_iz},false)==water);
 
         // Subterranean cave enclosure & natural dark adaptation:
-        // Eliminates blue sky clear/fog glow inside caves while smoothly adapting ambient vision!
+        // Eliminates blue sky clear/fog glow inside caves (including cathedral halls >42 voxels tall!)
+        // while smoothly adapting ambient vision!
         double target_cave_enclosure=0.0;
         if(use_unified_fog && !eye_underwater) {
             int rock_roof_hits=0;
-            for(int dy=1;dy<=42;++dy) {
+            for(int dy=1;dy<=96;dy+=(dy<32?1:4)) {
                 const Voxel rv=material_of(sample(cache,Vec3{eye_ix,eye_iy+dy,eye_iz},false));
                 if(rv!=air && rv!=water && !is_foliage(rv)) {
                     ++rock_roof_hits;
                     if(rock_roof_hits>=3)break;
+                }
+            }
+            if(rock_roof_hits<2 && (terrain_version==TerrainVersion::realistic || terrain_version==TerrainVersion::biomes)) {
+                const auto ecol=sample_earth_column_fast(terrain_version,eye_ix,eye_iz,world_seed);
+                if(eye_iy<std::int64_t(ecol.ground_y)-10) {
+                    rock_roof_hits=3;
                 }
             }
             if(rock_roof_hits>=2) {
@@ -2054,13 +2061,24 @@ public:
             smooth_cave_enclosure_+=(target_cave_enclosure-smooth_cave_enclosure_)*adapt_alpha;
             smooth_cave_enclosure_=std::clamp(smooth_cave_enclosure_,0.0,1.0);
         }
-        const float cave_f=fullbright_ ? 0.0f : float(smooth_cave_enclosure_);
-        if(cave_f>0.001f) {
-            constexpr float cave_bg_r=0.007f, cave_bg_g=0.008f, cave_bg_b=0.011f;
-            sky_r=sky_r+(cave_bg_r-sky_r)*cave_f;
-            sky_g=sky_g+(cave_bg_g-sky_g)*cave_f;
-            sky_b=sky_b+(cave_bg_b-sky_b)*cave_f;
-            amb_floor=amb_floor+(0.022f-amb_floor)*cave_f;
+        const float raw_cave_f=float(smooth_cave_enclosure_);
+        const float cave_f=fullbright_ ? 0.0f : raw_cave_f;
+        if(raw_cave_f>0.001f) {
+            if(fullbright_) {
+                // In fullbright subterranean inspection, keep 100% wall brightness while replacing bright blue
+                // daytime sky fog with neutral deep-slate cavern atmosphere so vast cave halls read cleanly:
+                constexpr float fb_cave_r=0.085f, fb_cave_g=0.095f, fb_cave_b=0.125f;
+                const float fb_mix=raw_cave_f*0.88f;
+                sky_r=sky_r+(fb_cave_r-sky_r)*fb_mix;
+                sky_g=sky_g+(fb_cave_g-sky_g)*fb_mix;
+                sky_b=sky_b+(fb_cave_b-sky_b)*fb_mix;
+            } else {
+                constexpr float cave_bg_r=0.007f, cave_bg_g=0.008f, cave_bg_b=0.011f;
+                sky_r=sky_r+(cave_bg_r-sky_r)*raw_cave_f;
+                sky_g=sky_g+(cave_bg_g-sky_g)*raw_cave_f;
+                sky_b=sky_b+(cave_bg_b-sky_b)*raw_cave_f;
+                amb_floor=amb_floor+(0.022f-amb_floor)*raw_cave_f;
+            }
         }
         if(fullbright_) {
             amb_floor=1.0f;
@@ -2934,7 +2952,7 @@ public:
 
         // Pass 3: Volumetric 3D / 2D / Static-Voxel clouds AFTER opaque terrain, players, AND water surface so scene_depth_texture_
         // contains both mountain slopes and lakes/rivers — water never bleeds through clouds from above!
-        if(cloud_mode_>0 && use_unified_fog && cloud_program_ && !eye_underwater && cave_f<0.88f) {
+        if(cloud_mode_>0 && use_unified_fog && cloud_program_ && !eye_underwater && raw_cave_f<0.88f) {
             glDisable_(GL_FOG);
             glDepthMask_(GL_FALSE);
             struct CloudDeckSpec {

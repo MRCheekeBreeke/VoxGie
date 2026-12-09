@@ -567,7 +567,7 @@ int main(int argc, char** argv) {
         // Verify early-out on deep stone & high sky cells (even across 3D +-Y border seams!) and cached determinism:
         CHECK(build_lod_mesh(TerrainVersion::biomes, 2, {0, -40, 0}, 0x0FFFu, nullptr).empty());
         CHECK(build_lod_mesh(TerrainVersion::biomes, 2, {0, 40, 0}, 0x0FFFu, nullptr).empty());
-        CHECK(build_lod_mesh(TerrainVersion::realistic, 2, {0, -80, 0}, 0x0FFFu, nullptr, 12345ULL).empty());
+        CHECK(build_lod_mesh(TerrainVersion::realistic, 2, {0, -160, 0}, 0x0FFFu, nullptr, 12345ULL).empty());
         CHECK(build_lod_mesh(TerrainVersion::realistic, 2, {0, 1600, 0}, 0x0FFFu, nullptr, 12345ULL).empty());
         const auto m_first = build_lod_mesh(TerrainVersion::realistic, 2, {1, 0, -1}, 0x0CF3u, nullptr, 12345ULL);
         const auto m_second = build_lod_mesh(TerrainVersion::realistic, 2, {1, 0, -1}, 0x0CF3u, nullptr, 12345ULL);
@@ -744,6 +744,102 @@ int main(int argc, char** argv) {
                 }
             }
             CHECK(saw_shaded_lod_cave_portal);
+        }
+
+        // 6. Regression for vast interior 3D LOD caverns (LOD 1 & LOD 2 open halls, floor/ceiling relief, no blind wall):
+        {
+            constexpr std::uint64_t cave_seed = 4603899938602067733ULL;
+            const Vec3 player_chunk{fdiv_i64(-10994, 16), fdiv_i64(8947, 16), fdiv_i64(25464, 16)};
+            const auto layout_cave = LodLayout::compute(player_chunk, 12, 128);
+            const auto l2_targets = build_lod_level_targets(layout_cave, 2, TerrainVersion::realistic, nullptr, cave_seed);
+            int l2_sub_cave_cells = 0;
+            int l2_floor_quads = 0;
+            int l2_ceiling_quads = 0;
+            for (const auto& t : l2_targets) {
+                std::int64_t c_ly0 = 0, c_ly1 = 0;
+                lod_column_vertical_bounds(TerrainVersion::realistic, 2, t.cell.coord.x, t.cell.coord.z, c_ly0, c_ly1, cave_seed);
+                if (t.cell.coord.y >= c_ly0 - 1) continue;
+                const auto qlist = build_lod_mesh(TerrainVersion::realistic, 2, t.cell.coord, t.border_mask, nullptr, cave_seed);
+                if (qlist.empty()) continue;
+                ++l2_sub_cave_cells;
+                for (const auto& q : qlist) {
+                    CHECK((q.light_key & lod_seam_skirt_flag) == 0u);
+                    CHECK((q.light_key & 15u) <= 2u);
+                    if (q.axis == 1 && q.direction > 0) ++l2_floor_quads;
+                    if (q.axis == 1 && q.direction < 0) ++l2_ceiling_quads;
+                }
+            }
+            CHECK(l2_sub_cave_cells > 0);
+            CHECK(l2_floor_quads > 0 && l2_ceiling_quads > 0);
+        }
+
+        // 7. Regression for exact water & frozen lake ice elevation parity across LOD 1..5 + LOD biome ecotone dithering:
+        {
+            constexpr std::uint64_t ecotone_seed = 17997323521811480393ULL;
+            std::unordered_set<Voxel> lod2_surf_mats;
+            const std::int64_t lx0 = fdiv_i64(275, 64), lz0 = fdiv_i64(-256, 64);
+            for (int dz = -2; dz <= 2; ++dz) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    std::int64_t ly0 = 0, ly1 = 0;
+                    lod_column_vertical_bounds(TerrainVersion::realistic, 2, lx0 + dx, lz0 + dz, ly0, ly1, ecotone_seed);
+                    for (std::int64_t ly = ly0; ly <= ly1; ++ly) {
+                        const auto mq = build_lod_mesh(TerrainVersion::realistic, 2, {lx0 + dx, ly, lz0 + dz}, 0u, nullptr, ecotone_seed);
+                        for (const auto& q : mq) {
+                            if (q.axis == 1 && q.direction > 0 &&
+                                (q.material == grass || q.material == snow || q.material == gravel ||
+                                 q.material == podzol || q.material == peat || q.material == moss ||
+                                 q.material == stone || q.material == dirt || q.material == loam || q.material == sand)) {
+                                lod2_surf_mats.insert(q.material);
+                            }
+                        }
+                    }
+                }
+            }
+            CHECK(lod2_surf_mats.size() >= 2u);
+
+            // Scan for an ocean/lake column and a frozen water column to verify exact Y = water_y + 1 parity across LOD rings:
+            constexpr std::uint64_t water_seed = 15542106996461110056ULL;
+            bool checked_liquid_parity = false;
+            bool checked_frozen_ice_lod = false;
+            for (int step = -40; step <= 40 && (!checked_liquid_parity || !checked_frozen_ice_lod); ++step) {
+                const std::int64_t wx = std::int64_t(step) * 512 + 256;
+                for (int zstep = -40; zstep <= 40 && (!checked_liquid_parity || !checked_frozen_ice_lod); ++zstep) {
+                    const std::int64_t wz = std::int64_t(zstep) * 512 + 256;
+                    const auto col = sample_realistic_column(wx, wz, water_seed);
+                    if (col.water_y <= col.ground_y + 4) continue;
+                    const bool is_frozen = ((col.flags & 64u) != 0u);
+                    if (is_frozen && checked_frozen_ice_lod) continue;
+                    if (!is_frozen && checked_liquid_parity) continue;
+
+                    // Verify neighboring samples agree on flat lake/sea level:
+                    const auto col_b = sample_realistic_column(wx + 24, wz + 24, water_seed);
+                    if (col_b.water_y != col.water_y || col_b.water_y <= col_b.ground_y + 4) continue;
+                    if (((col_b.flags & 64u) != 0u) != is_frozen) continue;
+
+                    for (int lv = 1; lv <= 4; ++lv) {
+                        const std::int64_t s = std::int64_t{1} << lv;
+                        const std::int64_t cw = 16 * s;
+                        const Vec3 lc{fdiv_i64(wx, cw), fdiv_i64(col.water_y, cw), fdiv_i64(wz, cw)};
+                        const auto mq = build_lod_mesh(TerrainVersion::realistic, lv, lc, 0u, nullptr, water_seed);
+                        bool found_surf = false;
+                        for (const auto& q : mq) {
+                            if (q.axis == 1 && q.direction > 0 && (q.material == water || q.material == ice)) {
+                                const std::int64_t world_qy = lc.y * cw + q.corners[0].y;
+                                if (world_qy == std::int64_t(col.water_y) + 1) {
+                                    found_surf = true;
+                                    if (is_frozen) CHECK(q.material == ice);
+                                    else CHECK(q.material == water);
+                                }
+                            }
+                        }
+                        CHECK(found_surf);
+                    }
+                    if (is_frozen) checked_frozen_ice_lod = true;
+                    else checked_liquid_parity = true;
+                }
+            }
+            CHECK(checked_liquid_parity);
+            CHECK(checked_frozen_ice_lod);
         }
     }
 
