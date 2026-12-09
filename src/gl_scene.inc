@@ -959,7 +959,7 @@ public:
         : window_(window),
           worker_(async_mesh?std::make_unique<TerrainMeshWorker<Vertex>>(
               encode_mesh,
-              async_queue_limit>TerrainMeshWorker<Vertex>::default_limit?TerrainMeshWorker<Vertex>::recommended_threads():1,
+              TerrainMeshWorker<Vertex>::recommended_threads(),
               async_queue_limit,
               encode_smooth_mesh):nullptr),
           entity_worker_(async_mesh?std::make_unique<EntityMeshWorker<Vertex>>(encode_entity,encode_smooth_entity):nullptr),
