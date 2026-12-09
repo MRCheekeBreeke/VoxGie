@@ -841,8 +841,59 @@ int main(int argc, char** argv) {
             CHECK(checked_liquid_parity);
             CHECK(checked_frozen_ice_lod);
         }
+
+        // 8. Regression for exact border_mask parity, surface-priority ordering, and smooth LOD meshing:
+        {
+            constexpr std::uint64_t surf_seed = 777123456789ULL;
+            // Player high above any mountain peak (chunk Y = 25 => world Y ~ 408):
+            const auto surf_layout = LodLayout::compute(Vec3{0, 25, 0}, 8, 64);
+            for (int lv = 1; lv <= surf_layout.max_level; ++lv) {
+                const auto tgts = build_lod_level_targets(surf_layout, lv, TerrainVersion::realistic, nullptr, surf_seed);
+                for (const auto& t : tgts) {
+                    // Crucial invariant: target border_mask MUST equal layout.border_mask so GLScene never rejects completed LOD meshes!
+                    CHECK(t.border_mask == surf_layout.border_mask(lv, t.cell.coord));
+                    std::int64_t c_ly0 = 0, c_ly1 = 0;
+                    lod_column_vertical_bounds(TerrainVersion::realistic, lv, t.cell.coord.x, t.cell.coord.z, c_ly0, c_ly1, surf_seed);
+                    if (t.cell.coord.y >= c_ly0) {
+                        CHECK(!t.subterranean);
+                    }
+                }
+            }
+
+            // Smooth LOD mesh + LodMeshWorker smooth_geometry signature isolation:
+            const Vec3 test_lc{1, 1, 1};
+            const auto bmask = surf_layout.border_mask(2, test_lc);
+            const auto smooth_lod = build_lod_mesh_smooth(TerrainVersion::realistic, 2, test_lc, bmask, nullptr, surf_seed);
+            CHECK(!smooth_lod.empty());
+            for (const auto& q : smooth_lod) {
+                for (const auto& v : q.verts) {
+                    const float nl = std::sqrt(v.nx * v.nx + v.ny * v.ny + v.nz * v.nz);
+                    CHECK(std::abs(nl - 1.0f) < 2e-3f);
+                    CHECK(v.ao >= 0.25f && v.ao <= 1.001f);
+                }
+            }
+
+            LodMeshWorker<int> worker(
+                [](const std::vector<MeshQuad>& qs) { return std::vector<int>(qs.size() * 6, 1); },
+                2,
+                [](const std::vector<SmoothQuad>& qs) { return std::vector<int>(qs.size() * 6, 2); }
+            );
+            const LodCell wcell{2, test_lc};
+            const LodMeshWorker<int>::Signature sig_cubic{TerrainVersion::realistic, bmask, 0u, surf_seed, false};
+            const LodMeshWorker<int>::Signature sig_smooth{TerrainVersion::realistic, bmask, 0u, surf_seed, true};
+            CHECK(sig_cubic != sig_smooth);
+            CHECK(worker.submit(wcell, sig_smooth, nullptr));
+            LodMeshWorker<int>::Result wres{};
+            bool got_res = false;
+            for (int spin = 0; spin < 200 && !(got_res = worker.pop(wres)); ++spin) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            CHECK(got_res);
+            CHECK(wres.signature == sig_smooth);
+            CHECK(wres.vertices.size() == smooth_lod.size() * 6 && !wres.vertices.empty() && wres.vertices[0] == 2);
+        }
     }
 
-    std::cout << "3D LOD octree layout (including X2 L7), tree summaries, meshes, skirts, edits and worker verified\n";
+    std::cout << "3D LOD octree layout (including X2 L7), tree summaries, smooth LOD meshes, skirts, edits and worker verified\n";
     return 0;
 }

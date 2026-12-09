@@ -88,6 +88,7 @@ struct LodTarget {
     LodCell cell;
     std::uint16_t border_mask = 0;
     float approx_horiz_dist = 0.0f;
+    bool subterranean = false;
 };
 
 // Immutable snapshot of modified (revision > 0) chunks observed by the client,
@@ -134,6 +135,11 @@ std::vector<MeshQuad> build_lod_mesh(TerrainVersion version, int level, Vec3 lod
                                      const LodEditSnapshot* edits = nullptr,
                                      std::uint64_t world_seed = 0);
 
+std::vector<SmoothQuad> build_lod_mesh_smooth(TerrainVersion version, int level, Vec3 lod_coord,
+                                              std::uint16_t border_mask = 0,
+                                              const LodEditSnapshot* edits = nullptr,
+                                              std::uint64_t world_seed = 0);
+
 // Dedicated background worker pool for distant LOD rings so native chunk meshing
 // on TerrainMeshWorker is never delayed by horizon generation.
 template<class Vertex>
@@ -144,6 +150,7 @@ public:
         std::uint16_t border_mask = 0;
         std::uint64_t edit_sig = 0;
         std::uint64_t world_seed = 0;
+        bool smooth_geometry = false;
         bool operator==(const Signature&) const = default;
     };
     struct Result {
@@ -152,7 +159,7 @@ public:
         std::vector<Vertex> vertices;
         std::exception_ptr error;
     };
-    static constexpr std::size_t limit = 768;
+    static constexpr std::size_t limit = 1024;
 private:
     struct Job {
         LodCell cell{};
@@ -166,6 +173,7 @@ private:
     std::unordered_set<LodCell, LodCellHash> pending_;
     bool stopping_ = false;
     std::function<std::vector<Vertex>(const std::vector<MeshQuad>&)> encode_;
+    std::function<std::vector<Vertex>(const std::vector<SmoothQuad>&)> encode_smooth_;
     std::vector<std::thread> threads_;
 
     void run() {
@@ -180,10 +188,17 @@ private:
             }
             Result result{job.cell, job.signature, {}, {}};
             try {
-                auto faces = build_lod_mesh(job.signature.version, job.cell.level, job.cell.coord,
-                                            job.signature.border_mask, job.edits.get(),
-                                            job.signature.world_seed);
-                result.vertices = encode_(faces);
+                if (job.signature.smooth_geometry && encode_smooth_) {
+                    auto sfaces = build_lod_mesh_smooth(job.signature.version, job.cell.level, job.cell.coord,
+                                                        job.signature.border_mask, job.edits.get(),
+                                                        job.signature.world_seed);
+                    result.vertices = encode_smooth_(sfaces);
+                } else {
+                    auto faces = build_lod_mesh(job.signature.version, job.cell.level, job.cell.coord,
+                                                job.signature.border_mask, job.edits.get(),
+                                                job.signature.world_seed);
+                    result.vertices = encode_(faces);
+                }
             } catch (...) {
                 result.error = std::current_exception();
             }
@@ -196,11 +211,12 @@ private:
     }
 public:
     explicit LodMeshWorker(std::function<std::vector<Vertex>(const std::vector<MeshQuad>&)> encode,
-                           std::size_t worker_count = 0)
-        : encode_(std::move(encode)) {
+                           std::size_t worker_count = 0,
+                           std::function<std::vector<Vertex>(const std::vector<SmoothQuad>&)> encode_smooth = {})
+        : encode_(std::move(encode)), encode_smooth_(std::move(encode_smooth)) {
         if (worker_count == 0) {
             const unsigned hw = std::thread::hardware_concurrency();
-            worker_count = hw >= 14 ? 8 : (hw >= 10 ? 6 : (hw >= 6 ? 4 : (hw >= 4 ? 3 : 2)));
+            worker_count = hw >= 14 ? 10 : (hw >= 10 ? 8 : (hw >= 6 ? 5 : (hw >= 4 ? 4 : 3)));
         }
         threads_.reserve(worker_count);
         try {
@@ -275,11 +291,11 @@ public:
         return jobs_.empty() && ready_.empty() && pending_.empty();
     }
     void discard_stale(const LodLayout& layout, TerrainVersion version, const LodEditSnapshot* edits,
-                       std::uint64_t world_seed = 0) {
+                       std::uint64_t world_seed = 0, bool smooth_geometry = false) {
         std::lock_guard lock(mutex_);
         auto valid = [&](const LodCell& cell, const Signature& sig) noexcept {
             if (!layout.contains_lod_cell(cell)) return false;
-            if (sig.version != version || sig.world_seed != world_seed) return false;
+            if (sig.version != version || sig.world_seed != world_seed || sig.smooth_geometry != smooth_geometry) return false;
             if (sig.border_mask != layout.border_mask(cell.level, cell.coord)) return false;
             const std::uint64_t expected_edit = edits ? edits->region_signature(cell) : 0;
             return sig.edit_sig == expected_edit;

@@ -19,6 +19,7 @@ with tempfile.TemporaryDirectory() as d:
     assert 'log_categories 29' in cfg_lines, cfg_lines
     assert any(line.startswith('bind_alt_forward ') and int(line.split()[1]) > (1 << 25) for line in cfg_lines), cfg_lines
     run('--experimental-smoke')
-    assert 'lod_distant_x2 1' in (p/'settings').read_text().splitlines()
+    exp_cfg = set((p/'settings').read_text().splitlines())
+    assert 'lod_distant_x2 1' in exp_cfg and 'no_sharp_cubes 1' in exp_cfg, exp_cfg
     assert b'LOADING READY 36/36' in run('--loading-smoke')
     print('Main menu settings/video/sounds/language/controls/logging/experimental/solo and loading stages passed')

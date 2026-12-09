@@ -919,10 +919,11 @@ class Network {
 
             // Fast batched in-process chunk streaming & immediate multi-chunk edit reconciliation:
             if (local_ && entity_mode && local_->batch_supported()) {
+                const std::size_t target_batch_cap = (chunks.size() < 64) ? 48u : ((chunks.size() < 512) ? 128u : 256u);
                 LocalChunkBatchRequest batch_req;
-                batch_req.items.reserve(editing ? edit_sync_chunks.size() : 128);
+                batch_req.items.reserve(editing ? edit_sync_chunks.size() : target_batch_cap);
                 std::unordered_set<Vec3,Vec3Hash> batch_sky_cols;
-                batch_sky_cols.reserve(editing ? edit_sync_chunks.size() : 128);
+                batch_sky_cols.reserve(editing ? edit_sync_chunks.size() : target_batch_cap);
                 if (editing) {
                     for(Vec3 ec:edit_sync_chunks) {
                         const Vec3 skey{ec.x,0,ec.z};
@@ -931,9 +932,9 @@ class Network {
                     }
                 } else {
                     std::vector<Vec3> batch_coords;
-                    batch_coords.reserve(128);
+                    batch_coords.reserve(target_batch_cap);
                     batch_coords.push_back(target);
-                    while(batch_coords.size()<128) {
+                    while(batch_coords.size()<target_batch_cap) {
                         if((batch_coords.size()&31u)==0u) {
                             bool urgent_interrupt=false;
                             {

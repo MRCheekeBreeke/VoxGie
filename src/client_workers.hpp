@@ -137,37 +137,67 @@ std::vector<MeshQuad> build_terrain_mesh(const Cache& cache,Vec3 c) {
         true,
         [&](Vec3 p){return lighting.key(p);});
 }
+std::vector<SmoothQuad> build_terrain_mesh_smooth(const Cache& cache,Vec3 c) {
+    auto current=cache.get(c);if(!current || current->empty)return {};
+    auto neighborhood=cache.neighborhood(c);
+    if(current->is_fully_opaque_solid()) {
+        bool enclosed=true;
+        for(std::size_t idx:std::array<std::size_t,6>{12,14,4,22,10,16}) {
+            auto n=neighborhood.chunks[idx];if(!n || !n->is_fully_opaque_solid()) {enclosed=false;break;}
+        }
+        if(enclosed)return {};
+    }
+    auto lights=cache.light_chunk(c,&neighborhood.chunks);
+    MeshLighting lighting(cache,c,*lights,neighborhood);
+    return mesh_chunk_smooth(current->blocks,
+        [&](Vec3 p)->Voxel {
+            const int lx=int(p.x)+16,ly=int(p.y)+16,lz=int(p.z)+16;
+            auto* chunk=neighborhood.chunks[(lx>>4)+3*((lz>>4)+3*(ly>>4))];
+            return chunk?chunk->blocks[index(lx&15,ly&15,lz&15)]:Voxel(air);
+        },
+        [&](Vec3 p){return lighting.key(p);});
+}
 template<class Vertex> class TerrainMeshWorker {
 public:
     using Signature=std::array<std::uint64_t,36>;
-    struct Result {Vec3 coord;Signature signature;std::vector<Vertex> vertices;std::exception_ptr error;};
+    struct Result {Vec3 coord;Signature signature;std::vector<Vertex> vertices;std::exception_ptr error;bool smooth=false;};
     static constexpr std::size_t default_limit=8;
     static std::size_t recommended_threads() noexcept {
         const unsigned hc=std::thread::hardware_concurrency();
-        return std::clamp<unsigned>(hc>1 ? hc-1 : 2u, 3u, 8u);
+        return std::clamp<unsigned>(hc>1 ? hc-1 : 2u, 4u, 10u);
     }
 private:
-    struct Job {Vec3 coord;Signature signature;std::shared_ptr<const Cache> snapshot;};
+    struct Job {Vec3 coord;Signature signature;std::shared_ptr<const Cache> snapshot;bool smooth=false;};
     std::size_t limit_=default_limit;
     std::mutex mutex_;std::condition_variable wake_;std::deque<Job> jobs_;std::deque<Result> ready_;
-    std::unordered_set<Vec3,Vec3Hash> pending_;bool stopping_=false;
+    std::unordered_set<Vec3,Vec3Hash> pending_;bool stopping_=false;bool smooth_mode_=false;
     std::function<std::vector<Vertex>(const std::vector<MeshQuad>&)> encode_;
+    std::function<std::vector<Vertex>(const std::vector<SmoothQuad>&)> encode_smooth_;
     std::vector<std::thread> threads_;
     void run() {
         for(;;) {
             Job job;
             {std::unique_lock lock(mutex_);wake_.wait(lock,[&]{return stopping_ || !jobs_.empty();});
              if(stopping_)return;job=std::move(jobs_.front());jobs_.pop_front();}
-            Result result{job.coord,job.signature,{},{}};
-            try {auto faces=build_terrain_mesh(*job.snapshot,job.coord);result.vertices=encode_(faces);}catch(...) {result.error=std::current_exception();}
+            Result result{job.coord,job.signature,{},{},job.smooth};
+            try {
+                if(job.smooth && encode_smooth_) {
+                    auto sfaces=build_terrain_mesh_smooth(*job.snapshot,job.coord);
+                    result.vertices=encode_smooth_(sfaces);
+                } else {
+                    auto faces=build_terrain_mesh(*job.snapshot,job.coord);
+                    result.vertices=encode_(faces);
+                }
+            } catch(...) {result.error=std::current_exception();}
             {std::lock_guard lock(mutex_);if(stopping_)return;ready_.push_back(std::move(result));}
         }
     }
 public:
     explicit TerrainMeshWorker(std::function<std::vector<Vertex>(const std::vector<MeshQuad>&)> encode,
                                std::size_t thread_count=1,
-                               std::size_t queue_limit=default_limit)
-        : limit_(std::max<std::size_t>(1,queue_limit)), encode_(std::move(encode)) {
+                               std::size_t queue_limit=default_limit,
+                               std::function<std::vector<Vertex>(const std::vector<SmoothQuad>&)> encode_smooth={})
+        : limit_(std::max<std::size_t>(1,queue_limit)), encode_(std::move(encode)), encode_smooth_(std::move(encode_smooth)) {
         const std::size_t n=std::max<std::size_t>(1,thread_count);
         threads_.reserve(n);
         try {
@@ -186,6 +216,14 @@ public:
     }
     std::size_t worker_count() const noexcept { return threads_.size(); }
     std::size_t queue_limit() const noexcept { return limit_; }
+    void set_smooth_mode(bool on) {
+        std::lock_guard lock(mutex_);
+        if(smooth_mode_==on)return;
+        smooth_mode_=on;
+        jobs_.clear();
+        ready_.clear();
+        pending_.clear();
+    }
     bool submit(Vec3 c,Signature sig,std::shared_ptr<const Cache> snapshot,bool* full_out=nullptr) {
         {
             std::lock_guard lock(mutex_);
@@ -194,7 +232,7 @@ public:
                 return false;
             }
             auto [it,inserted]=pending_.insert(c);(void)inserted;
-            try {jobs_.push_back({c,sig,std::move(snapshot)});}
+            try {jobs_.push_back({c,sig,std::move(snapshot),smooth_mode_});}
             catch(...) {pending_.erase(it);if(full_out)*full_out=pending_.size()>=limit_;throw;}
             if(full_out)*full_out=pending_.size()>=limit_;
         }
@@ -239,35 +277,58 @@ public:
 // Geometry and revisions are immutable; poses are applied on the render thread.
 template<class Vertex> class EntityMeshWorker {
 public:
-    struct Result {std::uint64_t id=0,revision=0;Vec3 anchor{};std::vector<Vertex> vertices;std::exception_ptr error;};
+    struct Result {std::uint64_t id=0,revision=0;Vec3 anchor{};std::vector<Vertex> vertices;std::exception_ptr error;bool smooth=false;};
 private:
     static constexpr std::size_t limit=4;
+    struct Job {std::shared_ptr<const EntityReplica> entity;bool smooth=false;};
     std::mutex mutex_;std::condition_variable wake_;
-    std::deque<std::shared_ptr<const EntityReplica>> jobs_;std::deque<Result> ready_;
-    std::unordered_set<std::uint64_t> pending_;bool stopping_=false;
-    std::function<std::vector<Vertex>(const EntityMesh&)> encode_;std::thread thread_;
+    std::deque<Job> jobs_;std::deque<Result> ready_;
+    std::unordered_set<std::uint64_t> pending_;bool stopping_=false;bool smooth_mode_=false;
+    std::function<std::vector<Vertex>(const EntityMesh&)> encode_;
+    std::function<std::vector<Vertex>(const SmoothEntityMesh&)> encode_smooth_;
+    std::thread thread_;
     void run() {
         for(;;) {
-            std::shared_ptr<const EntityReplica> entity;
+            Job job;
             {std::unique_lock lock(mutex_);wake_.wait(lock,[&]{return stopping_ || !jobs_.empty();});
-             if(stopping_)return;entity=std::move(jobs_.front());jobs_.pop_front();}
-            Result result;result.id=entity->id();result.revision=entity->revision();
-            try {auto mesh=mesh_entity_merged(*entity);result.anchor=mesh.anchor;result.vertices=encode_(mesh);}catch(...) {result.error=std::current_exception();}
+             if(stopping_)return;job=std::move(jobs_.front());jobs_.pop_front();}
+            Result result;result.id=job.entity->id();result.revision=job.entity->revision();result.smooth=job.smooth;
+            try {
+                if(job.smooth && encode_smooth_) {
+                    auto smesh=mesh_entity_smooth(*job.entity);
+                    result.anchor=smesh.anchor;
+                    result.vertices=encode_smooth_(smesh);
+                } else {
+                    auto mesh=mesh_entity_merged(*job.entity);
+                    result.anchor=mesh.anchor;
+                    result.vertices=encode_(mesh);
+                }
+            } catch(...) {result.error=std::current_exception();}
             {std::lock_guard lock(mutex_);if(stopping_)return;ready_.push_back(std::move(result));}
         }
     }
 public:
-    explicit EntityMeshWorker(std::function<std::vector<Vertex>(const EntityMesh&)> encode):encode_(std::move(encode)),thread_(&EntityMeshWorker::run,this) {}
+    explicit EntityMeshWorker(std::function<std::vector<Vertex>(const EntityMesh&)> encode,
+                              std::function<std::vector<Vertex>(const SmoothEntityMesh&)> encode_smooth={})
+        :encode_(std::move(encode)),encode_smooth_(std::move(encode_smooth)),thread_(&EntityMeshWorker::run,this) {}
     ~EntityMeshWorker() {{std::lock_guard lock(mutex_);stopping_=true;jobs_.clear();}wake_.notify_one();thread_.join();}
+    void set_smooth_mode(bool on) {
+        std::lock_guard lock(mutex_);
+        if(smooth_mode_==on)return;
+        smooth_mode_=on;
+        jobs_.clear();
+        ready_.clear();
+        pending_.clear();
+    }
     bool submit(std::shared_ptr<const EntityReplica> e) {
         std::lock_guard lock(mutex_);if(pending_.size()>=limit || pending_.contains(e->id()))return false;
-        pending_.insert(e->id());jobs_.push_back(std::move(e));wake_.notify_one();return true;
+        pending_.insert(e->id());jobs_.push_back({std::move(e),smooth_mode_});wake_.notify_one();return true;
     }
     void discard_stale(const std::unordered_map<std::uint64_t,std::uint64_t>& revisions) {
         std::lock_guard lock(mutex_);
         auto valid=[&](std::uint64_t id,std::uint64_t revision) {auto it=revisions.find(id);return it!=revisions.end() && it->second==revision;};
         for(auto it=jobs_.begin();it!=jobs_.end();) {
-            if(!valid((*it)->id(),(*it)->revision())) {pending_.erase((*it)->id());it=jobs_.erase(it);}else ++it;
+            if(!valid(it->entity->id(),it->entity->revision())) {pending_.erase(it->entity->id());it=jobs_.erase(it);}else ++it;
         }
         for(auto it=ready_.begin();it!=ready_.end();) {
             if(!valid(it->id,it->revision)) {pending_.erase(it->id);it=ready_.erase(it);}else ++it;

@@ -40,11 +40,17 @@ int main(int argc, char** argv) {
         CHECK(!ext_i18n.str("menu.singleplayer").empty());
         CHECK(ext_i18n.str("menu.singleplayer") != "menu.singleplayer");
         CHECK(ext_i18n.str("gen.islands.name") != "gen.islands.name");
+        CHECK(ext_i18n.str("exp.no_sharp_cubes_on") != "exp.no_sharp_cubes_on");
+        CHECK(ext_i18n.str("exp.no_sharp_cubes_off") != "exp.no_sharp_cubes_off");
+        CHECK(ext_i18n.str("exp.no_sharp_cubes_desc") != "exp.no_sharp_cubes_desc");
 
         Localization fb_i18n;
         fb_i18n.load(code, {}, {});
         CHECK(fb_i18n.str("menu.singleplayer") == ext_i18n.str("menu.singleplayer"));
         CHECK(fb_i18n.str("gen.flat.desc") == ext_i18n.str("gen.flat.desc"));
+        CHECK(fb_i18n.str("exp.no_sharp_cubes_on") == ext_i18n.str("exp.no_sharp_cubes_on"));
+        CHECK(fb_i18n.str("exp.no_sharp_cubes_off") == ext_i18n.str("exp.no_sharp_cubes_off"));
+        CHECK(fb_i18n.str("exp.no_sharp_cubes_desc") == ext_i18n.str("exp.no_sharp_cubes_desc"));
 
         // Scan every line of assets/lang/<code>.lang and verify 100% glyph coverage!
         std::ifstream in(assets_dir / "lang" / (code + ".lang"), std::ios::binary);

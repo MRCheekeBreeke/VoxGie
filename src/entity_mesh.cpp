@@ -193,4 +193,101 @@ EntityMesh mesh_entity_merged(const EntityReplica& entity) {
     return out;
 }
 
+SmoothEntityMesh mesh_entity_smooth(const EntityReplica& entity) {
+    SmoothEntityMesh result;
+    const auto& cells = entity.cells();
+    if (cells.empty()) return result;
+    result.anchor = cells.begin()->first;
+    auto query = [&](Vec3 p) noexcept -> Voxel { return entity.voxel_at(p); };
+
+    static constexpr int kw[4]  = { 1,  3, 3, 1};
+    static constexpr int kdw[4] = {-1, -3, 3, 1};
+
+    std::unordered_map<Vec3, SmoothVertex, Vec3Hash> node_memo;
+    node_memo.reserve(cells.size() * 4);
+
+    auto eval_node = [&](std::int64_t wx, std::int64_t wy, std::int64_t wz, int axis, int dir) -> SmoothVertex {
+        const Vec3 key{wx, wy, wz};
+        auto it = node_memo.find(key);
+        if (it != node_memo.end()) return it->second;
+
+        int w_sum = 0, gx = 0, gy = 0, gz = 0, occ2 = 0;
+        for (int iy = 0; iy < 4; ++iy) {
+            const int wy_w = kw[iy], dwy = kdw[iy];
+            const bool in2_y = (iy == 1 || iy == 2);
+            for (int iz = 0; iz < 4; ++iz) {
+                const int wyz = wy_w * kw[iz];
+                const int dwy_z = dwy * kw[iz];
+                const int wy_dz = wy_w * kdw[iz];
+                const bool in2_yz = in2_y && (iz == 1 || iz == 2);
+                for (int ix = 0; ix < 4; ++ix) {
+                    const Voxel v = query(Vec3{wx + ix - 2, wy + iy - 2, wz + iz - 2});
+                    if (v == air || v == water) continue;
+                    w_sum += wyz * kw[ix];
+                    gx += wyz * kdw[ix];
+                    gy += dwy_z * kw[ix];
+                    gz += wy_dz * kw[ix];
+                    if (in2_yz && (ix == 1 || ix == 2)) ++occ2;
+                }
+            }
+        }
+
+        float nx = (axis == 0) ? float(dir) : 0.0f;
+        float ny = (axis == 1) ? float(dir) : 0.0f;
+        float nz = (axis == 2) ? float(dir) : 0.0f;
+        const float glen = std::sqrt(float(gx * gx + gy * gy + gz * gz));
+        if (glen > 1e-3f) {
+            const float inv = 1.0f / glen;
+            nx = -float(gx) * inv;
+            ny = -float(gy) * inv;
+            nz = -float(gz) * inv;
+        }
+        const float rho = float(w_sum) * (1.0f / 512.0f);
+        const float grad_mag = std::max(glen * (1.0f / 512.0f), 0.28f);
+        float dn = std::clamp((rho - 0.5f) / grad_mag, (occ2 <= 2) ? -0.30f : -0.52f, (occ2 <= 2) ? 0.36f : 0.52f);
+
+        SmoothVertex sv{};
+        sv.x = float(wx - result.anchor.x) + nx * dn;
+        sv.y = float(wy - result.anchor.y) + ny * dn;
+        sv.z = float(wz - result.anchor.z) + nz * dn;
+        sv.nx = nx;
+        sv.ny = ny;
+        sv.nz = nz;
+        sv.ao = std::clamp(1.0f - std::max(0.0f, rho - 0.48f) * 1.18f, 0.34f, 1.0f);
+        node_memo.emplace(key, sv);
+        return sv;
+    };
+
+    result.quads.reserve(cells.size() * 3);
+    for (const auto& [cell, material] : cells) {
+        if (material == air) continue;
+        for (int axis = 0; axis < 3; ++axis) {
+            for (int dir : {-1, 1}) {
+                Vec3 adjacent = cell;
+                if (axis == 0) adjacent.x += dir;
+                else if (axis == 1) adjacent.y += dir;
+                else adjacent.z += dir;
+                if (query(adjacent) != air) continue;
+                const int u = (axis + 1) % 3, v = (axis + 2) % 3;
+                auto corner = [&](int du, int dv) {
+                    std::int64_t p[3] = {cell.x, cell.y, cell.z};
+                    p[axis] += (dir > 0 ? 1 : 0);
+                    p[u] += du;
+                    p[v] += dv;
+                    return eval_node(p[0], p[1], p[2], axis, dir);
+                };
+                SmoothQuad sq{};
+                sq.material = material;
+                sq.light_key = 15u;
+                sq.axis = axis;
+                sq.direction = dir;
+                if (dir > 0) sq.verts = {corner(0, 0), corner(1, 0), corner(1, 1), corner(0, 1)};
+                else sq.verts = {corner(0, 0), corner(0, 1), corner(1, 1), corner(1, 0)};
+                result.quads.push_back(sq);
+            }
+        }
+    }
+    return result;
+}
+
 } // namespace voxgie

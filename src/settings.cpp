@@ -36,6 +36,7 @@ GraphicsSettings load_settings(const std::filesystem::path& path) {
         else if (key=="distance" && valid_distance(value)) { s.distance=value; saw_distance=true; }
         else if (key=="total_distance" && valid_total_distance(value)) { s.total_distance=value; saw_total_distance=true; }
         else if (key=="lod_distant_x2" && (value==0 || value==1)) s.lod_distant_x2=value!=0;
+        else if (key=="no_sharp_cubes" && (value==0 || value==1)) s.no_sharp_cubes=value!=0;
         else if (key=="clouds" && valid_cloud_mode(value)) s.cloud_mode=value;
         else if (key=="resolution" && (value==240 || value==320 || value==400)) s.resolution=value;
         else if (key=="window_width" && value>=480 && value<=7680) s.window_width=value;
@@ -110,6 +111,7 @@ bool save_settings(const std::filesystem::path& path, const GraphicsSettings& s,
             << "\ndistance " << s.distance
             << "\ntotal_distance " << s.total_distance
             << "\nlod_distant_x2 " << s.lod_distant_x2
+            << "\nno_sharp_cubes " << s.no_sharp_cubes
             << "\nclouds " << std::clamp(s.cloud_mode,0,3)
             << "\nresolution " << s.resolution
             << "\nwindow_width " << std::clamp(s.window_width,480,7680)

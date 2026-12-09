@@ -1,4 +1,5 @@
 #include "voxgie/protocol.hpp"
+#include "voxgie/generators.hpp"
 #include "voxgie/storage.hpp"
 #include "voxgie/server.hpp"
 #include "voxgie/local_transport.hpp"
@@ -96,7 +97,7 @@ private:
     }
 public:
     explicit BatchGenPool(int nthreads) {
-        nthreads = std::clamp(nthreads, 1, 8);
+        nthreads = std::clamp(nthreads, 1, 10);
         threads_.reserve(static_cast<std::size_t>(nthreads));
         for (int i = 0; i < nthreads; ++i) threads_.emplace_back([this] { worker_loop(); });
     }
@@ -202,12 +203,21 @@ std::string player_request(Client& client, const std::vector<Client>& clients, c
         if(world.terrain_version()!=voxgie::TerrainVersion::legacy) {
             // Place the entire player footprint above solid terrain, including edits.
             int top=-9999;
+            const bool unedited = (world.modified_chunks() == 0);
             for(int z=int(client.z)-3;z<int(client.z)+3;++z) for(int x=int(client.x)-3;x<int(client.x)+3;++x) {
                 int y_hi = 472, y_lo = -96;
                 if(world.terrain_version()==voxgie::TerrainVersion::realistic) {
                     const auto col = voxgie::sample_earth_column_fast(voxgie::TerrainVersion::realistic, x, z, world.seed());
-                    y_hi = (world.modified_chunks() == 0) ? (col.ground_y + 224) : std::max(472, col.ground_y + 224);
+                    y_hi = unedited ? (col.ground_y + 224) : std::max(472, col.ground_y + 224);
                     y_lo = std::min(-96, col.ground_y - 32);
+                } else if(world.terrain_version()==voxgie::TerrainVersion::islands && unedited) {
+                    const auto icol = voxgie::sample_island_column(x, z, world.seed());
+                    if(!icol.any()) continue;
+                    y_hi = std::min(voxgie::islands_max_world_y, icol.highest_y() + 56);
+                    y_lo = std::max(voxgie::islands_min_world_y, icol.lowest_y() - 4);
+                } else if(world.terrain_version()==voxgie::TerrainVersion::flat && unedited) {
+                    y_hi = voxgie::flat_ground_y + 2;
+                    y_lo = voxgie::flat_ground_y - 2;
                 }
                 for(int y=y_hi;y>=y_lo;--y) {
                     const auto v=world.view_get({x,y,z});
@@ -848,7 +858,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
     std::unique_ptr<BatchGenPool> batch_gen_pool;
     if(local) {
         const int hw=static_cast<int>(std::thread::hardware_concurrency());
-        batch_gen_pool=std::make_unique<BatchGenPool>(std::clamp(hw>1?hw-1:3,3,8));
+        batch_gen_pool=std::make_unique<BatchGenPool>(std::clamp(hw>1?hw-1:4,4,10));
     }
     auto local_chunk_batch=[&](Client& c,const LocalChunkBatchRequest& batch) {
         LocalChunkBatchReply out;
@@ -856,7 +866,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             c.read_closed=true;out.error="ERR protocol";return out;
         }
         if(!c.entity_mode) {out.error="ERR protocol";return out;}
-        if(batch.items.empty() || batch.items.size()>128) {out.error="ERR arguments";return out;}
+        if(batch.items.empty() || batch.items.size()>256) {out.error="ERR arguments";return out;}
         out.entities=entity_request(*scene,"ENTITY_LIST",true,c.angular_mode,c.rigid6d_mode,&c);
         if(out.entities.empty() || out.entities.back()!='\n') {out.error="ERR internal";return out;}
         if(out.entities.starts_with("ERR ")) {out.entities.pop_back();out.error=std::move(out.entities);return out;}

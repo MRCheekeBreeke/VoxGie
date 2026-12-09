@@ -69,6 +69,9 @@ exp.lod_x2_off = X  МЕГА-ГОРИЗОНТ X2: ОФФНУТ
 exp.desc1 = УДВАИВАЕТ ПРОРИСОВКУ ДО 4096 ЧАНКОВ (ВИДНО ДАЖЕ ЧУЖОЙ РАЙОН)
 exp.desc2 = ВКЛЮЧАЕТ 7 КОЛЬЦО LOD И ПЛАВНЫЙ ТУМАНЧИК БЕЗ МЫЛА
 exp.effective_view = ИТОГО ВИДНО НА:
+exp.no_sharp_cubes_on = N  NO_SHARP_CUBES: ИМБА
+exp.no_sharp_cubes_off = N  NO_SHARP_CUBES: ОФФНУТ
+exp.no_sharp_cubes_desc = ПЛАВИТ КУБЫ БУДТО В ИГРЕ ВООБЩЕ НЕТ ВОКСЕЛЕЙ
 exp.back_graphics = ВЕРНУТЬСЯ В ГРАФОНИЙ
 
 loading.title = ГРУЗИМ КАТКУ...

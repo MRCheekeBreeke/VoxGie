@@ -2120,18 +2120,32 @@ Voxel sample_realistic_voxel_with_climate(const EarthColumn& col, std::int64_t x
     }
 
     const std::uint64_t sm = world_seed_mix(seed);
+    const std::int64_t depth = std::int64_t(col.ground_y) - y;
     ColClimateCompact fallback_clim{};
     const ColClimateCompact* eff_clim = col_clim;
-    if (eff_clim == nullptr && (std::int64_t(col.ground_y) - y) <= 14) {
-        // Fast O(1) MacroTile climate + zone_warp lookup so coarse LOD 1..7 cells preserve
-        // exact organic inter-biome ecotone voxel dithering across ring boundaries!
-        const MacroNode mf = sample_macro_fields(x, z, sm);
-        const double zw = fbm2(double(x), double(z), 720.0, 2, sm ^ 0xB301ULL) * 1450.0 +
-                          vnoise2(double(x), double(z), 180.0, sm ^ 0xB302ULL) * 420.0;
-        fallback_clim = ColClimateCompact{
-            mf.temp, mf.moisture, mf.karst_prov, mf.mesa_prov, mf.birch_prov,
-            static_cast<float>(zw)
+    if (eff_clim == nullptr && depth <= 14) {
+        struct TlsClimSlot {
+            std::int64_t x = 0x7fffffffffffffffLL;
+            std::int64_t z = 0x7fffffffffffffffLL;
+            std::uint64_t sm = 0;
+            ColClimateCompact clim{};
         };
+        thread_local std::array<TlsClimSlot, 1024> tls_clim{};
+        const std::uint64_t ch = mix64(static_cast<std::uint64_t>(x) * 0x9E3779B97F4A7C15ULL ^
+                                       static_cast<std::uint64_t>(z) * 0xBF58476D1CE4E5B9ULL ^ sm);
+        auto& slot = tls_clim[ch & 1023u];
+        if (slot.x == x && slot.z == z && slot.sm == sm) {
+            fallback_clim = slot.clim;
+        } else {
+            const MacroNode mf = sample_macro_fields(x, z, sm);
+            const double zw = fbm2(double(x), double(z), 720.0, 2, sm ^ 0xB301ULL) * 1450.0 +
+                              vnoise2(double(x), double(z), 180.0, sm ^ 0xB302ULL) * 420.0;
+            fallback_clim = ColClimateCompact{
+                mf.temp, mf.moisture, mf.karst_prov, mf.mesa_prov, mf.birch_prov,
+                static_cast<float>(zw)
+            };
+            slot = TlsClimSlot{x, z, sm, fallback_clim};
+        }
         eff_clim = &fallback_clim;
     }
     const Voxel solid = eval_solid_stratum(col, x, y, z, sm, nullptr, eff_clim);
@@ -2142,8 +2156,46 @@ Voxel sample_realistic_voxel_with_climate(const EarthColumn& col, std::int64_t x
     }
     if (y <= realistic_stone_floor + 96) return solid;
 
+    // Exact early outs matching resolve_realistic_subsurface_or_cave BEFORE evaluating 8x 3D cave lattice nodes!
+    if (std::abs(x - 18) < 48 && std::abs(z - 15) < 48 &&
+        (x - 18) * (x - 18) + (z - 15) * (z - 15) < 48 * 48 && y >= -140 && y <= -60) {
+        return solid;
+    }
+    if (std::abs(x) < 116 && std::abs(z) < 116 && x * x + z * z < 116 * 116 && depth < 72) {
+        return solid;
+    }
+    const bool under_water = (col.water_y > col.ground_y) || ((col.flags & 3u) != 0u);
+    if (under_water) {
+        if (depth < 28) return solid;
+    } else {
+        const double karst_w = (col.biome == Biome::karst && col.ground_y >= 40) ? 0.88 : 0.0;
+        const double slope_w = (col.ground_y >= 12) ? smoothstep(2.0, 8.0, double(col.slope)) : 0.0;
+        if (std::max(karst_w, slope_w) <= 0.001 && depth < 14) {
+            return solid;
+        }
+    }
+
     // Exact 4x4x4 trilinear lattice interpolation + analytic vertical derivative dt_dy
-    // (matches generate_realistic_chunk 100% bit-for-bit!):
+    // (matches generate_realistic_chunk 100% bit-for-bit, with thread-local lattice node memoization!):
+    struct TlsCaveSlot {
+        std::int64_t gx = 0x7fffffffffffffffLL, gy = 0, gz = 0;
+        std::uint64_t sm = 0;
+        CaveLatticeSample val{};
+    };
+    thread_local std::array<TlsCaveSlot, 512> tls_cave{};
+    auto fetch_cave_node = [&](std::int64_t nx, std::int64_t ny, std::int64_t nz) noexcept -> CaveLatticeSample {
+        const std::uint64_t nh = mix64(static_cast<std::uint64_t>(nx) * 0x9E3779B97F4A7C15ULL ^
+                                       static_cast<std::uint64_t>(ny) * 0xBF58476D1CE4E5B9ULL ^
+                                       static_cast<std::uint64_t>(nz) * 0x94D049BB133111EBULL ^ sm);
+        auto& cs = tls_cave[nh & 511u];
+        if (cs.gx == nx && cs.gy == ny && cs.gz == nz && cs.sm == sm) {
+            return cs.val;
+        }
+        const CaveLatticeSample out = eval_cave_lattice_node(nx, ny, nz, sm);
+        cs = TlsCaveSlot{nx, ny, nz, sm, out};
+        return out;
+    };
+
     const std::int64_t gx = fdiv(x, 4);
     const std::int64_t gy = fdiv(y, 4);
     const std::int64_t gz = fdiv(z, 4);
@@ -2155,7 +2207,7 @@ Voxel sample_realistic_voxel_with_climate(const EarthColumn& col, std::int64_t x
     for (int dz = 0; dz < 2; ++dz) {
         for (int dy = 0; dy < 2; ++dy) {
             for (int dx = 0; dx < 2; ++dx) {
-                c[dz][dy][dx] = eval_cave_lattice_node(gx + dx, gy + dy, gz + dz, sm);
+                c[dz][dy][dx] = fetch_cave_node(gx + dx, gy + dy, gz + dz);
             }
         }
     }

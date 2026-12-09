@@ -69,6 +69,9 @@ exp.lod_x2_off = X  LOD_DISTANT_X2: ВЫКЛ
 exp.desc1 = УДВАИВАЕТ РАДИУС ДАЛЬНЕГО LOD ДО 4096 ЧАНКОВ (6554 М)
 exp.desc2 = ДОБАВЛЯЕТ КОЛЬЦО LOD 7 И СТАБИЛИЗИРОВАННЫЙ ТУМАН
 exp.effective_view = ИТОГОВАЯ ДАЛЬНОСТЬ:
+exp.no_sharp_cubes_on = N  NO_SHARP_CUBES: ВКЛ
+exp.no_sharp_cubes_off = N  NO_SHARP_CUBES: ВЫКЛ
+exp.no_sharp_cubes_desc = ПЛАВНАЯ ГЕОМЕТРИЯ БЕЗ ВОКСЕЛЕЙ (ТОЛЬКО ГРАФИКА)
 exp.back_graphics = НАЗАД К ГРАФИКЕ
 
 loading.title = ЗАГРУЗКА МИРА
