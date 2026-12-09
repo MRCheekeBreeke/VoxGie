@@ -38,5 +38,50 @@ int main(int argc,char** argv) {
         auto roundtrip=load_settings(path);
         CHECK(roundtrip.cloud_mode==cm);
     }
-    std::filesystem::remove(path);std::cout<<"Legacy renderer settings, total_distance migration, 4-mode clouds, and VSync verified\n";
+
+    // Verify all reformed menu settings, dual keybind slots, and key/mouse chord encoding!
+    {
+        GraphicsSettings s{};
+        s.fov_degrees = 95;
+        s.dynamic_fov = false;
+        s.window_width = 1600;
+        s.window_height = 900;
+        s.borderless = true;
+        s.lighting_quality = 0;
+        s.view_bobbing = false;
+        s.ui_scale = 3;
+        s.entity_shadows = 1;
+        s.brightness_pct = 135;
+        s.contrast_pct = 85;
+        s.vsync = false;
+        s.fps_cap = 144;
+        s.audio_players_pct = 42;
+        s.mouse_invert_y = true;
+        s.log_enabled = false;
+        s.log_categories = log_cat_system | log_cat_errors;
+
+        const std::int32_t chord_key = encode_key_combo(static_cast<std::int32_t>('e'), bind_mod_ctrl | bind_mod_shift);
+        const std::int32_t chord_sc  = encode_key_combo(sdlk_scancode_mask | 60, bind_mod_alt);
+        const std::int32_t chord_ms  = encode_mouse_combo(3, bind_mod_ctrl);
+        CHECK(!bind_is_mouse(chord_key) && bind_base_key(chord_key) == 'e' && bind_extract_mods(chord_key) == (bind_mod_ctrl | bind_mod_shift));
+        CHECK(!bind_is_mouse(chord_sc)  && bind_base_key(chord_sc) == (sdlk_scancode_mask | 60) && bind_extract_mods(chord_sc) == bind_mod_alt);
+        CHECK(bind_is_mouse(chord_ms)   && bind_mouse_button(chord_ms) == 3 && bind_extract_mods(chord_ms) == bind_mod_ctrl);
+
+        s.controls[static_cast<std::size_t>(ControlAction::inventory)] = chord_key;
+        s.controls_alt[static_cast<std::size_t>(ControlAction::inventory)] = chord_sc;
+        s.controls_alt[static_cast<std::size_t>(ControlAction::place_block)] = chord_ms;
+
+        CHECK(save_settings(path, s, error));
+        const auto rt = load_settings(path);
+        CHECK(rt.fov_degrees == 95 && !rt.dynamic_fov);
+        CHECK(rt.window_width == 1600 && rt.window_height == 900 && rt.borderless);
+        CHECK(rt.lighting_quality == 0 && !rt.view_bobbing && rt.ui_scale == 3 && rt.entity_shadows == 1);
+        CHECK(rt.brightness_pct == 135 && rt.contrast_pct == 85 && !rt.vsync && rt.fps_cap == 144);
+        CHECK(rt.audio_players_pct == 42 && rt.mouse_invert_y);
+        CHECK(!rt.log_enabled && rt.log_categories == (log_cat_system | log_cat_errors));
+        CHECK(rt.controls[static_cast<std::size_t>(ControlAction::inventory)] == chord_key);
+        CHECK(rt.controls_alt[static_cast<std::size_t>(ControlAction::inventory)] == chord_sc);
+        CHECK(rt.controls_alt[static_cast<std::size_t>(ControlAction::place_block)] == chord_ms);
+    }
+    std::filesystem::remove(path);std::cout<<"Legacy renderer settings, total_distance migration, 4-mode clouds, dual/chord binds, and reformed menu settings verified\n";
 }

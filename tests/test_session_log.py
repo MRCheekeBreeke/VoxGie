@@ -87,4 +87,17 @@ with tempfile.TemporaryDirectory() as d:
     volume_rows=[r for e in volume_events if e['event']=='local_chunk_snapshot_batch' for r in e['entries']]
     assert len(volume_rows)==52000 and volume_rows[0][1:6]==[0,0,0,-1,0] and volume_rows[-1][1:6]==[99,519,0,-1,0]
     assert volume_events[-1]['event']=='session_end'
-    print('Separate logs, redaction, UTF-8, concurrent writes, cap and opt-out passed')
+    filt=base/'filter'; frun=subprocess.run([sys.argv[3],'--category-filter'],env={**env,'VOXGIE_LOG_DIR':str(filt)},capture_output=True,check=True,timeout=30)
+    filt_events=[json.loads(line) for line in Path(frun.stdout.decode().strip()).read_text(encoding='utf-8').splitlines()]
+    assert not any(e['event'] in ('frame_timing','request','request_batch','local_chunk_snapshot','local_chunk_snapshot_batch') for e in filt_events)
+    assert any(e['event']=='error' and e.get('msg')=='kept_error' for e in filt_events)
+    assert not any(e.get('msg')=='dropped_when_disabled' for e in filt_events)
+    assert any(e['event']=='hardware' and e.get('cpu_cores')=='4' for e in filt_events)
+    nolog_cfg=base/'nolog.cfg'; nolog_cfg.write_text('log_enabled 0\n', encoding='utf-8')
+    nolog_dir=base/'nolog_dir'; nolog_dir.mkdir()
+    game_nl=subprocess.run([sys.argv[2],'--world',str(base/'game-world3'),'--settings',str(nolog_cfg),
+                            '--smoke',str(base/'shot3.ppm'),'--smoke-seconds','3'],
+                           env={**env,'VOXGIE_LOG_DIR':str(nolog_dir)},capture_output=True,timeout=20)
+    assert game_nl.returncode==0,game_nl.stderr.decode(errors='replace')
+    assert list(nolog_dir.glob('client-*.jsonl'))==[] and list(nolog_dir.glob('server-*.jsonl'))==[]
+    print('Separate logs, redaction, UTF-8, concurrent writes, cap, category filter, and opt-out passed')

@@ -66,6 +66,8 @@ uniform float fullbright_mode;
 uniform float cave_enclosure;
 uniform vec3 sun_world_dir;
 uniform float water_time;
+uniform float smooth_lighting;
+uniform vec3 color_grade;
 uniform int num_point_lights;
 uniform vec4 point_light_pos[8];
 uniform vec3 point_light_col[8];
@@ -111,6 +113,10 @@ float sample_sun_shadow(vec3 sc, float ndotl, float far_lit) {
     float bias=clamp(0.00050+(1.0-ndotl)*0.0015,0.00038,0.0026);
     float ref_z=sc.z-bias;
     float border_fade=smoothstep(0.82,0.985,max_e);
+    if(smooth_lighting<0.5) {
+        float hard_s=(ref_z<=texture2D(shadow_map,sc.xy).r)?1.0:0.0;
+        return mix(hard_s,far_lit,border_fade);
+    }
 
     // Rotated 4+4 Poisson-disk PCF with screen-space IGN rotation & seamless blend to analytic distant relief shadow!
     float ang=shadow_ign_angle(floor(gl_FragCoord.xy));
@@ -153,6 +159,13 @@ void main() {
     float ambient=v_wnorm_amb.w;
     vec3 block_light=v_light_sun.xyz;
     float sunlight=v_light_sun.w;
+    if(smooth_lighting<0.5 && lod_scale<1.5) {
+        ambient=clamp(floor(ambient*5.0+0.5)*0.20,0.18,1.0);
+        sunlight=clamp(floor(sunlight*6.0+0.5)*(1.0/6.0),0.0,1.0);
+        block_light=floor(max(block_light,vec3(0.0))*6.0+vec3(0.5))*(1.0/6.0);
+    }
+)GLSL"
+R"GLSL(
     vec3 world_rel_eye=v_wrel_seam.xyz;
     float seam_blend=v_wrel_seam.w;
     int id=int(floor(material+0.5));
@@ -201,7 +214,7 @@ void main() {
     // Extended perceptual block light + analytic long-range halo (up to 5.2 m = 52 voxels) for nearby RGB lamps!
     vec3 soft_block=pow(max(block_light,vec3(0.0)),vec3(0.62))*(1.14+0.24*max(block_light.r,max(block_light.g,block_light.b)));
     vec3 point_halo=vec3(0.0);
-    if(unified_fog>0.5 && num_point_lights>0 && distance_to_eye<260.0) {
+    if(smooth_lighting>0.5 && unified_fog>0.5 && num_point_lights>0 && distance_to_eye<260.0) {
         vec3 wn_l=normalize(world_normal);
         float occ_gate=clamp(ambient*1.12,0.18,1.0);
         for(int li=0;li<8;++li) {
@@ -257,7 +270,7 @@ void main() {
 
         // Warm subsurface sunlight translucency through tree canopy leaves when looking toward the sun
         vec3 view_ray_dir=normalize(world_rel_eye);
-        float back_sun=is_foliage_mat*pow(clamp(dot(view_ray_dir,sun_world_dir),0.0,1.0),3.0);
+        float back_sun=(smooth_lighting>0.5?is_foliage_mat:0.0)*pow(clamp(dot(view_ray_dir,sun_world_dir),0.0,1.0),3.0);
         vec3 leaf_trans=sun_light_color*vec3(1.04,1.12,0.76)*(sunlight*sun_above*(0.22+0.78*sh_vis)*back_sun*0.20);
 
         float lamp_gain=0.92+max(0.0,0.92-sun_light_color.g)*0.22;
@@ -332,7 +345,11 @@ void main() {
         fog=clamp((distance_to_eye-max_distance*0.5)/(max_distance*0.5),0.0,1.0)*0.8;
     }
     if(id==25) out_alpha=mix(out_alpha,1.0,fog);
-    gl_FragColor=vec4(mix(color,final_fog_color,fog),out_alpha);
+    vec3 out_rgb=mix(color,final_fog_color,fog);
+    if(abs(color_grade.x-1.0)+abs(color_grade.y-1.0)>0.002) {
+        out_rgb=clamp((out_rgb*color_grade.x-0.5)*color_grade.y+0.5,0.0,1.0);
+    }
+    gl_FragColor=vec4(out_rgb,out_alpha);
 }
 )GLSL";
 static constexpr const char* gl_cloud_vert=R"GLSL(
