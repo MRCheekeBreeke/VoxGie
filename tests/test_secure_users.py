@@ -42,6 +42,18 @@ with tempfile.TemporaryDirectory() as directory:
         lines=v.stdout.replace(b'\r\n',b'\n').splitlines()
         assert lines[0]==b'OK VOXGIE 11' and lines[1].startswith(b'OK ') and lines[2]==b'OK 0',lines
         assert lines[3:7]==[b'ERR forbidden']*4 and lines[7]==b'ERR nickname_locked' and b'566965776572' in lines[8],lines
+        # Positions are per authenticated identity, never shared across identities.
+        for name,key,coords in [('Viewer',viewer,(101,222,303)),('Editor',editor,(404,225,606))]:
+            cmd=('HELLO 11\nJOIN\nSTATE %s %s %s\n' % coords).encode()
+            result=client(port,name,key,cmd)
+            assert result.returncode==0,(result.stdout,result.stderr)
+        # The server may need one event-loop iteration to process disconnects.
+        time.sleep(.25)
+        for name,key,coords in [('Viewer',viewer,(101,222,303)),('Editor',editor,(404,225,606))]:
+            result=client(port,name,key,b'HELLO 11\nJOIN\n')
+            assert result.returncode==0,(result.stdout,result.stderr)
+            join=result.stdout.replace(b'\r\n',b'\n').splitlines()[1].split()
+            assert tuple(map(float,join[2:5]))==coords,(name,join)
         e=client(port,'Editor',editor,b'HELLO\nSET 1 1000000 1 22\nGET 1 1000000 1\n')
         assert e.returncode==0 and e.stdout.replace(b'\r\n',b'\n').splitlines()==[b'OK VOXGIE 8',b'OK',b'OK 22'],(e.stdout,e.stderr)
         for name,key in [('Editor',viewer),('Viewer',editor),('Viewer',wrong),('Unknown',viewer)]:
@@ -55,6 +67,8 @@ with tempfile.TemporaryDirectory() as directory:
             duplicate=client(port,'Viewer',viewer,b'HELLO\n');assert duplicate.returncode!=0,(duplicate.stdout,duplicate.stderr)
         finally:
             hold.stdin.close();hold.wait(timeout=5)
+        rejected=subprocess.run([game_bin,'--host','127.0.0.1','--port',str(port),'--secure-key',str(viewer),'--identity','Viewer','--nickname','Other','--settings',str(root/'wrong-settings'),'--smoke',str(root/'rejected.ppm'),'--smoke-seconds','3'],env=env,capture_output=True,timeout=20)
+        assert rejected.returncode!=0 and b'NICKNAME REJECTED' in rejected.stderr,(rejected.stdout,rejected.stderr)
         game=subprocess.run([game_bin,'--host','127.0.0.1','--port',str(port),'--secure-key',str(viewer),'--identity','Viewer','--settings',str(root/'settings'),'--smoke',str(root/'screen.ppm'),'--smoke-seconds','3'],env=env,capture_output=True,timeout=20)
         assert game.returncode==0,(game.stdout,game.stderr)
     finally:stop(p)
@@ -63,7 +77,10 @@ with tempfile.TemporaryDirectory() as directory:
     port,p=start()
     try:
         assert client(port,'Viewer',viewer,b'HELLO\n').returncode!=0
-        assert client(port,'Editor',editor,b'HELLO\n').returncode==0
+        saved=client(port,'Editor',editor,b'HELLO\nJOIN\n')
+        assert saved.returncode==0,(saved.stdout,saved.stderr)
+        join=saved.stdout.replace(b'\r\n',b'\n').splitlines()[1].split()
+        assert tuple(map(float,join[2:5]))==(404,225,606),join
     finally:stop(p)
     secrets=[key.read_text().strip().encode() for key in (viewer,editor,wrong)]
     for f in (root/'logs').glob('*.jsonl'):

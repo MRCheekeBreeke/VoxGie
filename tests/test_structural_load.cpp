@@ -59,5 +59,23 @@ int main() {
     auto weak_side=[](Voxel v){return v==red_lamp?BondStrength{100000,1000}:BondStrength{10000000,10000000};};
     auto partial=plan_static_load(*loop,floor,default_voxel_mass_grams,weak_side);
     CHECK(partial.status==LoadStatus::connected_failure && partial.components.empty());
+    std::vector<BodyCell> anchored_cells={{{0,0,0},oak_wood},{{0,1,0},oak_wood}};
+    auto constant_mass=[](Vec3,Voxel){return std::uint64_t(10);};
+    auto capacity=[](Voxel){return BondStrength{15,15};};
+    // One actual support overloaded by a tower fails independently of input order.
+    auto bottom=[](Vec3 p){return p==Vec3{0,-1,0}?Voxel(stone):Voxel(air);};
+    auto overloaded=plan_anchored_load({},anchored_cells,bottom,constant_mass,capacity);
+    CHECK(overloaded.fractured && !overloaded.detached_components.empty());
+    std::reverse(anchored_cells.begin(),anchored_cells.end());
+    auto overloaded_reversed=plan_anchored_load({},anchored_cells,bottom,constant_mass,capacity);
+    CHECK(overloaded_reversed.fractured && overloaded_reversed.detached_components.size()==overloaded.detached_components.size());
+    // A one-voxel support must not carry the same load as two supports.
+    std::vector<BodyCell> tower;
+    for(int y=0;y<7;++y) for(int x=0;x<2;++x) tower.push_back({{x,y,0},stone});
+    auto support_capacity=[](Voxel){return BondStrength{100,100};};
+    auto both=[](Vec3 p){return p.y==-1 && p.z==0 && (p.x==0 || p.x==1) ? Voxel(stone) : Voxel(air);};
+    auto one_support=[](Vec3 p){return p==Vec3{0,-1,0} ? Voxel(stone) : Voxel(air);};
+    CHECK(!plan_anchored_load({},tower,both,constant_mass,support_capacity).fractured);
+    CHECK(plan_anchored_load({},tower,one_support,constant_mass,support_capacity).fractured);
     std::cout<<"Deterministic bounded material load, failure and mass conservation verified\n";
 }

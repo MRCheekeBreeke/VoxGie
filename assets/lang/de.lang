@@ -210,7 +210,7 @@ status.connection_lost = VERBINDUNG VERLOREN
 status.secure_setup_failed = TLS-SETUP FEHLGESCHLAGEN
 status.secure_handshake_failed = TLS-HANDSHAKE FEHLGESCHLAGEN
 status.edit_queue_full = BAU-WARTESCHLANGE VOLL
-status.nick_rejected = NICKNAME ABGELEHNT - STANDARD
+status.nick_rejected = SPIELERNAME VOM SERVER ABGELEHNT
 
 options.title = OPTIONEN
 options.video = GRAFIKEINSTELLUNGEN...

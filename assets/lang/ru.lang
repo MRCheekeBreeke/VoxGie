@@ -210,7 +210,7 @@ status.connection_lost = СОЕДИНЕНИЕ ПОТЕРЯНО
 status.secure_setup_failed = ОШИБКА НАСТРОЙКИ TLS
 status.secure_handshake_failed = ОШИБКА РУКОПОЖАТИЯ TLS
 status.edit_queue_full = ОЧЕРЕДЬ ПРАВОК ПОЛНА
-status.nick_rejected = НИК ОТКЛОНЁН - СТАНДАРТНЫЙ
+status.nick_rejected = СЕРВЕР ОТКЛОНИЛ НИКНЕЙМ
 
 options.title = НАСТРОЙКИ
 options.video = НАСТРОЙКИ ГРАФИКИ...

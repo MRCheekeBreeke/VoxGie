@@ -7,6 +7,7 @@
 #include "voxgie/secure_transport.hpp"
 #include "voxgie/social.hpp"
 #include "voxgie/player_model.hpp"
+#include "voxgie/player_position_store.hpp"
 #include "voxgie/rate_limit.hpp"
 #include "voxgie/scene.hpp"
 #include <chrono>
@@ -164,6 +165,8 @@ struct Client {
     std::chrono::steady_clock::time_point last_progress{},partial_since{};
     voxgie::RateBucket edit_budget{40,40},request_budget{1024,512};
     bool pending_command=false,can_edit=true;std::string auth_identity;
+    bool position_dirty=false;
+    std::chrono::steady_clock::time_point position_saved_at{};
 };
 template<class Int>
 inline void srv_append_int(std::string& dst, Int v) {
@@ -309,6 +312,7 @@ std::string player_request(Client& client, const std::vector<Client>& clients, c
     }
     client.last_state_tp=now_tp;
     client.x=x; client.y=y; client.z=z;
+    client.position_dirty=true;
     if(scene && scene->physics_enabled() && client.can_edit) {
         if(!client.trail_ready) {
             client.trail_x=x; client.trail_y=y; client.trail_z=z; client.trail_ready=true;
@@ -629,6 +633,24 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
     if(local) {clients.push_back({invalid_socket, {}, {}, true, false});clients.back().peer="local";log.write("connect",{{"peer","local"}});}
     std::uint64_t next_id=0;
     SocialRoom social;
+    PlayerPositionStore player_positions(world_path);
+    auto player_key=[](const Client& c) -> std::string {
+        if (c.peer == "local" && c.fd == invalid_socket) return "local-host";
+        if (!c.auth_identity.empty()) return "authenticated:" + social_nickname_key(c.auth_identity);
+        return {}; // Unauthenticated LAN/group-PSK clients cannot claim someone else's profile.
+    };
+    auto save_player=[&](Client& c) {
+        if (!c.joined || !c.position_dirty) return;
+        const std::string key=player_key(c);
+        if (key.empty()) return;
+        if (player_positions.save(key, {c.x,c.y,c.z})) {
+            c.position_dirty=false;
+            c.position_saved_at=std::chrono::steady_clock::now();
+        } else {
+            std::cerr << "Player position save failed for " << c.peer << std::endl;
+            c.position_saved_at=std::chrono::steady_clock::now();
+        }
+    };
     RateBucket global_edit_budget{120,120},global_request_budget{4096,4096};
     std::size_t next_client_start=0;
     int result=0;
@@ -658,6 +680,17 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             c.read_closed=true;return std::string("ERR protocol\n");
         }
         auto response=player_request(c, clients, c.input, next_id, world, scene.get());
+        if (c.input == "JOIN" && c.joined && response.starts_with("OK ")) {
+            Point saved{};
+            const std::string key=player_key(c);
+            if (!key.empty() && player_positions.load(key, saved)) {
+                c.x=saved.x; c.y=saved.y; c.z=saved.z;
+                std::ostringstream reply;
+                reply << std::setprecision(17) << "OK " << c.id << ' ' << c.x << ' ' << c.y << ' ' << c.z << '\n';
+                response=reply.str();
+            }
+            c.position_saved_at=std::chrono::steady_clock::now();
+        }
         if(response.empty()) {
             std::istringstream hello(c.input);std::string cmd,version,extra;
             if((hello>>cmd>>version) && cmd=="HELLO" && (version=="9" || version=="10" || version=="11" || version=="12") && !(hello>>extra)) {
@@ -1200,8 +1233,11 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                 last_checkpoint=now;
             }
         }
+        for (auto& c : clients) {
+            if (c.alive && c.position_dirty && SimClock::now()-c.position_saved_at >= std::chrono::seconds(10)) save_player(c);
+        }
         for (auto it = clients.begin(); it != clients.end();) {
-            if (!it->alive) { log.write("disconnect",{{"peer",it->peer}}); if(it->fd!=invalid_socket) net_close(it->fd); it = clients.erase(it); } else ++it;
+            if (!it->alive) { save_player(*it); log.write("disconnect",{{"peer",it->peer}}); if(it->fd!=invalid_socket) net_close(it->fd); it = clients.erase(it); } else ++it;
         }
         if(lan_listener!=invalid_socket && (fds[2].revents & POLLIN)) {
             char query[64];sockaddr_in peer{};NetSockLen size=sizeof(peer);
@@ -1242,7 +1278,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         }
         storage->flush_durable();
     }
-    for (auto& c : clients) if(c.fd!=invalid_socket) net_close(c.fd);
+    for (auto& c : clients) { save_player(c); if(c.fd!=invalid_socket) net_close(c.fd); }
     close_lan(); if(lan) lan->status=0;
     net_close(listener);
     log.write("server_stop",{{"result",std::to_string(result)}});

@@ -1026,30 +1026,17 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
                         if(dx*dx+dy*dy+dz*dz<=near_r2) { fracture_near_cut=true; break; }
                     }
                     if(fracture_near_cut) {
-                        std::unordered_set<Vec3,Vec3Hash> detached_world;
                         for(const auto& dcomp:load_res.detached_components) {
                             std::vector<Vec3> wcomp;wcomp.reserve(dcomp.size());
                             for(const auto& bc:dcomp) {
                                 const Vec3 wp{lorig.x+bc.position.x,lorig.y+bc.position.y,lorig.z+bc.position.z};
                                 wcomp.push_back(wp);
-                                detached_world.insert(wp);
                                 extracted.insert(wp);
                             }
                             if(!emit_detached_cells(wcomp))return "ERR capacity\n";
                         }
-                        std::size_t neck_chips=0;
-                        for(const auto& flp:load_res.fracture_cells) {
-                            if(neck_chips>=24)break;
-                            const Vec3 wp{lorig.x+flp.x,lorig.y+flp.y,lorig.z+flp.z};
-                            if(detached_world.contains(wp) || extracted.contains(wp))continue;
-                            const Voxel rv=read(wp);
-                            if(rv!=air && rv!=water && !is_water(rv) && !is_anchor(wp,rv)) {
-                                write(wp,make_grain(soil_grain_material(rv)));
-                                spawned_grains.push_back(wp);
-                                extracted.insert(wp);
-                                ++neck_chips;
-                            }
-                        }
+                        // A broken bond is not a destroyed voxel. Keep the
+                        // anchored side intact rather than pulverizing a healthy trunk.
                         continue;
                     }
                 }

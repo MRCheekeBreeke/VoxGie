@@ -210,7 +210,7 @@ status.connection_lost = ИНЕТ ОТВАЛИЛСЯ
 status.secure_setup_failed = TLS НЕ ЗАВЁЛСЯ
 status.secure_handshake_failed = TLS ХЕНДШЕЙК РИП
 status.edit_queue_full = ОЧЕРЕДЬ БЛОКОВ ЗАБИТА
-status.nick_rejected = НИК ЗАБАНЕН - ДЕФОЛТНЫЙ
+status.nick_rejected = SERVER SAID NO TO THAT NAME
 
 options.title = SETTINGS FR
 options.video = GRAPHICS DRIP...

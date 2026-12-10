@@ -340,13 +340,13 @@ class Network {
         if (!request("JOIN",response)) { close_fd(); fail("JOIN FAILED"); return; }
         std::uint64_t id=0; Point spawn;
         if (!parse_player_join(response,id,spawn)) { close_fd(); fail("JOIN FAILED"); return; }
-        { std::lock_guard lock(mutex_); spawn_=position_=spawn; player_id_=id; spawn_ready_=true; connected_=true; message_="CONNECTED"; }
         bool social_available=true;
         if(!nickname_.empty()) {
             if(!request("SOCIAL_NICK "+social_hex(nickname_),response)) {close_fd();fail("CONNECTION LOST");return;}
             if(response=="ERR command")social_available=false;
-            else if(response!="OK") {std::lock_guard lock(mutex_);social_notice_="NICKNAME REJECTED - USING DEFAULT";message_=social_notice_;}
+            else if(response!="OK") {close_fd();fail("NICKNAME REJECTED");return;}
         }
+        { std::lock_guard lock(mutex_); spawn_=position_=spawn; player_id_=id; spawn_ready_=true; connected_=true; message_="CONNECTED"; }
         if(!social_available) {std::lock_guard lock(mutex_);social_status_=0;}
         std::uint64_t social_cursor=0;int social_ping=-1;std::vector<SocialPlayer> logged_social_players;
         auto last_social=Clock::time_point{},last_chat_send=Clock::time_point{};

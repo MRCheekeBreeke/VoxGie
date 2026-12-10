@@ -469,6 +469,25 @@ int main() {
         CHECK(scene.bodies()[0].rigid6d->com_pos.y < 197.5);
     }
 
+    // A superficial bark cut must not pulverize or detach a thick supported trunk.
+    {
+        const auto bark_dir = base_dir / "bark_cut";
+        fs::create_directories(bark_dir);
+        World w; Storage storage(bark_dir); storage.load(w); storage.set_fast_io(true);
+        std::string err;
+        for (int x=-3; x<=3; ++x) for (int z=-3; z<=3; ++z)
+            CHECK(storage.set(w, {x,190,z}, stone, err));
+        for (int y=191; y<=200; ++y) for (int x=-1; x<=1; ++x) for (int z=-1; z<=1; ++z)
+            CHECK(storage.set(w, {x,y,z}, (x==0 && z==0) ? oak_wood : oak_bark, err));
+        Scene scene(w, storage); scene.set_rigid6d_mode(true);
+        CHECK(scene.break_blocks({1,197,1}, 0, false)=="OK 1\n");
+        for (int y=191; y<=200; ++y) for (int x=-1; x<=1; ++x) for (int z=-1; z<=1; ++z) {
+            if(x==1 && y==197 && z==1) continue;
+            CHECK(w.get({x,y,z}) == ((x==0 && z==0) ? oak_wood : oak_bark));
+        }
+        CHECK(scene.bodies().empty());
+    }
+
     // 8. Progressive Structural Bond Overload (Undercut Tree Neck & Cantilevered Soil/Wood Beams)
     {
         const auto load_dir = base_dir / "bond_overload";

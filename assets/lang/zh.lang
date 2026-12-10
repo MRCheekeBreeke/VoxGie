@@ -210,7 +210,7 @@ status.connection_lost = 连接已断开
 status.secure_setup_failed = 安全配置失败
 status.secure_handshake_failed = 安全握手失败
 status.edit_queue_full = 编辑队列已满
-status.nick_rejected = 昵称被拒 - 已使用默认昵称
+status.nick_rejected = 服务器拒绝了昵称
 
 options.title = 选项
 options.video = 视频设置...

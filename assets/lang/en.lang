@@ -210,7 +210,7 @@ status.connection_lost = CONNECTION LOST
 status.secure_setup_failed = SECURE SETUP FAILED
 status.secure_handshake_failed = SECURE HANDSHAKE FAILED
 status.edit_queue_full = EDIT QUEUE FULL
-status.nick_rejected = NICKNAME REJECTED - USING DEFAULT
+status.nick_rejected = NICKNAME REJECTED BY SERVER
 
 options.title = OPTIONS
 options.video = VIDEO SETTINGS...

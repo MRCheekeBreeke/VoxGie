@@ -210,7 +210,7 @@ status.connection_lost = CONEXIÓN PERDIDA
 status.secure_setup_failed = ERROR DE CONFIGURACIÓN TLS
 status.secure_handshake_failed = ERROR DE CONEXIÓN TLS
 status.edit_queue_full = COLA DE EDICIÓN LLENA
-status.nick_rejected = APODO RECHAZADO - PREDETERMINADO
+status.nick_rejected = EL SERVIDOR RECHAZO EL NOMBRE
 
 options.title = OPCIONES
 options.video = GRAFICOS...

@@ -159,6 +159,18 @@ int main(int argc,char** argv) {
                      <<", checksum "<<checksum<<" (not FPS)\n";
         }
         local->close();running=false;server.join();
+        // Reopen the same world with a fresh in-process transport: the host's
+        // last position survives shutdown rather than resetting to world spawn.
+        auto again=std::make_shared<voxgie::LocalTransport>();
+        std::atomic<bool> running_again{true}; std::promise<voxgie::ServerStart> ready_again;
+        auto future_again=ready_again.get_future();
+        std::thread server_again([&] { voxgie::run_server(0,root/"world",[&]{return running_again.load();},&ready_again,nullptr,again,false); });
+        Join cleanup_again{server_again,running_again,again};
+        check(future_again.get().error.empty(),"restart server");
+        std::string reply;
+        check(again->request("HELLO 11",reply) && reply=="OK VOXGIE 11","restart hello");
+        check(again->request("JOIN",reply) && reply=="OK 0 2 40 2","host position restored");
+        again->close(); running_again=false; server_again.join();
         std::filesystem::remove_all(root);
         std::cout<<"Local mailbox, cancellation, shared world and player visibility passed\n";
     } catch(const std::exception& e) {std::cerr<<e.what()<<'\n';std::filesystem::remove_all(root);return 1;}
