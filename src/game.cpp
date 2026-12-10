@@ -2,6 +2,7 @@
 #include "voxgie/generators.hpp"
 #include "voxgie/world_catalog.hpp"
 #include "voxgie/survival.hpp"
+#include "voxgie/creative_hotbar.hpp"
 #include "voxgie/assets.hpp"
 #include "voxgie/i18n.hpp"
 #include "voxgie/splashes.hpp"
@@ -381,9 +382,14 @@ int main(int argc, char** argv) {
     std::array<Voxel, 9> hotbar_slots{};
     for(std::size_t si=0; si<9; ++si) {
         const Voxel sv = settings.hotbar[si];
-        hotbar_slots[si] = (sv >= 1 && sv <= runtime_max_material()) ? sv : static_cast<Voxel>(grass);
+        hotbar_slots[si] = (sv <= runtime_max_material()) ? sv : static_cast<Voxel>(grass);
     }
-    int hotbar_slot = std::clamp(settings.hotbar_slot, 0, 8); // 1..9 switch any slot, E opens full 63-block catalog!
+    int hotbar_slot = std::clamp(settings.hotbar_slot, 0, 8); // 1..9 switch any slot, E opens block catalog!
+    bool catalog_drag_active = false;
+    bool catalog_drag_button_down = false;
+    Voxel catalog_drag_mat = air;
+    int catalog_drag_from_hotbar = -1;
+    int catalog_drag_start_x = 0, catalog_drag_start_y = 0;
     double hotbar_label_timer = 0.0;
     double last_jump_tap_sec = -10.0;
     Player player;
@@ -535,8 +541,10 @@ int main(int argc, char** argv) {
     };
 
     auto save_config = [&] {
+        const int max_mat = std::max(int(max_material), int(runtime_max_material()));
         for(std::size_t hi=0; hi<9; ++hi) {
-            settings.hotbar[hi] = static_cast<std::uint8_t>(std::clamp<int>(hotbar_slots[hi], 1, max_material));
+            const int hv = int(hotbar_slots[hi]);
+            settings.hotbar[hi] = (hv >= 0 && hv <= max_mat) ? static_cast<Voxel>(hv) : static_cast<Voxel>(0);
         }
         settings.hotbar_slot = std::clamp(hotbar_slot, 0, 8);
         std::string error;
@@ -2394,44 +2402,30 @@ int main(int argc, char** argv) {
 
     const bool survival_mode = !external && (active_world_mode == WorldGameMode::survival_alpha);
     SurvivalState surv_state{};
-    SurvivalPanelMode surv_panel = SurvivalPanelMode::none;
-    int surv_raw_scroll = 0;
-    WorkbenchSession surv_wb{};
-    Vec3 surv_open_container_anchor{};
-    int surv_open_container_liters = 8;
-    Vec3 surv_break_cell{0, -999999, 0};
-    std::uint64_t surv_break_entity_id = 0;
-    double surv_break_progress = 0.0;
-    double surv_next_swing_sec = 0.0;
-    double surv_last_swing_period = 0.35;
-    std::string surv_toast_msg;
-    double surv_toast_timer = 0.0;
     double surv_prev_airborne_vy = 0.0;
     Point surv_spawn_point{8.0, 40.0, 8.0};
     Point surv_saved_feet{};
     bool surv_loaded_pose = false;
-    std::uint32_t surv_rng = 0x9E3779B9u;
-    IsoHitSubcell surv_last_wb_hit{};
     double surv_autosave_accum = 0.0;
-    auto push_surv_toast = [&](std::string msg, double sec = 2.8) {
-        surv_toast_msg = std::move(msg);
-        surv_toast_timer = sec;
-    };
+    catalog_drag_active = false;
+    catalog_drag_button_down = false;
+    catalog_drag_mat = air;
+    catalog_drag_from_hotbar = -1;
     auto save_survival_if_needed = [&]() {
         if (survival_mode && !world_path.empty()) {
-            save_survival_state(world_path, surv_state, player.feet, yaw, pitch, true);
+            save_survival_state(world_path / "survival.cfg", surv_state, player.feet, yaw, pitch, true);
         }
     };
     if (survival_mode) {
         player.flying = false;
         brush_radius = 0;
-        hotbar_slot = 0;
         double loaded_yaw = yaw, loaded_pitch = pitch;
-        if (load_survival_state(world_path, surv_state, &surv_saved_feet, &loaded_yaw, &loaded_pitch, &surv_loaded_pose)) {
+        if (load_survival_state(world_path / "survival.cfg", surv_state, &surv_saved_feet, &loaded_yaw, &loaded_pitch, &surv_loaded_pose)) {
             if (surv_loaded_pose) {
                 yaw = loaded_yaw;
                 pitch = loaded_pitch;
             }
+            if (surv_state.stats.dead) SDL_SetRelativeMouseMode(SDL_FALSE);
         }
     }
 
@@ -2615,27 +2609,24 @@ int main(int argc, char** argv) {
             if(paused && handle_unified_options_event(e, [&]{}, [&]{ options_hub = true; })) {
                 continue;
             }
-            if (survival_mode && !paused &&
-                (surv_panel != SurvivalPanelMode::none || surv_state.stats.dead)) {
-                if (handle_survival_modal_event(
-                        e, renderer, ui_w, ui_h, ui_ox, ui_oy, i18n,
-                        surv_state, surv_panel, surv_raw_scroll, surv_wb, surv_last_wb_hit,
-                        surv_open_container_anchor, surv_open_container_liters,
-                        hotbar_slot, hotbar_label_timer,
-                        push_surv_toast,
-                        [&](WorldSoundEffect sfx, float vol, float p_scale) { audio_engine.play_ui(sfx, vol, p_scale); },
+            if (survival_mode && !paused && surv_state.stats.dead) {
+                if (handle_survival_death_event(
+                        e, ui_ox, ui_oy, surv_state,
                         [&]() {
-                            surv_state.stats.dead = false;
-                            surv_state.stats.health = surv_state.stats.max_health;
-                            surv_state.stats.stamina = surv_state.stats.max_stamina;
-                            surv_state.stats.oxygen = surv_state.stats.max_oxygen;
+                            surv_state.respawn();
                             player.feet = surv_spawn_point;
                             prev_feet = surv_spawn_point;
                             player.velocity_y = 0.0;
                             surv_prev_airborne_vy = 0.0;
-                            surv_panel = SurvivalPanelMode::none;
+                            audio_engine.play_ui(WorldSoundEffect::ui_click, 0.72f, 1.05f);
                             SDL_SetRelativeMouseMode(SDL_TRUE);
                             save_survival_if_needed();
+                        },
+                        [&]() {
+                            save_survival_if_needed();
+                            audio_engine.play_ui(WorldSoundEffect::ui_back, 0.65f, 0.95f);
+                            if (can_return_to_menu) return_to_menu = true;
+                            else running = false;
                         })) {
                     continue;
                 }
@@ -2645,15 +2636,48 @@ int main(int argc, char** argv) {
                 const int total_rows = std::max(7, (total_mats + 8) / 9);
                 const int max_scroll_row = std::max(0, total_rows - 7);
                 catalog_scroll_row = std::clamp(catalog_scroll_row, 0, max_scroll_row);
+
+                constexpr int hb_slot_step = 42;
+                constexpr int hb_bar_w = 9 * hb_slot_step + 6;
+                const int hb_bar_x = (ui_w - hb_bar_w) / 2;
+                const int hb_bar_y = ui_h - 54;
+
+                auto hit_hotbar_slot = [&](int mx, int my) noexcept -> int {
+                    if (my < hb_bar_y - 2 || my > hb_bar_y + 48) return -1;
+                    const int rel_x = mx - (hb_bar_x + 3);
+                    if (rel_x < 0 || rel_x >= 9 * hb_slot_step) return -1;
+                    return std::clamp(rel_x / hb_slot_step, 0, 8);
+                };
+                auto hit_catalog_cell = [&](int mx, int my) noexcept -> Voxel {
+                    const int cx = mx - ui_ox, cy = my - ui_oy;
+                    if (cx < 246 || cx >= 714 || cy < 78 || cy >= 386) return air;
+                    const int col = (cx - 246) / 52, row = (cy - 78) / 44;
+                    if (col < 0 || col >= 9 || row < 0 || row >= 7) return air;
+                    if (((cx - 246) % 52) >= 46 || ((cy - 78) % 44) >= 40) return air;
+                    const int idx = (catalog_scroll_row + row) * 9 + col;
+                    return (idx >= 0 && idx < total_mats) ? static_cast<Voxel>(idx + 1) : static_cast<Voxel>(air);
+                };
+                auto in_catalog_panel = [&](int mx, int my) noexcept -> bool {
+                    return pt_in_rect(mx, my, ui_ox + 220, ui_oy + 32, 520, 440);
+                };
+                auto close_catalog = [&]() {
+                    catalog_drag_active = false;
+                    catalog_drag_button_down = false;
+                    catalog_drag_mat = air;
+                    catalog_drag_from_hotbar = -1;
+                    save_config();
+                    catalog_open = false;
+                    audio_engine.play_ui(WorldSoundEffect::ui_catalog_close);
+                    SDL_SetRelativeMouseMode(SDL_TRUE);
+                };
+
                 if(e.type==SDL_MOUSEWHEEL && max_scroll_row > 0) {
                     const int dy = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
                     catalog_scroll_row = std::clamp(catalog_scroll_row - dy, 0, max_scroll_row);
                 } else if(e.type==SDL_KEYDOWN && !e.key.repeat) {
                     const auto key=e.key.keysym.sym;
                     if(key==SDLK_ESCAPE || matches_binding_event(ControlAction::inventory,e)) {
-                        catalog_open=false;
-                        audio_engine.play_ui(WorldSoundEffect::ui_catalog_close);
-                        SDL_SetRelativeMouseMode(SDL_TRUE);
+                        close_catalog();
                     } else if(key==SDLK_UP && catalog_scroll_row > 0) {
                         --catalog_scroll_row;
                     } else if(key==SDLK_DOWN && catalog_scroll_row < max_scroll_row) {
@@ -2663,44 +2687,61 @@ int main(int argc, char** argv) {
                     } else if(key==SDLK_PAGEDOWN && catalog_scroll_row < max_scroll_row) {
                         catalog_scroll_row = std::min(max_scroll_row, catalog_scroll_row + 7);
                     } else if(key>=SDLK_1 && key<=SDLK_9) {
-                        const int target_slot=int(key-SDLK_1);
-                        int win_mx=0,win_my=0; SDL_GetMouseState(&win_mx,&win_my);
-                        float lx=0.f,ly=0.f; SDL_RenderWindowToLogical(renderer,win_mx,win_my,&lx,&ly);
-                        const int cx=int(lx) - ui_ox, cy=int(ly) - ui_oy;
-                        if(cx>=246 && cx<714 && cy>=78 && cy<386) {
-                            const int col=(cx-246)/52, row=(cy-78)/44;
-                            const int idx=(catalog_scroll_row+row)*9+col;
-                            if(col>=0 && col<9 && row>=0 && row<7 && ((cx-246)%52)<46 && ((cy-78)%44)<40 && idx>=0 && idx<total_mats) {
-                                hotbar_slots[static_cast<std::size_t>(target_slot)]=static_cast<Voxel>(idx+1);
-                                hotbar_slot=target_slot;
-                                hotbar_label_timer=2.2;
-                                save_config();
-                                audio_engine.play_ui(WorldSoundEffect::ui_pick_block, 0.72f);
-                            }
-                        }
+                        hotbar_slot = int(key - SDLK_1);
+                        save_config();
+                        audio_engine.play_ui(WorldSoundEffect::ui_hotbar_select, 0.52f, 0.94f + 0.016f * float(hotbar_slot));
                     }
+                } else if(e.type==SDL_MOUSEBUTTONDOWN && e.button.button==SDL_BUTTON_RIGHT) {
+                    catalog_drag_active = false;
+                    catalog_drag_button_down = false;
+                    catalog_drag_mat = air;
+                    catalog_drag_from_hotbar = -1;
                 } else if(e.type==SDL_MOUSEBUTTONDOWN && e.button.button==SDL_BUTTON_LEFT) {
-                    const int cx=e.button.x - ui_ox, cy=e.button.y - ui_oy;
+                    const int mx = e.button.x, my = e.button.y;
+                    const int cx = mx - ui_ox, cy = my - ui_oy;
+                    const int hs = hit_hotbar_slot(mx, my);
                     if(max_scroll_row > 0 && cx>=714 && cx<=734 && cy>=78 && cy<112) {
                         if(catalog_scroll_row > 0) { --catalog_scroll_row; audio_engine.play_ui(WorldSoundEffect::ui_click, 0.50f); }
                     } else if(max_scroll_row > 0 && cx>=714 && cx<=734 && cy>=348 && cy<382) {
                         if(catalog_scroll_row < max_scroll_row) { ++catalog_scroll_row; audio_engine.play_ui(WorldSoundEffect::ui_click, 0.50f); }
-                    } else if(cx>=246 && cx<714 && cy>=78 && cy<386) {
-                        const int col=(cx-246)/52, row=(cy-78)/44;
-                        const int idx=(catalog_scroll_row+row)*9+col;
-                        if(col>=0 && col<9 && row>=0 && row<7 && ((cx-246)%52)<46 && ((cy-78)%44)<40 && idx>=0 && idx<total_mats) {
-                            hotbar_slots[static_cast<std::size_t>(hotbar_slot)]=static_cast<Voxel>(idx+1);
-                            hotbar_label_timer=2.2;
+                    } else {
+                        const Voxel cmat = hit_catalog_cell(mx, my);
+                        if (hs >= 0) hotbar_slot = hs;
+                        const Voxel mat = cmat != air ? cmat : (hs >= 0 ? hotbar_slots[static_cast<std::size_t>(hs)] : static_cast<Voxel>(air));
+                        if (mat != air) {
+                            catalog_drag_active = true;
+                            catalog_drag_button_down = true;
+                            catalog_drag_mat = mat;
+                            catalog_drag_from_hotbar = cmat != air ? -1 : hs;
+                            catalog_drag_start_x = mx;
+                            catalog_drag_start_y = my;
+                        } else if (hs >= 0) {
                             save_config();
-                            catalog_open=false;
-                            audio_engine.play_ui(WorldSoundEffect::ui_pick_block, 0.72f);
-                            SDL_SetRelativeMouseMode(SDL_TRUE);
+                        } else if (!in_catalog_panel(mx, my)) {
+                            close_catalog();
                         }
-                    } else if(!pt_in_rect(cx,cy,220,32,520,440)) {
-                        catalog_open=false;
-                        audio_engine.play_ui(WorldSoundEffect::ui_catalog_close);
-                        SDL_SetRelativeMouseMode(SDL_TRUE);
                     }
+                } else if(e.type==SDL_MOUSEBUTTONUP && e.button.button==SDL_BUTTON_LEFT && catalog_drag_active && catalog_drag_button_down) {
+                    const int mx = e.button.x, my = e.button.y;
+                    const int hs = hit_hotbar_slot(mx, my);
+                    const int moved = std::abs(mx - catalog_drag_start_x) + std::abs(my - catalog_drag_start_y);
+                    if (moved >= 6 && creative_hotbar_drop(hotbar_slots, catalog_drag_mat,
+                            catalog_drag_from_hotbar, hs, in_catalog_panel(mx, my))) {
+                        if (hs >= 0) {
+                            hotbar_slot = hs;
+                            hotbar_label_timer = 2.2;
+                            audio_engine.play_ui(WorldSoundEffect::ui_pick_block, 0.72f);
+                        } else {
+                            audio_engine.play_ui(WorldSoundEffect::ui_brush_step, 0.62f, 0.90f);
+                        }
+                        save_config();
+                    } else if (catalog_drag_from_hotbar >= 0) {
+                        save_config(); // Preserve the source on clicks, cancelled drags and outside drops.
+                    }
+                    catalog_drag_active = false;
+                    catalog_drag_button_down = false;
+                    catalog_drag_mat = air;
+                    catalog_drag_from_hotbar = -1;
                 }
                 continue;
             }
@@ -2730,88 +2771,14 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 if(!paused && matches_binding_event(ControlAction::camera_mode,e)) { camera_mode=(camera_mode+1)%3; continue; }
-                if(!paused && matches_binding_event(ControlAction::inventory,e)) {
-                    if (survival_mode) {
-                        surv_panel = SurvivalPanelMode::inventory;
-                        audio_engine.play_ui(WorldSoundEffect::ui_catalog_open);
-                        SDL_SetRelativeMouseMode(SDL_FALSE);
-                    } else {
-                        catalog_open=true;
-                        audio_engine.play_ui(WorldSoundEffect::ui_catalog_open);
-                        SDL_SetRelativeMouseMode(SDL_FALSE);
-                    }
-                    continue;
-                }
-                if (!paused && survival_mode && key == SDLK_f && !f3_combo_active && network.connected()) {
-                    std::string status_f; bool er_f = false; std::shared_ptr<const EntitySnapshot> ents_f;
-                    auto cache_f = network.snapshot(status_f, nullptr, nullptr, &ents_f, &er_f);
-                    Vector eye_f{player.feet.x, player.feet.y + player.eye_offset_y, player.feet.z};
-                    const auto& pick_f = same_entity_geometry(visual_entities, *ents_f) ? visual_entities : *ents_f;
-                    auto hit_f = trace_scene(*cache_f, pick_f, eye_f, look(yaw, pitch), 36.0, true);
-                    if (hit_f.voxel && hit_f.voxel != 255) {
-                        if (hit_f.entity && !hit_f.entity->cells().empty()) {
-                            const Vec3 lmin = hit_f.entity->local_min(), lmax = hit_f.entity->local_max();
-                            const std::int64_t esx = lmax.x - lmin.x + 1;
-                            const std::int64_t esy = lmax.y - lmin.y + 1;
-                            const std::int64_t esz = lmax.z - lmin.z + 1;
-                            if (esx <= 12 && esy <= 12 && esz <= 12 && hit_f.entity->cells().size() <= 256) {
-                                VoxelObject picked_obj{};
-                                picked_obj.subdiv = 1;
-                                picked_obj.sx = static_cast<int>(esx);
-                                picked_obj.sy = static_cast<int>(esy);
-                                picked_obj.sz = static_cast<int>(esz);
-                                for (const auto& [cell_pos, cell_mat] : hit_f.entity->cells()) {
-                                    picked_obj.cells.push_back({
-                                        static_cast<int>(cell_pos.x - lmin.x),
-                                        static_cast<int>(cell_pos.y - lmin.y),
-                                        static_cast<int>(cell_pos.z - lmin.z),
-                                        cell_mat
-                                    });
-                                }
-                                picked_obj.normalize();
-                                const auto prof_p = analyze_voxel_object(picked_obj);
-                                picked_obj.max_durability = prof_p.max_durability;
-                                picked_obj.durability = prof_p.max_durability;
-                                if (surv_state.total_carried_grams() + prof_p.total_grams > SurvivalState::max_carry_grams) {
-                                    push_surv_toast(i18n.str("surv.hint.overweight"));
-                                } else if (surv_state.give_item(make_voxel_object_item(std::move(picked_obj)))) {
-                                    const Vec3 mid{(lmin.x + lmax.x) / 2, (lmin.y + lmax.y) / 2, (lmin.z + lmax.z) / 2};
-                                    network.remove_entity(hit_f.entity->id(), hit_f.entity->revision(), mid, 16);
-                                    audio_engine.play_ui(WorldSoundEffect::ui_pick_block, 0.78f, 1.06f);
-                                } else {
-                                    push_surv_toast(i18n.str("surv.hint.inv_full"));
-                                }
-                            } else {
-                                push_surv_toast(i18n.str("surv.hint.too_large_pickup"));
-                            }
-                        } else {
-                            auto samp_f = [&](Vec3 p) { return sample(*cache_f, p, false); };
-                            const auto cnt = inspect_world_container(samp_f, hit_f.cell);
-                            if (cnt.valid) {
-                                surv_open_container_anchor = cnt.cavity_anchor;
-                                surv_open_container_liters = cnt.cavity_liters;
-                                surv_panel = SurvivalPanelMode::container;
-                                audio_engine.play_ui(WorldSoundEffect::ui_catalog_open, 0.72f);
-                                SDL_SetRelativeMouseMode(SDL_FALSE);
-                            } else {
-                                const auto ws = inspect_world_workstation(samp_f, hit_f.cell);
-                                if (ws.valid) {
-                                    surv_wb.ws = ws;
-                                    if (surv_wb.working.empty()) {
-                                        surv_wb.working.subdiv = 4;
-                                        surv_wb.working.sx = ws.craft_sx;
-                                        surv_wb.working.sy = ws.craft_sy;
-                                        surv_wb.working.sz = ws.craft_sz;
-                                    }
-                                    surv_panel = SurvivalPanelMode::workbench;
-                                    audio_engine.play_ui(WorldSoundEffect::ui_catalog_open, 0.72f);
-                                    SDL_SetRelativeMouseMode(SDL_FALSE);
-                                } else if (!ws.reason_key.empty()) {
-                                    push_surv_toast(i18n.str(ws.reason_key));
-                                }
-                            }
-                        }
-                    }
+                if(!paused && !survival_mode && matches_binding_event(ControlAction::inventory,e)) {
+                    catalog_open=true;
+                    catalog_drag_active=false;
+                    catalog_drag_button_down=false;
+                    catalog_drag_mat=air;
+                    catalog_drag_from_hotbar=-1;
+                    audio_engine.play_ui(WorldSoundEffect::ui_catalog_open);
+                    SDL_SetRelativeMouseMode(SDL_FALSE);
                     continue;
                 }
                 if(key==SDLK_ESCAPE) {
@@ -2819,7 +2786,8 @@ int main(int argc, char** argv) {
                     rebinding_action=-1;
                     audio_engine.play_ui(WorldSoundEffect::ui_back, 0.55f);
                     catalog_open=false;
-                    surv_panel=SurvivalPanelMode::none;
+                    catalog_drag_active=false;
+                    catalog_drag_button_down=false;
                     save_survival_if_needed();
                     paused=!paused;
                     SDL_SetRelativeMouseMode(paused?SDL_FALSE:SDL_TRUE);
@@ -2844,7 +2812,7 @@ int main(int argc, char** argv) {
                     audio_engine.play_ui(WorldSoundEffect::ui_brush_step, 0.60f, 1.16f - 0.032f * float(brush_radius));
                     continue;
                 }
-                if(key>=SDLK_1 && key<=SDLK_9) {
+                if(!survival_mode && key>=SDLK_1 && key<=SDLK_9) {
                     hotbar_slot=int(key-SDLK_1);
                     hotbar_label_timer=2.2;
                     audio_engine.play_ui(WorldSoundEffect::ui_hotbar_select, 0.52f, 0.94f + 0.016f * float(hotbar_slot));
@@ -2901,7 +2869,7 @@ int main(int argc, char** argv) {
                 }
                 continue;
             }
-            if(!paused && !catalog_open && e.type==SDL_MOUSEWHEEL) {
+            if(!paused && !survival_mode && !catalog_open && e.type==SDL_MOUSEWHEEL) {
                 int dy=e.wheel.direction==SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
                 if(!survival_mode && (SDL_GetModState() & KMOD_SHIFT)) {
                     const int prev_r = brush_radius;
@@ -2916,146 +2884,67 @@ int main(int argc, char** argv) {
                 }
                 continue;
             }
-            if(!paused && !catalog_open && network.connected()) {
+            if(!paused && !catalog_open && !(survival_mode && surv_state.stats.dead) && network.connected()) {
                 const bool do_attack = matches_binding_event(ControlAction::attack_break, e);
                 const bool do_place  = matches_binding_event(ControlAction::place_block, e);
                 const bool do_pick   = matches_binding_event(ControlAction::pick_block, e);
-                if(do_attack || do_place || do_pick) {
+                if(survival_mode) {
+                    // Survival [ALPHA]: building and harvesting are disabled; LMB only swings the 3D hand.
+                    if(do_attack) {
+                        local_swing_until = std::chrono::duration<double>(now.time_since_epoch()).count() + 0.30;
+                        audio_director.on_empty_swing();
+                    }
+                } else if(do_attack || do_place || do_pick) {
                     std::string status;bool entities_ready=false;std::shared_ptr<const EntitySnapshot> entities;auto cache=network.snapshot(status,nullptr,nullptr,&entities,&entities_ready);
                     Vector eye{player.feet.x,player.feet.y+player.eye_offset_y,player.feet.z};
                     const AudioVec3 ear_vec{eye.x, eye.y, eye.z};
                     const auto& picking=same_entity_geometry(visual_entities,*entities)?visual_entities:*entities;
-                    const double reach_dist = survival_mode ? 36.0 : 50.0;
-                    auto hit=trace_scene(*cache,picking,eye,look(yaw,pitch),reach_dist,true);
-                    if (!survival_mode) {
-                        if(do_attack || do_place) local_swing_until=std::chrono::duration<double>(now.time_since_epoch()).count()+0.30;
-                        if(hit.voxel && hit.voxel!=255) {
-                            if(do_pick) {
-                                const Voxel picked = material_of(hit.voxel);
-                                if(picked >= 1 && picked <= max_material) {
-                                    int existing = -1;
-                                    for(int si=0; si<9; ++si) if(hotbar_slots[std::size_t(si)]==picked) { existing=si; break; }
-                                    if(existing >= 0) hotbar_slot = existing;
-                                    else hotbar_slots[std::size_t(hotbar_slot)] = picked;
-                                    hotbar_label_timer = 2.2;
-                                    save_config();
-                                    audio_engine.play_ui(WorldSoundEffect::ui_pick_block, 0.72f);
-                                }
-                            } else if(do_attack) {
-                                audio_director.on_block_break(*cache, ear_vec, hit.entity, hit.cell, hit.local, hit.voxel, brush_radius);
-                                if(hit.entity)network.remove_entity(hit.entity->id(),hit.entity->revision(),hit.local,brush_radius);
-                                else network.remove(hit.cell,brush_radius);
-                            } else if(!(hit.entity && (hit.entity->rotation_pivot() || hit.entity->pose6d()))) {
-                                const Voxel active_mat = hotbar_slots[static_cast<std::size_t>(hotbar_slot)];
-                                const Vec3 place{
-                                    hit.cell.x+static_cast<std::int64_t>(std::lround(hit.normal.x)),
-                                    hit.cell.y+static_cast<std::int64_t>(std::lround(hit.normal.y)),
-                                    hit.cell.z+static_cast<std::int64_t>(std::lround(hit.normal.z))
-                                };
-                                const auto a=address_of(place);
-                                if(valid_voxel_position(place) && cache->get(a.chunk)) {
-                                    if(brush_radius == 0) {
-                                        const Voxel cur_place=sample(*cache,place,false);
-                                        if((cur_place==air || cur_place==water) &&
-                                           !entity_solid(*entities,place) &&
-                                           !entity_solid(picking,place) &&
-                                           (active_mat==water || !make_player_block_box(player.feet.x,player.feet.y,player.feet.z).contains(place))) {
-                                            audio_director.on_block_place(*cache, ear_vec, place, active_mat, 0);
-                                            network.place(place,active_mat,0);
-                                        }
-                                    } else {
-                                        audio_director.on_block_place(*cache, ear_vec, place, active_mat, brush_radius);
-                                        network.place(place,active_mat,brush_radius);
-                                    }
-                                }
-                            }
-                        } else if(do_attack) {
-                            audio_director.on_empty_swing();
-                        }
-                    } else {
-                        // SURVIVAL MODE: pick-block (from owned pool) and gram-accurate block / structure placement!
-                        if (do_pick && hit.voxel && hit.voxel != 255) {
+                    auto hit=trace_scene(*cache,picking,eye,look(yaw,pitch),50.0,true);
+                    const Voxel active_mat = hotbar_slots[static_cast<std::size_t>(hotbar_slot)];
+                    if(do_attack || (do_place && active_mat != air)) {
+                        local_swing_until=std::chrono::duration<double>(now.time_since_epoch()).count()+0.30;
+                    }
+                    if(hit.voxel && hit.voxel!=255) {
+                        if(do_pick) {
                             const Voxel picked = material_of(hit.voxel);
-                            if (surv_state.raw_grams(picked) > 0) {
-                                const int bound = surv_state.bind_material_to_hotbar(picked, hotbar_slot);
-                                if (bound >= 0) hotbar_slot = bound;
+                            if(picked >= 1 && picked <= std::max(int(max_material), int(runtime_max_material()))) {
+                                int existing = -1;
+                                for(int si=0; si<9; ++si) if(hotbar_slots[std::size_t(si)]==picked) { existing=si; break; }
+                                if(existing >= 0) hotbar_slot = existing;
+                                else hotbar_slots[std::size_t(hotbar_slot)] = picked;
                                 hotbar_label_timer = 2.2;
+                                save_config();
                                 audio_engine.play_ui(WorldSoundEffect::ui_pick_block, 0.72f);
                             }
-                        } else if (do_place && hit.voxel && hit.voxel != 255 &&
-                                   !(hit.entity && (hit.entity->rotation_pivot() || hit.entity->pose6d()))) {
-                            auto& held = surv_state.hotbar[static_cast<std::size_t>(std::clamp(hotbar_slot, 0, 8))];
+                        } else if(do_attack) {
+                            audio_director.on_block_break(*cache, ear_vec, hit.entity, hit.cell, hit.local, hit.voxel, brush_radius);
+                            if(hit.entity)network.remove_entity(hit.entity->id(),hit.entity->revision(),hit.local,brush_radius);
+                            else network.remove(hit.cell,brush_radius);
+                        } else if(active_mat != air && !(hit.entity && (hit.entity->rotation_pivot() || hit.entity->pose6d()))) {
                             const Vec3 place{
-                                hit.cell.x + static_cast<std::int64_t>(std::lround(hit.normal.x)),
-                                hit.cell.y + static_cast<std::int64_t>(std::lround(hit.normal.y)),
-                                hit.cell.z + static_cast<std::int64_t>(std::lround(hit.normal.z))
+                                hit.cell.x+static_cast<std::int64_t>(std::lround(hit.normal.x)),
+                                hit.cell.y+static_cast<std::int64_t>(std::lround(hit.normal.y)),
+                                hit.cell.z+static_cast<std::int64_t>(std::lround(hit.normal.z))
                             };
-                            const auto pbox = make_player_block_box(player.feet.x, player.feet.y, player.feet.z);
-                            if (held.kind == SurvivalSlotKind::material_feed && held.material != air) {
-                                const Voxel active_mat = held.material;
-                                const std::uint64_t need_g = survival_voxel_mass_grams(active_mat);
-                                if (surv_state.raw_grams(active_mat) < need_g) {
-                                    push_surv_toast(i18n.str("surv.hint.not_enough_grams"));
-                                } else if (valid_voxel_position(place) && cache->get(address_of(place).chunk)) {
-                                    const Voxel cur_p = sample(*cache, place, false);
-                                    if ((cur_p == air || cur_p == water) &&
-                                        !entity_solid(*entities, place) &&
-                                        !entity_solid(picking, place) &&
-                                        !pbox.contains(place)) {
-                                        if (surv_state.consume_raw_grams(active_mat, need_g)) {
-                                            local_swing_until = std::chrono::duration<double>(now.time_since_epoch()).count() + 0.25;
-                                            audio_director.on_block_place(*cache, ear_vec, place, active_mat, 0);
-                                            network.place(place, active_mat, 0);
-                                        }
+                            const auto a=address_of(place);
+                            if(valid_voxel_position(place) && cache->get(a.chunk)) {
+                                if(brush_radius == 0) {
+                                    const Voxel cur_place=sample(*cache,place,false);
+                                    if((cur_place==air || cur_place==water) &&
+                                       !entity_solid(*entities,place) &&
+                                       !entity_solid(picking,place) &&
+                                       (active_mat==water || !make_player_block_box(player.feet.x,player.feet.y,player.feet.z).contains(place))) {
+                                        audio_director.on_block_place(*cache, ear_vec, place, active_mat, 0);
+                                        network.place(place,active_mat,0);
                                     }
-                                }
-                            } else if (held.kind == SurvivalSlotKind::voxel_object && !held.object.empty() && held.object.subdiv == 1) {
-                                // Place physical 10cm voxel structure (furniture, crate, branch) into the world!
-                                bool fits = true;
-                                for (const auto& c : held.object.cells) {
-                                    if (c.material == air) continue;
-                                    const Vec3 wp{place.x + c.x, place.y + c.y, place.z + c.z};
-                                    if (!valid_voxel_position(wp) || !cache->get(address_of(wp).chunk)) { fits = false; break; }
-                                    const Voxel cv = sample(*cache, wp, false);
-                                    if ((cv != air && cv != water) || entity_solid(*entities, wp) || pbox.contains(wp)) { fits = false; break; }
-                                }
-                                if (fits) {
-                                    for (const auto& c : held.object.cells) {
-                                        if (c.material == air) continue;
-                                        const Vec3 wp{place.x + c.x, place.y + c.y, place.z + c.z};
-                                        network.place(wp, c.material, 0);
-                                    }
-                                    local_swing_until = std::chrono::duration<double>(now.time_since_epoch()).count() + 0.28;
-                                    audio_director.on_block_place(*cache, ear_vec, place, held.object.cells.front().material, 0);
-                                    held.clear();
-                                }
-                            } else {
-                                // Convenience: RMB with empty hand / tool on a flat workstation or hollow crate opens it too!
-                                auto samp_r = [&](Vec3 p) { return sample(*cache, p, false); };
-                                const auto cnt = inspect_world_container(samp_r, hit.cell);
-                                if (cnt.valid) {
-                                    surv_open_container_anchor = cnt.cavity_anchor;
-                                    surv_open_container_liters = cnt.cavity_liters;
-                                    surv_panel = SurvivalPanelMode::container;
-                                    audio_engine.play_ui(WorldSoundEffect::ui_catalog_open, 0.72f);
-                                    SDL_SetRelativeMouseMode(SDL_FALSE);
                                 } else {
-                                    const auto ws = inspect_world_workstation(samp_r, hit.cell);
-                                    if (ws.valid) {
-                                        surv_wb.ws = ws;
-                                        if (surv_wb.working.empty()) {
-                                            surv_wb.working.subdiv = 4;
-                                            surv_wb.working.sx = ws.craft_sx;
-                                            surv_wb.working.sy = ws.craft_sy;
-                                            surv_wb.working.sz = ws.craft_sz;
-                                        }
-                                        surv_panel = SurvivalPanelMode::workbench;
-                                        audio_engine.play_ui(WorldSoundEffect::ui_catalog_open, 0.72f);
-                                        SDL_SetRelativeMouseMode(SDL_FALSE);
-                                    }
+                                    audio_director.on_block_place(*cache, ear_vec, place, active_mat, brush_radius);
+                                    network.place(place,active_mat,brush_radius);
                                 }
                             }
                         }
+                    } else if(do_attack) {
+                        audio_director.on_empty_swing();
                     }
                 }
             }
@@ -3141,7 +3030,7 @@ int main(int argc, char** argv) {
             player.flying = false;
             brush_radius = 0;
         }
-        const bool surv_modal_blocking = survival_mode && (surv_panel != SurvivalPanelMode::none || surv_state.stats.dead);
+        const bool surv_modal_blocking = survival_mode && surv_state.stats.dead;
         const double vy_before_step = player.velocity_y;
         bool surv_jump_taken = false;
         if(!paused && !loading && !chat_active && !catalog_open && !surv_modal_blocking && network.connected()) {
@@ -3151,17 +3040,16 @@ int main(int argc, char** argv) {
             double str = double(is_binding_down(ControlAction::move_right,keys,mouse_mask))   - double(is_binding_down(ControlAction::move_left,keys,mouse_mask));
             const double len = std::hypot(fwd, str);
             if(len > 1.0) { fwd /= len; str /= len; }
-            const double move_mult = survival_mode ? surv_state.encumbrance_speed_scale() : 1.0;
             PlayerMoveInput mv{};
-            mv.wish_dir_x = (std::sin(yaw) * fwd + std::cos(yaw) * str) * move_mult;
-            mv.wish_dir_z = (std::cos(yaw) * fwd - std::sin(yaw) * str) * move_mult;
-            mv.jump_pressed = jump_requested && (!survival_mode || (surv_state.stats.stamina >= 4.0 && move_mult > 0.05));
-            mv.jump_held  = is_binding_down(ControlAction::jump,keys,mouse_mask) && (!survival_mode || move_mult > 0.05);
+            mv.wish_dir_x = std::sin(yaw) * fwd + std::cos(yaw) * str;
+            mv.wish_dir_z = std::cos(yaw) * fwd - std::sin(yaw) * str;
+            mv.jump_pressed = jump_requested && (!survival_mode || surv_state.stats.stamina >= 4.0);
+            mv.jump_held  = (!survival_mode || surv_state.stats.stamina >= 4.0) && is_binding_down(ControlAction::jump,keys,mouse_mask);
             mv.sneak_held = is_binding_down(ControlAction::sneak,keys,mouse_mask);
-            const bool can_sprint = !survival_mode || (surv_state.stats.stamina > 8.0 && surv_state.total_carried_grams() <= 75000);
+            const bool can_sprint = !survival_mode || (!surv_state.stats.sprint_exhausted && surv_state.stats.stamina > 1.0);
             mv.sprint_held = can_sprint && is_binding_down(ControlAction::sprint,keys,mouse_mask) && (fwd > 0.1 || player.flying || player.swimming);
             step_player_movement(player, mv, dt, solid_query, water_query);
-            if (survival_mode && mv.jump_pressed && player.velocity_y > vy_before_step + 10.0) {
+            if (survival_mode && (mv.jump_pressed || mv.jump_held) && player.velocity_y > vy_before_step + 10.0) {
                 surv_jump_taken = true;
             }
         } else if(!paused && !loading) {
@@ -3234,200 +3122,48 @@ int main(int argc, char** argv) {
         const double swim_bob=(local_swim_blend>0.01)?(0.16*std::sin(local_walk_phase)*local_swim_blend):0.0;
         Vector eye{player.feet.x,smooth_feet_y+player.eye_offset_y+swim_bob,player.feet.z};
         Hit selected;
-        if(!paused && !loading && !chat_active && !catalog_open && !surv_modal_blocking && network.connected() && camera_mode!=2) {
-            selected = trace_scene(cache, visual_entities, eye, look(yaw, pitch), survival_mode ? 36.0 : 50.0, true);
+        if(!survival_mode && !paused && !loading && !chat_active && !catalog_open && network.connected() && camera_mode!=2) {
+            selected = trace_scene(cache, visual_entities, eye, look(yaw, pitch), 50.0, true);
         }
 
-        // --- Survival Mode Vitals, Fall Impact & Physics-Evaluated Progressive Harvesting ---
+        // --- Survival [ALPHA] Player Vulnerability & Vitals ---
         if (survival_mode && !paused && !loading && dt > 0.0) {
             const double sim_dt = std::min(dt, 0.1);
-            if (surv_toast_timer > 0.0) surv_toast_timer = std::max(0.0, surv_toast_timer - sim_dt);
             surv_autosave_accum += sim_dt;
             if (surv_autosave_accum >= 18.0) {
                 surv_autosave_accum = 0.0;
                 save_survival_if_needed();
             }
 
-            if (!surv_state.stats.dead) {
-                const Vec3 eye_cell{
-                    static_cast<std::int64_t>(std::floor(eye.x)),
-                    static_cast<std::int64_t>(std::floor(eye.y)),
-                    static_cast<std::int64_t>(std::floor(eye.z))
-                };
-                const bool head_underwater = water_query(eye_cell);
-                const double worst_vy = std::min(surv_prev_airborne_vy, vy_before_step);
-                double impact_vox_per_sec = 0.0;
-                if (local_grounded && worst_vy < -10.0) {
-                    impact_vox_per_sec = -worst_vy;
-                    surv_prev_airborne_vy = 0.0;
-                } else if (local_grounded || player.swimming) {
-                    surv_prev_airborne_vy = 0.0;
-                } else {
-                    surv_prev_airborne_vy = std::min(surv_prev_airborne_vy, player.velocity_y);
-                }
-
-                const double hp_before = surv_state.stats.health;
-                const double horiz_speed = std::hypot(local_vx, local_vz);
-                const bool moving_horiz = horiz_speed > 2.5;
-                const bool sprinting_move = player.sprinting && horiz_speed > 12.0;
-                step_survival_vitals(surv_state, sim_dt, head_underwater, sprinting_move, moving_horiz,
-                                     player.sneaking, player.swimming, surv_jump_taken, impact_vox_per_sec);
-                if (surv_state.stats.health + 1.0 < hp_before) {
-                    audio_engine.play_ui(WorldSoundEffect::ui_brush_step, 0.85f, 0.72f);
-                }
-                if (surv_state.stats.dead) {
-                    surv_panel = SurvivalPanelMode::none;
-                    SDL_SetRelativeMouseMode(SDL_FALSE);
-                }
+            const bool was_dead = surv_state.stats.dead;
+            const Vec3 eye_cell{
+                static_cast<std::int64_t>(std::floor(eye.x)),
+                static_cast<std::int64_t>(std::floor(eye.y)),
+                static_cast<std::int64_t>(std::floor(eye.z))
+            };
+            const bool head_underwater = water_query(eye_cell);
+            const double worst_vy = std::min(surv_prev_airborne_vy, vy_before_step);
+            double impact_vox_per_sec = 0.0;
+            if (local_grounded && worst_vy < -10.0) {
+                impact_vox_per_sec = -worst_vy;
+                surv_prev_airborne_vy = 0.0;
+            } else if (local_grounded || player.swimming) {
+                surv_prev_airborne_vy = 0.0;
+            } else {
+                surv_prev_airborne_vy = std::min(surv_prev_airborne_vy, player.velocity_y);
             }
 
-            // Progressive harvesting on held LMB!
-            if (!surv_modal_blocking && !chat_active && network.connected()) {
-                const Uint8* keys_h = SDL_GetKeyboardState(nullptr);
-                const Uint32 mouse_h = SDL_GetMouseState(nullptr, nullptr);
-                const bool attack_held = is_binding_down(ControlAction::attack_break, keys_h, mouse_h);
-                const std::uint64_t cur_ent_id = selected.entity ? selected.entity->id() : 0;
-                const bool has_valid_hit = (selected.voxel != 0 && selected.voxel != 255);
-                if (!attack_held || !has_valid_hit || !(selected.cell == surv_break_cell) || cur_ent_id != surv_break_entity_id) {
-                    if (!has_valid_hit || !(selected.cell == surv_break_cell) || cur_ent_id != surv_break_entity_id) {
-                        surv_break_progress = 0.0;
-                        surv_break_cell = selected.cell;
-                        surv_break_entity_id = cur_ent_id;
-                    } else if (!attack_held && surv_break_progress > 0.0) {
-                        surv_break_progress = std::max(0.0, surv_break_progress - sim_dt * 0.45);
-                    }
-                }
-                if (attack_held && now_sec >= surv_next_swing_sec) {
-                    const AudioVec3 ear_vec{eye.x, eye.y, eye.z};
-                    if (!has_valid_hit) {
-                        surv_last_swing_period = 0.34;
-                        surv_next_swing_sec = now_sec + 0.34;
-                        local_swing_until = now_sec + 0.28;
-                        audio_director.on_empty_swing();
-                    } else {
-                        const auto& held_slot_before = surv_state.hotbar[static_cast<std::size_t>(std::clamp(hotbar_slot, 0, 8))];
-                        ToolPhysicsProfile sw_prof = bare_hand_profile();
-                        if (held_slot_before.kind == SurvivalSlotKind::voxel_object && !held_slot_before.object.empty()) {
-                            sw_prof = analyze_voxel_object(held_slot_before.object);
-                        } else if (held_slot_before.kind == SurvivalSlotKind::material_feed && held_slot_before.material != air) {
-                            sw_prof = raw_material_chunk_profile(held_slot_before.material, surv_state.raw_grams(held_slot_before.material));
-                        }
-                        const double swing_period = std::clamp(1.0 / std::max(0.55, sw_prof.swing_rate_hz), 0.22, 1.35);
-
-                        bool has_wood_core_neighbor = false;
-                        if (!selected.entity) {
-                            constexpr std::array<Vec3, 6> kDirs = {{{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}}};
-                            for (const auto& d : kDirs) {
-                                const Voxel nv = sample(cache, {selected.cell.x + d.x, selected.cell.y + d.y, selected.cell.z + d.z}, false);
-                                const auto cat = survival_material_category(nv);
-                                if (cat == MaterialCategory::timber || cat == MaterialCategory::bark_fiber) {
-                                    has_wood_core_neighbor = true;
-                                    break;
-                                }
-                            }
-                        }
-                        const StrikeOutcome sres = evaluate_voxel_strike(surv_state, hotbar_slot, selected.voxel, has_wood_core_neighbor);
-                        surv_last_swing_period = swing_period;
-                        surv_next_swing_sec = now_sec + swing_period;
-                        local_swing_until = now_sec + std::min(0.36, swing_period * 0.88);
-                        if (!sres.can_damage) {
-                            if (!sres.hint_key.empty()) push_surv_toast(i18n.str(sres.hint_key));
-                            audio_engine.play_ui(WorldSoundEffect::ui_brush_step, 0.72f, 0.68f);
-                        } else {
-                            surv_break_progress += sres.progress_added;
-                            if (sres.tool_wore_out) {
-                                push_surv_toast(i18n.str("surv.hint.tool_broke"));
-                            }
-                            if (surv_break_progress < 1.0) {
-                                audio_engine.play_ui(WorldSoundEffect::ui_pick_block, 0.55f, 0.82f + 0.22f * float(std::min(1.0, surv_break_progress)));
-                            } else {
-                                surv_break_progress = 0.0;
-                                const Voxel hit_mat = material_of(selected.voxel);
-                                const auto hp = survival_harvest_props(hit_mat);
-                                if (sres.stripped_bark) {
-                                    // Strip outer bark off living trunk without felling the tree!
-                                    const Voxel inner_wood = survival_debarked_wood(hit_mat);
-                                    audio_director.on_block_break(cache, ear_vec, nullptr, selected.cell, selected.local, hit_mat, 0);
-                                    if (selected.entity) {
-                                        network.remove_entity(selected.entity->id(), selected.entity->revision(), selected.local, 0);
-                                    } else if (inner_wood != air) {
-                                        network.place(selected.cell, inner_wood, 0);
-                                    } else {
-                                        network.remove(selected.cell, 0);
-                                    }
-                                    surv_state.add_raw_grams(hit_mat, 220);
-                                    push_surv_toast(i18n.str("surv.hint.stripped_bark"), 2.2);
-                                } else {
-                                    // Full voxel break -> exact gram conservation + natural finds!
-                                    auto award_broken_voxel = [&](Voxel broken_m) {
-                                        const Voxel bm = material_of(broken_m);
-                                        if (bm == air || bm == water) return;
-                                        surv_rng = surv_rng * 1664525u + 1013904223u;
-                                        if (bm == gravel) {
-                                            // Sifting gravel naturally yields solid river stone / slate flint cobbles!
-                                            const Voxel cobble = ((surv_rng % 3u) == 0u) ? static_cast<Voxel>(slate) : static_cast<Voxel>(stone);
-                                            surv_state.add_raw_grams(gravel, 1100);
-                                            surv_state.add_raw_grams(cobble, 600);
-                                            push_surv_toast(i18n.str("surv.hint.found_stone"), 2.4);
-                                        } else if (survival_material_category(bm) == MaterialCategory::foliage) {
-                                            surv_state.add_raw_grams(bm, survival_voxel_mass_grams(bm));
-                                            Voxel d_wood = air;
-                                            bool already_has_branch = false;
-                                            for (const auto& s : surv_state.hotbar) if (s.kind == SurvivalSlotKind::voxel_object && is_wooden_branch_candidate(s.object, d_wood)) already_has_branch = true;
-                                            for (const auto& s : surv_state.backpack) if (s.kind == SurvivalSlotKind::voxel_object && is_wooden_branch_candidate(s.object, d_wood)) already_has_branch = true;
-                                            if (!already_has_branch || (surv_rng % 100u) < 38u) {
-                                                Voxel branch_wood = oak_wood, branch_bark = oak_bark;
-                                                if (bm == spruce_leaves) { branch_wood = spruce_wood; branch_bark = spruce_bark; }
-                                                else if (bm == pine_leaves) { branch_wood = pine_wood; branch_bark = pine_bark; }
-                                                else if (bm == birch_leaves) { branch_wood = birch_wood; branch_bark = birch_bark; }
-                                                else if (bm == willow_leaves) { branch_wood = willow_wood; branch_bark = willow_bark; }
-                                                else if (bm == acacia_leaves) { branch_wood = acacia_wood; branch_bark = acacia_bark; }
-                                                else if (bm == jungle_leaves) { branch_wood = jungle_wood; branch_bark = jungle_bark; }
-                                                else if (bm == maple_leaves) { branch_wood = maple_wood; branch_bark = maple_bark; }
-                                                else if (bm == cherry_leaves) { branch_wood = cherry_wood; branch_bark = cherry_bark; }
-                                                else if (bm == redwood_leaves) { branch_wood = redwood_wood; branch_bark = redwood_bark; }
-                                                if (surv_state.give_item(make_voxel_object_item(make_natural_branch_object(branch_wood, branch_bark)))) {
-                                                    push_surv_toast(i18n.str("surv.hint.found_branch"), 2.6);
-                                                }
-                                            }
-                                        } else {
-                                            surv_state.add_raw_grams(bm, survival_voxel_mass_grams(bm));
-                                        }
-                                    };
-
-                                    const int r_dig = (selected.entity == nullptr &&
-                                                       (hp.category == MaterialCategory::loose_soil || hp.category == MaterialCategory::foliage))
-                                                    ? std::min(1, sres.break_radius)
-                                                    : 0;
-                                    if (r_dig > 0) {
-                                        for (int dz = -r_dig; dz <= r_dig; ++dz) {
-                                            for (int dy = -r_dig; dy <= r_dig; ++dy) {
-                                                for (int dx = -r_dig; dx <= r_dig; ++dx) {
-                                                    if (dx * dx + dy * dy + dz * dz > r_dig * r_dig) continue;
-                                                    const Vec3 p{selected.cell.x + dx, selected.cell.y + dy, selected.cell.z + dz};
-                                                    const Voxel nv = sample(cache, p, false);
-                                                    if (nv != air && nv != water && survival_harvest_props(nv).hardness <= hp.hardness + 0.6) {
-                                                        award_broken_voxel(nv);
-                                                        network.remove(p, 0);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        audio_director.on_block_break(cache, ear_vec, nullptr, selected.cell, selected.local, hit_mat, r_dig);
-                                    } else {
-                                        award_broken_voxel(hit_mat);
-                                        audio_director.on_block_break(cache, ear_vec, selected.entity, selected.cell, selected.local, hit_mat, 0);
-                                        if (selected.entity) {
-                                            network.remove_entity(selected.entity->id(), selected.entity->revision(), selected.local, 0);
-                                        } else {
-                                            network.remove(selected.cell, 0);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            const double horiz_speed = std::hypot(local_vx, local_vz);
+            const double dmg_dealt = step_survival_vitals(
+                surv_state, sim_dt, head_underwater, horiz_speed,
+                player.sprinting && horiz_speed > 12.0,
+                player.swimming, surv_jump_taken, impact_vox_per_sec, player.feet.y);
+            if (!was_dead && dmg_dealt >= 0.8) {
+                audio_engine.play_ui(WorldSoundEffect::ui_brush_step, 0.88f, 0.68f);
+            }
+            if (!was_dead && surv_state.stats.dead) {
+                SDL_SetRelativeMouseMode(SDL_FALSE);
+                save_survival_if_needed();
             }
         }
 
@@ -3537,6 +3273,10 @@ int main(int argc, char** argv) {
             gl_scene->set_star_density(settings.star_density);
             gl_scene->set_entity_shadow_mode(settings.entity_shadows);
             gl_scene->set_color_grading(settings.brightness_pct, settings.contrast_pct);
+            const bool empty_slot_selected = survival_mode ||
+                (hotbar_slots[static_cast<std::size_t>(std::clamp(hotbar_slot, 0, 8))] == air);
+            const bool show_fp_hand = !loading && camera_mode == 0 && empty_slot_selected && !surv_modal_blocking;
+            gl_scene->set_fp_empty_hand(show_fp_hand, local_swing_prog);
             SDL_RenderFlush(renderer);
             gl_scene->render(cache_snapshot,visual_entities,render_players,render_eye,render_yaw,render_pitch,gl_maxdist,selected,brush_radius,network.order_snapshot(),gl_timing_enabled?&gl_timing:nullptr,native_dist,total_dist,lod_terrain_ver,lod_edits,stream_centre_chunk,day_phase,cloud_time,lod_world_seed,network.optimistic_edit_epoch(),first_person_shadow);
             if(!loading) {
@@ -3627,153 +3367,139 @@ int main(int argc, char** argv) {
                 text_centered(renderer, ui_w - 8 - ww, ww, 14, warn_txt, 1, {255, 224, 162, 255});
             }
 
-            // --- Clean Minimalist HUD: Compact Crosshair + 9-Slot Block Hotbar (+ Survival HUD/Hand/Modals) ---
+            // --- Clean Minimalist HUD ---
             if (!paused) {
-                const bool cyr_lang = is_cyrillic_lang(i18n.code());
-                if (survival_mode && camera_mode == 0 && !surv_modal_blocking) {
-                    const double swing_rem = std::max(0.0, surv_next_swing_sec - now_sec);
-                    draw_first_person_survival_hand(renderer, ui_w, ui_h, material_atlas, surv_state,
-                                                    hotbar_slot, local_walk_phase, swing_rem, surv_last_swing_period);
-                }
-
                 if (!catalog_open && !surv_modal_blocking) {
                     draw_hud_crosshair(renderer, has_target, selected.entity != nullptr);
                 }
 
-                if (survival_mode && !surv_modal_blocking) {
-                    std::string world_prompt;
-                    if (has_target) {
-                        if (selected.entity && !selected.entity->cells().empty()) {
-                            const Vec3 lmin = selected.entity->local_min(), lmax = selected.entity->local_max();
-                            if ((lmax.x - lmin.x + 1) <= 12 && (lmax.y - lmin.y + 1) <= 12 && (lmax.z - lmin.z + 1) <= 12) {
-                                world_prompt = i18n.str("surv.prompt.pickup");
-                            }
-                        } else if (!selected.entity && selected.normal.y > 0.5) {
-                            auto samp_p = [&](Vec3 p) { return sample(cache, p, false); };
-                            if (inspect_world_container(samp_p, selected.cell).valid) {
-                                world_prompt = i18n.str("surv.prompt.container");
-                            } else if (inspect_world_workstation(samp_p, selected.cell).valid) {
-                                world_prompt = i18n.str("surv.prompt.workbench");
-                            }
+                if (survival_mode) {
+                    // Survival [ALPHA]: pure vulnerability vitals & death screen (no inventory or hotbar)
+                    draw_survival_hud(renderer, ui_w, ui_h, i18n, surv_state);
+                    if (surv_state.stats.dead) {
+                        draw_survival_death_overlay(renderer, ui_w, ui_h, ui_ox, ui_oy, ui_mx, ui_my, i18n);
+                    }
+                } else {
+                    // Dynamic Creative Selection Catalog (9x7 scrollable grid with drag-and-drop to/from hotbar!)
+                    Voxel hovered_mat = air;
+                    if (catalog_open) {
+                        const int total_mats = std::max(int(max_material), int(runtime_max_material()));
+                        const int total_rows = std::max(7, (total_mats + 8) / 9);
+                        const int max_scroll_row = std::max(0, total_rows - 7);
+                        catalog_scroll_row = std::clamp(catalog_scroll_row, 0, max_scroll_row);
+                        vgrad_rect(renderer, 0, 0, ui_w, ui_h - 60, {4, 10, 15, 148}, {6, 16, 20, 176});
+                        const bool drop_return_hov = catalog_drag_active && catalog_drag_from_hotbar >= 0 &&
+                                                     pt_in_rect(ui_mx, ui_my, ui_ox + 220, ui_oy + 32, 520, 440);
+                        ui_panel(renderer, ui_ox + 220, ui_oy + 32, 520, 440);
+                        if (drop_return_hov) {
+                            rect_outline(renderer, ui_ox + 221, ui_oy + 33, 518, 438, {255, 214, 118, 225});
+                        }
+                        const std::string cat_hdr = (max_scroll_row > 0)
+                            ? (i18n.str("catalog.title") + " (" + std::to_string(total_mats) + ")")
+                            : i18n.str("catalog.title");
+                        text_centered(renderer, ui_ox + 240, 480, ui_oy + 46, cat_hdr, 2, {234, 248, 238, 255});
+                        for (int vis_idx = 0; vis_idx < 63; ++vis_idx) {
+                            const int col = vis_idx % 9, row = vis_idx / 9;
+                            const int idx = (catalog_scroll_row + row) * 9 + col;
+                            if (idx >= total_mats) continue;
+                            const int cx = ui_ox + 246 + col * 52;
+                            const int cy = ui_oy + 78 + row * 44;
+                            const Voxel mat = static_cast<Voxel>(idx + 1);
+                            const bool hov = pt_in_rect(ui_mx, ui_my, cx, cy, 46, 40);
+                            const bool in_cur = (hotbar_slots[static_cast<std::size_t>(hotbar_slot)] == mat);
+                            if (hov) hovered_mat = mat;
+                            vgrad_rect(renderer, cx, cy, 46, 40,
+                                       hov ? SDL_Color{58, 116, 94, 248} : SDL_Color{20, 38, 44, 236},
+                                       hov ? SDL_Color{32, 72, 58, 250}  : SDL_Color{12, 24, 30, 242});
+                            rect_outline(renderer, cx, cy, 46, 40,
+                                         hov ? SDL_Color{255, 236, 122, 255}
+                                             : (in_cur ? SDL_Color{142, 240, 192, 230} : SDL_Color{58, 96, 92, 185}));
+                            draw_voxel_iso_icon(renderer, float(cx + 23), float(cy + 22), hov ? 11.4f : 10.0f, material_atlas, mat);
+                        }
+                        if (max_scroll_row > 0) {
+                            ui_button(renderer, ui_ox + 714, ui_oy + 78, 20, 34, "^", 1,
+                                      catalog_scroll_row > 0 ? UiBtnStyle::secondary : UiBtnStyle::locked,
+                                      pt_in_rect(ui_mx, ui_my, ui_ox + 714, ui_oy + 78, 20, 34));
+                            ui_button(renderer, ui_ox + 714, ui_oy + 348, 20, 34, "V", 1,
+                                      catalog_scroll_row < max_scroll_row ? UiBtnStyle::secondary : UiBtnStyle::locked,
+                                      pt_in_rect(ui_mx, ui_my, ui_ox + 714, ui_oy + 348, 20, 34));
+                            const int track_y = ui_oy + 116, track_h = 228;
+                            rect(renderer, ui_ox + 721, track_y, 6, track_h, {12, 24, 30, 220});
+                            const int thumb_h = std::max(20, track_h * 7 / total_rows);
+                            const int thumb_y = track_y + (track_h - thumb_h) * catalog_scroll_row / max_scroll_row;
+                            rect(renderer, ui_ox + 720, thumb_y, 8, thumb_h, {122, 224, 176, 235});
+                        }
+                        const Voxel label_mat = (catalog_drag_active && catalog_drag_mat != air)
+                            ? catalog_drag_mat
+                            : ((hovered_mat != air) ? hovered_mat : hotbar_slots[static_cast<std::size_t>(hotbar_slot)]);
+                        const std::string hover_lbl = (label_mat != air)
+                            ? (i18n.block_name(label_mat) + "  (#" + std::to_string(unsigned(label_mat)) + ")")
+                            : std::string{};
+                        if (!hover_lbl.empty()) {
+                            text_centered(renderer, ui_ox + 240, 480, ui_oy + 398, hover_lbl, 2, {182, 244, 208, 255});
+                        }
+                        text_centered(renderer, ui_ox + 228, 504, ui_oy + 434, i18n.str("catalog.hint"), 1, {172, 208, 192, 240});
+                    }
+
+                    // Centered 9-slot Creative hotbar at bottom of screen (supports empty slots!)
+                    constexpr int slot_w = 40, slot_step = 42;
+                    constexpr int bar_w = 9 * slot_step + 6;
+                    const int bar_x = (ui_w - bar_w) / 2;
+                    const int bar_y = ui_h - 54;
+                    rect(renderer, bar_x, bar_y, bar_w, 46, {10, 20, 26, 212});
+                    rect_outline(renderer, bar_x, bar_y, bar_w, 46, {74, 134, 116, 175});
+                    static const std::array<std::string, 9> kSlotDigits = {"1","2","3","4","5","6","7","8","9"};
+                    for (int si = 0; si < 9; ++si) {
+                        const int sx = bar_x + 4 + si * slot_step;
+                        const int sy = bar_y + 3;
+                        const bool sel = (si == hotbar_slot);
+                        const bool slot_hov = catalog_open && pt_in_rect(ui_mx, ui_my, bar_x + 3 + si * slot_step, bar_y, slot_step, 46);
+                        vgrad_rect(renderer, sx, sy, slot_w, 40,
+                                   slot_hov ? SDL_Color{72, 138, 112, 250} : (sel ? SDL_Color{56, 112, 92, 246} : SDL_Color{20, 38, 44, 226}),
+                                   slot_hov ? SDL_Color{40, 88, 70, 252}   : (sel ? SDL_Color{30, 68, 56, 248}  : SDL_Color{12, 24, 30, 232}));
+                        rect_outline(renderer, sx, sy, slot_w, 40,
+                                     slot_hov ? SDL_Color{255, 236, 122, 255}
+                                              : (sel ? SDL_Color{245, 252, 248, 255} : SDL_Color{56, 92, 88, 175}));
+                        if (sel) rect_outline(renderer, sx - 1, sy - 1, slot_w + 2, 42, {158, 242, 198, 210});
+                        const Voxel slot_mat = hotbar_slots[std::size_t(si)];
+                        if (slot_mat != air) {
+                            draw_voxel_iso_icon(renderer, float(sx + 20), float(sy + 23),
+                                                (sel || slot_hov) ? 11.2f : 9.8f, material_atlas, slot_mat);
+                        }
+                        text_shadowed(renderer, sx + 3, sy + 3, kSlotDigits[std::size_t(si)], 1,
+                                      sel ? SDL_Color{255, 238, 132, 255} : SDL_Color{146, 182, 172, 195});
+                    }
+
+                    // Subtle brush badge next to hotbar when sphere brush > R0 (or flight indicator)
+                    if (brush_radius > 0 || player.flying) {
+                        std::string badge;
+                        if (brush_radius > 0) badge = "R" + std::to_string(brush_radius);
+                        if (player.flying) badge += (badge.empty() ? "FLY" : " FLY");
+                        const int bw = std::max(38, measure_ui_text_width(badge, 1) + 14);
+                        rect(renderer, bar_x + bar_w + 6, bar_y + 13, bw, 20, {12, 26, 32, 200});
+                        rect_outline(renderer, bar_x + bar_w + 6, bar_y + 13, bw, 20,
+                                     player.flying ? SDL_Color{122, 218, 252, 195} : SDL_Color{116, 218, 168, 190});
+                        text_centered(renderer, bar_x + bar_w + 6, bw, bar_y + 19, badge, 1, {222, 248, 236, 255});
+                    }
+
+                    // Fading active block name above hotbar on non-empty slot switch
+                    const Voxel active_hb_mat = hotbar_slots[static_cast<std::size_t>(hotbar_slot)];
+                    if (hotbar_label_timer > 0.01 && !catalog_open && active_hb_mat != air) {
+                        const std::string item_name = i18n.block_name(active_hb_mat);
+                        if (!item_name.empty()) {
+                            const double a_f = std::clamp(hotbar_label_timer / 0.6, 0.0, 1.0);
+                            const Uint8 a_u = static_cast<Uint8>(std::lround(245.0 * a_f));
+                            const Uint8 bg_u = static_cast<Uint8>(std::lround(155.0 * a_f));
+                            const int nw = measure_ui_text_width(item_name, 1) + 16;
+                            rect(renderer, (ui_w - nw) / 2, bar_y - 22, nw, 17, {8, 18, 24, bg_u});
+                            text_centered(renderer, (ui_w - nw) / 2, nw, bar_y - 17, item_name, 1, {242, 252, 246, a_u});
                         }
                     }
-                    draw_survival_hud(renderer, ui_w, ui_h, i18n, surv_state, cyr_lang,
-                                      surv_break_progress, has_target ? selected.voxel : static_cast<Voxel>(air),
-                                      world_prompt, surv_toast_msg, surv_toast_timer);
-                }
 
-                // Centered 9-slot hotbar at bottom of screen
-                constexpr int slot_w = 40, slot_step = 42;
-                constexpr int bar_w = 9 * slot_step + 6;
-                const int bar_x = (ui_w - bar_w) / 2;
-                const int bar_y = ui_h - 54;
-                rect(renderer, bar_x, bar_y, bar_w, 46, {10, 20, 26, 212});
-                rect_outline(renderer, bar_x, bar_y, bar_w, 46, {74, 134, 116, 175});
-                static const std::array<std::string, 9> kSlotDigits = {"1","2","3","4","5","6","7","8","9"};
-                for (int si = 0; si < 9; ++si) {
-                    const int sx = bar_x + 4 + si * slot_step;
-                    const int sy = bar_y + 3;
-                    const bool sel = (si == hotbar_slot);
-                    vgrad_rect(renderer, sx, sy, slot_w, 40,
-                               sel ? SDL_Color{56, 112, 92, 246} : SDL_Color{20, 38, 44, 226},
-                               sel ? SDL_Color{30, 68, 56, 248}  : SDL_Color{12, 24, 30, 232});
-                    rect_outline(renderer, sx, sy, slot_w, 40,
-                                 sel ? SDL_Color{245, 252, 248, 255} : SDL_Color{56, 92, 88, 175});
-                    if (sel) rect_outline(renderer, sx - 1, sy - 1, slot_w + 2, 42, {158, 242, 198, 210});
-                    if (survival_mode) {
-                        draw_survival_slot_contents(renderer, sx, sy, slot_w, 40, material_atlas,
-                                                    surv_state.hotbar[std::size_t(si)], surv_state, sel, cyr_lang);
-                    } else {
-                        draw_voxel_iso_icon(renderer, float(sx + 20), float(sy + 23), sel ? 11.2f : 9.8f,
-                                            material_atlas, hotbar_slots[std::size_t(si)]);
+                    // Floating dragged voxel icon on cursor (drawn topmost above both catalog & hotbar!)
+                    if (catalog_open && catalog_drag_active && catalog_drag_mat != air && ui_mx >= 0 && ui_my >= 0) {
+                        draw_voxel_iso_icon(renderer, float(ui_mx), float(ui_my), 13.2f, material_atlas, catalog_drag_mat);
                     }
-                    text_shadowed(renderer, sx + 3, sy + 3, kSlotDigits[std::size_t(si)], 1,
-                                  sel ? SDL_Color{255, 238, 132, 255} : SDL_Color{146, 182, 172, 195});
-                }
-
-                // Subtle brush badge next to hotbar when sphere brush > R0 (or flight indicator)
-                if (!survival_mode && (brush_radius > 0 || player.flying)) {
-                    std::string badge;
-                    if (brush_radius > 0) badge = "R" + std::to_string(brush_radius);
-                    if (player.flying) badge += (badge.empty() ? "FLY" : " FLY");
-                    const int bw = std::max(38, measure_ui_text_width(badge, 1) + 14);
-                    rect(renderer, bar_x + bar_w + 6, bar_y + 13, bw, 20, {12, 26, 32, 200});
-                    rect_outline(renderer, bar_x + bar_w + 6, bar_y + 13, bw, 20,
-                                 player.flying ? SDL_Color{122, 218, 252, 195} : SDL_Color{116, 218, 168, 190});
-                    text_centered(renderer, bar_x + bar_w + 6, bw, bar_y + 19, badge, 1, {222, 248, 236, 255});
-                }
-
-                // Fading active block / item name above hotbar on slot switch
-                if (hotbar_label_timer > 0.01 && !catalog_open && !surv_modal_blocking) {
-                    const std::string item_name = survival_mode
-                        ? describe_survival_item_short(i18n, surv_state.hotbar[static_cast<std::size_t>(hotbar_slot)], surv_state, cyr_lang)
-                        : i18n.block_name(hotbar_slots[static_cast<std::size_t>(hotbar_slot)]);
-                    if (!item_name.empty()) {
-                        const double a_f = std::clamp(hotbar_label_timer / 0.6, 0.0, 1.0);
-                        const Uint8 a_u = static_cast<Uint8>(std::lround(245.0 * a_f));
-                        const Uint8 bg_u = static_cast<Uint8>(std::lround(155.0 * a_f));
-                        const int nw = measure_ui_text_width(item_name, 1) + 16;
-                        rect(renderer, (ui_w - nw) / 2, bar_y - 22, nw, 17, {8, 18, 24, bg_u});
-                        text_centered(renderer, (ui_w - nw) / 2, nw, bar_y - 17, item_name, 1, {242, 252, 246, a_u});
-                    }
-                }
-
-                if (survival_mode && surv_modal_blocking) {
-                    draw_survival_modal_panel(renderer, ui_w, ui_h, ui_ox, ui_oy, ui_mx, ui_my,
-                                              i18n, material_atlas, surv_state, surv_panel, surv_raw_scroll,
-                                              surv_wb, surv_last_wb_hit, surv_open_container_anchor,
-                                              surv_open_container_liters, hotbar_slot, cyr_lang);
-                }
-
-                // Dynamic Creative Selection Catalog (9x7 scrollable grid supporting up to 4095 voxel IDs!)
-                if (catalog_open) {
-                    const int total_mats = std::max(int(max_material), int(runtime_max_material()));
-                    const int total_rows = std::max(7, (total_mats + 8) / 9);
-                    const int max_scroll_row = std::max(0, total_rows - 7);
-                    catalog_scroll_row = std::clamp(catalog_scroll_row, 0, max_scroll_row);
-                    vgrad_rect(renderer, 0, 0, ui_w, ui_h - 60, {4, 10, 15, 148}, {6, 16, 20, 176});
-                    ui_panel(renderer, ui_ox + 220, ui_oy + 32, 520, 440);
-                    const std::string cat_hdr = (max_scroll_row > 0)
-                        ? (i18n.str("catalog.title") + " (" + std::to_string(total_mats) + ")")
-                        : i18n.str("catalog.title");
-                    text_centered(renderer, ui_ox + 240, 480, ui_oy + 46, cat_hdr, 2, {234, 248, 238, 255});
-                    Voxel hovered_mat = air;
-                    for (int vis_idx = 0; vis_idx < 63; ++vis_idx) {
-                        const int col = vis_idx % 9, row = vis_idx / 9;
-                        const int idx = (catalog_scroll_row + row) * 9 + col;
-                        if (idx >= total_mats) continue;
-                        const int cx = ui_ox + 246 + col * 52;
-                        const int cy = ui_oy + 78 + row * 44;
-                        const Voxel mat = static_cast<Voxel>(idx + 1);
-                        const bool hov = pt_in_rect(ui_mx, ui_my, cx, cy, 46, 40);
-                        const bool in_cur = (hotbar_slots[static_cast<std::size_t>(hotbar_slot)] == mat);
-                        if (hov) hovered_mat = mat;
-                        vgrad_rect(renderer, cx, cy, 46, 40,
-                                   hov ? SDL_Color{58, 116, 94, 248} : SDL_Color{20, 38, 44, 236},
-                                   hov ? SDL_Color{32, 72, 58, 250}  : SDL_Color{12, 24, 30, 242});
-                        rect_outline(renderer, cx, cy, 46, 40,
-                                     hov ? SDL_Color{255, 236, 122, 255}
-                                         : (in_cur ? SDL_Color{142, 240, 192, 230} : SDL_Color{58, 96, 92, 185}));
-                        draw_voxel_iso_icon(renderer, float(cx + 23), float(cy + 22), hov ? 11.4f : 10.0f, material_atlas, mat);
-                    }
-                    if (max_scroll_row > 0) {
-                        ui_button(renderer, ui_ox + 714, ui_oy + 78, 20, 34, "^", 1,
-                                  catalog_scroll_row > 0 ? UiBtnStyle::secondary : UiBtnStyle::locked,
-                                  pt_in_rect(ui_mx, ui_my, ui_ox + 714, ui_oy + 78, 20, 34));
-                        ui_button(renderer, ui_ox + 714, ui_oy + 348, 20, 34, "V", 1,
-                                  catalog_scroll_row < max_scroll_row ? UiBtnStyle::secondary : UiBtnStyle::locked,
-                                  pt_in_rect(ui_mx, ui_my, ui_ox + 714, ui_oy + 348, 20, 34));
-                        const int track_y = ui_oy + 116, track_h = 228;
-                        rect(renderer, ui_ox + 721, track_y, 6, track_h, {12, 24, 30, 220});
-                        const int thumb_h = std::max(20, track_h * 7 / total_rows);
-                        const int thumb_y = track_y + (track_h - thumb_h) * catalog_scroll_row / max_scroll_row;
-                        rect(renderer, ui_ox + 720, thumb_y, 8, thumb_h, {122, 224, 176, 235});
-                    }
-                    const std::string hover_lbl = (hovered_mat != air)
-                        ? (i18n.block_name(hovered_mat) + "  (#" + std::to_string(unsigned(hovered_mat)) + ")")
-                        : i18n.block_name(hotbar_slots[static_cast<std::size_t>(hotbar_slot)]);
-                    text_centered(renderer, ui_ox + 240, 480, ui_oy + 398, hover_lbl, 2, {182, 244, 208, 255});
-                    text_centered(renderer, ui_ox + 232, 496, ui_oy + 434, i18n.str("catalog.hint"), 1, {172, 208, 192, 240});
                 }
             }
         }
@@ -4099,9 +3825,6 @@ int main(int argc, char** argv) {
         }
     }
     if (survival_mode) {
-        if (!surv_wb.working.empty()) {
-            disassemble_workbench_object_to_grams(surv_state, surv_wb.working);
-        }
         save_survival_if_needed();
     }
     }

@@ -1,4 +1,5 @@
 #include "voxgie/settings.hpp"
+#include "voxgie/creative_hotbar.hpp"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -37,6 +38,17 @@ int main(int argc,char** argv) {
         CHECK(save_settings(path,gs,error));
         auto roundtrip=load_settings(path);
         CHECK(roundtrip.cloud_mode==cm);
+    }
+
+    // Catalog-to-hotbar, swap, remove, and cancelled drag behavior.
+    {
+        std::array<Voxel, 9> slots{1, 2, 0, 0, 0, 0, 0, 0, 0};
+        CHECK(creative_hotbar_drop(slots, 7, -1, 2, false) && slots[2] == 7);
+        CHECK(creative_hotbar_drop(slots, 1, 0, 1, false) && slots[0] == 2 && slots[1] == 1);
+        CHECK(!creative_hotbar_drop(slots, 2, 0, -1, false) && slots[0] == 2);
+        CHECK(!creative_hotbar_drop(slots, 2, 0, 0, false) && slots[0] == 2);
+        CHECK(creative_hotbar_drop(slots, 2, 0, -1, true) && slots[0] == air);
+        CHECK(!creative_hotbar_drop(slots, 7, -1, -1, true));
     }
 
     // Verify all reformed menu settings, dual keybind slots, and key/mouse chord encoding!
@@ -78,9 +90,12 @@ int main(int argc,char** argv) {
         s.controls[static_cast<std::size_t>(ControlAction::inventory)] = chord_key;
         s.controls_alt[static_cast<std::size_t>(ControlAction::inventory)] = chord_sc;
         s.controls_alt[static_cast<std::size_t>(ControlAction::place_block)] = chord_ms;
+        s.hotbar[3] = 0;
+        s.hotbar[8] = 0;
 
         CHECK(save_settings(path, s, error));
         const auto rt = load_settings(path);
+        CHECK(rt.hotbar[3] == 0 && rt.hotbar[8] == 0 && rt.hotbar[0] == 1);
         CHECK(rt.fov_degrees == 95 && !rt.dynamic_fov);
         CHECK(rt.window_width == 1600 && rt.window_height == 900 && rt.borderless);
         CHECK(rt.lighting_quality == 0 && !rt.view_bobbing && rt.ui_scale == 3 && rt.entity_shadows == 1);

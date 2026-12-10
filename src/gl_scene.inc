@@ -256,6 +256,8 @@ class GLScene {
     std::unordered_set<LodCell,LodCellHash> active_retiring_set_;
     Clock::time_point lod_last_anchor_shift_time_{};
     bool fullbright_=false;
+    bool fp_empty_hand_=false;
+    double fp_hand_swing_=0.0;
     double smooth_cave_enclosure_=0.0;
     std::vector<LodTarget> lod_b0_fallback_targets_;
     bool lod_b0_all_native_ready_=false;
@@ -1563,6 +1565,10 @@ public:
     const std::string& gpu_version() const noexcept {return gpu_version_str_;}
     void set_fullbright(bool on) noexcept {fullbright_=on;}
     bool fullbright() const noexcept {return fullbright_;}
+    void set_fp_empty_hand(bool on, double swing_progress = 0.0) noexcept {
+        fp_empty_hand_ = on;
+        fp_hand_swing_ = std::clamp(swing_progress, 0.0, 1.0);
+    }
     bool entity_budget_hit() const {return rejected_entities_>0;}
     template<class P> requires std::same_as<P, Point>
     void render(const std::shared_ptr<const Cache>& cache_snapshot, const EntitySnapshot& entities,const std::vector<P>& player_points,Vector eye,double yaw,double pitch,double maxdist, Hit selected,int brush, const std::shared_ptr<const ChunkOrderView>& order, GLSceneTiming* timing=nullptr, int native_chunks=0, int total_chunks=0, TerrainVersion terrain_version=TerrainVersion::biomes, const std::shared_ptr<const LodEditSnapshot>& lod_edits=nullptr, std::optional<Vec3> stream_centre=std::nullopt, double day_phase=0.25, double cloud_time=0.0, std::uint64_t world_seed=0, std::optional<std::uint64_t> optimistic_edit_epoch=std::nullopt, const AvatarPose* shadow_self=nullptr) {
@@ -3371,7 +3377,8 @@ public:
             for(int i : {0,1,2,0,2,3,4,6,5,4,7,6,0,4,5,0,5,1,3,2,6,3,6,7,0,3,7,0,7,4,1,5,6,1,6,2}) extra.push_back({p[i][0],p[i][1],p[i][2],r,g,b,a,0,0,0});
         };
         const bool draw_fp_swim_arms = (shadow_self != nullptr && shadow_self->oriented && shadow_self->swim_amount > 0.22);
-        const auto avatar_model = (!players.empty() || draw_fp_swim_arms) ? active_player_voxel_model() : nullptr;
+        const bool draw_fp_empty_hand = (!draw_fp_swim_arms && fp_empty_hand_ && shadow_self != nullptr && shadow_self->oriented);
+        const auto avatar_model = (!players.empty() || draw_fp_swim_arms || draw_fp_empty_hand) ? active_player_voxel_model() : nullptr;
         const float p_sun_above = float(sstep(-0.04, 0.22, sun_dir.y));
         const float p_lamp_gain = 0.85f + std::max(0.0f, 0.92f - sun_lg) * 0.18f;
         const float uw_day_scale = float(0.14 + 0.86 * day_f);
@@ -4003,7 +4010,89 @@ public:
                 }
             }
             glEnable_(GL_BLEND); glBlendFunc_(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA); glDepthMask_(GL_FALSE);
-            glEnable_(GL_POLYGON_OFFSET_FILL); glPolygonOffset_(-1,-1); temp_draw(extra);
+            glEnable_(GL_POLYGON_OFFSET_FILL); glPolygonOffset_(-1,-1); temp_draw(extra); extra.clear();
+        }
+        if(draw_fp_empty_hand && avatar_model) {
+            // First-person 3D voxel right arm & hand (exact same PlayerVoxelModel arm as swimming!),
+            // rendered in a dedicated non-clipping viewmodel depth pass when an empty slot is selected.
+            extra.clear();
+            glDisable_(GL_BLEND);
+            glDisable_(GL_POLYGON_OFFSET_FILL);
+            glDisable_(GL_FOG);
+            glEnable_(GL_DEPTH_TEST);
+            glDepthMask_(GL_TRUE);
+            glDepthFunc_(GL_LEQUAL);
+            glClear_(GL_DEPTH_BUFFER_BIT);
+            glEnable_(GL_CULL_FACE);
+            glCullFace_(GL_BACK);
+            glFrontFace_(GL_CW);
+
+            constexpr double vm_n = 0.08;
+            constexpr double vm_f = 24.0;
+            constexpr double vm_slope = 0.7002075; // tan(35 deg) comfortable viewmodel FOV
+            glMatrixMode_(GL_PROJECTION);
+            glLoadIdentity_();
+            glFrustum_(-aspect * vm_slope * vm_n, aspect * vm_slope * vm_n,
+                       -vm_slope * vm_n, vm_slope * vm_n, vm_n, vm_f);
+            glMatrixMode_(GL_MODELVIEW);
+
+            const double sw = std::clamp(fp_hand_swing_, 0.0, 1.0);
+            const double punch = std::sin(sw * 3.14159265358979323846);
+            const double walk_sway = std::clamp(shadow_self->right_arm_pitch, -0.75, 0.75);
+            const double crouch_dip = 0.14 * std::clamp(shadow_self->crouch_amount, 0.0, 1.0);
+
+            AvatarPose fp_pose{};
+            fp_pose.oriented = true;
+            fp_pose.body_yaw = yaw;
+            fp_pose.head_yaw_rel = 0.0;
+            fp_pose.swim_amount = 0.0;
+            fp_pose.swimming = false;
+            fp_pose.crouch_amount = 0.0;
+            // Setting swim_body_pitch = -pitch aligns the limb frame with the exact (right, up, forward) camera basis!
+            fp_pose.swim_body_pitch = (std::abs(pitch) > 2e-5) ? -pitch : -2e-5;
+            fp_pose.right_arm_pitch = 1.82 - 0.28 * punch + 0.12 * walk_sway;
+            fp_pose.right_arm_roll  = -0.44 - 0.22 * punch;
+            fp_pose.position = {0.0, 0.0, 0.0};
+
+            PlayerModelQuad hand_tip_probe{};
+            hand_tip_probe.anim_group = 2u;
+            for(int vi = 0; vi < 4; ++vi) {
+                hand_tip_probe.p[vi][0] = -2.25f;
+                hand_tip_probe.p[vi][1] = 6.75f;
+                hand_tip_probe.p[vi][2] = 0.0f;
+            }
+            const auto tip_world = PlayerVoxelModel::transform_quad(hand_tip_probe, fp_pose, 0.0, 0.0, 0.0);
+
+            const double hand_r =  2.42 - 0.72 * punch + 0.08 * walk_sway;
+            const double hand_u = -1.28 + 0.30 * punch - 0.10 * std::abs(walk_sway) - crouch_dip;
+            const double hand_f =  4.35 + 0.95 * punch - 0.12 * walk_sway;
+            const double tgt_hx = eye.x + right.x * hand_r + up.x * hand_u + forward.x * hand_f;
+            const double tgt_hy = eye.y + right.y * hand_r + up.y * hand_u + forward.y * hand_f;
+            const double tgt_hz = eye.z + right.z * hand_r + up.z * hand_u + forward.z * hand_f;
+            fp_pose.position = {
+                tgt_hx - double(tip_world.p[0][0]),
+                tgt_hy - double(tip_world.p[0][1]),
+                tgt_hz - double(tip_world.p[0][2])
+            };
+
+            float p_sky = 1.0f, p_sun_vis = 1.0f, p_lr = 0.0f, p_lg = 0.0f, p_lb = 0.0f;
+            sample_player_env(eye.x, eye.y, eye.z, p_sky, p_sun_vis, p_lr, p_lg, p_lb);
+            const double fp_wsurf = find_water_surface_y(eye.x, eye.y - 8.0, eye.z);
+            for(const auto& src_q : avatar_model->quads) {
+                if(src_q.anim_group != 2u) continue;
+                if(src_q.p[0][1] > 11.4f || src_q.p[1][1] > 11.4f || src_q.p[2][1] > 11.4f || src_q.p[3][1] > 11.4f) continue;
+                const auto q = PlayerVoxelModel::transform_quad(src_q, fp_pose, x_origin, y_origin, z_origin);
+                bool in_front = true;
+                for(int vi = 0; vi < 4; ++vi) {
+                    const float dx = q.p[vi][0] - float(rebased_eye.x);
+                    const float dy = q.p[vi][1] - float(rebased_eye.y);
+                    const float dz = q.p[vi][2] - float(rebased_eye.z);
+                    const float fz = dx * float(forward.x) + dy * float(forward.y) + dz * float(forward.z);
+                    if(fz < float(vm_n + 0.02)) { in_front = false; break; }
+                }
+                if(in_front) emit_lit_quad(q, p_sky, p_sun_vis, p_lr, p_lg, p_lb, fp_wsurf);
+            }
+            if(!extra.empty()) { temp_draw(extra); extra.clear(); }
         }
         bind_(GL_ARRAY_BUFFER,0);
         glMatrixMode_(GL_MODELVIEW); glPopMatrix_(); glMatrixMode_(GL_PROJECTION); glPopMatrix_(); glMatrixMode_(old_matrix);
