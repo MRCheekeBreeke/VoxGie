@@ -175,7 +175,7 @@ struct Client {
     bool vitals_loaded=false;
     bool approval_required=false;
     std::uint64_t approval_id=0;
-    std::chrono::steady_clock::time_point approval_deadline{};
+    std::chrono::steady_clock::time_point approval_deadline{},next_approval_file_check{};
     std::chrono::steady_clock::time_point position_saved_at{};
 };
 bool visible_player(const Client& c) noexcept {
@@ -1357,7 +1357,9 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             }
         }
         for (auto& c : clients) {
-            if(c.approval_id && lan && !lan->approval_directory.empty()) {
+            if(c.approval_id && lan && !lan->approval_directory.empty() && SimClock::now()>=c.next_approval_file_check) {
+                // Avoid polling the filesystem at the network loop's sub-ms rate.
+                c.next_approval_file_check=SimClock::now()+std::chrono::milliseconds(250);
                 std::error_code ec;
                 auto base=lan->approval_directory/std::to_string(c.approval_id);
                 auto deny=base;deny += ".deny";
