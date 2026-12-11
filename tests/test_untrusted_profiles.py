@@ -10,12 +10,16 @@ with tempfile.TemporaryDirectory() as tmp:
         try:
             with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s:
                 s.settimeout(.2)
-                for _ in range(50):
-                    s.sendto(b'VOXGIE_DISCOVER_9',('127.0.0.1',27021))
+                deadline=time.monotonic()+10
+                while time.monotonic()<deadline:
                     try:
+                        s.sendto(b'VOXGIE_DISCOVER_9',('127.0.0.1',27021))
                         parts=s.recvfrom(256)[0].split()
                         if parts[0]==b'VOXGIE_SERVER_9' and parts[3]==b'0':return p,int(parts[1])
                     except (socket.timeout,ConnectionRefusedError,ConnectionResetError):pass
+                    # Windows may report an immediate ICMP reset instead of
+                    # waiting for the socket timeout while the server starts.
+                    time.sleep(.05)
             raise AssertionError('LAN failed to open')
         except BaseException:
             if p.poll() is None: p.kill()

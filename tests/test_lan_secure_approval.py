@@ -22,10 +22,14 @@ with tempfile.TemporaryDirectory() as tmp:
     def discover():
         with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as s:
             s.settimeout(.2)
-            for _ in range(40):
-                s.sendto(b'VOXGIE_DISCOVER_9',('127.0.0.1',27021))
-                try:return s.recvfrom(256)[0].decode()
+            deadline=time.monotonic()+10
+            while time.monotonic()<deadline:
+                try:
+                    s.sendto(b'VOXGIE_DISCOVER_9',('127.0.0.1',27021))
+                    return s.recvfrom(256)[0].decode()
                 except (socket.timeout,ConnectionRefusedError,ConnectionResetError):pass
+                # A Windows UDP reset can be immediate, not a timeout.
+                time.sleep(.05)
         raise AssertionError('LAN discovery unavailable')
     def run_client(port):
         return subprocess.Popen([client_bin,'127.0.0.1',str(port),'--secure-key',str(key),'--identity','Guest'],env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,bufsize=0)
