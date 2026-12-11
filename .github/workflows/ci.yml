@@ -75,8 +75,15 @@ jobs:
           ctest --test-dir build -C Release --timeout 120 --output-on-failure 2>&1 | Tee-Object -FilePath test-log.txt
           $code = $LASTEXITCODE
           if ($code -ne 0) {
-            # GitHub limits annotations per step, so surface failures and the
-            # final CTest summary first instead of the start of a long tail.
+            # Put failure contexts in one annotation: GitHub limits their count
+            # and the normal log download may be unavailable to diagnostics.
+            $contexts = (Select-String -Path test-log.txt -Pattern '\*\*\*Failed|\*\*\*Timeout' -Context 0,20 | ForEach-Object { $_.ToString() }) -join "`n"
+            if ($contexts) {
+              if ($contexts.Length -gt 50000) { $contexts = $contexts.Substring(0,50000) }
+              $contexts = $contexts.Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A')
+              Write-Output "::error::$contexts"
+            }
+            # Surface the final CTest summary too.
             $lines = @(Get-Content test-log.txt)
             [array]::Reverse($lines)
             $lines | Select-String -Pattern 'fail|error|exception|timeout|^\s*File .*test_.*\.py.*line [0-9]+|^\s*assert ' | Select-Object -First 10 | ForEach-Object { Write-Output "::error::$_" }
