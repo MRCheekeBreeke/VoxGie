@@ -2,6 +2,7 @@
 #include "voxgie/storage.hpp"
 #include "voxgie/generators.hpp"
 #include "voxgie/secure_transport.hpp"
+#include "voxgie/social.hpp"
 #include <charconv>
 #include <csignal>
 #include <fstream>
@@ -19,7 +20,10 @@ int main(int argc, char** argv) {
         std::cout<<"Certificate and private key created. Never share the private key.\n";return 0;
     }
     unsigned port=27020;
+    voxgie::ServerPolicy policy;
     bool enable_log=true, lan_enabled=false, enable_physics=true;int positional=0;std::string world;std::filesystem::path secure_key,secure_users,cert_file,private_file,cert_users;
+    unsigned lan_port=27022;
+    std::string lan_name="VoxGie";
     std::optional<voxgie::WorldGeneratorPreset> requested_gen;
     std::optional<std::string> requested_seed;
     for(int i=1;i<argc;++i) {
@@ -51,6 +55,20 @@ int main(int argc, char** argv) {
             if(i+1>=argc || !path.empty() || !argv[i+1][0] || std::string(argv[i+1]).starts_with("--")) {std::cerr<<arg<<" requires one file\n";return 1;}
             path=argv[++i];
         }
+        else if(arg=="--untrusted-nickname-profiles") policy.untrusted_profiles=true;
+        else if(arg=="--require-approval") policy.require_approval=true;
+        else if(arg=="--nickname-policy") policy.nickname_ownership=true;
+        else if(arg=="--allow-nickname-changes") {policy.nickname_ownership=true;policy.allow_nickname_changes=true;}
+        else if(arg=="--allow-other-nicknames") {policy.nickname_ownership=true;policy.allow_other_nicknames=true;}
+        else if(arg=="--lan-port") {
+            if(i+1>=argc) {std::cerr<<"--lan-port requires 0..65535\n";return 1;}
+            std::string value=argv[++i]; auto [end,ec]=std::from_chars(value.data(),value.data()+value.size(),lan_port);
+            if(ec!=std::errc{} || end!=value.data()+value.size() || lan_port>65535) {std::cerr<<"Invalid LAN port\n";return 1;}
+        }
+        else if(arg=="--lan-name") {
+            if(i+1>=argc || !voxgie::valid_chat(argv[i+1]) || std::string(argv[i+1]).size()>48) {std::cerr<<"Invalid LAN server name\n";return 1;}
+            lan_name=argv[++i];
+        }
         else if(arg=="--lan") {if(lan_enabled) {std::cerr<<"Duplicate --lan\n";return 1;} lan_enabled=true;}
         else if(arg=="--no-session-log") enable_log=false;
         else if(arg=="--no-physics") enable_physics=false;
@@ -62,9 +80,17 @@ int main(int argc, char** argv) {
         } else if(positional==1) {world=arg;++positional;}
         else {std::cerr<<"Usage: voxgie_server [port] [world-directory] [--lan | --secure-key FILE | --secure-users FILE | --certificate FILE --private-key FILE --cert-users FILE] [--no-session-log]\n";return 1;}
     }
-    if((lan_enabled && (!secure_key.empty() || !secure_users.empty())) || (!secure_key.empty() && !secure_users.empty())) {std::cerr<<"--lan, --secure-key and --secure-users are mutually exclusive\n";return 1;}
+    if(!secure_key.empty() && !secure_users.empty()) {std::cerr<<"--secure-key and --secure-users are mutually exclusive\n";return 1;}
     const bool cert_mode=!cert_file.empty() || !private_file.empty() || !cert_users.empty();
-    if(cert_mode && (cert_file.empty() || private_file.empty() || cert_users.empty() || lan_enabled || !secure_key.empty() || !secure_users.empty())) {std::cerr<<"Certificate mode requires --certificate, --private-key and --cert-users, without other modes\n";return 1;}
+    if(cert_mode && (cert_file.empty() || private_file.empty() || cert_users.empty() || !secure_key.empty() || !secure_users.empty())) {std::cerr<<"Certificate mode requires --certificate, --private-key and --cert-users, without other modes\n";return 1;}
+    if(policy.untrusted_profiles && (policy.nickname_ownership || !lan_enabled || !secure_key.empty() || !secure_users.empty() || cert_mode)) {
+        std::cerr<<"--untrusted-nickname-profiles requires plaintext --lan and no nickname ownership policy\n";return 1;
+    }
+    if(policy.untrusted_profiles) std::cerr<<"WARNING: plaintext nickname profiles can be impersonated; anyone can access their saved data.\n";
+    if(policy.nickname_ownership && secure_users.empty() && !cert_mode) {
+        std::cerr<<"Nickname ownership requires individual --secure-users or certificate identities; group keys and plaintext cannot identify a person\n";return 1;
+    }
+    if(policy.allow_other_nicknames) std::cerr<<"WARNING: other people can access a nickname's saved position and data.\n";
     std::shared_ptr<voxgie::SecureConfig> secure;
     if(!secure_key.empty()) {std::string error;secure=voxgie::SecureConfig::load(secure_key,true,error);if(!secure){std::cerr<<"Secure mode: "<<error<<'\n';return 1;}}
     if(!secure_users.empty()) {std::string error;secure=voxgie::SecureConfig::load_users(secure_users,error);if(!secure){std::cerr<<"Secure mode: "<<error<<'\n';return 1;}}
@@ -82,7 +108,18 @@ int main(int argc, char** argv) {
             std::ofstream sout(path/"seed.txt",std::ios::binary|std::ios::trunc);
             sout << voxgie::parse_world_seed_input(*requested_seed) << "\n";
         }
-        voxgie::LanControl lan; if(lan_enabled) lan.requested=true;
-        return voxgie::run_server(port,path,[]{return running!=0;},nullptr,&lan,{},enable_log,secure,enable_physics);
+        voxgie::LanControl lan;
+        lan.tcp_port=lan_port;lan.name=lan_name;lan.secure_config=secure;lan.encryption=bool(secure);
+        lan.nickname_ownership=policy.nickname_ownership;
+        lan.allow_nickname_changes=policy.allow_nickname_changes;lan.allow_other_nicknames=policy.allow_other_nicknames;
+        lan.require_approval=policy.require_approval;lan.untrusted_profiles=policy.untrusted_profiles;
+        policy.untrusted_profiles=false; // only the explicitly enabled LAN listener uses untrusted names
+        if(policy.require_approval) {
+            lan.approval_directory=path/"approvals";
+            std::filesystem::create_directories(lan.approval_directory);
+            std::cout<<"Approve a printed request by creating approvals/<id>.allow, or deny with <id>.deny (relative to world directory)."<<std::endl;
+        }
+        if(lan_enabled) lan.requested=true;
+        return voxgie::run_server(port,path,[]{return running!=0;},nullptr,&lan,{},enable_log,secure,enable_physics,policy);
     } catch(const std::exception& e) { std::cerr<<"Server failed: "<<e.what()<<'\n'; return 1; }
 }

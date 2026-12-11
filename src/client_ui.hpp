@@ -767,6 +767,7 @@ std::string translate_status_label(const Localization& i18n, std::string_view ra
     if (raw == "SECURE SETUP FAILED") return i18n.str("status.secure_setup_failed");
     if (raw == "SECURE HANDSHAKE FAILED") return i18n.str("status.secure_handshake_failed");
     if (raw == "EDIT QUEUE FULL") return i18n.str("status.edit_queue_full");
+    if (raw == "NICKNAME REQUIRED") return i18n.str("status.nick_required");
     if (raw == "NICKNAME REJECTED") return i18n.str("status.nick_rejected");
     return std::string(raw);
 }

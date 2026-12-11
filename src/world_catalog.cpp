@@ -153,6 +153,12 @@ WorldEntry inspect_world_dir(const std::filesystem::path& dir) {
 
 } // namespace
 
+WorldGameMode read_world_game_mode(const std::filesystem::path& world_dir) {
+    std::string name;std::uint64_t created=0,played=0;WorldGameMode mode=WorldGameMode::creative;
+    (void)read_world_cfg(world_dir,name,created,played,nullptr,&mode);
+    return mode;
+}
+
 std::vector<WorldEntry> list_saved_worlds(const std::filesystem::path& worlds_root) {
     std::vector<WorldEntry> out;
     std::error_code ec;

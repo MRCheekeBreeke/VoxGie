@@ -61,7 +61,8 @@ with tempfile.TemporaryDirectory() as d:
     secret=key.read_text().strip().encode()
     invalid=base/'invalid';invalid.write_text('short')
     assert subprocess.run([server_bin,'27020',str(base/'badworld'),'--secure-key',str(invalid)],env=env,capture_output=True,timeout=10).returncode!=0
-    assert subprocess.run([server_bin,'27020',str(base/'badworld'),'--secure-key',str(key),'--lan'],env=env,capture_output=True,timeout=10).returncode!=0
+    # A group key may now advertise LAN, but cannot satisfy individual nickname ownership.
+    assert subprocess.run([server_bin,'27020',str(base/'badworld'),'--secure-key',str(key),'--lan','--nickname-policy'],env=env,capture_output=True,timeout=10).returncode!=0
     port=free_port();server=subprocess.Popen([server_bin,str(port),str(base/'world'),'--secure-key',str(key)],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
     try:
         for _ in range(150):

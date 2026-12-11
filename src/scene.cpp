@@ -1,6 +1,7 @@
 #include "voxgie/scene.hpp"
 #include "voxgie/water.hpp"
 #include "voxgie/structural_load.hpp"
+#include "foliage_support.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -1101,6 +1102,8 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
                     std::vector<Vec3> full_top=wcomp.cells;
                     attach_bound_foliage(full_top,extracted);
                     for(const Vec3 fp:full_top)extracted.insert(fp);
+                    // A canopy checked earlier may have depended on this wood.
+                    verified_leaf.clear();
                     if(!emit_detached_cells(full_top))return "ERR capacity\n";
                     for(const Vec3 fp:full_top)enqueue_neighbors_of(fp);
                 } else {
@@ -1108,31 +1111,10 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
                 }
             } else if(is_foliage(smat)) {
                 if(verified_leaf.contains(oseed))continue;
-                // Foliage cluster is supported ONLY if connected within <= 24 leaf hops to anchored wood or ground!
-                std::vector<std::pair<Vec3,int>> lq{{oseed,0}};
-                std::unordered_set<Vec3,Vec3Hash> lvis{oseed};
-                bool leaf_supported=false;
-                for(std::size_t li=0;li<lq.size() && lvis.size()<8192;++li) {
-                    const auto [lp,ldep]=lq[li];
-                    for(auto d:dirs) {
-                        const Vec3 nb{lp.x+d.x,lp.y+d.y,lp.z+d.z};
-                        if(!valid_voxel_position(nb) || lvis.contains(nb) || extracted.contains(nb))continue;
-                        const Voxel nv=read(nb);
-                        if(nv==air || nv==water || is_water(nv) || is_grain(nv))continue;
-                        const Voxel nm=material_of(nv);
-                        if(is_wood_or_bark(nm) || (!is_foliage(nm) && structural_material(nv))) {
-                            leaf_supported=true;
-                            break;
-                        }
-                        if(is_foliage(nm) && ldep<24) {
-                            lvis.insert(nb);
-                            lq.push_back({nb,ldep+1});
-                        }
-                    }
-                    if(leaf_supported)break;
-                }
-                if(!leaf_supported) {
-                    for(const Vec3 lp:lvis) {
+                auto plan=plan_foliage_support(oseed,read,[&](Vec3 p){return extracted.contains(p);});
+                verified_leaf.insert(plan.supported.begin(),plan.supported.end());
+                if(plan.complete) {
+                    for(const Vec3 lp:plan.loose) {
                         const Voxel lv=read(lp);
                         if(lv!=air && !is_grain(lv)) {
                             write(lp,make_grain(material_of(lv)));
@@ -1140,9 +1122,7 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
                             extracted.insert(lp);
                         }
                     }
-                    for(const Vec3 lp:lvis)enqueue_neighbors_of(lp);
-                } else {
-                    verified_leaf.insert(lvis.begin(),lvis.end());
+                    for(const Vec3 lp:plan.loose)enqueue_neighbors_of(lp);
                 }
             }
         }
@@ -1727,6 +1707,8 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                                         std::vector<Vec3> full=wcomp.cells;
                                         attach_foliage_w(full,extracted_w);
                                         for(const Vec3 fp:full)extracted_w.insert(fp);
+                                        // Earlier canopy checks may have used this wood as support.
+                                        ver_leaf_w.clear();
                                         spawn_struck_component(full);
                                         for(const Vec3 fp:full)push_nb_w(fp);
                                     } else {
@@ -1734,28 +1716,10 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                                     }
                                 } else if(is_foliage(smat)) {
                                     if(ver_leaf_w.contains(oseed))continue;
-                                    std::vector<std::pair<Vec3,int>> lq{{oseed,0}};
-                                    std::unordered_set<Vec3,Vec3Hash> lvis{oseed};
-                                    bool leaf_sup=false;
-                                    for(std::size_t li=0;li<lq.size() && lvis.size()<8192;++li) {
-                                        const auto [lp,ldep]=lq[li];
-                                        for(auto d:dirs) {
-                                            const Vec3 nb{lp.x+d.x,lp.y+d.y,lp.z+d.z};
-                                            if(!valid_voxel_position(nb) || lvis.contains(nb) || extracted_w.contains(nb))continue;
-                                            const Voxel nv=w_read(nb);
-                                            if(nv==air || nv==water || is_water(nv) || is_grain(nv))continue;
-                                            const Voxel nm=material_of(nv);
-                                            if(is_wood_or_bark(nm) || (!is_foliage(nm) && structural_material(nv))) {
-                                                leaf_sup=true;break;
-                                            }
-                                            if(is_foliage(nm) && ldep<24) {
-                                                lvis.insert(nb);lq.push_back({nb,ldep+1});
-                                            }
-                                        }
-                                        if(leaf_sup)break;
-                                    }
-                                    if(!leaf_sup) {
-                                        for(const Vec3 lp:lvis) {
+                                    auto plan=plan_foliage_support(oseed,w_read,[&](Vec3 p){return extracted_w.contains(p);});
+                                    ver_leaf_w.insert(plan.supported.begin(),plan.supported.end());
+                                    if(plan.complete) {
+                                        for(const Vec3 lp:plan.loose) {
                                             const Voxel lv=w_read(lp);
                                             if(lv!=air && !is_grain(lv)) {
                                                 w_write(lp,make_grain(material_of(lv)));
@@ -1763,9 +1727,7 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                                                 extracted_w.insert(lp);
                                             }
                                         }
-                                        for(const Vec3 lp:lvis)push_nb_w(lp);
-                                    } else {
-                                        ver_leaf_w.insert(lvis.begin(),lvis.end());
+                                        for(const Vec3 lp:plan.loose)push_nb_w(lp);
                                     }
                                 }
                             }

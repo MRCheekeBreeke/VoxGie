@@ -401,3 +401,32 @@ surv.dead.title = ВЫ ПОГИБЛИ
 surv.dead.subtitle = БЕРЕГИТЕСЬ ВЫСОТЫ И СЛЕДИТЕ ЗА ВОЗДУХОМ
 surv.dead.respawn = ВОЗРОДИТЬСЯ
 surv.dead.quit = ВЫЙТИ В ГЛАВНОЕ МЕНЮ
+
+# LAN hosting and admission
+lan.title = НАСТРОЙКИ LAN
+lan.name = НАЗВАНИЕ СЕРВЕРА
+lan.port = ПОРТ (ПУСТО = СЛУЧАЙНЫЙ)
+lan.auto = СЛУЧАЙНЫЙ
+lan.ask = СПРАШИВАТЬ РАЗРЕШЕНИЕ
+lan.encryption = ШИФРОВАНИЕ И ЗАЩИТА
+lan.changes = РАЗНЫЕ НИКИ ОДНОМУ КЛИЕНТУ
+lan.others = РАЗРЕШАТЬ ЧУЖИЕ НИКИ
+lan.on = ВКЛ
+lan.off = ВЫКЛ
+lan.invalid = НЕВЕРНОЕ НАЗВАНИЕ ИЛИ ПОРТ
+lan.confirm_insecure = БЕЗ ЗАЩИТЫ: НАЖМИТЕ ОТКРЫТЬ ЕЩЁ РАЗ
+lan.need_keys = ДЛЯ TLS ЗАПУСТИТЕ ХОСТ С --lan-secure-users ФАЙЛ
+lan.warn_insecure = БЕЗ ШИФРОВАНИЯ И ПРОВЕРКИ ЛИЧНОСТИ ОПАСНО
+lan.keys_notice = ОТКЛЮЧАЙТЕ ЗАЩИТУ ТОЛЬКО ПРИ НЕСОВМЕСТИМОСТИ
+lan.warn_names = ЧУЖОЙ НИК ДАЁТ ДОСТУП К ЕГО СОХРАНЁННЫМ ДАННЫМ
+lan.open = ОТКРЫТЬ
+lan.cancel = ОТМЕНА
+lan.confirm = ПОДТВЕРДИТЬ БЕЗ ЗАЩИТЫ
+lan.approval = ЗАПРОС НА ВХОД
+lan.allow = ПУСТИТЬ
+lan.deny = ОТКАЗАТЬ
+lan.unverified = ЛИЧНОСТЬ НЕ ПРОВЕРЕНА
+lan.approval_hint = ЛИЧНОСТЬ ПРОВЕРЯЕТСЯ ТОЛЬКО ЛИЧНЫМ TLS-КЛЮЧОМ
+lan.open_port = ОТКРЫТ ПОРТ
+lan.secure_required = TLS СЕРВЕР: ЗАПУСТИТЕ КЛИЕНТ С ЛИЧНЫМ КЛЮЧОМ
+status.nick_required = ПЕРЕД ВХОДОМ УКАЖИТЕ НИК В ГЛАВНОМ МЕНЮ

@@ -401,3 +401,32 @@ surv.dead.title = HAS MUERTO
 surv.dead.subtitle = CUIDADO CON LAS CAIDAS Y EL OXIGENO
 surv.dead.respawn = REAPARECER
 surv.dead.quit = SALIR AL MENU
+
+# LAN hosting and admission
+lan.title = AJUSTES LAN
+lan.name = NOMBRE DEL SERVIDOR
+lan.port = PUERTO (VACIO = AUTOMATICO)
+lan.auto = AUTOMATICO
+lan.ask = PEDIR PERMISO PARA ENTRAR
+lan.encryption = CIFRADO Y PROTECCION
+lan.changes = VARIOS NOMBRES POR CLIENTE
+lan.others = PERMITIR NOMBRES AJENOS
+lan.on = SI
+lan.off = NO
+lan.invalid = NOMBRE O PUERTO INVALIDO
+lan.confirm_insecure = SIN PROTECCION: PULSA ABRIR OTRA VEZ
+lan.need_keys = TLS REQUIERE --lan-secure-users ARCHIVO
+lan.warn_insecure = SIN CIFRADO NI IDENTIDAD: SOLO REDES DE CONFIANZA
+lan.keys_notice = DESACTIVA LA PROTECCION SOLO POR INCOMPATIBILIDAD
+lan.warn_names = NOMBRES AJENOS DAN ACCESO A SUS DATOS GUARDADOS
+lan.open = ABRIR
+lan.cancel = CANCELAR
+lan.confirm = CONFIRMAR SIN PROTECCION
+lan.approval = SOLICITUD DE ENTRADA
+lan.allow = PERMITIR
+lan.deny = RECHAZAR
+lan.unverified = SIN AUTENTICAR
+lan.approval_hint = IDENTIDAD VERIFICADA SOLO CON CLAVE TLS PERSONAL
+lan.open_port = PUERTO ABIERTO
+lan.secure_required = SERVIDOR TLS: INICIA EL CLIENTE CON CLAVE PERSONAL
+status.nick_required = ELIGE UN NOMBRE EN EL MENU ANTES DE ENTRAR

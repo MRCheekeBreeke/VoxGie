@@ -1,4 +1,5 @@
 #include "voxgie/structural_load.hpp"
+#include "../src/foliage_support.hpp"
 #include "voxgie/fragments.hpp"
 #include <algorithm>
 #include <cstdlib>
@@ -77,5 +78,32 @@ int main() {
     auto one_support=[](Vec3 p){return p==Vec3{0,-1,0} ? Voxel(stone) : Voxel(air);};
     CHECK(!plan_anchored_load({},tower,both,constant_mass,support_capacity).fractured);
     CHECK(plan_anchored_load({},tower,one_support,constant_mass,support_capacity).fractured);
+    // A single leaf-to-leaf chain cannot hold an entire distant canopy.
+    // Each leaf uses its own shortest path to wood, with support from both ends.
+    std::unordered_map<Vec3,Voxel,Vec3Hash> canopy;
+    canopy[{0,200,0}]=oak_wood;
+    for(int x=1;x<=31;++x) canopy[{x,200,0}]=oak_leaves;
+    auto leaf_read=[&](Vec3 p) -> Voxel {auto it=canopy.find(p);return it==canopy.end()?Voxel(air):it->second;};
+    auto present=[](Vec3){return false;};
+    auto boundary=plan_foliage_support(Vec3{13,200,0},leaf_read,present);
+    CHECK(boundary.complete && !boundary.supported.empty() && boundary.loose.empty()); // 12 leaf hops
+    for (Vec3 p:boundary.supported) CHECK(p.x<=13); // caching never proves distant leaves
+    auto one_tree=plan_foliage_support(Vec3{31,200,0},leaf_read,present);
+    CHECK(one_tree.complete && one_tree.supported.size()==13 && one_tree.loose.size()==18);
+    canopy[{32,200,0}]=oak_wood;
+    auto two_trees=plan_foliage_support(Vec3{16,200,0},leaf_read,present);
+    CHECK(two_trees.complete && two_trees.supported.size()==26 && two_trees.loose.size()==5);
+    // A broken leaf splits the component without damaging the opposite tree.
+    canopy.erase({15,200,0});
+    auto trimmed=plan_foliage_support(Vec3{14,200,0},leaf_read,present);
+    CHECK(trimmed.complete && trimmed.supported.size()==13 && trimmed.loose.size()==1);
+    auto oversized=plan_foliage_support(Vec3{14,200,0},leaf_read,present,4);
+    CHECK(!oversized.complete && oversized.loose.empty() && oversized.supported.size()==4);
+    canopy.erase({0,200,0});
+    canopy[{0,200,0}]=sand; // loose material is not an anchor
+    auto no_support=plan_foliage_support(Vec3{1,200,0},leaf_read,present);
+    CHECK(no_support.complete && no_support.supported.empty() && no_support.loose.size()==14);
+    auto removed_seed=plan_foliage_support(Vec3{1,200,0},leaf_read,[](Vec3){return true;});
+    CHECK(!removed_seed.complete && removed_seed.loose.empty());
     std::cout<<"Deterministic bounded material load, failure and mass conservation verified\n";
 }

@@ -1,4 +1,5 @@
 #include "voxgie/survival.hpp"
+#include "voxgie/player_position_store.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -112,7 +113,7 @@ bool save_survival_state(const std::filesystem::path& path,
     if (path.has_parent_path()) {
         std::filesystem::create_directories(path.parent_path(), ec);
     }
-    const auto tmp = path.string() + ".tmp";
+    auto tmp = path; tmp += ".tmp";
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out) return false;
@@ -132,13 +133,15 @@ bool save_survival_state(const std::filesystem::path& path,
         out.flush();
         if (!out) return false;
     }
-    std::filesystem::rename(tmp, path, ec);
-    if (ec) {
-        std::filesystem::copy_file(tmp, path, std::filesystem::copy_options::overwrite_existing, ec);
-        std::error_code rm_ec;
-        std::filesystem::remove(tmp, rm_ec);
+#ifdef _WIN32
+    if (!MoveFileExW(tmp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) {
+        std::filesystem::remove(tmp,ec);return false;
     }
-    return !ec;
+#else
+    std::filesystem::rename(tmp,path,ec);
+    if(ec) {std::error_code ignored;std::filesystem::remove(tmp,ignored);return false;}
+#endif
+    return true;
 }
 
 bool load_survival_state(const std::filesystem::path& path,
@@ -187,6 +190,20 @@ bool load_survival_state(const std::filesystem::path& path,
         }
     }
     return true;
+}
+
+bool migrate_local_survival_position(const std::filesystem::path& world) {
+    PlayerPositionStore store(world);
+    std::error_code ec;
+    const bool exists = store.exists("local-host", ec);
+    if (ec) return false;
+    if (exists) return true;
+    SurvivalState state;
+    Point pos{};
+    bool has_pose = false;
+    if (!load_survival_state(world / "survival.cfg", state, &pos, nullptr, nullptr, &has_pose) || !has_pose)
+        return true;
+    return store.save("local-host", pos);
 }
 
 } // namespace voxgie

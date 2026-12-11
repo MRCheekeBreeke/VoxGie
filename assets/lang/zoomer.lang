@@ -401,3 +401,32 @@ surv.dead.title = WASTED FR
 surv.dead.subtitle = GRAVITY AND WATER CAUGHT YOU LACKING
 surv.dead.respawn = RUN IT BACK
 surv.dead.quit = DIP TO MENU
+
+# LAN hosting and admission
+lan.title = LAN SETUP
+lan.name = SERVER NAME
+lan.port = PORT (EMPTY = AUTO)
+lan.auto = AUTO
+lan.ask = ASK TO JOIN
+lan.encryption = ENCRYPTION / PROTECTION
+lan.changes = LET ONE CLIENT CHANGE NAMES
+lan.others = ALLOW OTHER PEOPLE'S NAMES
+lan.on = ON
+lan.off = OFF
+lan.invalid = BAD NAME OR PORT
+lan.confirm_insecure = NO PROTECTION: CLICK OPEN AGAIN
+lan.need_keys = TLS NEEDS --lan-secure-users FILE
+lan.warn_insecure = NO ENCRYPTION OR ID CHECK: BIG RISK
+lan.keys_notice = TURN OFF ONLY IF CLIENTS ARE INCOMPATIBLE
+lan.warn_names = OTHER NAMES GIVE ACCESS TO THEIR SAVED DATA
+lan.open = OPEN
+lan.cancel = CANCEL
+lan.confirm = CONFIRM RISK
+lan.approval = JOIN REQUEST
+lan.allow = ALLOW
+lan.deny = DENY
+lan.unverified = UNVERIFIED
+lan.approval_hint = PERSONAL TLS KEYS VERIFY IDENTITY
+lan.open_port = OPEN PORT
+lan.secure_required = TLS SERVER: START WITH YOUR PERSONAL KEY
+status.nick_required = PICK A NAME IN THE MAIN MENU FIRST

@@ -63,4 +63,8 @@ bool load_survival_state(const std::filesystem::path& path,
                          double* out_pitch = nullptr,
                          bool* out_has_pose = nullptr);
 
+// Copy the old local survival pose only when no host profile exists.
+// False means migration could not be written or checked.
+bool migrate_local_survival_position(const std::filesystem::path& world);
+
 } // namespace voxgie

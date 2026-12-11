@@ -1,4 +1,5 @@
 #include "voxgie/survival.hpp"
+#include "voxgie/player_position_store.hpp"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -86,6 +87,22 @@ int main() {
     assert(load_survival_state(tmp_file, loaded, &lpos, &lyaw, &lpitch, &has_pose));
     assert(loaded.stats.hp == 50 && loaded.stats.oxygen == 20 && loaded.stats.stamina == 80);
     assert(loaded.stats.hunger == 100 && has_pose && lpos.x == 1);
+    const auto world = std::filesystem::temp_directory_path() / "voxgie_test_survival_position_migration";
+    std::filesystem::remove_all(world);
+    std::filesystem::create_directories(world);
+    std::filesystem::copy_file(tmp_file, world / "survival.cfg");
+    assert(migrate_local_survival_position(world));
+    PlayerPositionStore positions(world);
+    Point saved{};
+    assert(positions.load("local-host", saved) && saved.x == 1 && saved.y == 2 && saved.z == 3);
+    assert(positions.save("local-host", Point{20,30,40}));
+    assert(migrate_local_survival_position(world));
+    assert(positions.load("local-host", saved) && saved.x == 20 && saved.y == 30 && saved.z == 40);
+    const auto profile = world / "players" / (social_hex("local-host") + ".pos");
+    { std::ofstream bad(profile, std::ios::trunc); bad << "invalid"; }
+    assert(migrate_local_survival_position(world));
+    assert(!positions.load("local-host", saved)); // corrupt existing profiles are not overwritten
+    std::filesystem::remove_all(world);
     std::filesystem::remove(tmp_file);
 
     std::cout << "SURVIVAL UNIT TESTS PASSED\n";

@@ -401,3 +401,32 @@ surv.dead.title = YOU DIED
 surv.dead.subtitle = WATCH YOUR STEP AND OXYGEN IN SURVIVAL
 surv.dead.respawn = RESPAWN
 surv.dead.quit = SAVE AND QUIT TO MENU
+
+# LAN hosting and admission
+lan.title = LAN SETTINGS
+lan.name = SERVER NAME
+lan.port = PORT (EMPTY = AUTOMATIC)
+lan.auto = AUTOMATIC
+lan.ask = ASK TO JOIN
+lan.encryption = ENCRYPTION / AUTHENTICATION
+lan.changes = ALLOW DIFFERENT NAMES PER CLIENT
+lan.others = ALLOW OTHER PEOPLE'S NAMES
+lan.on = ON
+lan.off = OFF
+lan.invalid = INVALID NAME OR PORT
+lan.confirm_insecure = NO PROTECTION: CLICK OPEN AGAIN TO CONFIRM
+lan.need_keys = HOST WITH --lan-secure-users FILE TO ENABLE TLS
+lan.warn_insecure = NO ENCRYPTION OR IDENTITY PROTECTION - TRUSTED NETWORKS ONLY
+lan.keys_notice = USE WITHOUT PROTECTION ONLY FOR INCOMPATIBLE CLIENTS
+lan.warn_names = OTHER NAMES GRANT ACCESS TO THEIR SAVED DATA
+lan.open = OPEN
+lan.cancel = CANCEL
+lan.confirm = CONFIRM UNSAFE LAN
+lan.approval = JOIN REQUEST
+lan.allow = ALLOW
+lan.deny = DENY
+lan.unverified = UNAUTHENTICATED
+lan.approval_hint = IDENTITY IS VERIFIED ONLY WITH PERSONAL TLS KEYS
+lan.open_port = OPEN TCP
+lan.secure_required = TLS SERVER: START CLIENT WITH A PERSONAL KEY
+status.nick_required = SET A NICKNAME IN THE MAIN MENU BEFORE JOINING

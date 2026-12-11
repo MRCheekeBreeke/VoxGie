@@ -25,7 +25,9 @@ class Network {
     Point position_{8,40,8}, spawn_{};
     double yaw_=0.0, pitch_=0.0, vx_=0.0, vy_=0.0, vz_=0.0;
     std::uint32_t anim_flags_=0;
-    bool spawn_ready_=false;
+    bool spawn_ready_=false, mode_known_=false, survival_world_=false;
+    SurvivalState initial_vitals_{}, pending_vitals_{};
+    std::uint64_t vitals_sequence_=0, vitals_sent_=0;
     int terrain_version_=0; // zero means the server did not provide world metadata
     std::uint64_t world_seed_=0;
     std::shared_ptr<const LodEditSnapshot> lod_edits_;
@@ -310,6 +312,15 @@ class Network {
         };
         std::string response;
         if (!request("HELLO 12",response)) { close_fd(); fail("PROTOCOL ERROR"); return; }
+        if(response=="ERR approval_pending") {
+            const auto approval_deadline=Clock::now()+std::chrono::seconds(85);
+            {std::lock_guard lock(mutex_);message_="WAITING FOR HOST APPROVAL";}
+            while(running_ && response=="ERR approval_pending" && Clock::now()<approval_deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(350));
+                if(!running_ || !request("HELLO 12",response)) {close_fd();fail("CONNECTION LOST");return;}
+            }
+            if(response=="ERR approval_pending" || response=="ERR approval_denied") {close_fd();fail("APPROVAL REJECTED OR TIMED OUT");return;}
+        }
         if(response!="OK VOXGIE 12" && response!="OK VOXGIE 11" && response!="OK VOXGIE 10" && response!="OK VOXGIE 9" && response!="OK VOXGIE 8")
             if (!request("HELLO 11",response)) { close_fd(); fail("PROTOCOL ERROR"); return; }
         if(response!="OK VOXGIE 12" && response!="OK VOXGIE 11" && response!="OK VOXGIE 10" && response!="OK VOXGIE 9" && response!="OK VOXGIE 8")
@@ -337,16 +348,37 @@ class Network {
             }
             std::lock_guard lock(mutex_);terrain_version_=version;world_seed_=parsed_seed;
         } else if(response!="ERR command") {close_fd();fail("WORLD INFO ERROR");return;}
+        if(!request("GAME_MODE",response)) {close_fd();fail("WORLD INFO ERROR");return;}
+        bool mode_known=false, survival_world=false;
+        if(response=="OK 0" || response=="OK 1") {mode_known=true;survival_world=response=="OK 1";}
+        else if(response!="ERR command") {close_fd();fail("WORLD INFO ERROR");return;}
         if (!request("JOIN",response)) { close_fd(); fail("JOIN FAILED"); return; }
         std::uint64_t id=0; Point spawn;
         if (!parse_player_join(response,id,spawn)) { close_fd(); fail("JOIN FAILED"); return; }
         bool social_available=true;
-        if(!nickname_.empty()) {
-            if(!request("SOCIAL_NICK "+social_hex(nickname_),response)) {close_fd();fail("CONNECTION LOST");return;}
-            if(response=="ERR command")social_available=false;
-            else if(response!="OK") {close_fd();fail("NICKNAME REJECTED");return;}
+        {
+            const std::string nick_command=nickname_.empty()?"SOCIAL_NICK_AUTO":"SOCIAL_NICK "+social_hex(nickname_);
+            if(!request(nick_command,response)) {close_fd();fail("CONNECTION LOST");return;}
+            if(response=="ERR command") { if(!nickname_.empty()) social_available=false; }
+            else if(response=="ERR nickname_required") {close_fd();fail("NICKNAME REQUIRED");return;}
+            else if(response!="OK") {
+                // Policy-enabled servers return the selected profile's position.
+                std::uint64_t nick_id=0; Point nick_spawn{};
+                if(!parse_player_join(response,nick_id,nick_spawn) || nick_id!=id) {close_fd();fail("NICKNAME REJECTED");return;}
+                spawn=nick_spawn;
+            }
         }
-        { std::lock_guard lock(mutex_); spawn_=position_=spawn; player_id_=id; spawn_ready_=true; connected_=true; message_="CONNECTED"; }
+        SurvivalState initial_vitals;
+        if(survival_world) {
+            if(!request("VITALS_GET",response)) {close_fd();fail("VITALS ERROR");return;}
+            std::istringstream in(response);std::string tag,extra;double hp=0,stamina=0,oxygen=0;int dead=0;
+            if(!(in>>tag>>hp>>stamina>>oxygen>>dead) || (in>>extra) || tag!="OK" || !std::isfinite(hp) || !std::isfinite(stamina) || !std::isfinite(oxygen) ||
+               hp<0 || hp>100 || stamina<0 || stamina>100 || oxygen<0 || oxygen>100 || (dead!=0 && dead!=1) || (dead==0 && hp==0)) {close_fd();fail("VITALS ERROR");return;}
+            initial_vitals.stats.hp=hp;initial_vitals.stats.stamina=stamina;initial_vitals.stats.oxygen=oxygen;
+            initial_vitals.stats.dead=dead!=0;initial_vitals.stats.sprint_exhausted=stamina<=1.0;
+        }
+        { std::lock_guard lock(mutex_); spawn_=position_=spawn; player_id_=id; mode_known_=mode_known;survival_world_=survival_world;
+          initial_vitals_=initial_vitals;pending_vitals_=initial_vitals;spawn_ready_=true; connected_=true; message_="CONNECTED"; }
         if(!social_available) {std::lock_guard lock(mutex_);social_status_=0;}
         std::uint64_t social_cursor=0;int social_ping=-1;std::vector<SocialPlayer> logged_social_players;
         auto last_social=Clock::time_point{},last_chat_send=Clock::time_point{};
@@ -619,7 +651,22 @@ class Network {
             return slot;
         };
         for (int i=0;i<=max_material;++i) (void)get_uniform(i);
+        auto last_vitals=Clock::time_point{};
         while (running_) {
+            if(survival_world && Clock::now()-last_vitals>=std::chrono::seconds(1)) {
+                SurvivalState current;std::uint64_t sequence=0;bool needs_send=false;
+                {
+                    std::lock_guard lock(mutex_);
+                    current=pending_vitals_;sequence=vitals_sequence_;needs_send=sequence>vitals_sent_;
+                }
+                if(needs_send) {
+                    std::ostringstream out;out<<std::setprecision(17)<<"VITALS_SET "<<current.stats.hp<<' '<<current.stats.stamina<<' '<<current.stats.oxygen<<' '<<(current.stats.dead?1:0);
+                    if(!request(out.str(),response) || response!="OK") {fail("VITALS ERROR");break;}
+                    {std::lock_guard lock(mutex_);vitals_sent_=std::max(vitals_sent_,sequence);}
+                    wake_cv_.notify_all();
+                }
+                last_vitals=Clock::now();
+            }
             publish_cache_snapshot(false);
             if(social_available && Clock::now()-last_social>=std::chrono::milliseconds(500)) {
                 auto begin=Clock::now();
@@ -1349,7 +1396,26 @@ public:
         }
         if(moved) wake_cv_.notify_one();
     }
-    bool take_spawn(Point& p) { std::lock_guard lock(mutex_); if(!spawn_ready_) return false; p=spawn_; spawn_ready_=false; return true; }
+    bool take_spawn(Point& p,bool& known,bool& survival,SurvivalState& vitals) {
+        std::lock_guard lock(mutex_); if(!spawn_ready_) return false;
+        p=spawn_;known=mode_known_;survival=survival_world_;vitals=initial_vitals_;spawn_ready_=false;return true;
+    }
+    static bool same_persisted_vitals(const SurvivalState& a,const SurvivalState& b) noexcept {
+        return a.stats.hp==b.stats.hp && a.stats.stamina==b.stats.stamina &&
+               a.stats.oxygen==b.stats.oxygen && a.stats.dead==b.stats.dead;
+    }
+    void update_vitals(const SurvivalState& vitals) {
+        std::lock_guard lock(mutex_);
+        if(!same_persisted_vitals(pending_vitals_,vitals)) {pending_vitals_=vitals;++vitals_sequence_;}
+    }
+    bool flush_vitals(const SurvivalState& vitals) {
+        std::unique_lock lock(mutex_);
+        if(!connected_ || !survival_world_)return false;
+        if(!vitals_sequence_ || !same_persisted_vitals(pending_vitals_,vitals)) {pending_vitals_=vitals;++vitals_sequence_;}
+        const auto sequence=vitals_sequence_;
+        wake_cv_.notify_all();
+        return wake_cv_.wait_for(lock,std::chrono::seconds(3),[&]{return vitals_sent_>=sequence || !connected_;}) && vitals_sent_>=sequence;
+    }
     std::shared_ptr<const Cache> snapshot(std::string& message, std::vector<RemotePlayer>* players=nullptr, NetworkStats* stats=nullptr, std::shared_ptr<const EntitySnapshot>* entities=nullptr, bool* ready=nullptr) {
         std::lock_guard lock(mutex_);
         message=message_; if(players) *players=players_; if(stats) *stats=stats_; if(entities)*entities=entities_;if(ready)*ready=entities_ready_;return snapshot_;

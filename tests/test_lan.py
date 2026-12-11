@@ -24,6 +24,11 @@ with tempfile.TemporaryDirectory() as directory:
         a=socket.create_connection(('127.0.0.1',27023),timeout=2);b=socket.create_connection(('127.0.0.1',27023),timeout=2)
         a.settimeout(8);b.settimeout(8)
         af=a.makefile('rb');bf=b.makefile('rb')
+        for sock,file,nick in ((a,af,b'Alice'),(b,bf,b'Bob')):
+            sock.sendall(b'HELLO 12\nJOIN\nSOCIAL_NICK '+nick.hex().encode()+b'\n')
+            assert file.readline().startswith(b'OK VOXGIE ')
+            assert file.readline().startswith(b'OK ')
+            assert file.readline().startswith(b'OK ')
         a.sendall(b'SET 0 1000000 0 4\n'); assert af.readline()==b'OK\n'
         b.sendall(b'GET 0 1000000 0\n'); assert bf.readline()==b'OK 4\n'
         # Closing LAN disconnects already connected peers and stops advertising.

@@ -488,6 +488,31 @@ int main() {
         CHECK(scene.bodies().empty());
     }
 
+    // Removing one branch must not fell either supporting trunk, even when
+    // the neighbouring tree's crown touches the affected canopy.
+    {
+        const auto branch_dir = base_dir / "local_branch_and_neighbour";
+        fs::create_directories(branch_dir);
+        World w; Storage storage(branch_dir); storage.load(w); storage.set_fast_io(true);
+        std::string err;
+        for (int x=-3;x<=15;++x) for(int z=-3;z<=3;++z)
+            CHECK(storage.set(w,{x,190,z},stone,err));
+        for(int y=191;y<=200;++y) for(int x=-1;x<=1;++x) for(int z=-1;z<=1;++z) {
+            CHECK(storage.set(w,{x,y,z},oak_wood,err));
+            CHECK(storage.set(w,{x+12,y,z},birch_wood,err));
+        }
+        for(int x=2;x<=7;++x) CHECK(storage.set(w,{x,198,0},oak_wood,err));
+        for(int x=4;x<=10;++x) CHECK(storage.set(w,{x,199,0},oak_leaves,err));
+        Scene scene(w,storage);scene.set_rigid6d_mode(true);
+        CHECK(scene.break_blocks({3,198,0},0,false)=="OK 1\n");
+        for(int y=191;y<=200;++y) for(int x=-1;x<=1;++x) for(int z=-1;z<=1;++z) {
+            CHECK(w.get({x,y,z})==oak_wood);
+            CHECK(w.get({x+12,y,z})==birch_wood);
+        }
+        const auto detached=w.get({5,198,0});
+        CHECK(detached==air || is_grain(detached));
+    }
+
     // 8. Progressive Structural Bond Overload (Undercut Tree Neck & Cantilevered Soil/Wood Beams)
     {
         const auto load_dir = base_dir / "bond_overload";

@@ -8,6 +8,9 @@
 #include "voxgie/social.hpp"
 #include "voxgie/player_model.hpp"
 #include "voxgie/player_position_store.hpp"
+#include "voxgie/nickname_registry.hpp"
+#include "voxgie/world_catalog.hpp"
+#include "voxgie/survival.hpp"
 #include "voxgie/rate_limit.hpp"
 #include "voxgie/scene.hpp"
 #include <chrono>
@@ -165,9 +168,19 @@ struct Client {
     std::chrono::steady_clock::time_point last_progress{},partial_since{};
     voxgie::RateBucket edit_budget{40,40},request_budget{1024,512};
     bool pending_command=false,can_edit=true;std::string auth_identity;
-    bool position_dirty=false;
+    bool position_dirty=false, profile_ready=false;
+    bool nickname_policy=false, nickname_profiles=false, allow_nickname_changes=false, allow_other_nicknames=false;
+    std::string profile_key;
+    voxgie::SurvivalState vitals;
+    bool vitals_loaded=false;
+    bool approval_required=false;
+    std::uint64_t approval_id=0;
+    std::chrono::steady_clock::time_point approval_deadline{};
     std::chrono::steady_clock::time_point position_saved_at{};
 };
+bool visible_player(const Client& c) noexcept {
+    return c.joined && c.alive && !c.read_closed && (!c.nickname_profiles || c.profile_ready);
+}
 template<class Int>
 inline void srv_append_int(std::string& dst, Int v) {
     char buf[32];
@@ -215,11 +228,11 @@ std::string player_request(Client& client, const std::vector<Client>& clients, c
         if (tc != 1) return "ERR arguments\n";
         if (client.joined) return "ERR joined\n";
         client.joined=true; client.id=next_id++;
-        client.nickname=client.auth_identity.empty()?"P"+std::to_string(client.id):client.auth_identity;
+        client.nickname=(client.auth_identity.empty() || client.nickname_profiles)?"P"+std::to_string(client.id):client.auth_identity;
         for(unsigned suffix=1;;++suffix) {
             bool used=false;for(const auto& c:clients)if(&c!=&client && c.joined && c.alive && !c.read_closed && voxgie::social_nickname_key(c.nickname)==voxgie::social_nickname_key(client.nickname))used=true;
             if(!used)break;
-            if(!client.auth_identity.empty()) {client.joined=false;return "ERR identity\n";}
+            if(!client.auth_identity.empty() && !client.nickname_profiles) {client.joined=false;return "ERR identity\n";}
             client.nickname="P"+std::to_string(client.id)+"_"+std::to_string(suffix);
         }
         client.x=8.0+double((client.id % 8)*10); client.z=8.0+double(((client.id / 8)%8)*10);
@@ -330,13 +343,13 @@ std::string player_request(Client& client, const std::vector<Client>& clients, c
         }
     }
     unsigned count=0;
-    for (const auto& other:clients) if (other.joined && other.alive && !other.read_closed && other.id!=client.id) ++count;
+    for (const auto& other:clients) if (visible_player(other) && other.id!=client.id) ++count;
     if (count == 0) return "OK 0\n";
     std::string out;
     out.reserve(16 + count * 96);
     out.append("OK ");
     srv_append_int(out, count);
-    for (const auto& other:clients) if (other.joined && other.alive && !other.read_closed && other.id!=client.id) {
+    for (const auto& other:clients) if (visible_player(other) && other.id!=client.id) {
         out.push_back(' '); srv_append_int(out, other.id);
         out.push_back(' '); srv_append_fixed6(out, other.x);
         out.push_back(' '); srv_append_fixed6(out, other.y);
@@ -364,7 +377,7 @@ std::string social_request(Client& client,const std::vector<Client>& clients,Soc
         std::string name;
         if(!(in>>arg) || (in>>extra) || !voxgie::social_unhex(arg,name,voxgie::social_nick_bytes) || !voxgie::valid_nickname(name))return "ERR nickname\n";
         if(!client.auth_identity.empty() && name!=client.auth_identity)return "ERR nickname_locked\n";
-        for(const auto& c:clients)if(&c!=&client && c.joined && c.alive && !c.read_closed && voxgie::social_nickname_key(c.nickname)==voxgie::social_nickname_key(name))return "ERR nickname_taken\n";
+        for(const auto& c:clients)if(&c!=&client && visible_player(c) && voxgie::social_nickname_key(c.nickname)==voxgie::social_nickname_key(name))return "ERR nickname_taken\n";
         client.nickname=std::move(name);return "OK\n";
     }
     if(cmd=="SOCIAL_CHAT") {
@@ -385,7 +398,7 @@ std::string social_request(Client& client,const std::vector<Client>& clients,Soc
     else {auto [q,ec]=std::from_chars(latency.data(),latency.data()+latency.size(),ping);if(ec!=std::errc{} || q!=latency.data()+latency.size() || ping>60000)return "ERR arguments\n";client.ping=client.fd==invalid_socket?0:static_cast<int>(ping);}
     bool reset=!room.messages.empty() && cursor<room.messages.front().sequence-1;
     std::string players,messages;unsigned pc=0,mc=0;
-    for(const auto& c:clients)if(c.joined && c.alive && !c.read_closed) {++pc;players+=" "+std::to_string(c.id)+" "+voxgie::social_hex(c.nickname)+" "+std::to_string(c.ping);}
+    for(const auto& c:clients)if(visible_player(c)) {++pc;players+=" "+std::to_string(c.id)+" "+voxgie::social_hex(c.nickname)+" "+std::to_string(c.ping);}
     for(const auto& m:room.messages)if(m.sequence>cursor) {++mc;messages+=" "+std::to_string(m.sequence)+" "+std::to_string(m.id)+" "+voxgie::social_hex(m.nickname)+" "+voxgie::social_hex(m.text);}
     return "OK "+std::to_string(room.sequence)+" "+(reset?"1":"0")+" "+std::to_string(pc)+players+" "+std::to_string(mc)+messages+"\n";
 }
@@ -572,7 +585,7 @@ std::string entity_request(voxgie::Scene& scene,const std::string& line,bool ena
     return "ERR command\n";
 }
 bool viewer_allowed(std::string_view command) {
-    static const std::array<std::string_view,19> allowed={"HELLO","WORLD_INFO","JOIN","STATE","STATE_ENTITY","SOCIAL_NICK","SOCIAL_CHAT","SOCIAL_POLL","REVISION","CHANGES","GET","WATER","CHUNK","CHUNK_IF","CHUNK_PACK","CHUNK_ENTITY","CHUNK_SKY_ENTITY","ENTITY_LIST","ENTITY_PAGE"};
+    static const std::array<std::string_view,23> allowed={"HELLO","WORLD_INFO","GAME_MODE","VITALS_GET","VITALS_SET","JOIN","STATE","STATE_ENTITY","SOCIAL_NICK","SOCIAL_NICK_AUTO","SOCIAL_CHAT","SOCIAL_POLL","REVISION","CHANGES","GET","WATER","CHUNK","CHUNK_IF","CHUNK_PACK","CHUNK_ENTITY","CHUNK_SKY_ENTITY","ENTITY_LIST","ENTITY_PAGE"};
     if(command=="SKY" || command=="SKY2" || command=="STATS")return true;
     return std::find(allowed.begin(),allowed.end(),command)!=allowed.end();
 }
@@ -587,8 +600,9 @@ double request_cost(const std::string& line) {
 constexpr std::size_t max_clients = 32, max_line = 256, max_output = 4194304;
 }
 int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
-                       const std::function<bool()>& should_run, std::promise<ServerStart>* ready, LanControl* lan, std::shared_ptr<LocalTransport> local, bool enable_log, std::shared_ptr<SecureConfig> secure, bool enable_physics) {
+                       const std::function<bool()>& should_run, std::promise<ServerStart>* ready, LanControl* lan, std::shared_ptr<LocalTransport> local, bool enable_log, std::shared_ptr<SecureConfig> secure, bool enable_physics, ServerPolicy policy) {
     const bool physics_enabled = enable_physics;
+    const bool survival_world = read_world_game_mode(world_path)==WorldGameMode::survival_alpha;
     voxgie::SessionLog log("server",enable_log);
     if(enable_log && !log.active()) std::cerr << "Warning: cannot open server session log" << std::endl;
     log.write("session_start",{{"role","server"},{"privacy","contains IPs and player activity"}});
@@ -607,6 +621,11 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         storage->load(world);
         scene=std::make_unique<voxgie::Scene>(world,*storage,physics_enabled);
     } catch (const std::exception& e) { return fail(std::string("World load failed: ")+e.what()); }
+    NicknameRegistry nickname_registry(world_path);
+    bool nickname_registry_loaded=false;
+    if(policy.require_approval && !lan) return fail("Approval requires a server control queue");
+    if(policy.nickname_ownership && (!secure || !(nickname_registry_loaded=nickname_registry.load())))
+        return fail("Nickname ownership requires authenticated TLS and a readable nickname registry");
     NetRuntime net; if (!net.ok) return fail("Socket initialization failed");
     Socket listener = socket(AF_INET, SOCK_STREAM, 0);
     if (listener == invalid_socket) return fail("Socket creation failed");
@@ -634,8 +653,9 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
     std::uint64_t next_id=0;
     SocialRoom social;
     PlayerPositionStore player_positions(world_path);
-    auto player_key=[](const Client& c) -> std::string {
+    auto player_key=[&](const Client& c) -> std::string {
         if (c.peer == "local" && c.fd == invalid_socket) return "local-host";
+        if (c.nickname_profiles) return c.profile_ready ? c.profile_key : std::string{};
         if (!c.auth_identity.empty()) return "authenticated:" + social_nickname_key(c.auth_identity);
         return {}; // Unauthenticated LAN/group-PSK clients cannot claim someone else's profile.
     };
@@ -664,7 +684,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             if(!cl.alive || cl.read_closed)continue;
             if(cl.rigid6d_mode)any_v12=true;
             else if(cl.protocol_chosen)any_non_v12=true;
-            if(cl.joined)actors.push_back({{cl.x,cl.y,cl.z},{cl.vx,cl.vy,cl.vz},3.0,18.0});
+            if(visible_player(cl))actors.push_back({{cl.x,cl.y,cl.z},{cl.vx,cl.vy,cl.vz},3.0,18.0});
         }
         const bool use_6d=(!any_non_v12 && any_v12) || scene->has_rigid6d();
         storage->set_fast_io(physics_enabled && use_6d);
@@ -678,6 +698,87 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
            (scene->has_rotation() && !c.angular_mode && c.input!="HELLO 10" && c.input!="HELLO 11" && c.input!="HELLO 12") ||
            (scene->has_rotation_over(4096) && !c.large_angular && c.input!="HELLO 11" && c.input!="HELLO 12")) {
             c.read_closed=true;return std::string("ERR protocol\n");
+        }
+        if(c.approval_id) {
+            int decision=lan->approvals.decision(c.approval_id);
+            if(decision==0) return "ERR approval_pending\n";
+            lan->approvals.remove(c.approval_id);c.approval_id=0;
+            if(decision<0) {c.read_closed=true;return "ERR approval_denied\n";}
+        }
+        if(c.nickname_profiles && c.fd!=invalid_socket) {
+            std::array<std::string_view,12> tokens{};
+            const auto count=srv_split_tokens(c.input,tokens);
+            const auto cmd=count?tokens[0]:std::string_view{};
+            if(c.nickname_policy && c.auth_identity.empty()) return "ERR authenticated_identity_required\n";
+            if(cmd=="SOCIAL_NICK" || cmd=="SOCIAL_NICK_AUTO") {
+                if(!c.joined) return "ERR join\n";
+                std::string name;
+                if(cmd=="SOCIAL_NICK_AUTO") {
+                    if(count!=1) return "ERR nickname\n";
+                    if(c.auth_identity.empty()) return "ERR nickname_required\n";
+                    name=c.auth_identity;
+                } else if(count!=2 || !social_unhex(tokens[1],name,social_nick_bytes) || !valid_nickname(name)) return "ERR nickname\n";
+                if(c.profile_ready) return social_nickname_key(c.nickname)==social_nickname_key(name) ? "OK\n" : "ERR nickname_session\n";
+                for(const auto& other:clients)
+                    if(&other!=&c && other.joined && other.alive && !other.read_closed &&
+                       (other.profile_ready || other.fd==invalid_socket) &&
+                       social_nickname_key(other.nickname)==social_nickname_key(name)) return "ERR nickname_taken\n";
+                if(c.nickname_policy) {
+                    auto error=nickname_registry.admit(c.auth_identity,name,c.allow_nickname_changes,c.allow_other_nicknames);
+                    if(!error.empty()) return "ERR "+error+"\n";
+                }
+                c.nickname=std::move(name);
+                c.profile_key="nickname:"+social_nickname_key(c.nickname);
+                Point saved{};
+                bool have_saved=player_positions.load(c.profile_key,saved);
+                // Migrate an older identity-keyed profile only to its matching
+                // nickname, never to a newly chosen or borrowed name.
+                if(!have_saved && social_nickname_key(c.auth_identity)==social_nickname_key(c.nickname)) {
+                    std::error_code ec;
+                    const bool exists=player_positions.exists(c.profile_key,ec);
+                    if(!ec && !exists && player_positions.load("authenticated:"+social_nickname_key(c.auth_identity),saved)) {
+                        if(!player_positions.save(c.profile_key,saved)) return "ERR position_store\n";
+                        have_saved=true;
+                    }
+                }
+                if(have_saved) {c.x=saved.x;c.y=saved.y;c.z=saved.z;}
+                c.profile_ready=true;
+                std::ostringstream reply;
+                reply<<std::setprecision(17)<<"OK "<<c.id<<' '<<c.x<<' '<<c.y<<' '<<c.z<<'\n';
+                return reply.str();
+            }
+            if(!c.profile_ready && cmd!="HELLO" && cmd!="WORLD_INFO" && cmd!="GAME_MODE" && cmd!="JOIN") return "ERR nickname_required\n";
+        }
+        std::array<std::string_view,12> mode_tokens{};
+        const auto mode_count=srv_split_tokens(c.input,mode_tokens);
+        const auto mode_cmd=mode_count?mode_tokens[0]:std::string_view{};
+        if(mode_cmd=="GAME_MODE") return mode_count==1 ? (survival_world?"OK 1\n":"OK 0\n") : "ERR arguments\n";
+        if(survival_world && (mode_cmd=="SET" || mode_cmd=="PLACE" || mode_cmd=="BREAK" || mode_cmd=="ENTITY_BREAK")) return "ERR survival\n";
+        if(mode_cmd=="VITALS_GET" || mode_cmd=="VITALS_SET") {
+            if(!survival_world) return "ERR mode\n";
+            if(!c.joined) return "ERR join\n";
+            const auto key=player_key(c);
+            const auto path=world_path/"players"/(social_hex(key)+".vitals");
+            if(mode_cmd=="VITALS_GET") {
+                if(mode_count!=1) return "ERR arguments\n";
+                if(!c.vitals_loaded) {
+                    std::error_code ec;
+                    const bool exists=!key.empty() && std::filesystem::exists(path,ec);
+                    if(ec) return "ERR vitals_store\n";
+                    if(exists && !load_survival_state(path,c.vitals)) return "ERR vitals_store\n";
+                    if(!exists && key=="local-host") (void)load_survival_state(world_path/"survival.cfg",c.vitals);
+                    c.vitals_loaded=true;
+                }
+                std::ostringstream out;out<<std::setprecision(17)<<"OK "<<c.vitals.stats.hp<<' '<<c.vitals.stats.stamina<<' '<<c.vitals.stats.oxygen<<' '<<(c.vitals.stats.dead?1:0)<<'\n';
+                return out.str();
+            }
+            if(!c.vitals_loaded || mode_count!=5) return "ERR arguments\n";
+            std::istringstream input(c.input);std::string cmd,extra;double hp=0,stamina=0,oxygen=0;int dead=0;
+            if(!(input>>cmd>>hp>>stamina>>oxygen>>dead) || (input>>extra) || !std::isfinite(hp) || !std::isfinite(stamina) || !std::isfinite(oxygen) ||
+               hp<0 || hp>100 || stamina<0 || stamina>100 || oxygen<0 || oxygen>100 || (dead!=0 && dead!=1) || (dead==0 && hp==0)) return "ERR vitals\n";
+            SurvivalState next=c.vitals;next.stats.hp=hp;next.stats.stamina=stamina;next.stats.oxygen=oxygen;next.stats.dead=dead!=0;
+            if(!key.empty() && !save_survival_state(path,next,{},0,0,false)) return "ERR vitals_store\n";
+            c.vitals=next;return "OK\n";
         }
         auto response=player_request(c, clients, c.input, next_id, world, scene.get());
         if (c.input == "JOIN" && c.joined && response.starts_with("OK ")) {
@@ -831,7 +932,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                     place_radius=static_cast<int>(std::clamp<std::int64_t>(pr,0,voxgie::max_brush_radius));
                     if(place_radius > 0 && pm != voxgie::water) {
                         for(const auto& cl:clients) {
-                            if(cl.joined && cl.alive && !cl.read_closed) {
+                            if(visible_player(cl)) {
                                 place_player_boxes.push_back(voxgie::make_player_block_box(cl.x, cl.y, cl.z));
                             }
                         }
@@ -1018,10 +1119,24 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         return out;
     };
     Socket lan_listener=invalid_socket, discovery=invalid_socket;
+    std::shared_ptr<SecureConfig> lan_tls;
+    ServerPolicy lan_policy;
+    std::string lan_name;
     auto close_lan=[&] { if(lan_listener!=invalid_socket) net_close(lan_listener); if(discovery!=invalid_socket) net_close(discovery); lan_listener=discovery=invalid_socket; };
     while (should_run()) {
-        if(secure && lan && lan->requested) {lan->requested=false;lan->status=-1;log.write("error",{{"message","insecure LAN listener disabled in secure mode"}});}
         if(lan && lan->requested && lan_listener==invalid_socket) {
+            if((lan->encryption && !lan->secure_config) || (lan->nickname_ownership && !lan->encryption) ||
+               (lan->nickname_ownership && !nickname_registry_loaded && !(nickname_registry_loaded=nickname_registry.load()))) {
+                lan->status=-1;lan->requested=false;
+                std::cerr<<"LAN security configuration or nickname registry invalid"<<std::endl;
+                continue;
+            }
+            lan_tls=lan->encryption ? lan->secure_config : std::shared_ptr<SecureConfig>{};
+            lan_policy={lan->nickname_ownership.load(),lan->allow_nickname_changes.load(),lan->allow_other_nicknames.load(),lan->require_approval.load(),lan->untrusted_profiles.load()};
+            {std::lock_guard lock(lan->name_mutex);lan_name=lan->name;}
+            if(!valid_chat(lan_name) || lan_name.size()>48 || lan->tcp_port>65535) {
+                lan->status=-1;lan->requested=false;std::cerr<<"Invalid LAN name or port"<<std::endl;continue;
+            }
             lan_listener=socket(AF_INET,SOCK_STREAM,0); discovery=socket(AF_INET,SOCK_DGRAM,0);
             if(lan_listener!=invalid_socket) {
 #ifdef _WIN32
@@ -1035,10 +1150,13 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             bool ok=lan_listener!=invalid_socket && discovery!=invalid_socket &&
                 bind(lan_listener,reinterpret_cast<sockaddr*>(&tcp),sizeof(tcp))==0 && listen(lan_listener,32)==0 && net_nonblocking(lan_listener) &&
                 bind(discovery,reinterpret_cast<sockaddr*>(&udp),sizeof(udp))==0 && net_nonblocking(discovery);
+            NetSockLen tcp_len=sizeof(tcp);
+            if(ok && getsockname(lan_listener,reinterpret_cast<sockaddr*>(&tcp),&tcp_len)!=0) ok=false;
+            if(ok) lan->bound_port=ntohs(tcp.sin_port);
             if(!ok) {log.write("error",{{"message","LAN bind failed"}});close_lan();lan->status=-1;lan->requested=false;std::cerr<<"LAN bind failed: TCP "<<lan->tcp_port<<" or UDP 27021 unavailable"<<std::endl;}
-            else {lan->status=1;log.write("lan_open",{{"warning","unencrypted and unauthenticated"}});std::cout<<"LAN OPEN TCP "<<lan->tcp_port<<" UDP 27021 (NO AUTHENTICATION)"<<std::endl;}
+            else {lan->status=1;log.write("lan_open",{{"security",lan_tls?"TLS":"unencrypted and unauthenticated"}});std::cout<<"LAN OPEN TCP "<<lan->bound_port<<" UDP 27021 "<<(lan_tls?"(TLS)":"(NO AUTHENTICATION)")<<std::endl;}
         } else if(lan && !lan->requested && lan_listener!=invalid_socket) {
-            close_lan();lan->status=0;log.write("lan_closed");
+            close_lan();lan->bound_port=0;lan->status=0;log.write("lan_closed");
             for(auto& c:clients) if(c.lan_peer) c.alive=false;
         }
         std::vector<NetPoll> fds{{listener, POLLIN, 0}};
@@ -1115,7 +1233,12 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                         auto identity=c.tls->identity();bool duplicate=false;
                         if(!identity.empty())for(const auto& other:clients)if(&other!=&c && other.alive && other.tls_ready && other.auth_identity==identity) {duplicate=true;break;}
                         if(duplicate) {log.write("secure_rejected",{{"peer",c.peer},{"reason","identity_in_use"}});c.alive=false;}
-                        else {c.tls_ready=true;c.tls_read_wait=secure_want_read;c.auth_identity=std::move(identity);c.can_edit=c.tls->can_edit();log.write("secure_connected",{{"peer",c.peer},{"identity",c.auth_identity},{"protocol",c.tls->protocol()}});}
+                        else {c.tls_ready=true;c.tls_read_wait=secure_want_read;c.auth_identity=std::move(identity);c.can_edit=c.tls->can_edit();
+                            if(c.approval_required) {
+                                c.approval_id=lan->approvals.add(c.peer,c.auth_identity);c.approval_deadline=SimClock::now()+std::chrono::seconds(90);
+                                std::cout<<"APPROVAL "<<c.approval_id<<" "<<c.peer<<" "<<c.auth_identity<<std::endl;
+                            }
+                            log.write("secure_connected",{{"peer",c.peer},{"identity",c.auth_identity},{"protocol",c.tls->protocol()}});}
                     }
                     else if(result==secure_want_read || result==secure_want_write)c.tls_wait=result;
                     else {log.write("secure_rejected",{{"peer",c.peer}});c.alive=false;}
@@ -1214,7 +1337,7 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             for(const auto& c:clients)if(c.alive && !c.read_closed) {if(c.angular_mode){any_modern=true;if(!c.large_angular)small_angular_only=true;}else any_legacy=true;}
             const bool angular_enabled=!any_legacy && (any_modern || scene->has_rotation());
             scene->tick(step_dt,[&](voxgie::Vec3 p) {
-                for(const auto& player:clients) if(player.joined && player.alive && !player.read_closed &&
+                for(const auto& player:clients) if(visible_player(player) &&
                     p.x+1.0>player.x-3 && p.x<player.x+3 && p.y+1.0>player.y && p.y<player.y+18 && p.z+1.0>player.z-3 && p.z<player.z+3)return true;
                 return false;
             },angular_enabled,small_angular_only?4096:voxgie::VoxelBody::max_rotating_voxels);
@@ -1234,17 +1357,36 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
             }
         }
         for (auto& c : clients) {
+            if(c.approval_id && lan && !lan->approval_directory.empty()) {
+                std::error_code ec;
+                auto base=lan->approval_directory/std::to_string(c.approval_id);
+                auto deny=base;deny += ".deny";
+                auto allow=base;allow += ".allow";
+                if(std::filesystem::is_regular_file(deny,ec) && !ec) {
+                    lan->approvals.decide(c.approval_id,false);std::filesystem::remove(deny,ec);
+                } else {
+                    ec.clear();
+                    if(std::filesystem::is_regular_file(allow,ec) && !ec) {
+                        lan->approvals.decide(c.approval_id,true);std::filesystem::remove(allow,ec);
+                    }
+                }
+            }
+            if(c.approval_id && SimClock::now()>=c.approval_deadline) c.alive=false;
             if (c.alive && c.position_dirty && SimClock::now()-c.position_saved_at >= std::chrono::seconds(10)) save_player(c);
         }
         for (auto it = clients.begin(); it != clients.end();) {
-            if (!it->alive) { save_player(*it); log.write("disconnect",{{"peer",it->peer}}); if(it->fd!=invalid_socket) net_close(it->fd); it = clients.erase(it); } else ++it;
+            if (!it->alive) { if(it->approval_id && lan) lan->approvals.remove(it->approval_id); save_player(*it); log.write("disconnect",{{"peer",it->peer}}); if(it->fd!=invalid_socket) net_close(it->fd); it = clients.erase(it); } else ++it;
         }
         if(lan_listener!=invalid_socket && (fds[2].revents & POLLIN)) {
             char query[64];sockaddr_in peer{};NetSockLen size=sizeof(peer);
             auto n=recvfrom(discovery,query,sizeof(query),0,reinterpret_cast<sockaddr*>(&peer),&size);
-            const std::string expected="VOXGIE_DISCOVER_8";
-            if(n==static_cast<decltype(n)>(expected.size()) && std::memcmp(query,expected.data(),expected.size())==0) {
-                const std::string response="VOXGIE_SERVER_8 "+std::to_string(lan->tcp_port);
+            const std::string_view message(query,n>0?static_cast<std::size_t>(n):0);
+            if(message=="VOXGIE_DISCOVER_8" || message=="VOXGIE_DISCOVER_9") {
+                std::string response;
+                if(message=="VOXGIE_DISCOVER_8") response="VOXGIE_SERVER_8 "+std::to_string(lan->bound_port.load());
+                else {
+                    response="VOXGIE_SERVER_9 "+std::to_string(lan->bound_port.load())+" "+social_hex(lan_name)+" "+(lan_tls?"1":"0");
+                }
                 sendto(discovery,response.data(),static_cast<int>(response.size()),0,reinterpret_cast<sockaddr*>(&peer),size);
             }
         }
@@ -1260,10 +1402,21 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                 auto same_ip=std::count_if(clients.begin(),clients.end(),[&](const Client& c){return c.alive && c.tls && !c.tls_ready && c.remote_ip==peer.sin_addr.s_addr;});
                 // A single source must not occupy all pending handshake slots.
                 // This is a partial mitigation, not protection against distributed DoS.
-                if (clients.size() >= max_clients || (secure && (handshakes>=8 || same_ip>=4)) || !net_nonblocking(fd)) net_close(fd);
+                auto client_tls=k==0?secure:lan_tls;
+                if (clients.size() >= max_clients || (client_tls && (handshakes>=8 || same_ip>=4)) || !net_nonblocking(fd)) net_close(fd);
                 else { (void)net_low_latency(fd); clients.push_back({fd, {}, {}, true, false}); clients.back().lan_peer=(k==1);clients.back().remote_ip=peer.sin_addr.s_addr;
-                    if(secure) {clients.back().last_progress=std::chrono::steady_clock::now();clients.back().tls=std::make_unique<SecureStream>(secure,fd);clients.back().tls_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);if(!clients.back().tls->valid())clients.back().alive=false;}
+                    auto& accepted=clients.back();
+                    accepted.nickname_policy=k==0?policy.nickname_ownership:lan_policy.nickname_ownership;
+                    accepted.nickname_profiles=accepted.nickname_policy || (k==0?policy.untrusted_profiles:lan_policy.untrusted_profiles);
+                    accepted.allow_nickname_changes=k==0?policy.allow_nickname_changes:lan_policy.allow_nickname_changes;
+                    accepted.allow_other_nicknames=k==0?policy.allow_other_nicknames:lan_policy.allow_other_nicknames;
+                    accepted.approval_required=k==0?policy.require_approval:lan_policy.require_approval;
+                    if(client_tls) {clients.back().last_progress=std::chrono::steady_clock::now();clients.back().tls=std::make_unique<SecureStream>(client_tls,fd);clients.back().tls_deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);if(!clients.back().tls->valid())clients.back().alive=false;}
                     char ip[INET_ADDRSTRLEN]{};if(inet_ntop(AF_INET,&peer.sin_addr,ip,sizeof(ip)))clients.back().peer=ip;else clients.back().peer="unknown";
+                    if(accepted.approval_required && !client_tls) {
+                        accepted.approval_id=lan->approvals.add(accepted.peer,{});accepted.approval_deadline=SimClock::now()+std::chrono::seconds(90);
+                        std::cout<<"APPROVAL "<<accepted.approval_id<<" "<<accepted.peer<<" UNAUTHENTICATED"<<std::endl;
+                    }
                     log.write("connect",{{"peer",clients.back().peer}}); }
             }
         }
@@ -1278,8 +1431,8 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
         }
         storage->flush_durable();
     }
-    for (auto& c : clients) { save_player(c); if(c.fd!=invalid_socket) net_close(c.fd); }
-    close_lan(); if(lan) lan->status=0;
+    for (auto& c : clients) { if(c.approval_id && lan) lan->approvals.remove(c.approval_id); save_player(c); if(c.fd!=invalid_socket) net_close(c.fd); }
+    close_lan(); if(lan) {lan->bound_port=0;lan->status=0;}
     net_close(listener);
     log.write("server_stop",{{"result",std::to_string(result)}});
     return result;

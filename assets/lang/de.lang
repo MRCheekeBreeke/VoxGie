@@ -401,3 +401,32 @@ surv.dead.title = DU BIST GESTORBEN
 surv.dead.subtitle = ACHTE AUF STUERZE UND DEINEN ATEM
 surv.dead.respawn = WIEDERBELEBEN
 surv.dead.quit = ZUM HAUPTMENUE
+
+# LAN hosting and admission
+lan.title = LAN EINSTELLUNGEN
+lan.name = SERVERNAME
+lan.port = PORT (LEER = AUTOMATISCH)
+lan.auto = AUTOMATISCH
+lan.ask = BEITRITT BESTAETIGEN
+lan.encryption = VERSCHLUESSELUNG / SCHUTZ
+lan.changes = VERSCHIEDENE NAMEN PRO CLIENT
+lan.others = FREMDE NAMEN ERLAUBEN
+lan.on = AN
+lan.off = AUS
+lan.invalid = UNGUELTIGER NAME ODER PORT
+lan.confirm_insecure = OHNE SCHUTZ: ERNEUT OEFFNEN DRUECKEN
+lan.need_keys = TLS MIT --lan-secure-users DATEI AKTIVIEREN
+lan.warn_insecure = OHNE VERSCHLUESSELUNG UND IDENTITAETSSCHUTZ UNSICHER
+lan.keys_notice = SCHUTZ NUR BEI INKOMPATIBILITAET DEAKTIVIEREN
+lan.warn_names = FREMDE NAMEN ERLAUBEN ZUGRIFF AUF DEREN DATEN
+lan.open = OEFFNEN
+lan.cancel = ABBRECHEN
+lan.confirm = UNSICHER BESTAETIGEN
+lan.approval = BEITRITTSANFRAGE
+lan.allow = ERLAUBEN
+lan.deny = ABLEHNEN
+lan.unverified = NICHT AUTHENTIFIZIERT
+lan.approval_hint = IDENTITAET NUR MIT PERSOENLICHEM TLS-SCHLUESSEL GEPRUEFT
+lan.open_port = PORT OFFEN
+lan.secure_required = TLS SERVER: CLIENT MIT PERSOENLICHEM SCHLUESSEL STARTEN
+status.nick_required = VOR DEM BEITRITT NAMEN IM HAUPTMENUE SETZEN

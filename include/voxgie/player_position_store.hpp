@@ -8,6 +8,15 @@
 #include <iomanip>
 #include <string>
 #include <string_view>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace voxgie {
 // Keys are supplied by an authenticated transport (or the in-process host),
@@ -25,6 +34,10 @@ class PlayerPositionStore {
     }
 public:
     explicit PlayerPositionStore(const std::filesystem::path& world) : dir_(world / "players") {}
+    // Do not overwrite an existing, even malformed, profile during migration.
+    bool exists(std::string_view identity, std::error_code& ec) const {
+        return std::filesystem::exists(path(identity), ec);
+    }
     bool load(std::string_view identity, Point& out) const {
         if (identity.empty() || identity.size() > 128) return false;
         std::ifstream in(path(identity), std::ios::binary);
@@ -49,14 +62,15 @@ public:
             out.flush();
             if (!out) { out.close(); std::filesystem::remove(tmp, ec); return false; }
         }
-        std::filesystem::rename(tmp, target, ec);
-        if (ec) {
-            // Windows cannot rename over an existing destination.
-            ec.clear();
-            std::filesystem::copy_file(tmp, target, std::filesystem::copy_options::overwrite_existing, ec);
-            std::error_code ignored; std::filesystem::remove(tmp, ignored);
+#ifdef _WIN32
+        if (!MoveFileExW(tmp.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) {
+            std::filesystem::remove(tmp,ec);return false;
         }
-        return !ec;
+#else
+        std::filesystem::rename(tmp,target,ec);
+        if(ec) {std::error_code ignored;std::filesystem::remove(tmp,ignored);return false;}
+#endif
+        return true;
     }
 };
 }

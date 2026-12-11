@@ -27,6 +27,9 @@ struct WorldEntry {
     std::uint64_t last_played_utc = 0;
 };
 
+// Read the mode of a single world directory; legacy worlds default to creative.
+WorldGameMode read_world_game_mode(const std::filesystem::path& world_dir);
+
 // List all saved worlds inside worlds_root, sorted by most recently played/created first.
 std::vector<WorldEntry> list_saved_worlds(const std::filesystem::path& worlds_root);
 

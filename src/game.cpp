@@ -100,9 +100,9 @@ int main(int argc, char** argv) {
     std::string screenshot, early_screenshot, host="127.0.0.1";
     bool exercise=false, fly_smoke=false, graphics_smoke=false, debug_smoke=false, brush_smoke=false, jump_smoke=false,
          gl_smoke=false, external=false, menu_smoke=false, experimental_smoke=false, loading_smoke=false,
-         lan_smoke=false, discover_smoke=false, social_smoke=false, social_menu_smoke=false, worlds_smoke=false,
+         lan_smoke=false, lan_approval_smoke=false, discover_smoke=false, social_smoke=false, social_menu_smoke=false, worlds_smoke=false,
          third_person_smoke=false;
-    std::filesystem::path world_path, worlds_dir, settings_path, secure_key, cert_file, private_file, server_cert;
+    std::filesystem::path world_path, worlds_dir, settings_path, secure_key, cert_file, private_file, server_cert, lan_secure_users;
     std::string nickname_override, secure_identity;
     bool session_logging=true;
 
@@ -110,6 +110,10 @@ int main(int argc, char** argv) {
         std::string arg=argv[i];
         if(arg=="--port" && i+1<argc) { try { auto s=std::string(argv[++i]); std::size_t n; auto p=std::stoul(s,&n); if(n!=s.size()||p==0||p>65535) throw std::out_of_range("port"); port=static_cast<unsigned>(p); external=true; } catch(...) { std::cerr<<"Invalid port\n";return 1; } }
         else if(arg=="--host" && i+1<argc) host=argv[++i];
+        else if(arg=="--lan-secure-users") {
+            if(i+1>=argc || !lan_secure_users.empty() || !argv[i+1][0] || std::string(argv[i+1]).starts_with("--")) {std::cerr<<"--lan-secure-users requires one registry file\n";return 1;}
+            lan_secure_users=argv[++i];
+        }
         else if(arg=="--secure-key") {
             if(i+1>=argc || !secure_key.empty() || !argv[i+1][0] || std::string(argv[i+1]).starts_with("--")) {std::cerr<<"--secure-key requires one key file\n";return 1;}
             secure_key=argv[++i];
@@ -145,6 +149,7 @@ int main(int argc, char** argv) {
         else if(arg=="--experimental-smoke") experimental_smoke=true;
         else if(arg=="--loading-smoke") loading_smoke=true;
         else if(arg=="--lan-smoke") lan_smoke=true;
+        else if(arg=="--lan-approval-smoke") {lan_smoke=true;lan_approval_smoke=true;}
         else if(arg=="--discover-smoke") discover_smoke=true;
         else if(arg=="--social-smoke") social_smoke=true;
         else if(arg=="--social-menu-smoke") {social_menu_smoke=true;social_smoke=true;}
@@ -160,11 +165,12 @@ int main(int argc, char** argv) {
     if ((exercise || fly_smoke || graphics_smoke || debug_smoke || brush_smoke || jump_smoke || gl_smoke || menu_smoke || experimental_smoke || loading_smoke || lan_smoke || discover_smoke || social_smoke || worlds_smoke || third_person_smoke || !early_screenshot.empty()) && screenshot.empty()) { std::cerr << "--exercise requires --smoke\n"; return 1; }
     if(host!="127.0.0.1" && !external) { std::cerr<<"--host requires --port\n";return 1; }
     if (external && !world_path.empty()) { std::cerr << "--world cannot be used with --port\n"; return 1; }
-    if((!secure_key.empty() || !cert_file.empty() || !private_file.empty() || !server_cert.empty()) && !external) {std::cerr<<"Secure transport requires --port\n";return 1;}
+    if(!lan_secure_users.empty() && external) {std::cerr<<"--lan-secure-users is for hosting a local world\n";return 1;}
     const bool cert_mode=!cert_file.empty() || !private_file.empty() || !server_cert.empty();
     if(cert_mode && (cert_file.empty() || private_file.empty() || server_cert.empty() || !secure_key.empty() || !secure_identity.empty())) {std::cerr<<"Certificate mode requires --certificate, --private-key and --server-cert, without PSK options\n";return 1;}
     if(!secure_identity.empty() && secure_key.empty()) {std::cerr<<"--identity requires --secure-key\n";return 1;}
-    std::shared_ptr<SecureConfig> secure;
+    std::shared_ptr<SecureConfig> secure,lan_secure;
+    if(!lan_secure_users.empty()) {std::string error;lan_secure=SecureConfig::load_users(lan_secure_users,error);if(!lan_secure){std::cerr<<"LAN secure mode: "<<error<<'\n';return 1;}}
     if(!secure_key.empty()) {std::string error;secure=SecureConfig::load(secure_key,false,error,secure_identity);if(!secure){std::cerr<<"Secure mode: "<<error<<'\n';return 1;}}
     if(cert_mode) {std::string error;secure=SecureConfig::load_certificates(cert_file,private_file,server_cert,false,error);if(!secure){std::cerr<<"Secure mode: "<<error<<'\n';return 1;}}
 
@@ -1663,7 +1669,7 @@ int main(int argc, char** argv) {
             std::chrono::high_resolution_clock::now().time_since_epoch().count() / 1009ull) % splash_count();
         int menu_mx = -1, menu_my = -1;
         std::string address="127.0.0.1:27022", menu_message;
-        struct FoundServer { std::string ip; unsigned port; Clock::time_point seen; };
+        struct FoundServer { std::string ip; unsigned port; Clock::time_point seen; std::string name; bool encrypted=false, extended=false; };
         std::vector<FoundServer> found;
 
         // Unlimited Multi-World state
@@ -1821,20 +1827,30 @@ int main(int argc, char** argv) {
 
             if(page==Menu::servers && scan!=invalid_socket) {
                 if(now-last_scan>std::chrono::seconds(2)) {
-                    const std::string query="VOXGIE_DISCOVER_8"; sockaddr_in dest{}; dest.sin_family=AF_INET;dest.sin_port=htons(27021);
-                    dest.sin_addr.s_addr=htonl(INADDR_BROADCAST);sendto(scan,query.data(),static_cast<int>(query.size()),0,reinterpret_cast<sockaddr*>(&dest),sizeof(dest));
-                    dest.sin_addr.s_addr=htonl(INADDR_LOOPBACK);sendto(scan,query.data(),static_cast<int>(query.size()),0,reinterpret_cast<sockaddr*>(&dest),sizeof(dest));
+                    sockaddr_in dest{}; dest.sin_family=AF_INET;dest.sin_port=htons(27021);
+                    for(const std::string query:{"VOXGIE_DISCOVER_9","VOXGIE_DISCOVER_8"}) {
+                        dest.sin_addr.s_addr=htonl(INADDR_BROADCAST);sendto(scan,query.data(),static_cast<int>(query.size()),0,reinterpret_cast<sockaddr*>(&dest),sizeof(dest));
+                        dest.sin_addr.s_addr=htonl(INADDR_LOOPBACK);sendto(scan,query.data(),static_cast<int>(query.size()),0,reinterpret_cast<sockaddr*>(&dest),sizeof(dest));
+                    }
                     last_scan=now;
                 }
                 char buf[128]; sockaddr_in peer{};NetSockLen len=sizeof(peer); int n;
                 while((n=static_cast<int>(recvfrom(scan,buf,sizeof(buf),0,reinterpret_cast<sockaddr*>(&peer),&len)))>0) {
-                    std::string reply(buf,static_cast<std::size_t>(n));const std::string prefix="VOXGIE_SERVER_8 ";
-                    if(!reply.starts_with(prefix) || ntohs(peer.sin_port)!=27021) continue;
-                    unsigned advertised=0;auto [end,ec]=std::from_chars(reply.data()+prefix.size(),reply.data()+reply.size(),advertised);
+                    std::string reply(buf,static_cast<std::size_t>(n));
+                    if(ntohs(peer.sin_port)!=27021) continue;
+                    std::istringstream input(reply);std::string tag,port_text,name_hex,tls,extra,name;
+                    if(!(input>>tag>>port_text) || (tag!="VOXGIE_SERVER_8" && tag!="VOXGIE_SERVER_9")) continue;
+                    const bool extended=tag=="VOXGIE_SERVER_9";
+                    if(extended) {
+                        if(!(input>>name_hex>>tls) || (input>>extra) || (tls!="0" && tls!="1") ||
+                           !social_unhex(name_hex,name,48) || !valid_chat(name)) continue;
+                    } else if(input>>extra) continue;
+                    unsigned advertised=0;auto [end,ec]=std::from_chars(port_text.data(),port_text.data()+port_text.size(),advertised);
                     char ip[INET_ADDRSTRLEN]{};
-                    if(ec!=std::errc{} || end!=reply.data()+reply.size() || advertised==0 || advertised>65535 || !inet_ntop(AF_INET,&peer.sin_addr,ip,sizeof(ip))) continue;
-                    auto it=std::find_if(found.begin(),found.end(),[&](const auto& s){return s.ip==ip && s.port==advertised;});
-                    if(it!=found.end()) it->seen=now; else if(found.size()<6) found.push_back({ip,advertised,now});
+                    if(ec!=std::errc{} || end!=port_text.data()+port_text.size() || advertised==0 || advertised>65535 || !inet_ntop(AF_INET,&peer.sin_addr,ip,sizeof(ip))) continue;
+                    auto it=std::find_if(found.begin(),found.end(),[&](const auto& server){return server.ip==ip && server.port==advertised;});
+                    if(it!=found.end()) {it->seen=now;if(extended){it->name=name;it->encrypted=tls=="1";it->extended=true;}}
+                    else if(found.size()<6) found.push_back({ip,advertised,now,name,tls=="1",extended});
                 }
                 found.erase(std::remove_if(found.begin(),found.end(),[&](const auto& s){return now-s.seen>std::chrono::seconds(6);}),found.end());
             }
@@ -2070,7 +2086,10 @@ int main(int argc, char** argv) {
                     } else if(page==Menu::servers && x>=220 && x<=740) {
                         if(y>=143 && y<183) address.clear();
                         else if(y>=195 && y<235) select_address(address);
-                        else if(y>=260 && y<404) {auto i=std::size_t((y-260)/24);if(i<found.size()) select_address(found[i].ip+":"+std::to_string(found[i].port));}
+                        else if(y>=260 && y<404) {auto i=std::size_t((y-260)/24);if(i<found.size()) {
+                            if(found[i].encrypted && !secure) menu_message=i18n.str("lan.secure_required");
+                            else select_address(found[i].ip+":"+std::to_string(found[i].port));
+                        }}
                         else if(y>=430 && y<470) {page=Menu::home;SDL_StopTextInput();}
                     }
                 }
@@ -2247,7 +2266,7 @@ int main(int argc, char** argv) {
                 for(std::size_t i=0; i<found.size() && i<6; ++i) {
                     const int sy = 260 + int(i) * 24;
                     if(pt_in_rect(rmx, rmy, 222, sy, 516, 22)) rect(renderer, ui_ox + 222, ui_oy + sy, 516, 22, {48, 94, 82, 185});
-                    text_shadowed(renderer, ui_ox + 232, ui_oy + sy + 4, found[i].ip + ":" + std::to_string(found[i].port), 2, {236, 248, 240, 255});
+                    text_fit(renderer,ui_ox+232,ui_oy+sy+4,500,(found[i].name.empty()?std::string{}:found[i].name+" - ")+found[i].ip+":"+std::to_string(found[i].port)+(found[i].encrypted?" [TLS]":""),1,{236,248,240,255});
                 }
                 if(found.empty()) text_fit(renderer, ui_ox + 234, ui_oy + 278, 492, i18n.str("servers.searching"), 1, {162, 196, 182, 255});
                 ui_button(renderer, ui_ox + 220, ui_oy + 430, 520, 40, i18n.str("menu.back"), 2, UiBtnStyle::secondary,
@@ -2273,7 +2292,10 @@ int main(int argc, char** argv) {
         audio_engine.update_environment(world_init_env);
     }
 
-    LanControl lan; if(lan_smoke) lan.tcp_port=27023;
+    LanControl lan;
+    lan.tcp_port=lan_smoke?27023:0;
+    lan.secure_config=lan_secure;lan.encryption=bool(lan_secure);lan.nickname_ownership=bool(lan_secure);lan.untrusted_profiles=!lan_secure;
+    if(valid_chat(active_world_title) && active_world_title.size()<=48) lan.name=active_world_title;
     std::atomic<bool> server_running{true};
     std::thread local_server;
     auto local_transport = external ? std::shared_ptr<LocalTransport>{} : std::make_shared<LocalTransport>();
@@ -2289,6 +2311,8 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            if (active_world_mode == WorldGameMode::survival_alpha && !migrate_local_survival_position(world_path))
+                throw std::runtime_error("Could not migrate legacy survival position; original save preserved");
             std::promise<ServerStart> ready; auto future=ready.get_future();
             const auto srv_wait_start = Clock::now();
             local_server=std::thread([&] {
@@ -2352,7 +2376,7 @@ int main(int argc, char** argv) {
     }
 
     {
-    Network network(port,host,local_transport,&session_log,settings.nickname,secure);
+    Network network(port,host,local_transport,&session_log,settings.nickname,external?secure:std::shared_ptr<SecureConfig>{});
     EntityInterpolation interpolation; PlayerInterpolation player_interpolation; EntitySnapshot visual_entities;
     auto last=Clock::now(), started=last; int frames=0;
     const auto* gl_timing_env=std::getenv("VOXGIE_GL_TIMING");
@@ -2371,7 +2395,9 @@ int main(int argc, char** argv) {
     int graphics_stage=0, exp_stage=0, brush_stage=0, jump_stage=0, gl_stage=0, lan_stage=0, social_stage=0;
     double prev_fog_dist=0.0; int prev_fog_total_dist=0; bool fog_regressed=false;
     double jump_start=0, jump_peak=-10000;
-    bool early_saved=false, lan_confirm=false, chat_active=false, show_players=false;
+    bool early_saved=false, lan_confirm=false, lan_menu_open=false, chat_active=false, show_players=false;
+    int lan_edit=0;
+    std::string lan_name_input=lan.name, lan_port_input=lan_smoke?"27023":"",lan_error;
     std::string chat_input, chat_notice, prev_chat_notice;
     std::vector<std::string> chat_sent_history;
     int chat_history_cursor = -1;
@@ -2400,7 +2426,7 @@ int main(int argc, char** argv) {
         return std::string(buf) + " (" + i18n.time_period_name(hh) + ")";
     };
 
-    const bool survival_mode = !external && (active_world_mode == WorldGameMode::survival_alpha);
+    bool survival_mode = !external && (active_world_mode == WorldGameMode::survival_alpha);
     SurvivalState surv_state{};
     double surv_prev_airborne_vy = 0.0;
     Point surv_spawn_point{8.0, 40.0, 8.0};
@@ -2412,7 +2438,7 @@ int main(int argc, char** argv) {
     catalog_drag_mat = air;
     catalog_drag_from_hotbar = -1;
     auto save_survival_if_needed = [&]() {
-        if (survival_mode && !world_path.empty()) {
+        if (survival_mode && have_spawn && !world_path.empty()) {
             save_survival_state(world_path / "survival.cfg", surv_state, player.feet, yaw, pitch, true);
         }
     };
@@ -2499,10 +2525,20 @@ int main(int argc, char** argv) {
         if(lan_smoke) {
             auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(now-started).count();
             auto click=[&](float x,float y){SDL_Event e{};e.type=SDL_MOUSEBUTTONDOWN;e.button.button=SDL_BUTTON_LEFT;e.button.windowID=SDL_GetWindowID(win);SDL_RenderLogicalToWindow(renderer,x,y,&e.button.x,&e.button.y);SDL_PushEvent(&e);};
-            if(lan_stage==0 && elapsed>300) {SDL_Event e{};e.type=SDL_KEYDOWN;e.key.keysym.sym=SDLK_ESCAPE;SDL_PushEvent(&e);++lan_stage;}
-            else if(lan_stage==1 && elapsed>600) {click(598,300);++lan_stage;}  // Pause [3.2] Open LAN (confirm)
-            else if(lan_stage==2 && elapsed>900) {click(598,300);++lan_stage;}  // Pause [3.2] Confirm LAN
-            else if(lan_stage==3 && elapsed>5000) {click(598,300);++lan_stage;} // Pause [3.2] Close LAN
+            if(lan_approval_smoke) {
+                if(lan_stage==0 && elapsed>300) {SDL_Event e{};e.type=SDL_KEYDOWN;e.key.keysym.sym=SDLK_ESCAPE;SDL_PushEvent(&e);++lan_stage;}
+                else if(lan_stage==1 && elapsed>600) {click(598,300);++lan_stage;}
+                else if(lan_stage==2 && elapsed>850) {click(480,200);++lan_stage;} // require approval
+                else if(lan_stage==3 && elapsed>1100) {click(615,457);++lan_stage;} // open TLS LAN
+                else if(lan_stage==4 && elapsed>1800 && !lan.approvals.pending().empty()) {click(360,320);++lan_stage;}
+                else if(lan_stage==5 && elapsed>5000) {click(598,300);++lan_stage;}
+            } else {
+                if(lan_stage==0 && elapsed>300) {SDL_Event e{};e.type=SDL_KEYDOWN;e.key.keysym.sym=SDLK_ESCAPE;SDL_PushEvent(&e);++lan_stage;}
+                else if(lan_stage==1 && elapsed>600) {click(598,300);++lan_stage;}
+                else if(lan_stage==2 && elapsed>900) {click(615,457);++lan_stage;}
+                else if(lan_stage==3 && elapsed>1200) {click(615,457);++lan_stage;}
+                else if(lan_stage==4 && elapsed>5000) {click(598,300);++lan_stage;}
+            }
         }
         if(social_smoke) {
             std::vector<SocialPlayer> p;std::vector<SocialMessage> m;int state=-1;network.social_snapshot(p,m,state);
@@ -2523,6 +2559,9 @@ int main(int argc, char** argv) {
             } else if(brush_stage==2 && elapsed>1700) { SDL_SetModState(KMOD_NONE); ++brush_stage; }
         }
 
+        if(!loading && !external && !lan.approvals.pending().empty() && !paused && !chat_active) {
+            paused=true;SDL_SetRelativeMouseMode(SDL_FALSE);
+        }
         SDL_Event e;
         while(SDL_PollEvent(&e)) {
             if(e.type==SDL_QUIT) running=false;
@@ -2543,6 +2582,54 @@ int main(int argc, char** argv) {
                 if(e.type==SDL_KEYDOWN && e.key.keysym.sym==SDLK_ESCAPE) {
                     if(can_return_to_menu) return_to_menu=true;
                     else running=false;
+                }
+                continue;
+            }
+            if(paused && !external && !lan.approvals.pending().empty()) {
+                auto pending=lan.approvals.pending();
+                if(!pending.empty() && e.type==SDL_MOUSEBUTTONDOWN && e.button.button==SDL_BUTTON_LEFT) {
+                    const int x=e.button.x-ui_ox,y=e.button.y-ui_oy;
+                    if(y>=300 && y<340 && x>=250 && x<470) lan.approvals.decide(pending.front().id,true);
+                    else if(y>=300 && y<340 && x>=490 && x<710) lan.approvals.decide(pending.front().id,false);
+                }
+                continue;
+            }
+            if(paused && lan_menu_open) {
+                if(e.type==SDL_TEXTINPUT && lan_edit) {
+                    std::string& target=lan_edit==1?lan_name_input:lan_port_input;
+                    std::string value=target+e.text.text;
+                    if(lan_edit==1) {if(value.size()<=48 && (valid_chat(value) || value.find_first_not_of(' ')==std::string::npos))target=std::move(value);}
+                    else if(value.size()<=5 && value.find_first_not_of("0123456789")==std::string::npos)target=std::move(value);
+                    lan_confirm=false;
+                } else if(e.type==SDL_KEYDOWN) {
+                    auto key=e.key.keysym.sym;
+                    if(key==SDLK_ESCAPE) {lan_menu_open=false;lan_edit=0;SDL_StopTextInput();}
+                    else if(key==SDLK_BACKSPACE && lan_edit) {erase_last_utf8(lan_edit==1?lan_name_input:lan_port_input);lan_confirm=false;}
+                    else if(key==SDLK_RETURN || key==SDLK_KP_ENTER) {lan_edit=0;SDL_StopTextInput();}
+                } else if(e.type==SDL_MOUSEBUTTONDOWN && e.button.button==SDL_BUTTON_LEFT) {
+                    const int x=e.button.x-ui_ox,y=e.button.y-ui_oy;
+                    if(x>=200 && x<=760 && y>=102 && y<132) {lan_edit=1;SDL_StartTextInput();}
+                    else if(x>=200 && x<=760 && y>=148 && y<178) {lan_edit=2;SDL_StartTextInput();}
+                    else {
+                        lan_edit=0;SDL_StopTextInput();
+                        if(x>=200 && x<=760 && y>=184 && y<216) lan.require_approval=!lan.require_approval;
+                        else if(x>=200 && x<=760 && y>=224 && y<256 && lan.secure_config) {
+                            lan.encryption=!lan.encryption;lan.nickname_ownership=lan.encryption.load();lan.untrusted_profiles=!lan.encryption.load();lan_confirm=false;
+                        }
+                        else if(x>=200 && x<=760 && y>=264 && y<296 && lan.encryption) lan.allow_nickname_changes=!lan.allow_nickname_changes;
+                        else if(x>=200 && x<=760 && y>=304 && y<336 && lan.encryption) lan.allow_other_nicknames=!lan.allow_other_nicknames;
+                        else if(y>=440 && y<480 && x>=200 && x<470) {lan_menu_open=false;lan_confirm=false;}
+                        else if(y>=440 && y<480 && x>=490 && x<=760) {
+                            unsigned chosen_port=0;bool valid_port=true;
+                            if(!lan_port_input.empty()) {auto [end,ec]=std::from_chars(lan_port_input.data(),lan_port_input.data()+lan_port_input.size(),chosen_port);valid_port=ec==std::errc{} && end==lan_port_input.data()+lan_port_input.size() && chosen_port<=65535;}
+                            if(!valid_port || !valid_chat(lan_name_input) || lan_name_input.size()>48) lan_error=i18n.str("lan.invalid");
+                            else if(!lan.encryption && !lan_confirm) {lan_confirm=true;lan_error=i18n.str("lan.confirm_insecure");}
+                            else {
+                                {std::lock_guard lock(lan.name_mutex);lan.name=lan_name_input;}
+                                lan.tcp_port=chosen_port;lan.requested=true;lan_menu_open=false;lan_confirm=false;lan_error.clear();
+                            }
+                        }
+                    }
                 }
                 continue;
             }
@@ -2855,8 +2942,7 @@ int main(int argc, char** argv) {
                     } else if (rx >= 486 && rx <= 710 && !external) {
                         audio_engine.play_ui(WorldSoundEffect::ui_click, 0.55f);
                         if (lan.status == 1 || lan.requested) { lan.requested = false; lan_confirm = false; }
-                        else if (lan_confirm) { lan.requested = true; lan_confirm = false; }
-                        else lan_confirm = true;
+                        else { lan_menu_open=true;lan_confirm=false;lan_error.clear();lan_edit=0; }
                     }
                 }
                 // [4.1] Save and Quit
@@ -2952,11 +3038,18 @@ int main(int argc, char** argv) {
         if (!running || return_to_menu) break;
 
         const double now_sec=std::chrono::duration<double>(now.time_since_epoch()).count();
-        Point spawn;
-        if (network.take_spawn(spawn)) {
+        Point spawn;bool known_mode=false,server_survival=false;SurvivalState server_vitals;
+        if (network.take_spawn(spawn,known_mode,server_survival,server_vitals)) {
+            if(known_mode) {
+                survival_mode=server_survival;
+                if(survival_mode) {
+                    surv_state=server_vitals;player.flying=false;brush_radius=0;
+                    if(surv_state.stats.dead) SDL_SetRelativeMouseMode(SDL_FALSE);
+                }
+            }
             surv_spawn_point = spawn;
-            const Point start_pt = (survival_mode && surv_loaded_pose) ? surv_saved_feet : spawn;
-            player.feet=start_pt; prev_feet=start_pt; player.velocity_y=0; local_vx=local_vy=local_vz=0.0; local_body_yaw=yaw; have_spawn=true;
+            // The server owns the authoritative position, including on reconnect.
+            player.feet=spawn; prev_feet=spawn; player.velocity_y=0; local_vx=local_vy=local_vz=0.0; local_body_yaw=yaw; have_spawn=true;
         }
         std::vector<SocialPlayer> social_players;std::vector<SocialMessage> social_messages;int social_status=-1;std::uint64_t self_id=0;std::string social_notice;network.social_snapshot(social_players,social_messages,social_status,&self_id,&social_notice);
         std::string status; std::vector<RemotePlayer> authoritative_others; NetworkStats net_stats;bool entities_ready=false;std::shared_ptr<const EntitySnapshot> entities;
@@ -3166,6 +3259,7 @@ int main(int argc, char** argv) {
                 save_survival_if_needed();
             }
         }
+        if(survival_mode && have_spawn) network.update_vitals(surv_state);
 
         const double lhspeed_cur = std::hypot(local_vx, local_vz);
         static double local_bob_weight = 0.0;
@@ -3690,7 +3784,43 @@ int main(int argc, char** argv) {
         }
         if(paused && !loading) {
             vgrad_rect(renderer, 0, 0, ui_w, ui_h, {4, 10, 15, 178}, {6, 16, 20, 206});
-            if (!draw_unified_options(ui_mx, ui_my)) {
+            auto approval_list=lan.approvals.pending();
+            if(!external && !approval_list.empty()) {
+                const auto& req=approval_list.front();
+                ui_panel(renderer,ui_ox+220,ui_oy+150,520,230);
+                text_centered(renderer,ui_ox+240,480,ui_oy+172,i18n.str("lan.approval"),2,{255,225,170,255});
+                const std::string who=req.identity.empty()?i18n.str("lan.unverified"):req.identity;
+                text_fit(renderer,ui_ox+250,ui_oy+225,460,who+"  ("+req.peer+")",2,{238,250,242,255});
+                text_centered(renderer,ui_ox+245,470,ui_oy+268,i18n.str("lan.approval_hint"),1,{220,206,180,255});
+                ui_button(renderer,ui_ox+250,ui_oy+300,220,40,i18n.str("lan.allow"),2,UiBtnStyle::primary,pt_in_rect(ui_mx,ui_my,ui_ox+250,ui_oy+300,220,40));
+                ui_button(renderer,ui_ox+490,ui_oy+300,220,40,i18n.str("lan.deny"),2,UiBtnStyle::danger,pt_in_rect(ui_mx,ui_my,ui_ox+490,ui_oy+300,220,40));
+            } else if(lan_menu_open) {
+                const int ox=ui_ox,oy=ui_oy;
+                ui_panel(renderer,ox+170,oy+42,620,460);
+                text_centered(renderer,ox+190,580,oy+55,i18n.str("lan.title"),2,{226,246,232,255});
+                text_fit(renderer,ox+202,oy+87,556,i18n.str("lan.name"),1,{188,224,204,255});
+                ui_button(renderer,ox+200,oy+102,560,30,lan_name_input+(lan_edit==1?"_":""),1,UiBtnStyle::input,pt_in_rect(ui_mx,ui_my,ox+200,oy+102,560,30),lan_edit==1);
+                text_fit(renderer,ox+202,oy+136,556,i18n.str("lan.port"),1,{188,224,204,255});
+                ui_button(renderer,ox+200,oy+148,560,30,(lan_port_input.empty()?i18n.str("lan.auto"):lan_port_input)+(lan_edit==2?"_":""),1,UiBtnStyle::input,pt_in_rect(ui_mx,ui_my,ox+200,oy+148,560,30),lan_edit==2);
+                auto toggle=[&](int y,const std::string& label,bool value,bool enabled=true) {
+                    ui_button(renderer,ox+200,oy+y,560,32,label+"  "+i18n.str(value?"lan.on":"lan.off"),1,enabled?UiBtnStyle::secondary:UiBtnStyle::locked,enabled && pt_in_rect(ui_mx,ui_my,ox+200,oy+y,560,32),value && enabled);
+                };
+                toggle(184,i18n.str("lan.ask"),lan.require_approval);
+                toggle(224,i18n.str("lan.encryption"),lan.encryption,bool(lan.secure_config));
+                toggle(264,i18n.str("lan.changes"),lan.allow_nickname_changes,lan.encryption);
+                toggle(304,i18n.str("lan.others"),lan.allow_other_nicknames,lan.encryption);
+                if(!lan.encryption) {
+                    text_fit(renderer,ox+202,oy+350,556,i18n.str("lan.warn_insecure"),1,{255,187,160,255});
+                    text_fit(renderer,ox+202,oy+368,556,i18n.str("lan.warn_names"),1,{255,187,160,255});
+                    text_fit(renderer,ox+202,oy+386,556,i18n.str(lan.secure_config?"lan.keys_notice":"lan.need_keys"),1,{255,210,175,255});
+                } else {
+                    text_fit(renderer,ox+202,oy+350,556,i18n.str("lan.keys_notice"),1,{186,230,206,255});
+                    if(lan.allow_other_nicknames)text_fit(renderer,ox+202,oy+368,556,i18n.str("lan.warn_names"),1,{255,187,160,255});
+                }
+                if(!lan_error.empty())text_fit(renderer,ox+202,oy+410,556,lan_error,1,{255,180,160,255});
+                ui_button(renderer,ox+200,oy+440,270,40,i18n.str("lan.cancel"),2,UiBtnStyle::secondary,pt_in_rect(ui_mx,ui_my,ox+200,oy+440,270,40));
+                ui_button(renderer,ox+490,oy+440,270,40,i18n.str(lan_confirm?"lan.confirm":"lan.open"),1,lan_confirm?UiBtnStyle::danger:UiBtnStyle::primary,pt_in_rect(ui_mx,ui_my,ox+490,oy+440,270,40));
+            } else if (!draw_unified_options(ui_mx, ui_my)) {
                 const int ox = ui_ox, oy = ui_oy;
                 ui_panel(renderer, ox + 220, oy + 110, 520, 308);
                 text_centered(renderer, ox + 240, 480, oy + 124, "VOXGIE", 2, {126, 214, 172, 225});
@@ -3726,7 +3856,7 @@ int main(int argc, char** argv) {
 
                 if (!external) {
                     text_centered(renderer, ox + 240, 480, oy + 384,
-                                  i18n.str(lan.status == -1 ? "pause.lan_busy" : lan.status == 1 ? "pause.lan_open_info" : "pause.lan_warn"),
+                                  lan.status == 1 ? (i18n.str("lan.open_port")+" "+std::to_string(lan.bound_port.load())+(lan.encryption?" / TLS":" / "+i18n.str("lan.unverified"))) : i18n.str(lan.status == -1 ? "pause.lan_busy" : "pause.lan_warn"),
                                   1, (lan.status == 1) ? SDL_Color{164, 232, 255, 255} : SDL_Color{255, 194, 170, 255});
                 } else {
                     text_centered(renderer, ox + 240, 480, oy + 384, i18n.str("pause.esc_hint"), 1, {180, 212, 196, 255});
@@ -3746,7 +3876,7 @@ int main(int argc, char** argv) {
                (debug_smoke && !debug) ||
                (brush_smoke && (!player.flying || brush_radius!=2 || brush_stage!=3)) ||
                (loading_smoke && loading) ||
-               (lan_smoke && (lan_stage!=4 || lan.status!=0)) ||
+               (lan_smoke && (lan_stage!=(lan_approval_smoke?6:5) || lan.status!=0)) ||
                (discover_smoke && !external) ||
                (social_smoke && (social_stage!=2 || !show_players || social_status!=1 || social_players.empty() || social_messages.empty() || social_messages.back().text!="\xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82")) ||
                (jump_smoke && (jump_stage!=1 || jump_peak<jump_start+5 || std::abs(player.feet.y-jump_start)>0.1)) ||
@@ -3825,6 +3955,7 @@ int main(int argc, char** argv) {
         }
     }
     if (survival_mode) {
+        if(have_spawn && !network.flush_vitals(surv_state)) std::cerr<<"Could not confirm final survival data save\n";
         save_survival_if_needed();
     }
     }
