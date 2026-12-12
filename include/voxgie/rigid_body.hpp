@@ -18,7 +18,11 @@ struct StructureComponent {
     std::vector<Vec3> cells;
 };
 using StructureQuery=std::function<StructureCell(Vec3)>;
-StructureComponent find_structure(Vec3 seed,const StructureQuery& query,std::size_t max_cells);
+// Optional predicate returning true when neighbouring terrain cells are bonded.
+using StructureBondQuery=std::function<bool(Vec3,Vec3)>;
+// Traversal is bounded by both max_cells and VoxelBody's maximum size; larger
+// components return limit rather than an incomplete result.
+StructureComponent find_structure(Vec3 seed,const StructureQuery& query,std::size_t max_cells,const StructureBondQuery& bonded={});
 
 // Prototype separate voxel object, with body-local coordinates and translation.
 // The scene supplies body/body collisions and network views.

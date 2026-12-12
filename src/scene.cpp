@@ -47,6 +47,47 @@ constexpr int soil_pit_repose_drop(Voxel v) noexcept {
 // water is a fluid, not a bonded rigid voxel.
 bool structural_material(Voxel v) {return is_solid_material(v) && !is_loose_granular(v);}
 
+// Track faces created during one edit, indexed by endpoint so replacing a
+// voxel cannot accidentally transfer newly-created damage onto a new block.
+class PendingBondDamage {
+public:
+    void add(const std::vector<VoxelBond>& bonds) {
+        for(const auto& bond:bonds)if(entries_.insert(bond).second) {
+            by_voxel_[bond.first].push_back(bond);
+            by_voxel_[voxel_bond_other(bond)].push_back(bond);
+        }
+    }
+    void forget(Vec3 p) {
+        auto it=by_voxel_.find(p);
+        if(it==by_voxel_.end())return;
+        for(const auto& b:it->second)entries_.erase(b);
+        by_voxel_.erase(it);
+    }
+    bool contains(const VoxelBond& b)const {return entries_.contains(b);}
+    bool empty()const {return entries_.empty();}
+    std::vector<VoxelBond> list()const {return {entries_.begin(),entries_.end()};}
+private:
+    BrokenBonds::Set entries_;
+    std::unordered_map<Vec3,std::vector<VoxelBond>,Vec3Hash> by_voxel_;
+};
+// A transaction sees its own new damage. Older damage ceases to apply when
+// either endpoint has already been replaced in this transaction's terrain view.
+template<class Read>
+auto terrain_damage_query(const Storage& storage,const World& world,const Read& read,const PendingBondDamage& pending) {
+    return [&storage,&world,&read,&pending](const VoxelBond& bond) {
+        if(pending.contains(bond))return true;
+        if(!storage.bond_broken(bond))return false;
+        const Vec3 other=voxel_bond_other(bond);
+        return read(bond.first)==world.get(bond.first) && read(other)==world.get(other);
+    };
+}
+template<class Query> auto intact_faces(const Query& damaged) {
+    return [&damaged](Vec3 a,Vec3 b) {
+        const auto bond=make_voxel_bond(a,b);
+        return bond && !damaged(*bond);
+    };
+}
+
 struct GrainMaterialPhysics {
     float accel;           // gravitational acceleration in air (vox/s^2; 98 = 9.8 m/s^2)
     float terminal_air;    // terminal fall velocity in air (vox/s)
@@ -747,7 +788,11 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
         if(br_mru_mut) return (*br_mru_mut)[index(a.x,a.y,a.z)];
         return world_.chunk_ref(a.chunk)[index(a.x,a.y,a.z)];
     };
+    PendingBondDamage pending_bonds;
+    auto damaged=terrain_damage_query(storage_,world_,read,pending_bonds);
+    auto bonded=intact_faces(damaged);
     auto write=[&](Vec3 p,Voxel v) {
+            if(!pending_bonds.empty() && read(p)!=v)pending_bonds.forget(p);
         const auto a=address_of(p);
         if(!br_mru_valid || !(a.chunk==br_mru_c) || !br_mru_mut) {
             br_mru_c=a.chunk;
@@ -958,7 +1003,7 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
                 if(solid_n>=4)return StructureCell::anchor;
             }
             examined.push_back(p);return StructureCell::rigid;
-        },detach_cap);
+        },detach_cap,(storage_.broken_bonds().size() || !pending_bonds.empty())?StructureBondQuery(bonded):StructureBondQuery{});
 
         if(component.status==StructureStatus::detached && !component.cells.empty()) {
             std::vector<Vec3> full_cells=component.cells;
@@ -984,7 +1029,7 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
                 const Vec3 cur=sub_q[qi];
                 for(auto nd:dirs) {
                     const Vec3 nb{cur.x+nd.x,cur.y+nd.y,cur.z+nd.z};
-                    if(nb.y<broken_min_y || !valid_voxel_position(nb) || in_sub.contains(nb) || extracted.contains(nb))continue;
+                    if(nb.y<broken_min_y || !valid_voxel_position(nb) || in_sub.contains(nb) || extracted.contains(nb) || ((storage_.broken_bonds().size() || !pending_bonds.empty()) && !bonded(cur,nb)))continue;
                     if(std::abs(nb.x-seed.x)>xz_span || std::abs(nb.z-seed.z)>xz_span)continue;
                     const Voxel nv=read(nb);
                     if(nv==air || nv==water || is_water(nv) || is_grain(nv) || is_loose_granular(nv))continue;
@@ -1025,9 +1070,9 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
                     },
                     [](Vec3,Voxel mv){return default_voxel_mass_grams(mv);},
                     realistic_bond_strength,
-                    sub_tot_cap
+                    sub_tot_cap,(storage_.broken_bonds().size() || !pending_bonds.empty())?BrokenBondQuery(damaged):BrokenBondQuery{}
                 );
-                if(load_res.fractured) {
+                if(load_res.valid && (!load_res.failed_bonds.empty() || load_res.fractured)) {
                     // Only fracture when the overloaded neck is actually near the player's cut (`<= radius + 5`),
                     // preventing untouched natural tree branches far up in the canopy from self-snapping!
                     bool fracture_near_cut=false;
@@ -1039,6 +1084,7 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
                         if(dx*dx+dy*dy+dz*dz<=near_r2) { fracture_near_cut=true; break; }
                     }
                     if(fracture_near_cut) {
+                        pending_bonds.add(load_res.failed_bonds);
                         for(const auto& dcomp:load_res.detached_components) {
                             std::vector<Vec3> wcomp;wcomp.reserve(dcomp.size());
                             for(const auto& bc:dcomp) {
@@ -1108,7 +1154,7 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
                         if(solid_n>=4)return StructureCell::anchor;
                     }
                     w_exam.push_back(p);return StructureCell::rigid;
-                },VoxelBody::max_voxels);
+                },VoxelBody::max_voxels,(storage_.broken_bonds().size() || !pending_bonds.empty())?StructureBondQuery(bonded):StructureBondQuery{});
 
                 if(wcomp.status==StructureStatus::detached && !wcomp.cells.empty()) {
                     std::vector<Vec3> full_top=wcomp.cells;
@@ -1187,12 +1233,13 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
     }
     std::vector<std::pair<Vec3,Chunk>> updates;updates.reserve(changed.size());for(auto& entry:changed)updates.push_back(entry);
     std::string error;
+    const auto new_bonds=pending_bonds.list();
     if(storage_.fast_io() && !changed_bodies) {
-        if(!updates.empty() && !storage_.set_chunks(world_,updates,error))return "ERR "+(error.empty()?std::string("storage"):error)+"\n";
+        if((!updates.empty() || !new_bonds.empty()) && !storage_.set_chunks(world_,updates,error,new_bonds))return "ERR "+(error.empty()?std::string("storage"):error)+"\n";
         if(!bodies_.empty() && !updates.empty())dirty_=true;
     } else {
         const bool snapshot=changed_bodies || (!bodies_.empty() && !updates.empty());
-        if(snapshot ? !storage_.set_scene(world_,updates,next,error) : !storage_.set_chunks(world_,updates,error))return "ERR "+(error.empty()?std::string("storage"):error)+"\n";
+        if(snapshot ? !storage_.set_scene(world_,updates,next,error,new_bonds) : !storage_.set_chunks(world_,updates,error,new_bonds))return "ERR "+(error.empty()?std::string("storage"):error)+"\n";
         if(snapshot)dirty_=false;
     }
     finite_water_settled_=false;
@@ -1406,7 +1453,11 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                     auto it=w_changed.find(a.chunk);if(it!=w_changed.end())return it->second[index(a.x,a.y,a.z)];
                     return read_raw_terrain(p);
                 };
+                PendingBondDamage w_pending_bonds;
+                auto w_damaged=terrain_damage_query(storage_,world_,w_read,w_pending_bonds);
+                auto w_bonded=intact_faces(w_damaged);
                 auto w_write=[&](Vec3 p,Voxel v) {
+                    if(!w_pending_bonds.empty() && w_read(p)!=v)w_pending_bonds.forget(p);
                     auto a=address_of(p);
                     auto it=w_changed.find(a.chunk);
                     if(it==w_changed.end())it=w_changed.emplace(a.chunk,world_.chunk_ref(a.chunk)).first;
@@ -1597,7 +1648,7 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                                     }
                                     if(seen_anchor && exam.size()>3072)return StructureCell::anchor;
                                     exam.push_back(p);return StructureCell::rigid;
-                                },VoxelBody::max_voxels);
+                                },VoxelBody::max_voxels,(storage_.broken_bonds().size() || !w_pending_bonds.empty())?StructureBondQuery(w_bonded):StructureBondQuery{});
 
                                 if(comp.status==StructureStatus::detached && !comp.cells.empty()) {
                                     std::vector<Vec3> full=comp.cells;
@@ -1642,9 +1693,10 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                                                 if(s_tree && !is_foliage(mv))mult=std::max(mult,stem_torque);
                                                 return static_cast<std::uint64_t>(double(default_voxel_mass_grams(mv))*mult);
                                             },
-                                            realistic_bond_strength,4608
+                                            realistic_bond_strength,4608,(storage_.broken_bonds().size() || !w_pending_bonds.empty())?BrokenBondQuery(w_damaged):BrokenBondQuery{}
                                         );
-                                        if(lres.fractured) {
+                                        if(lres.valid && (!lres.failed_bonds.empty() || lres.fractured)) {
+                                            w_pending_bonds.add(lres.failed_bonds);
                                             for(const auto& dc:lres.detached_components) {
                                                 std::vector<Vec3> wc;wc.reserve(dc.size());
                                                 for(const auto& bc:dc) {
@@ -1653,9 +1705,6 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                                                 }
                                                 spawn_struck_component(wc);
                                             }
-                                            // Bond failure is not voxel destruction. The anchored
-                                            // components remain in terrain; their bonds are not
-                                            // represented persistently by the terrain format.
                                             continue;
                                         }
                                     }
@@ -1708,7 +1757,7 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                                         }
                                         if(seen_anc && wex.size()>4096)return StructureCell::anchor;
                                         wex.push_back(p);return StructureCell::rigid;
-                                    },VoxelBody::max_voxels);
+                                    },VoxelBody::max_voxels,(storage_.broken_bonds().size() || !w_pending_bonds.empty())?StructureBondQuery(w_bonded):StructureBondQuery{});
                                     if(wcomp.status==StructureStatus::detached && !wcomp.cells.empty()) {
                                         std::vector<Vec3> full=wcomp.cells;
                                         attach_foliage_w(full,extracted_w);
@@ -1798,9 +1847,10 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                             std::vector<std::pair<Vec3,Chunk>> updates;updates.reserve(w_changed.size());
                             for(auto& e:w_changed)updates.push_back(e);
                             std::string error;
+                            const auto new_bonds=w_pending_bonds.list();
                             const bool pub_ok=storage_.fast_io()
-                                ? storage_.stage_fast_chunks_and_mark_bodies(world_,updates,true,true,error)
-                                : storage_.set_scene(world_,updates,next_bodies,error);
+                                ? storage_.stage_fast_chunks_and_mark_bodies(world_,updates,true,true,error,new_bonds)
+                                : storage_.set_scene(world_,updates,next_bodies,error,new_bonds);
                             if(pub_ok) {
                                 bodies_=std::move(next_bodies);
                                 next_id_=next_id;
@@ -2360,6 +2410,9 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
             auto old=imp_cache.find(a.chunk);if(old==imp_cache.end())old=imp_cache.emplace(a.chunk,world_.chunk(a.chunk)).first;
             return old->second[index(a.x,a.y,a.z)];
         };
+        const PendingBondDamage imp_pending_bonds;
+        auto imp_damaged=terrain_damage_query(storage_,world_,read_imp,imp_pending_bonds);
+        auto imp_bonded=intact_faces(imp_damaged);
         auto write_imp=[&](Vec3 p,Voxel v) {
             auto a=address_of(p);auto it=imp_changed.find(a.chunk);
             if(it==imp_changed.end())it=imp_changed.emplace(a.chunk,world_.chunk(a.chunk)).first;
@@ -2420,7 +2473,7 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                 if(!structural_material(v))return StructureCell::empty;
                 if(world_.is_ground_anchor(p,v))return StructureCell::anchor;
                 examined.insert(p);return StructureCell::rigid;
-            },VoxelBody::max_voxels);
+            },VoxelBody::max_voxels,storage_.broken_bonds().size()?StructureBondQuery(imp_bonded):StructureBondQuery{});
             if(component.status!=StructureStatus::detached || component.cells.empty()) {
                 examined_sup.insert(examined.begin(),examined.end());continue;
             }
@@ -3018,7 +3071,11 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
             }
             return (*st_mru_read)[index(a.x,a.y,a.z)];
         };
+        PendingBondDamage st_pending_bonds;
+        auto st_damaged=terrain_damage_query(storage_,world_,st_read,st_pending_bonds);
+        auto st_bonded=intact_faces(st_damaged);
         auto st_write=[&](Vec3 p,Voxel v) {
+            if(!st_pending_bonds.empty() && st_read(p)!=v)st_pending_bonds.forget(p);
             auto a=address_of(p);
             if(!(a.chunk==st_mru_coord) || !st_mru_write) {
                 auto it=st_changed.find(a.chunk);
@@ -3114,7 +3171,7 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                 }
                 if(seen_anchor && exam.size()>=(s_tree?std::size_t(8192):std::size_t(1536)))return StructureCell::anchor;
                 exam.push_back(p);return StructureCell::rigid;
-            },s_tree?VoxelBody::max_voxels:std::size_t(16384));
+            },s_tree?VoxelBody::max_voxels:std::size_t(16384),(storage_.broken_bonds().size() || !st_pending_bonds.empty())?StructureBondQuery(st_bonded):StructureBondQuery{});
 
             if(comp.status==StructureStatus::detached && !comp.cells.empty()) {
                 std::vector<Vec3> full_st=comp.cells;
@@ -3155,7 +3212,7 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                 const Vec3 cur=lq[qi];
                 for(auto nd:dirs) {
                     const Vec3 nb{cur.x+nd.x,cur.y+nd.y,cur.z+nd.z};
-                    if(nb.y<seed.y-2 || !valid_voxel_position(nb) || local_sub.contains(nb) || st_extracted.contains(nb))continue;
+                    if(nb.y<seed.y-2 || !valid_voxel_position(nb) || local_sub.contains(nb) || st_extracted.contains(nb) || ((storage_.broken_bonds().size() || !st_pending_bonds.empty()) && !st_bonded(cur,nb)))continue;
                     if(std::abs(nb.x-seed.x)>32 || std::abs(nb.z-seed.z)>32)continue;
                     const Voxel nv=st_read(nb);
                     if(nv==air || nv==water || is_water(nv) || is_grain(nv) || is_loose_granular(nv))continue;
@@ -3192,9 +3249,10 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                         return material_of(rv);
                     },
                     [](Vec3,Voxel mv){return default_voxel_mass_grams(mv);},
-                    realistic_bond_strength,1024
+                    realistic_bond_strength,1024,(storage_.broken_bonds().size() || !st_pending_bonds.empty())?BrokenBondQuery(st_damaged):BrokenBondQuery{}
                 );
-                if(lres.fractured) {
+                if(lres.valid && (!lres.failed_bonds.empty() || lres.fractured)) {
+                    st_pending_bonds.add(lres.failed_bonds);
                     for(const auto& dc:lres.detached_components) {
                         std::vector<Vec3> wc;wc.reserve(dc.size());
                         for(const auto& bc:dc) {
@@ -3203,24 +3261,23 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                         }
                         emit_st_comp(wc,seed);
                     }
-                    // Keep the anchored side intact. Failed terrain bonds are
-                    // not persisted, but must not turn solid cells into grains.
                     continue;
                 }
             }
             st_examined_sup.insert(local_sub.begin(),local_sub.end());
             st_examined_sup.insert(exam.begin(),exam.end());
         }
-        if(!st_changed.empty() || bodies_added) {
+        if(!st_changed.empty() || bodies_added || !st_pending_bonds.empty()) {
             std::size_t new_cks=0;for(const auto& [ck,_]:st_changed)if(!world_.has_chunk(ck))++new_cks;
             if(new_cks<=world_.remaining_chunks()) {
                 std::vector<std::pair<Vec3,Chunk>> up;up.reserve(st_changed.size());for(auto& e:st_changed)up.push_back(e);
                 std::string error;
                 const bool snap=bodies_added || !bodies_.empty();
+                const auto new_bonds=st_pending_bonds.list();
                 const bool pub_ok=snap
-                    ? (storage_.fast_io() ? storage_.stage_fast_chunks_and_mark_bodies(world_,up,true,true,error)
-                                          : storage_.set_scene(world_,up,next_bodies,error))
-                    : storage_.stage_fast_chunks(world_,up,error);
+                    ? (storage_.fast_io() ? storage_.stage_fast_chunks_and_mark_bodies(world_,up,true,true,error,new_bonds)
+                                          : storage_.set_scene(world_,up,next_bodies,error,new_bonds))
+                    : storage_.stage_fast_chunks(world_,up,error,new_bonds);
                 if(pub_ok) {
                     for(auto gp:sp_grains)active_grains_.insert(gp);
                     finite_water_settled_=false;

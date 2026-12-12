@@ -113,19 +113,19 @@ std::vector<VoxelBody::Cells> components(const VoxelBody::Cells& cells) {
     std::vector<VoxelBody::Cells> result;
     for(auto seed:order) {
         auto* seed_slot = tbl.find(seed);
-        if(!seed_slot || (seed_slot->payload & 0x100u)!=0u) continue;
-        seed_slot->payload |= 0x100u;
+        if(!seed_slot || (seed_slot->payload & 0x10000u)!=0u) continue;
+        seed_slot->payload |= 0x10000u;
         result.emplace_back();
         q.clear();
         q.push_back(seed);
         for(std::size_t qi=0; qi<q.size(); ++qi) {
             const Vec3 p = q[qi];
             const auto* ps = tbl.find(p);
-            result.back().emplace(p, static_cast<Voxel>(ps->payload & 0xFFu));
+            result.back().emplace(p, static_cast<Voxel>(ps->payload & 0xFFFFu));
             for(auto d:directions) {
                 const Vec3 nb = add(p,d);
-                if(auto* ns = tbl.find(nb); ns && (ns->payload & 0x100u)==0u) {
-                    ns->payload |= 0x100u;
+                if(auto* ns = tbl.find(nb); ns && (ns->payload & 0x10000u)==0u) {
+                    ns->payload |= 0x10000u;
                     q.push_back(nb);
                 }
             }
@@ -134,7 +134,7 @@ std::vector<VoxelBody::Cells> components(const VoxelBody::Cells& cells) {
     return result;
 }
 }
-StructureComponent find_structure(Vec3 seed,const StructureQuery& query,std::size_t max_cells) {
+StructureComponent find_structure(Vec3 seed,const StructureQuery& query,std::size_t max_cells,const StructureBondQuery& bonded) {
     if(!valid_voxel_position(seed))return {StructureStatus::unknown,{}};
     auto start=query(seed);
     if(start==StructureCell::anchor)return {StructureStatus::supported,{}};
@@ -142,11 +142,20 @@ StructureComponent find_structure(Vec3 seed,const StructureQuery& query,std::siz
     if(start==StructureCell::unknown)return {StructureStatus::unknown,{}};
     if(max_cells==0)return {StructureStatus::limit,{}};
 
-    // Note: query() may theoretically not recurse into find_structure, so TLS table + ring deque is safe & zero-alloc!
-    thread_local FlatVec3StampTable seen;
-    thread_local std::vector<Vec3> ring;
-    thread_local std::vector<Vec3> collected;
-    const std::size_t cap_bound = std::min<std::size_t>(max_cells, VoxelBody::max_voxels + 16u);
+    // Reuse scratch on the common non-recursive path. User-provided query
+    // and bond callbacks may recurse; nested searches need independent state.
+    thread_local FlatVec3StampTable shared_seen;
+    thread_local std::vector<Vec3> shared_ring,shared_collected;
+    thread_local bool scratch_in_use=false;
+    const bool owner=!scratch_in_use;
+    struct ScratchGuard {bool& in_use;bool owner;~ScratchGuard(){if(owner)in_use=false;}} guard{scratch_in_use,owner};
+    if(owner)scratch_in_use=true;
+    FlatVec3StampTable local_seen;
+    std::vector<Vec3> local_ring,local_collected;
+    auto& seen=owner?shared_seen:local_seen;
+    auto& ring=owner?shared_ring:local_ring;
+    auto& collected=owner?shared_collected:local_collected;
+    const std::size_t cap_bound = std::min<std::size_t>(max_cells, VoxelBody::max_voxels);
     seen.prepare(cap_bound + 8u);
     seen.insert(seed);
 
@@ -169,12 +178,13 @@ StructureComponent find_structure(Vec3 seed,const StructureQuery& query,std::siz
         for(auto d:directions) {
             Vec3 q=add(p,d);
             if(!valid_voxel_position(q)){unknown=true;continue;}
+            if(bonded && !bonded(p,q))continue;
             if(seen.contains(q))continue;
             auto value=query(q);
             if(value==StructureCell::anchor)return {StructureStatus::supported,{}};
             if(value==StructureCell::unknown){unknown=true;continue;}
             if(value!=StructureCell::rigid)continue;
-            if(collected.size()>=max_cells)return {StructureStatus::limit,{}};
+            if(collected.size()>=cap_bound)return {StructureStatus::limit,{}};
             seen.insert(q);
             collected.push_back(q);
             if(d.y<0) {

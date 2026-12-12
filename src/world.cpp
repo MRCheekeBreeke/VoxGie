@@ -2962,6 +2962,30 @@ bool valid_voxel_position(Vec3 p) noexcept {
     auto ok = [](std::int64_t n) { return n >= -coordinate_limit && n < coordinate_limit; };
     return ok(p.x) && p.y >= -vertical_coordinate_limit && p.y < vertical_coordinate_limit && ok(p.z);
 }
+std::optional<VoxelBond> make_voxel_bond(Vec3 a,Vec3 b) noexcept {
+    if(!valid_voxel_position(a) || !valid_voxel_position(b))return std::nullopt;
+    if(a.y==b.y && a.z==b.z && (a.x+1==b.x || b.x+1==a.x))
+        return VoxelBond{a.x<b.x?a:b,0};
+    if(a.x==b.x && a.z==b.z && (a.y+1==b.y || b.y+1==a.y))
+        return VoxelBond{a.y<b.y?a:b,1};
+    if(a.x==b.x && a.y==b.y && (a.z+1==b.z || b.z+1==a.z))
+        return VoxelBond{a.z<b.z?a:b,2};
+    return std::nullopt;
+}
+bool valid_voxel_bond(VoxelBond bond) noexcept {
+    if(!valid_voxel_position(bond.first) || bond.axis>2)return false;
+    if(bond.axis==0)return bond.first.x<coordinate_limit-1;
+    if(bond.axis==1)return bond.first.y<vertical_coordinate_limit-1;
+    return bond.first.z<coordinate_limit-1;
+}
+Vec3 voxel_bond_other(VoxelBond bond) noexcept {
+    if(!valid_voxel_bond(bond))return bond.first;
+    Vec3 other=bond.first;
+    if(bond.axis==0)++other.x;
+    else if(bond.axis==1)++other.y;
+    else if(bond.axis==2)++other.z;
+    return other;
+}
 bool valid_chunk_position(Vec3 p) noexcept {
     // Only complete chunks inside the supported voxel domain are exposed.
     constexpr auto lo = -(coordinate_limit / chunk_edge);

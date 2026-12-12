@@ -41,6 +41,34 @@ int main() {
         std::size_t count=0;for(const auto& b:scene.bodies())count+=b.body.cells().size();CHECK(count==16);
         CHECK(w.get({15,191,0})==air && w.view_get({15,191,0})==oak_wood);
     }
+    // Two pillars support one tall top. Damage the cross-chunk face while it
+    // is still connected through the second pillar, restart, then cut that
+    // pillar. Only the previously damaged case may detach the top.
+    for(bool damage:{false,true}) {
+        auto path=dir/(damage?"cracked-pillar":"intact-pillar");fs::create_directories(path);
+        {std::ofstream metadata(path/"generator.txt");metadata<<"flat-8\n";}
+        auto bond=*make_voxel_bond({15,10,0},{16,10,0});
+        {
+            World w;Storage store(path);store.load(w);std::string error;
+            for(int y=1;y<=10;++y)CHECK(store.set(w,{15,y,0},oak_wood,error));
+            for(int y=1;y<=21;++y)CHECK(store.set(w,{16,y,0},oak_wood,error));
+            if(damage)CHECK(store.set_chunks(w,{},error,{bond}));
+        }
+        {
+            World w;Storage store(path);store.load(w);std::string error;
+            CHECK(store.bond_broken(bond)==damage);
+            Scene scene(w,store);CHECK(scene.break_blocks({16,9,0},0)=="OK 1\n");
+            if(damage) {
+                CHECK(scene.bodies().size()==1 && scene.bodies()[0].body.cells().size()==12);
+                CHECK(w.get({16,10,0})==air && w.get({15,10,0})==oak_wood);
+                CHECK(!store.bond_broken(bond)); // endpoint moved into a body
+            } else {
+                CHECK(scene.bodies().empty() && w.get({16,10,0})==oak_wood);
+            }
+        }
+        {World w;Storage store(path);store.load(w);Scene scene(w,store);
+         CHECK((scene.bodies().size()==1)==damage);}
+    }
     // Release scene: edits do not activate simulation, and old moving bodies,
     // active grains and partial water from earlier worlds stay in place.
     auto frozen=dir/"frozen";fs::create_directories(frozen);

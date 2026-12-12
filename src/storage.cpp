@@ -96,6 +96,7 @@ void write_all(int fd, const void* data, std::size_t n) {
 namespace {
 constexpr char transaction_name[] = ".transaction.vgj";
 constexpr char bodies_name[] = "bodies.vgo";
+constexpr char bonds_name[] = "bonds.vgb";
 constexpr std::size_t max_transaction_chunks = 16384;
 using ChunkUpdates = std::vector<std::pair<Vec3,Chunk>>;
 std::uint32_t transaction_checksum(const std::vector<std::uint8_t>& bytes, std::size_t size) {
@@ -107,8 +108,8 @@ void append_integer(std::vector<std::uint8_t>& out, std::uint64_t value, int siz
 std::uint64_t read_integer(const std::vector<std::uint8_t>& data, std::size_t& cursor, int size) {
     std::uint64_t value=0;for(int i=0;i<size;++i)value=(value<<8)|data[cursor++];return value;
 }
-struct Transaction { ChunkUpdates chunks; std::optional<std::vector<std::uint8_t>> bodies; bool wide_voxels=false; };
-std::vector<std::uint8_t> encode_transaction(const ChunkUpdates& updates,const std::vector<std::uint8_t>* bodies) {
+struct Transaction { ChunkUpdates chunks; std::optional<std::vector<std::uint8_t>> bodies,bonds; bool wide_voxels=false; };
+std::vector<std::uint8_t> encode_transaction(const ChunkUpdates& updates,const std::vector<std::uint8_t>* bodies,const std::vector<std::uint8_t>* bonds=nullptr) {
     bool wide = false;
     for (const auto& [c, chunk] : updates) {
         (void)c;
@@ -116,10 +117,17 @@ std::vector<std::uint8_t> encode_transaction(const ChunkUpdates& updates,const s
     }
     const std::size_t chunk_bytes = wide ? (chunk_volume * 2) : chunk_volume;
     std::vector<std::uint8_t> bytes;
-    bytes.reserve(5+8+updates.size()*(24+chunk_bytes)+(bodies?bodies->size():0)+4);
-    const char* magic = wide ? (bodies ? "VGJ04" : "VGJ03") : (bodies ? "VGJ02" : "VGJ01");
+    bytes.reserve(5+13+updates.size()*(24+chunk_bytes)+(bodies?bodies->size():0)+(bonds?bonds->size():0)+4);
+    const char* magic = bonds ? "VGJ05" : (wide ? (bodies ? "VGJ04" : "VGJ03") : (bodies ? "VGJ02" : "VGJ01"));
     for(int k=0;k<5;++k)bytes.push_back(static_cast<std::uint8_t>(magic[k]));
-    append_integer(bytes,updates.size(),4);if(bodies)append_integer(bytes,bodies->size(),4);
+    if(bonds) {
+        bytes.push_back(static_cast<std::uint8_t>((wide?1u:0u)|(bodies?2u:0u)|4u));
+        append_integer(bytes,updates.size(),4);
+        append_integer(bytes,bodies?bodies->size():0,4);
+        append_integer(bytes,bonds->size(),4);
+    } else {
+        append_integer(bytes,updates.size(),4);if(bodies)append_integer(bytes,bodies->size(),4);
+    }
     for(const auto& [c,chunk]:updates) {
         append_integer(bytes,std::bit_cast<std::uint64_t>(c.x),8);
         append_integer(bytes,std::bit_cast<std::uint64_t>(c.y),8);
@@ -138,23 +146,35 @@ std::vector<std::uint8_t> encode_transaction(const ChunkUpdates& updates,const s
         }
     }
     if(bodies)bytes.insert(bytes.end(),bodies->begin(),bodies->end());
+    if(bonds)bytes.insert(bytes.end(),bonds->begin(),bonds->end());
     append_integer(bytes,transaction_checksum(bytes,bytes.size()),4);return bytes;
 }
 Transaction decode_transaction(const std::filesystem::path& path) {
     const auto size=std::filesystem::file_size(path);
-    constexpr std::size_t max_size=5+8+max_transaction_chunks*(24+chunk_volume*2)+max_body_snapshot_bytes+4;
+    constexpr std::size_t max_size=5+13+max_transaction_chunks*(24+chunk_volume*2)+max_body_snapshot_bytes+max_bond_snapshot_bytes+4;
     if(size<13 || size>max_size)throw std::runtime_error("Invalid transaction journal size");
     std::vector<std::uint8_t> data(static_cast<std::size_t>(size));
     std::ifstream in(path,std::ios::binary);in.read(reinterpret_cast<char*>(data.data()),static_cast<std::streamsize>(data.size()));
     if(!in || in.peek()!=std::char_traits<char>::eof())throw std::runtime_error("Invalid transaction journal");
     auto header=std::string(data.begin(),data.begin()+5);
-    const bool wide=(header=="VGJ03" || header=="VGJ04");
-    const bool has_bodies=(header=="VGJ02" || header=="VGJ04");
-    if(header!="VGJ01" && header!="VGJ02" && header!="VGJ03" && header!="VGJ04")throw std::runtime_error("Invalid transaction journal header");
-    if(has_bodies && size<17)throw std::runtime_error("Truncated transaction journal");
+    const bool extended=header=="VGJ05";
+    if(header!="VGJ01" && header!="VGJ02" && header!="VGJ03" && header!="VGJ04" && !extended)throw std::runtime_error("Invalid transaction journal header");
+    if(extended && size<22)throw std::runtime_error("Truncated transaction journal");
+    std::size_t pos=5;
+    const auto flags=extended?read_integer(data,pos,1):0;
+    if(extended && ((flags&~7u)!=0 || !(flags&4u)))throw std::runtime_error("Invalid transaction journal flags");
+    const bool wide=extended?(flags&1u)!=0:(header=="VGJ03" || header=="VGJ04");
+    const bool has_bodies=extended?(flags&2u)!=0:(header=="VGJ02" || header=="VGJ04");
+    const bool has_bonds=extended;
+    if(!extended && has_bodies && size<17)throw std::runtime_error("Truncated transaction journal");
     const std::size_t chunk_bytes=wide?(chunk_volume*2):chunk_volume;
-    std::size_t pos=5;auto count=read_integer(data,pos,4);auto body_size=has_bodies?read_integer(data,pos,4):0;
-    if((!has_bodies && count==0) || count>max_transaction_chunks || (has_bodies && (body_size<13 || body_size>max_body_snapshot_bytes)) || size!=pos+count*(24+chunk_bytes)+body_size+4)throw std::runtime_error("Invalid transaction journal count");
+    const auto count=read_integer(data,pos,4);
+    const auto body_size=extended?read_integer(data,pos,4):(has_bodies?read_integer(data,pos,4):0);
+    const auto bond_size=extended?read_integer(data,pos,4):0;
+    if((!has_bodies && !has_bonds && count==0) || count>max_transaction_chunks ||
+       (has_bodies ? (body_size<13 || body_size>max_body_snapshot_bytes) : body_size!=0) ||
+       (has_bonds ? (bond_size<13 || bond_size>max_bond_snapshot_bytes) : bond_size!=0) ||
+       size!=pos+count*(24+chunk_bytes)+body_size+bond_size+4)throw std::runtime_error("Invalid transaction journal count");
     std::size_t sum_pos=data.size()-4;auto stored=read_integer(data,sum_pos,4);
     if(stored!=transaction_checksum(data,data.size()-4))throw std::runtime_error("Transaction journal checksum mismatch");
     Transaction tx;tx.wide_voxels=wide;tx.chunks.reserve(static_cast<std::size_t>(count));std::unordered_set<Vec3,Vec3Hash> seen;
@@ -179,6 +199,11 @@ Transaction decode_transaction(const std::filesystem::path& path) {
     if(has_bodies) {
         tx.bodies=std::vector<std::uint8_t>(data.begin()+static_cast<std::ptrdiff_t>(pos),data.begin()+static_cast<std::ptrdiff_t>(pos+body_size));
         (void)decode_bodies(*tx.bodies); // validate before replaying any chunk
+        pos+=static_cast<std::size_t>(body_size);
+    }
+    if(has_bonds) {
+        tx.bonds=std::vector<std::uint8_t>(data.begin()+static_cast<std::ptrdiff_t>(pos),data.begin()+static_cast<std::ptrdiff_t>(pos+bond_size));
+        (void)decode_broken_bonds(*tx.bonds);
     }
     return tx;
 }
@@ -263,20 +288,31 @@ Storage::Storage(std::filesystem::path directory) : directory_(std::move(directo
 }
 Storage::~Storage() {
     if (!poisoned_ && has_deferred()) {
+        // Publish a roll-forward journal even on graceful shutdown: direct
+        // per-file writes could otherwise leave chunks, bodies and bond damage
+        // from different states after an interruption.
         try {
+            ChunkUpdates updates;updates.reserve(deferred_disk_chunks_.size());
+            for(const auto& [c,chunk]:deferred_disk_chunks_)updates.emplace_back(c,chunk);
+            std::sort(updates.begin(),updates.end(),[](const auto& a,const auto& b) {
+                if(a.first.y!=b.first.y)return a.first.y<b.first.y;
+                if(a.first.z!=b.first.z)return a.first.z<b.first.z;
+                return a.first.x<b.first.x;
+            });
+            const auto* bodies=deferred_body_snapshot_?&*deferred_body_snapshot_:nullptr;
+            const auto* bonds=deferred_bond_snapshot_?&*deferred_bond_snapshot_:nullptr;
+            bool published=false;
+            auto journal=encode_transaction(updates,bodies,bonds);
+            publish_file(directory_,transaction_name,journal,false,published,!fast_io_);
+            poisoned_=true;
             std::vector<std::uint8_t> raw;
-            for (const auto& [dc, dchunk] : deferred_disk_chunks_) {
-                encode_chunk_frame(dchunk, raw);
-                bool pub = false;
-                const std::string fn = name(dc);
-                publish_file(directory_, fn.c_str(), raw, true, pub, !fast_io_);
+            for(const auto& [c,chunk]:updates) {
+                encode_chunk_frame(chunk,raw);bool pub=false;const auto fn=name(c);
+                publish_file(directory_,fn.c_str(),raw,true,pub,!fast_io_);
             }
-            if (deferred_body_snapshot_) {
-                bool pub = false;
-                publish_file(directory_, bodies_name, *deferred_body_snapshot_, true, pub, !fast_io_);
-            }
-            deferred_disk_chunks_.clear();
-            deferred_body_snapshot_.reset();
+            if(bodies) {bool pub=false;publish_file(directory_,bodies_name,*bodies,true,pub,!fast_io_);}
+            if(bonds) {bool pub=false;publish_file(directory_,bonds_name,*bonds,true,pub,!fast_io_);}
+            remove_journal(directory_,!fast_io_);poisoned_=false;
         } catch (...) {}
     }
 #ifdef _WIN32
@@ -293,13 +329,15 @@ void Storage::flush_durable() noexcept {
 void Storage::load(World& world) {
     if(poisoned_)throw std::runtime_error("Storage recovery requires a new Storage instance");
     deferred_disk_chunks_.clear();
-    deferred_body_snapshot_.reset();
-    body_format_=false;grain_format_=false;water_format_=false;rotation_format_=false;rigid6d_format_=false;voxels16_format_=false;
+    deferred_body_snapshot_.reset();deferred_bond_snapshot_.reset();broken_bonds_=BrokenBonds{};
+    body_format_=false;grain_format_=false;water_format_=false;rotation_format_=false;rigid6d_format_=false;voxels16_format_=false;bond_format_=false;
     // Pin generator before reading chunks. Worlds predating metadata keep legacy terrain.
     auto metadata=directory_/"generator.txt";
     if(std::filesystem::exists(metadata)) {
         std::ifstream input(metadata); std::string version,extra;
         if(!(input>>version) || (input>>extra)) throw std::runtime_error("Invalid generator metadata");
+        constexpr std::string_view bond_suffix="+bonds-1";
+        if(version.ends_with(bond_suffix)) {bond_format_=true;version.resize(version.size()-bond_suffix.size());}
         constexpr std::string_view voxels16_suffix="+voxels16-1";
         if(version.ends_with(voxels16_suffix)) {voxels16_format_=true;version.resize(version.size()-voxels16_suffix.size());}
         constexpr std::string_view rigid6d_suffix="+rigid6d-1";
@@ -386,6 +424,22 @@ void Storage::load(World& world) {
     recover(world);
     if(world.water_units()>max_water_units)throw std::runtime_error("World water capacity exceeded");
     (void)load_bodies(); // Reject corrupt body state before the server starts.
+    const auto bond_path=directory_/bonds_name;
+    if(std::filesystem::exists(bond_path)) {
+        if(!bond_format_)throw std::runtime_error("Bond snapshot without world format marker");
+        const auto size=std::filesystem::file_size(bond_path);
+        if(size>max_bond_snapshot_bytes)throw std::runtime_error("Bond snapshot too large");
+        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+        std::ifstream in(bond_path,std::ios::binary);in.read(reinterpret_cast<char*>(bytes.data()),static_cast<std::streamsize>(bytes.size()));
+        if(!in || in.peek()!=std::char_traits<char>::eof())throw std::runtime_error("Cannot read bond snapshot");
+        auto loaded=decode_broken_bonds(bytes);
+        for(const auto& b:loaded.entries()) {
+            const Voxel a=world.get(b.first),c=world.get(voxel_bond_other(b));
+            if(!is_solid_material(a) || is_grain(a) || !is_solid_material(c) || is_grain(c))
+                throw std::runtime_error("Bond snapshot refers to missing or non-solid terrain");
+        }
+        broken_bonds_=std::move(loaded);
+    }
 }
 std::vector<StoredBody> Storage::load_bodies() const {
     if(poisoned_)throw std::runtime_error("Storage recovery required");
@@ -409,6 +463,36 @@ void Storage::recover(World& world) {
     if(!water_format_)for(const auto& [c,chunk]:tx.chunks) { (void)c;if(std::any_of(chunk.begin(),chunk.end(),is_water))throw std::runtime_error("Water transaction without world format marker"); }
     if(!grain_format_)for(const auto& [c,chunk]:tx.chunks) { (void)c;if(std::any_of(chunk.begin(),chunk.end(),is_grain))throw std::runtime_error("Grain transaction without world format marker"); }
     if(tx.bodies && !body_format_)throw std::runtime_error("Body transaction without world format marker");
+    if(tx.bonds && !bond_format_)throw std::runtime_error("Bond transaction without world format marker");
+    // Even a legacy journal without a bond section must not replay chunks
+    // that make an existing damage snapshot invalid. A new journal may have
+    // already replaced the snapshot, so in that case validate the journal's
+    // authoritative candidate instead of the previous on-disk file.
+    std::optional<BrokenBonds> replay_bonds;
+    if(tx.bonds)replay_bonds=decode_broken_bonds(*tx.bonds);
+    else if(std::filesystem::exists(directory_/bonds_name)) {
+        if(!bond_format_)throw std::runtime_error("Bond snapshot without world format marker");
+        const auto size=std::filesystem::file_size(directory_/bonds_name);
+        if(size>max_bond_snapshot_bytes)throw std::runtime_error("Bond snapshot too large");
+        std::vector<std::uint8_t> data(static_cast<std::size_t>(size));
+        std::ifstream in(directory_/bonds_name,std::ios::binary);
+        in.read(reinterpret_cast<char*>(data.data()),static_cast<std::streamsize>(data.size()));
+        if(!in || in.peek()!=std::char_traits<char>::eof())throw std::runtime_error("Cannot read bond snapshot");
+        replay_bonds=decode_broken_bonds(data);
+    }
+    if(replay_bonds) {
+        std::unordered_map<Vec3,const Chunk*,Vec3Hash> replacing;
+        for(const auto& [c,chunk]:tx.chunks)replacing.emplace(c,&chunk);
+        auto after=[&](Vec3 p)->Voxel {
+            const auto a=address_of(p);auto it=replacing.find(a.chunk);
+            return it==replacing.end()?world.get(p):(*it->second)[index(a.x,a.y,a.z)];
+        };
+        for(const auto& bond:replay_bonds->entries()) {
+            const auto a=after(bond.first),b=after(voxel_bond_other(bond));
+            if(!is_solid_material(a) || is_grain(a) || !is_solid_material(b) || is_grain(b))
+                throw std::runtime_error("Transaction bond refers to missing or non-solid terrain");
+        }
+    }
     if(tx.bodies && !rotation_format_ && tx.bodies->size()>=5 && (*tx.bodies)[4]=='2')throw std::runtime_error("Rotation transaction without world format marker");
     if(tx.bodies && !rigid6d_format_ && tx.bodies->size()>=5 && (*tx.bodies)[4]=='3')throw std::runtime_error("6-DOF transaction without world format marker");
     if(tx.bodies && tx.bodies->size()>=5 && (*tx.bodies)[4]=='4' && (!rigid6d_format_ || !voxels16_format_))throw std::runtime_error("Wide body transaction without world format marker");
@@ -424,6 +508,7 @@ void Storage::recover(World& world) {
         std::string error;if(!write_chunk(world,c,chunk,error))throw std::runtime_error("Transaction journal recovery failed: "+error);
     }
     if(tx.bodies) {bool published=false;publish_file(directory_,bodies_name,*tx.bodies,true,published,true);}
+    if(tx.bonds) {bool published=false;publish_file(directory_,bonds_name,*tx.bonds,true,published,true);}
     remove_journal(directory_,true);poisoned_=false;
 }
 void Storage::write_format_metadata() {
@@ -442,6 +527,7 @@ void Storage::write_format_metadata() {
     if(rotation_format_)text+="+rotation-1";
     if(rigid6d_format_)text+="+rigid6d-1";
     if(voxels16_format_)text+="+voxels16-1";
+    if(bond_format_)text+="+bonds-1";
     text+="\n";
     std::vector<std::uint8_t> bytes(text.begin(),text.end());
     bool published=false;
@@ -488,26 +574,69 @@ void Storage::pin_voxels16_format() {
     try {write_format_metadata();}
     catch(...) {voxels16_format_=false;throw;}
 }
-bool Storage::set_chunks(World& world,const std::vector<std::pair<Vec3,Chunk>>& input,std::string& error) {
-    return commit(world,input,nullptr,error);
+void Storage::pin_bond_format() {
+    if(bond_format_)return;
+    bond_format_=true;
+    try {write_format_metadata();}
+    catch(...) {bond_format_=false;throw;}
 }
-bool Storage::set_scene(World& world,const std::vector<std::pair<Vec3,Chunk>>& chunks,const std::vector<StoredBody>& bodies,std::string& error) {
+bool Storage::prepare_bonds(const World& world,const std::vector<std::pair<Vec3,Chunk>>& chunks,
+                            const std::vector<VoxelBond>& added,std::optional<BrokenBonds>& candidate,std::string& error) const {
+    candidate.reset();
+    bool relevant=!added.empty();
+    for(const auto& [c,chunk]:chunks) {(void)chunk;if(broken_bonds_.touches_chunk(c)){relevant=true;break;}}
+    if(!relevant)return true;
+    std::unordered_map<Vec3,const Chunk*,Vec3Hash> changed;changed.reserve(chunks.size());
+    for(const auto& [c,chunk]:chunks)changed.emplace(c,&chunk);
+    auto after=[&](Vec3 p)->Voxel {
+        const auto a=address_of(p);auto it=changed.find(a.chunk);
+        return it==changed.end()?world.get(p):(*it->second)[index(a.x,a.y,a.z)];
+    };
+    BrokenBonds::Set touched;
+    for(const auto& [c,chunk]:chunks) {
+        (void)chunk;
+        if(const auto* entries=broken_bonds_.in_chunk(c))touched.insert(entries->begin(),entries->end());
+    }
+    BrokenBonds::Set remove;
+    for(auto b:touched) {
+        const Vec3 other=voxel_bond_other(b);
+        if(world.get(b.first)!=after(b.first) || world.get(other)!=after(other))remove.insert(b);
+    }
+    std::vector<VoxelBond> insert;insert.reserve(added.size());
+    for(auto b:added) {
+        if(!valid_voxel_bond(b)) {error="range";return false;}
+        const auto a=after(b.first),c=after(voxel_bond_other(b));
+        // Faces of extracted, smashed or otherwise replaced voxels no longer
+        // exist in terrain and must not survive as damage on future blocks.
+        if(!is_solid_material(a) || is_grain(a) || !is_solid_material(c) || is_grain(c))continue;
+        if(!broken_bonds_.contains(b) || remove.contains(b))insert.push_back(b);
+    }
+    if(remove.empty() && insert.empty())return true;
+    candidate=broken_bonds_;
+    for(auto b:remove)candidate->erase(b);
+    for(auto b:insert)if(!candidate->insert(b)){candidate.reset();error="capacity";return false;}
+    if(candidate->entries()==broken_bonds_.entries())candidate.reset();
+    return true;
+}
+bool Storage::set_chunks(World& world,const std::vector<std::pair<Vec3,Chunk>>& input,std::string& error,const std::vector<VoxelBond>& new_bonds) {
+    return commit(world,input,nullptr,error,new_bonds);
+}
+bool Storage::set_scene(World& world,const std::vector<std::pair<Vec3,Chunk>>& chunks,const std::vector<StoredBody>& bodies,std::string& error,const std::vector<VoxelBond>& new_bonds) {
     if(poisoned_){error="storage";return false;}
-    try {auto snapshot=encode_bodies(bodies);return commit(world,chunks,&snapshot,error);}
+    try {auto snapshot=encode_bodies(bodies);return commit(world,chunks,&snapshot,error,new_bonds);}
     catch(const std::exception& e){std::cerr<<"Invalid body snapshot: "<<e.what()<<'\n';error="range";return false;}
 }
-bool Storage::stage_fast_chunks(World& world,const std::vector<std::pair<Vec3,Chunk>>& input,std::string& error) {
-    return stage_fast_impl(world,input,nullptr,error);
+bool Storage::stage_fast_chunks(World& world,const std::vector<std::pair<Vec3,Chunk>>& input,std::string& error,const std::vector<VoxelBond>& new_bonds) {
+    return stage_fast_impl(world,input,nullptr,error,new_bonds);
 }
-bool Storage::stage_fast_scene(World& world,const std::vector<std::pair<Vec3,Chunk>>& chunks,const std::vector<StoredBody>& bodies,std::string& error) {
-    if(!fast_io_) return set_scene(world,chunks,bodies,error);
+bool Storage::stage_fast_scene(World& world,const std::vector<std::pair<Vec3,Chunk>>& chunks,const std::vector<StoredBody>& bodies,std::string& error,const std::vector<VoxelBond>& new_bonds) {
+    if(!fast_io_) return set_scene(world,chunks,bodies,error,new_bonds);
     if(poisoned_){error="storage";return false;}
-    try {auto snapshot=encode_bodies(bodies);return stage_fast_impl(world,chunks,&snapshot,error);}
+    try {auto snapshot=encode_bodies(bodies);return stage_fast_impl(world,chunks,&snapshot,error,new_bonds);}
     catch(const std::exception& e){std::cerr<<"Invalid body snapshot: "<<e.what()<<'\n';error="range";return false;}
 }
-bool Storage::stage_fast_chunks_and_mark_bodies(World& world,const std::vector<std::pair<Vec3,Chunk>>& chunks,bool has_rotation,bool has_rigid6d,std::string& error) {
+bool Storage::stage_fast_chunks_and_mark_bodies(World& world,const std::vector<std::pair<Vec3,Chunk>>& chunks,bool has_rotation,bool has_rigid6d,std::string& error,const std::vector<VoxelBond>& new_bonds) {
     if(!fast_io_) { error="not_fast"; return false; }
-    if(!stage_fast_impl(world,chunks,nullptr,error)) return false;
     try {
         pin_body_format();
         if(has_rotation) pin_rotation_format();
@@ -515,14 +644,14 @@ bool Storage::stage_fast_chunks_and_mark_bodies(World& world,const std::vector<s
     } catch(const std::exception& e) {
         std::cerr<<"Metadata pin failed: "<<e.what()<<'\n'; error="storage"; return false;
     }
-    return true;
+    return stage_fast_impl(world,chunks,nullptr,error,new_bonds);
 }
 bool Storage::flush_deferred(World& world,std::string& error) {
     if(!has_deferred()) { error.clear(); return true; }
     return commit(world,{},nullptr,error);
 }
-bool Storage::stage_fast_impl(World& world,const std::vector<std::pair<Vec3,Chunk>>& input,const std::vector<std::uint8_t>* body_snapshot,std::string& error) {
-    if(!fast_io_) return commit(world,input,body_snapshot,error);
+bool Storage::stage_fast_impl(World& world,const std::vector<std::pair<Vec3,Chunk>>& input,const std::vector<std::uint8_t>* body_snapshot,std::string& error,const std::vector<VoxelBond>& new_bonds) {
+    if(!fast_io_) return commit(world,input,body_snapshot,error,new_bonds);
     if(poisoned_){error="storage";return false;}
     if(input.size()>max_transaction_chunks){error="capacity";return false;}
     ChunkUpdates updates;updates.reserve(input.size());std::unordered_set<Vec3,Vec3Hash> seen;
@@ -558,12 +687,17 @@ bool Storage::stage_fast_impl(World& world,const std::vector<std::pair<Vec3,Chun
         updates.emplace_back(c,chunk);
     }
     if(new_chunks>world.remaining_chunks() || world.water_units()-old_water+new_water>max_water_units){error="capacity";return false;}
-    if(updates.empty() && !body_snapshot)return true;
+    std::optional<BrokenBonds> next_bonds;
+    if(!prepare_bonds(world,updates,new_bonds,next_bonds,error))return false;
+    std::optional<std::vector<std::uint8_t>> bond_snapshot;
+    if(next_bonds)bond_snapshot=encode_broken_bonds(*next_bonds);
+    if(updates.empty() && !body_snapshot && !bond_snapshot)return true;
     if(!deferred_disk_chunks_.empty() && deferred_disk_chunks_.size()+new_deferred>max_transaction_chunks) {
         if(!flush_deferred(world,error))return false;
     }
     try {
         if(body_snapshot)pin_body_format();
+        if(bond_snapshot)pin_bond_format();
         if(has_grains)pin_grain_format();
         if(has_water)pin_water_format();
         if(body_snapshot && body_snapshot->size()>=5 && (*body_snapshot)[4]=='2')pin_rotation_format();
@@ -577,9 +711,10 @@ bool Storage::stage_fast_impl(World& world,const std::vector<std::pair<Vec3,Chun
         deferred_disk_chunks_[c]=chunk;
     }
     if(body_snapshot) deferred_body_snapshot_=*body_snapshot;
+    if(next_bonds) {broken_bonds_=std::move(*next_bonds);deferred_bond_snapshot_=std::move(*bond_snapshot);}
     return true;
 }
-bool Storage::commit(World& world,const std::vector<std::pair<Vec3,Chunk>>& input,const std::vector<std::uint8_t>* body_snapshot,std::string& error) {
+bool Storage::commit(World& world,const std::vector<std::pair<Vec3,Chunk>>& input,const std::vector<std::uint8_t>* body_snapshot,std::string& error,const std::vector<VoxelBond>& new_bonds) {
     if(poisoned_){error="storage";return false;}
     if(input.size()>max_transaction_chunks){error="capacity";return false;}
     ChunkUpdates updates;updates.reserve(input.size()+deferred_disk_chunks_.size());
@@ -618,13 +753,18 @@ bool Storage::commit(World& world,const std::vector<std::pair<Vec3,Chunk>>& inpu
         updates.emplace_back(c,chunk);
     }
     if(new_chunks>world.remaining_chunks() || world.water_units()-old_water+new_water>max_water_units){error="capacity";return false;}
+    std::optional<BrokenBonds> next_bonds;
+    if(!prepare_bonds(world,updates,new_bonds,next_bonds,error))return false;
+    std::optional<std::vector<std::uint8_t>> bond_snapshot;
+    if(next_bonds)bond_snapshot=encode_broken_bonds(*next_bonds);
     // If merging deferred_disk_chunks_ would exceed max_transaction_chunks, flush deferred first!
     if(!deferred_disk_chunks_.empty() &&
        (deferred_disk_chunks_.size()-overlap_deferred)+updates.size()>max_transaction_chunks) {
         auto saved_deferred=std::move(deferred_disk_chunks_);
         auto saved_body=std::move(deferred_body_snapshot_);
+        auto saved_bonds=std::move(deferred_bond_snapshot_);
         deferred_disk_chunks_.clear();
-        deferred_body_snapshot_.reset();
+        deferred_body_snapshot_.reset();deferred_bond_snapshot_.reset();
         ChunkUpdates flush_batch;
         flush_batch.reserve(saved_deferred.size());
         bool fb_grains=false,fb_water=false,fb_wide=false;
@@ -640,21 +780,29 @@ bool Storage::commit(World& world,const std::vector<std::pair<Vec3,Chunk>>& inpu
             return a.first.x<b.first.x;
         });
         const std::vector<std::uint8_t>* fb_snap=saved_body?&(*saved_body):nullptr;
+        const std::vector<std::uint8_t>* fb_bonds=saved_bonds?&(*saved_bonds):nullptr;
         bool fb_pub=false;
         try {
             if(std::filesystem::exists(directory_/transaction_name)) {poisoned_=true;throw std::runtime_error("Pending transaction journal");}
             if(fb_snap)pin_body_format();
+            if(fb_bonds)pin_bond_format();
             if(fb_grains)pin_grain_format();
             if(fb_water)pin_water_format();
             if(fb_snap && fb_snap->size()>=5 && (*fb_snap)[4]=='2')pin_rotation_format();
             if(fb_snap && fb_snap->size()>=5 && ((*fb_snap)[4]=='3' || (*fb_snap)[4]=='4'))pin_rigid6d_format();
             if(fb_wide || (fb_snap && fb_snap->size()>=5 && (*fb_snap)[4]=='4'))pin_voxels16_format();
-            auto journal=encode_transaction(flush_batch,fb_snap);publish_file(directory_,transaction_name,journal,false,fb_pub,!fast_io_);poisoned_=true;
+            auto journal=encode_transaction(flush_batch,fb_snap,fb_bonds);publish_file(directory_,transaction_name,journal,false,fb_pub,!fast_io_);poisoned_=true;
             for(const auto& [dc,dchunk]:flush_batch) if(!write_chunk(world,dc,dchunk,error,true))throw std::runtime_error("Chunk write failed: "+error);
             if(fb_snap) {bool op=false;publish_file(directory_,bodies_name,*fb_snap,true,op,!fast_io_);}
+            if(fb_bonds) {bool op=false;publish_file(directory_,bonds_name,*fb_bonds,true,op,!fast_io_);}
             remove_journal(directory_,!fast_io_);poisoned_=false;
         } catch(const std::exception& e) {
             if(fb_pub)poisoned_=true;
+            if(!poisoned_) {
+                for(auto& [c,chunk]:flush_batch)deferred_disk_chunks_.emplace(c,std::move(chunk));
+                deferred_body_snapshot_=std::move(saved_body);
+                deferred_bond_snapshot_=std::move(saved_bonds);
+            }
             std::cerr<<"Deferred flush failed: "<<e.what()<<'\n';error="storage";return false;
         }
     }
@@ -673,8 +821,9 @@ bool Storage::commit(World& world,const std::vector<std::pair<Vec3,Chunk>>& inpu
         }
     }
     const std::vector<std::uint8_t>* eff_body=body_snapshot?body_snapshot:(deferred_body_snapshot_?&(*deferred_body_snapshot_):nullptr);
-    if(updates.empty() && !eff_body)return true;
-    if(updates.size()==1 && !eff_body && force_disk_set.empty() && (!has_grains || grain_format_) && (!has_water || water_format_) && (!has_wide || voxels16_format_))return set_chunk(world,updates[0].first,updates[0].second,error);
+    const std::vector<std::uint8_t>* eff_bonds=bond_snapshot?&*bond_snapshot:(deferred_bond_snapshot_?&*deferred_bond_snapshot_:nullptr);
+    if(updates.empty() && !eff_body && !eff_bonds)return true;
+    if(updates.size()==1 && !eff_body && !eff_bonds && force_disk_set.empty() && (!has_grains || grain_format_) && (!has_water || water_format_) && (!has_wide || voxels16_format_))return set_chunk(world,updates[0].first,updates[0].second,error);
     std::sort(updates.begin(),updates.end(),[](const auto& a,const auto& b) {
         if(a.first.y!=b.first.y)return a.first.y<b.first.y;
         if(a.first.z!=b.first.z)return a.first.z<b.first.z;
@@ -684,17 +833,20 @@ bool Storage::commit(World& world,const std::vector<std::pair<Vec3,Chunk>>& inpu
     try {
         if(std::filesystem::exists(directory_/transaction_name)) {poisoned_=true;throw std::runtime_error("Pending transaction journal");}
         if(eff_body)pin_body_format();
+        if(eff_bonds)pin_bond_format();
         if(has_grains)pin_grain_format();
         if(has_water)pin_water_format();
         if(eff_body && eff_body->size()>=5 && (*eff_body)[4]=='2')pin_rotation_format();
         if(eff_body && eff_body->size()>=5 && ((*eff_body)[4]=='3' || (*eff_body)[4]=='4'))pin_rigid6d_format();
         if(has_wide || (eff_body && eff_body->size()>=5 && (*eff_body)[4]=='4'))pin_voxels16_format();
-        auto journal=encode_transaction(updates,eff_body);publish_file(directory_,transaction_name,journal,false,published,!fast_io_);poisoned_=true;
+        auto journal=encode_transaction(updates,eff_body,eff_bonds);publish_file(directory_,transaction_name,journal,false,published,!fast_io_);poisoned_=true;
         for(const auto& [c,chunk]:updates) if(!write_chunk(world,c,chunk,error,force_disk_set.contains(c)))throw std::runtime_error("Chunk write failed: "+error);
         if(eff_body) {bool object_published=false;publish_file(directory_,bodies_name,*eff_body,true,object_published,!fast_io_);}
+        if(eff_bonds) {bool object_published=false;publish_file(directory_,bonds_name,*eff_bonds,true,object_published,!fast_io_);}
         remove_journal(directory_,!fast_io_);poisoned_=false;
+        if(next_bonds)broken_bonds_=std::move(*next_bonds);
         deferred_disk_chunks_.clear();
-        deferred_body_snapshot_.reset();
+        deferred_body_snapshot_.reset();deferred_bond_snapshot_.reset();
         return true;
     } catch(const std::exception& e) {
         if(published)poisoned_=true;
@@ -715,6 +867,11 @@ bool Storage::set(World& world, Vec3 p, Voxel value, std::string& error) {
 bool Storage::set_chunk(World& world, Vec3 c, const Chunk& chunk, std::string& error) {
     if(poisoned_) {error="storage"; return false;}
     if(has_deferred() || (!voxels16_format_ && chunk_needs_voxels16(chunk))) return commit(world,{{c,chunk}},nullptr,error);
+    if(broken_bonds_.touches_chunk(c)) {
+        std::optional<BrokenBonds> changed;
+        if(!prepare_bonds(world,{{c,chunk}},{},changed,error))return false;
+        if(changed)return commit(world,{{c,chunk}},nullptr,error);
+    }
     std::uint64_t old_water=0,new_water=0;
     if(valid_chunk_position(c)) {
         const Chunk& old=world.chunk_ref(c);

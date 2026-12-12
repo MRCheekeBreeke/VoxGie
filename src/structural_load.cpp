@@ -229,14 +229,22 @@ AnchoredLoadResult plan_anchored_load(
     const std::function<Voxel(Vec3)>& external_anchor_material,
     const std::function<std::uint64_t(Vec3, Voxel)>& cell_load_grams,
     const MaterialStrength& strength,
-    std::size_t max_voxels)
+    std::size_t max_voxels,const BrokenBondQuery& already_broken)
 {
     AnchoredLoadResult res{};
     const std::size_t n=input_cells.size();
-    if(n==0 || n>max_voxels || !external_anchor_material || !cell_load_grams || !strength)return res;
+    if(n==0 || n>max_voxels || !valid_voxel_position(origin) || !external_anchor_material || !cell_load_grams || !strength)return res;
 
     std::vector<BodyCell> cells=input_cells;
     std::sort(cells.begin(),cells.end(),[](const BodyCell& a,const BodyCell& b){return less(a.position,b.position);});
+    for(std::size_t i=0;i<n;++i) {
+        const Vec3 p=cells[i].position;
+        // Validate the relative coordinate before adding the world origin.
+        if(p.x < -coordinate_limit-origin.x || p.x >= coordinate_limit-origin.x ||
+           p.y < -vertical_coordinate_limit-origin.y || p.y >= vertical_coordinate_limit-origin.y ||
+           p.z < -coordinate_limit-origin.z || p.z >= coordinate_limit-origin.z ||
+           (i && p==cells[i-1].position) || !is_solid_material(material_of(cells[i].material)))return res;
+    }
 
     std::vector<std::uint64_t> base_mass(n,0);
     std::vector<BondStrength> strengths(n);
@@ -252,16 +260,22 @@ AnchoredLoadResult plan_anchored_load(
     constexpr auto none=std::numeric_limits<std::size_t>::max();
     std::vector<std::array<std::size_t,6>> neighbors(n);
     std::vector<std::uint64_t> ext_cap(n,0);
+    std::vector<unsigned char> broken(n,0), external_faces(n,0);
     for(std::size_t i=0;i<n;++i) {
         neighbors[i].fill(none);
         const Vec3 p=cells[i].position;
+        const Vec3 source{origin.x+p.x,origin.y+p.y,origin.z+p.z};
         for(std::size_t d=0;d<6;++d) {
             const Vec3 nb{p.x+dirs[d].x,p.y+dirs[d].y,p.z+dirs[d].z};
+            const Vec3 wp{source.x+dirs[d].x,source.y+dirs[d].y,source.z+dirs[d].z};
             const std::size_t ni=fast_idx.find(nb,none);
-            if(ni!=none) {
-                neighbors[i][d]=ni;
-            } else {
-                const Vec3 wp{origin.x+nb.x,origin.y+nb.y,origin.z+nb.z};
+            if(ni!=none)neighbors[i][d]=ni;
+            if(!valid_voxel_position(wp))continue;
+            if(already_broken && already_broken(*make_voxel_bond(source,wp))) {
+                broken[i]|=static_cast<unsigned char>(1u<<d);
+                continue;
+            }
+            if(ni==none) {
                 const Voxel ext=material_of(external_anchor_material(wp));
                 if(ext!=air && ext!=water) {
                     const BondStrength es=strength(ext);
@@ -269,13 +283,14 @@ AnchoredLoadResult plan_anchored_load(
                     if(d==3) face_cap=std::min(strengths[i].vertical_grams,es.vertical_grams);
                     else if(d==2) face_cap=std::min(strengths[i].vertical_grams,es.vertical_grams)/2u;
                     else face_cap=std::min(strengths[i].horizontal_grams,es.horizontal_grams);
+                    if(face_cap>std::numeric_limits<std::uint64_t>::max()-ext_cap[i])return {};
                     ext_cap[i]+=face_cap;
+                    if(face_cap)external_faces[i]|=static_cast<unsigned char>(1u<<d);
                 }
             }
         }
     }
 
-    std::vector<unsigned char> broken(n,0);
     std::vector<unsigned char> anchor_broken(n,0);
     std::vector<unsigned char> fracture_flag(n,0);
     std::vector<int> distance(n,-1);
@@ -315,7 +330,9 @@ AnchoredLoadResult plan_anchored_load(
             const std::uint64_t span=static_cast<std::uint64_t>(
                 std::abs(cells[i].position.x-root_pos[i].x)+std::abs(cells[i].position.z-root_pos[i].z));
             // Bending moment leverage: horizontal cantilevers amplify shear/root stress by (4 + span) / 4
-            loads[i]=base_mass[i]*(4u+std::min<std::uint64_t>(span,60u))/4u;
+            const auto factor=4u+std::min<std::uint64_t>(span,60u);
+            if(base_mass[i]>std::numeric_limits<std::uint64_t>::max()/factor)return {};
+            loads[i]=base_mass[i]*factor/4u;
         }
 
         bool new_break=false;
@@ -325,6 +342,12 @@ AnchoredLoadResult plan_anchored_load(
                 if(loads[i]>ext_cap[i]) {
                     anchor_broken[i]=1;
                     fracture_flag[i]=1;
+                    const Vec3 p=cells[i].position;
+                    const Vec3 source{origin.x+p.x,origin.y+p.y,origin.z+p.z};
+                    for(std::size_t d=0;d<6;++d)if(external_faces[i]&(1u<<d)) {
+                        const Vec3 wp{source.x+dirs[d].x,source.y+dirs[d].y,source.z+dirs[d].z};
+                        res.failed_bonds.push_back(*make_voxel_bond(source,wp));
+                    }
                     new_break=true;
                 }
                 continue;
@@ -352,8 +375,13 @@ AnchoredLoadResult plan_anchored_load(
                     broken[j]|=static_cast<unsigned char>(1u<<(d^1));
                     fracture_flag[i]=1;
                     fracture_flag[j]=1;
+                    const Vec3 p=cells[i].position;
+                    const Vec3 source{origin.x+p.x,origin.y+p.y,origin.z+p.z};
+                    const Vec3 wp{source.x+dirs[d].x,source.y+dirs[d].y,source.z+dirs[d].z};
+                    res.failed_bonds.push_back(*make_voxel_bond(source,wp));
                     new_break=true;
                 }
+                if(load>std::numeric_limits<std::uint64_t>::max()-loads[j])return {};
                 loads[j]+=load;
             }
         }
@@ -390,6 +418,7 @@ AnchoredLoadResult plan_anchored_load(
         if(fracture_flag[i])res.fracture_cells.push_back(cells[i].position);
     }
     res.fractured=!res.detached_components.empty();
+    res.valid=true;
     return res;
 }
 }

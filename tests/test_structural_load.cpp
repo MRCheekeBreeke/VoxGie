@@ -80,6 +80,43 @@ int main() {
     auto one_support=[](Vec3 p){return p==Vec3{0,-1,0} ? Voxel(stone) : Voxel(air);};
     CHECK(!plan_anchored_load({},tower,both,constant_mass,support_capacity).fractured);
     CHECK(plan_anchored_load({},tower,one_support,constant_mass,support_capacity).fractured);
+    // A failed face can leave a component connected through an alternate
+    // route. Report that damage even though nothing has detached yet.
+    auto one_anchor=[](Vec3 p){return p==Vec3{0,-1,0}?Voxel(stone):Voxel(air);};
+    auto weak_lamp=[](Voxel v){return v==red_lamp?BondStrength{24,12}:BondStrength{100,100};};
+    std::vector<BodyCell> damage_loop={{{0,0,0},stone},{{1,0,0},red_lamp},{{0,1,0},stone},{{1,1,0},stone}};
+    auto damaged=plan_anchored_load({},damage_loop,one_anchor,constant_mass,weak_lamp);
+    CHECK(damaged.valid && !damaged.fractured && !damaged.failed_bonds.empty());
+    const auto weak_face=make_voxel_bond({0,0,0},{1,0,0});CHECK(weak_face);
+    CHECK(std::find(damaged.failed_bonds.begin(),damaged.failed_bonds.end(),*weak_face)!=damaged.failed_bonds.end());
+    std::unordered_set<VoxelBond,VoxelBondHash> broken(damaged.failed_bonds.begin(),damaged.failed_bonds.end());
+    auto saved_damage=[&](const VoxelBond& b){return broken.contains(b);};
+    auto repeated=plan_anchored_load({},damage_loop,one_anchor,constant_mass,weak_lamp,8192,saved_damage);
+    CHECK(repeated.valid && !repeated.fractured && repeated.failed_bonds.empty());
+    std::reverse(damage_loop.begin(),damage_loop.end());
+    auto reversed_damage=plan_anchored_load({},damage_loop,one_anchor,constant_mass,weak_lamp);
+    CHECK(reversed_damage.valid && reversed_damage.failed_bonds==damaged.failed_bonds);
+    // Once the alternate path disappears, previously broken bonds cannot
+    // magically heal merely because the load on the remaining face is small.
+    std::vector<BodyCell> cut_loop={{{0,0,0},stone},{{1,0,0},red_lamp}};
+    auto severed=plan_anchored_load({},cut_loop,one_anchor,constant_mass,weak_lamp,8192,saved_damage);
+    CHECK(severed.valid && severed.fractured && severed.detached_components.size()==1);
+    CHECK(severed.detached_components[0].size()==1 && (severed.detached_components[0][0].position==Vec3{1,0,0}));
+    CHECK(severed.failed_bonds.empty());
+    // External support failures are individual face keys as well.
+    auto too_weak=[](Voxel){return BondStrength{5,5};};
+    auto external=plan_anchored_load({},{{{0,0,0},stone}},one_anchor,constant_mass,too_weak);
+    CHECK(external.valid && external.fractured && external.failed_bonds.size()==1);
+    CHECK(external.failed_bonds[0]==*make_voxel_bond({0,0,0},{0,-1,0}));
+    CHECK(make_voxel_bond({0,0,0},{0,1,0})==make_voxel_bond({0,1,0},{0,0,0}));
+    CHECK(!make_voxel_bond({0,0,0},{1,1,0}));
+    CHECK(!valid_voxel_bond({{coordinate_limit-1,0,0},0}));
+    CHECK(!valid_voxel_bond({{0,0,0},3}));
+    CHECK(!plan_anchored_load({},{{{0,0,0},stone},{{0,0,0},stone}},one_anchor,constant_mass,weak_lamp).valid);
+    CHECK(!plan_anchored_load({},{{{std::numeric_limits<std::int64_t>::max(),0,0},stone}},one_anchor,constant_mass,weak_lamp).valid);
+    auto huge_load=[](Vec3,Voxel){return std::numeric_limits<std::uint64_t>::max();};
+    CHECK(!plan_anchored_load({},{{{0,0,0},stone}},one_anchor,huge_load,weak_lamp).valid);
+
     // A single leaf-to-leaf chain cannot hold an entire distant canopy.
     // Each leaf uses its own shortest path to wood, with support from both ends.
     std::unordered_map<Vec3,Voxel,Vec3Hash> canopy;

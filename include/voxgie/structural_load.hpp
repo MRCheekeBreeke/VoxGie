@@ -37,21 +37,29 @@ LoadPlan plan_static_load(const VoxelBody& body,const VoxelBody::Blocked& blocke
     const std::function<std::uint64_t(Voxel)>& mass,const MaterialStrength& strength,
     std::size_t max_voxels=VoxelBody::max_rotating_voxels);
 
+using BrokenBondQuery=std::function<bool(const VoxelBond&)>;
 struct AnchoredLoadResult {
+    // False on invalid input, arithmetic overflow or the size limit: no partial
+    // output may be applied to the world in this case.
+    bool valid=false;
     bool fractured=false;
     std::vector<std::vector<BodyCell>> detached_components;
     std::vector<std::vector<BodyCell>> anchored_components;
     std::vector<Vec3> fracture_cells;
+    // Newly failed faces in world coordinates, including failures that do not
+    // yet disconnect any component. Existing failures are not repeated.
+    std::vector<VoxelBond> failed_bonds;
 };
 // Progressive multi-directional bond-overload solver for terrain cantilevers,
 // undercut trunks, arches, and stressed 6-DOF bodies. Supports bottom, lateral,
 // and ceiling anchors with cantilever bending-moment amplification and up to 4
-// load-redistribution cascade passes. fracture_cells marks failed bonds.
+// load-redistribution cascade passes. fracture_cells marks newly failed cells.
+// Existing broken faces are excluded before load routing and anchor checks.
 AnchoredLoadResult plan_anchored_load(
     Vec3 origin,
     const std::vector<BodyCell>& input_cells,
     const std::function<Voxel(Vec3)>& external_anchor_material,
     const std::function<std::uint64_t(Vec3, Voxel)>& cell_load_grams,
     const MaterialStrength& strength,
-    std::size_t max_voxels=8192);
+    std::size_t max_voxels=8192,const BrokenBondQuery& already_broken={});
 }

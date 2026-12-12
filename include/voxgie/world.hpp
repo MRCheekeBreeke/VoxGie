@@ -154,6 +154,21 @@ struct Vec3 {
     bool operator==(const Vec3&) const = default;
 };
 struct Vec3Hash { std::size_t operator()(const Vec3& p) const noexcept; };
+// Canonical face bond: the lower endpoint and its positive X/Y/Z axis.
+// Both endpoints must be inside the world. A face has exactly one key.
+struct VoxelBond {
+    Vec3 first{};
+    std::uint8_t axis{};
+    bool operator==(const VoxelBond&) const = default;
+};
+struct VoxelBondHash {
+    std::size_t operator()(const VoxelBond& b) const noexcept {
+        return Vec3Hash{}(b.first) ^ (std::size_t(b.axis+1)*std::size_t{0x9e3779b9});
+    }
+};
+std::optional<VoxelBond> make_voxel_bond(Vec3 a,Vec3 b) noexcept;
+bool valid_voxel_bond(VoxelBond bond) noexcept;
+Vec3 voxel_bond_other(VoxelBond bond) noexcept;
 struct Address { Vec3 chunk; int x, y, z; };
 Address address_of(Vec3 p) noexcept;
 bool valid_voxel_position(Vec3 p) noexcept;

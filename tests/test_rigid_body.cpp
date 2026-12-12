@@ -29,6 +29,60 @@ int main() {
     CHECK(find_structure({coordinate_limit,0,0},query,100).status==StructureStatus::unknown);
     CHECK(find_structure({coordinate_limit-1,4,0},[](Vec3 p){return p.x==coordinate_limit-1 && p.y==4 && p.z==0?StructureCell::rigid:StructureCell::empty;},10).status==StructureStatus::unknown);
 
+    // The traversal queue and visited table must remain bounded even when a
+    // caller asks for far more cells than a voxel body can contain.
+    CHECK(find_structure({0,400,0},[](Vec3){return StructureCell::rigid;},
+                         std::numeric_limits<std::size_t>::max()).status==StructureStatus::limit);
+
+    // Splitting must preserve all 12 material bits, including IDs whose bit 8
+    // was previously confused with the visitation flag.
+    {
+        const Voxel previous=runtime_max_material();set_runtime_max_material(4095);
+        for(Voxel mat:{Voxel(256),Voxel(511),Voxel(1024),Voxel(4095)}) {
+            auto wide=VoxelBody::create({0,400,0},{{{0,0,0},mat},{{1,0,0},stone},{{2,0,0},mat}});CHECK(wide);
+            auto split=wide->edited({{{1,0,0},air}});CHECK(split && split->size()==2);
+            for(const auto& part:*split) {CHECK(part.cells().size()==1);CHECK(part.cells().begin()->second==mat);}
+        }
+        set_runtime_max_material(previous);
+    }
+
+    // Cracks are edges, not removed cells: the solver must not cross a failed
+    // face, but may still reach an anchor through a different intact path.
+    {
+        auto q=[](Vec3 p) {
+            if(p==Vec3{0,399,0})return StructureCell::anchor;
+            if(p.y==400 && p.z==0 && p.x>=0 && p.x<=2)return StructureCell::rigid;
+            return StructureCell::empty;
+        };
+        const auto broken=*make_voxel_bond({0,400,0},{1,400,0});
+        auto connected=[&](Vec3 a,Vec3 b){return *make_voxel_bond(a,b)!=broken;};
+        auto detached=find_structure({2,400,0},q,100,connected);
+        CHECK(detached.status==StructureStatus::detached && detached.cells.size()==2);
+        CHECK(find_structure({2,400,0},q,100).status==StructureStatus::supported);
+        auto alternate=[&](Vec3 p) {
+            if((p==Vec3{0,401,0}) || (p==Vec3{1,401,0}))return StructureCell::rigid;
+            return q(p);
+        };
+        CHECK(find_structure({2,400,0},alternate,100,connected).status==StructureStatus::supported);
+    }
+
+    // Callbacks may invoke the solver recursively; inner scratch must not
+    // clobber the partially traversed outer component (also after exceptions).
+    {
+        bool nested=false;
+        auto inner=[](Vec3 p){return p==Vec3{20,400,0}?StructureCell::rigid:StructureCell::empty;};
+        auto outer=[&](Vec3 p) {
+            if(p==Vec3{1,400,0} && !nested) {
+                nested=true;
+                auto result=find_structure({20,400,0},inner,10);
+                CHECK(result.status==StructureStatus::detached && result.cells.size()==1);
+            }
+            return p.y==400 && p.z==0 && p.x>=0 && p.x<4?StructureCell::rigid:StructureCell::empty;
+        };
+        auto result=find_structure({0,400,0},outer,10);
+        CHECK(nested && result.status==StructureStatus::detached && result.cells.size()==4);
+    }
+
     std::vector<BodyCell> voxels;
     for(int y=0;y<5;++y)voxels.push_back({{0,y,0},oak_bark});
     voxels.push_back({{1,4,0},oak_wood});voxels.push_back({{2,4,0},oak_leaves});
