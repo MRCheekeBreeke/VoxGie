@@ -459,7 +459,16 @@ int main() {
         bool felled_second_tree = false;
         for (int step = 0; step < 120; ++step) {
             scene.tick(0.025, [](Vec3) { return false; });
-            if (scene.bodies().size() >= 2) felled_second_tree = true;
+            // A second body alone is not proof that the neighbouring tree
+            // survived: it could be a detached branch of the first tree.
+            for(const auto& body:scene.bodies()) {
+                std::size_t birch=0;
+                for(const auto& [position,material]:body.body.cells()) {
+                    (void)position;
+                    if(material_of(material)==birch_wood)++birch;
+                }
+                if(birch>=8)felled_second_tree=true;
+            }
         }
         // Tree 1 smashed through Tree 2's crown & stem, felling Tree 2 as a second 6-DOF body!
         CHECK(felled_second_tree);
@@ -552,6 +561,36 @@ int main() {
         }
         for (int i = 0; i < 10; ++i) scene.tick(0.025, [](Vec3) { return false; });
         CHECK(w.get({4, 196, 0}) != dirt); // cantilevered dirt snapped off!
+    }
+
+    // A frontier load solve must not pulverize the anchored side of a broken
+    // bond. This distant part of the slab was never struck or removed.
+    {
+        const auto path=base_dir/"floor_frontier";fs::create_directories(path);
+        World w;Storage s(path);s.load(w);s.set_fast_io(true);std::string err;
+        for(int y=0;y<=190;++y)CHECK(s.set(w,{0,y,0},stone,err));
+        for(int x=-12;x<=32;++x)for(int z=-14;z<=14;++z)CHECK(s.set(w,{x,190,z},stone,err));
+        Scene scene(w,s);scene.set_rigid6d_mode(true);scene.notify_voxel_placed({17,190,-2});
+        scene.tick(0.025,[](Vec3){return false;});
+        CHECK(w.get({2,190,-14})==stone);
+    }
+
+    // Slender but substantial wood is a rigid log rather than granular dust.
+    // Cover both sides of the old 32/64-voxel heuristic boundaries.
+    for(const int length:{7,8,32,33,64,65}) {
+        const auto path=base_dir/("thin_log_"+std::to_string(length));fs::create_directories(path);
+        World w;Storage s(path);s.load(w);s.set_fast_io(true);std::string err;
+        CHECK(s.set(w,{1000,300,1000},red_lamp,err));
+        for(int y=301;y<301+length;++y)CHECK(s.set(w,{1000,y,1000},oak_wood,err));
+        Scene scene(w,s);scene.set_rigid6d_mode(true);
+        CHECK(scene.break_blocks({1000,300,1000},0,false)=="OK 1\n");
+        if(length<8) {
+            CHECK(scene.bodies().empty());CHECK(w.grains().size()==static_cast<std::size_t>(length));
+        } else {
+            CHECK(scene.bodies().size()==1);
+            CHECK(scene.bodies()[0].body.cells().size()==static_cast<std::size_t>(length));
+            CHECK(w.grains().empty());
+        }
     }
 
     // 9. Cohesive Soil Pit Slumping (`dirt` / `grass`) & Undermined Boulder Collapse

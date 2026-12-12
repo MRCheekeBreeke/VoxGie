@@ -84,12 +84,24 @@ constexpr GrainMaterialPhysics grain_material_physics(Voxel raw) noexcept {
     return {98.0f, 290.0f, 74.0f, 32.0f, 2u, 1, false};
 }
 
-// Aggressive live debris conversion in 6-DOF mode: small chips, thin sticks,
-// and leafy/loose clusters crumble into cellular-automata grains so only real,
-// substantial structural chunks (trunks, logs, boulders, wall sections) spawn rigid bodies.
+// Convert small chips and leafy/loose clusters to granular debris, while
+// retaining substantial structural fragments, including slender timber logs.
 bool should_convert_to_grains_6d(const VoxelBody& body) {
     const std::size_t n = body.cells().size();
-    if (n <= 32) return true;
+    if (n <= 64) {
+        std::size_t timber=0;
+        Vec3 lo{std::numeric_limits<std::int64_t>::max(),std::numeric_limits<std::int64_t>::max(),std::numeric_limits<std::int64_t>::max()};
+        Vec3 hi{std::numeric_limits<std::int64_t>::min(),std::numeric_limits<std::int64_t>::min(),std::numeric_limits<std::int64_t>::min()};
+        for(const auto& [p,v]:body.cells()) if(is_wood_or_bark(material_of(v))) {
+            ++timber;
+            lo.x=std::min(lo.x,p.x);lo.y=std::min(lo.y,p.y);lo.z=std::min(lo.z,p.z);
+            hi.x=std::max(hi.x,p.x);hi.y=std::max(hi.y,p.y);hi.z=std::max(hi.z,p.z);
+        }
+        // A long, coherent piece of trunk is not a cloud of sawdust merely
+        // because it is thin. Tiny splinters and leafy clumps remain grains.
+        if(timber>=8 && std::max({hi.x-lo.x,hi.y-lo.y,hi.z-lo.z})>=5)return false;
+        if(n<=32)return true;
+    }
 
     std::size_t soft_or_foliage = 0;
     std::int64_t min_x = std::numeric_limits<std::int64_t>::max(), max_x = std::numeric_limits<std::int64_t>::min();
@@ -1641,15 +1653,9 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                                                 }
                                                 spawn_struck_component(wc);
                                             }
-                                            for(const auto& flp:lres.fracture_cells) {
-                                                const Vec3 wp{seed.x+flp.x,seed.y+flp.y,seed.z+flp.z};
-                                                if(extracted_w.contains(wp))continue;
-                                                const Voxel rv=w_read(wp);
-                                                if(rv!=air && rv!=water && !is_water(rv) && !world_.is_ground_anchor(wp,rv) && !w_intact_surface_anchor(wp,rv)) {
-                                                    w_write(wp,make_grain(soil_grain_material(rv)));
-                                                    new_grains.push_back(wp);extracted_w.insert(wp);
-                                                }
-                                            }
+                                            // Bond failure is not voxel destruction. The anchored
+                                            // components remain in terrain; their bonds are not
+                                            // represented persistently by the terrain format.
                                             continue;
                                         }
                                     }
@@ -3197,15 +3203,8 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                         }
                         emit_st_comp(wc,seed);
                     }
-                    for(const auto& flp:lres.fracture_cells) {
-                        const Vec3 wp{seed.x+flp.x,seed.y+flp.y,seed.z+flp.z};
-                        if(st_extracted.contains(wp))continue;
-                        const Voxel rv=st_read(wp);
-                        if(rv!=air && rv!=water && !is_water(rv) && !world_.is_ground_anchor(wp,rv)) {
-                            st_write(wp,make_grain(soil_grain_material(rv)));
-                            sp_grains.push_back(wp);st_extracted.insert(wp);
-                        }
-                    }
+                    // Keep the anchored side intact. Failed terrain bonds are
+                    // not persisted, but must not turn solid cells into grains.
                     continue;
                 }
             }

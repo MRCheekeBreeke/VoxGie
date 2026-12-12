@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <random>
+#include <unordered_set>
 #include <cmath>
 #include <unordered_map>
 #define CHECK(x) do {if(!(x)){std::cerr<<"FAIL "<<__LINE__<<" "<<#x<<'\n';std::exit(1);}}while(0)
@@ -105,5 +107,70 @@ int main() {
     CHECK(no_support.complete && no_support.supported.empty() && no_support.loose.size()==14);
     auto removed_seed=plan_foliage_support(Vec3{1,200,0},leaf_read,[](Vec3){return true;});
     CHECK(!removed_seed.complete && removed_seed.loose.empty());
+    // Compare every reported leaf with an independent, full multi-source BFS.
+    // Exercise the bitmap, its hash fallback, irregular holes, and world edges.
+    std::mt19937 rng(0x6f6c6961u);
+    constexpr std::array<Vec3,6> directions={{{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}}};
+    for(int trial=0;trial<250;++trial) {
+        const Vec3 origin{trial%3==0 ? coordinate_limit-4 : (trial%3==1 ? -coordinate_limit+3 : 17),
+                          trial%4==0 ? vertical_coordinate_limit-4 : 400,
+                          trial%5==0 ? -coordinate_limit+3 : -21};
+        std::unordered_map<Vec3,Voxel,Vec3Hash> grid;
+        std::vector<Vec3> leaves;
+        for(int x=-4;x<=4;++x) for(int y=-4;y<=4;++y) for(int z=-4;z<=4;++z) {
+            const Vec3 p{origin.x+x,origin.y+y,origin.z+z};
+            if(!valid_voxel_position(p))continue;
+            const auto r=rng()%100;
+            if(r<68) {grid.emplace(p,oak_leaves);leaves.push_back(p);}
+            else if(r<71)grid.emplace(p,oak_wood);
+            else if(r<73)grid.emplace(p,make_grain(oak_wood));
+        }
+        if(leaves.empty())continue;
+        const Vec3 seed=leaves[rng()%leaves.size()];
+        const int hops=std::array<int,6>{0,1,2,4,12,13}[trial%6];
+        auto read_grid=[&](Vec3 p)->Voxel {auto it=grid.find(p);return it==grid.end()?Voxel(air):it->second;};
+        auto removed=[&](Vec3 p){return p!=seed && ((Vec3Hash{}(p)^static_cast<std::size_t>(trial))%37==0);};
+        auto actual=plan_foliage_support(seed,read_grid,removed,8192,hops);
+        CHECK(actual.complete);
+        std::unordered_map<Vec3,int,Vec3Hash> distance;
+        std::vector<Vec3> queue;
+        for(Vec3 p:leaves) {
+            if(removed(p))continue;
+            for(Vec3 d:directions) {
+                Vec3 q{p.x+d.x,p.y+d.y,p.z+d.z};
+                if(valid_voxel_position(q) && !removed(q) && read_grid(q)==oak_wood) {
+                    distance.emplace(p,0);queue.push_back(p);break;
+                }
+            }
+        }
+        for(std::size_t i=0;i<queue.size();++i) {
+            Vec3 p=queue[i];const int next=distance.at(p)+1;
+            for(Vec3 d:directions) {
+                Vec3 q{p.x+d.x,p.y+d.y,p.z+d.z};
+                if(valid_voxel_position(q) && !removed(q) && read_grid(q)==oak_leaves && distance.emplace(q,next).second)
+                    queue.push_back(q);
+            }
+        }
+        std::unordered_set<Vec3,Vec3Hash> reported;
+        for(Vec3 p:actual.supported) {
+            CHECK(reported.insert(p).second);
+            auto it=distance.find(p);CHECK(it!=distance.end() && it->second<=hops);
+        }
+        for(Vec3 p:actual.loose) {
+            CHECK(reported.insert(p).second);
+            auto it=distance.find(p);CHECK(it==distance.end() || it->second>hops);
+        }
+        CHECK(reported.contains(seed));
+        if(!actual.loose.empty()) {
+            // Full fallback must classify the entire connected component.
+            std::unordered_set<Vec3,Vec3Hash> component{seed};
+            std::vector<Vec3> pending{seed};
+            for(std::size_t i=0;i<pending.size();++i)for(Vec3 d:directions) {
+                Vec3 q{pending[i].x+d.x,pending[i].y+d.y,pending[i].z+d.z};
+                if(valid_voxel_position(q) && !removed(q) && read_grid(q)==oak_leaves && component.insert(q).second)pending.push_back(q);
+            }
+            CHECK(component==reported);
+        }
+    }
     std::cout<<"Deterministic bounded material load, failure and mass conservation verified\n";
 }

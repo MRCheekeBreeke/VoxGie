@@ -35,13 +35,36 @@ FoliageSupportPlan plan_foliage_support(Vec3 seed, Read&& read, Removed&& remove
     // support and cache only leaves with a proven short path to it.
     struct Step { Vec3 p; int distance; std::size_t parent; };
     std::vector<Step> local{{seed,0,0}};
+    // A default-radius search is spatially bounded, so a compact bitmap is
+    // cheaper than allocating a hash node for every visited leaf. Neighbours
+    // can be one cell beyond the search radius when checking for supports.
+    constexpr int bitmap_radius=13, side=2*bitmap_radius+1;
+    constexpr std::size_t bit_count=side*side*side;
+    std::array<std::uint64_t,(bit_count+63)/64> visited_bits{};
     std::unordered_set<Vec3,Vec3Hash> local_indices;
-    local_indices.emplace(seed);
+    const bool use_bitmap=max_hops<=12;
+    auto bit_index=[&](Vec3 p) -> std::size_t {
+        const auto x=static_cast<std::size_t>(p.x-seed.x+bitmap_radius);
+        const auto y=static_cast<std::size_t>(p.y-seed.y+bitmap_radius);
+        const auto z=static_cast<std::size_t>(p.z-seed.z+bitmap_radius);
+        return (x*side+y)*side+z;
+    };
+    auto was_visited=[&](Vec3 p) {
+        if(!use_bitmap)return local_indices.contains(p);
+        const auto i=bit_index(p);
+        return (visited_bits[i/64] & (std::uint64_t(1)<<(i%64)))!=0;
+    };
+    auto mark_visited=[&](Vec3 p) {
+        if(!use_bitmap){local_indices.emplace(p);return;}
+        const auto i=bit_index(p);
+        visited_bits[i/64]|=std::uint64_t(1)<<(i%64);
+    };
+    mark_visited(seed);
     for (std::size_t at=0; at<local.size(); ++at) {
         const auto step=local[at];
         for (auto d:adjacent) {
             Vec3 q{step.p.x+d.x,step.p.y+d.y,step.p.z+d.z};
-            if (!valid_voxel_position(q) || removed(q) || local_indices.contains(q)) continue;
+            if (!valid_voxel_position(q) || removed(q) || was_visited(q)) continue;
             Voxel v=read(q);
             if (is_support(v)) {
                 // The search tree proves a path to this branch without a
@@ -66,7 +89,7 @@ FoliageSupportPlan plan_foliage_support(Vec3 seed, Read&& read, Removed&& remove
                     for (const auto& item:local) result.supported.push_back(item.p);
                     return result;
                 }
-                local_indices.emplace(q);
+                mark_visited(q);
                 local.push_back({q,step.distance+1,at});
             }
         }
