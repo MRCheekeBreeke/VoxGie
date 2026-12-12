@@ -165,7 +165,7 @@ LoadPlan plan_static_load(const VoxelBody& body,const VoxelBody::Blocked& blocke
     const std::function<std::uint64_t(Voxel)>& mass,const MaterialStrength& strength,std::size_t max_voxels) {
     const auto n=body.cells().size();
     if(!blocked || !mass || !strength || body.offset_y()!=0 || body.velocity_y()!=0 || n==0)return {};
-    if(n>max_voxels)return {LoadStatus::limit,{}};
+    if(n>max_voxels)return {LoadStatus::limit,{},{}};
     std::vector<BodyCell> cells;cells.reserve(n);
     for(auto [p,v]:body.cells())cells.push_back({p,v});
     std::sort(cells.begin(),cells.end(),[](const BodyCell& a,const BodyCell& b){return less(a.position,b.position);});
@@ -184,14 +184,18 @@ LoadPlan plan_static_load(const VoxelBody& body,const VoxelBody::Blocked& blocke
         neighbors[i].fill(none);auto p=cells[i].position;
         for(std::size_t d=0;d<dirs.size();++d) {
             auto v=dirs[d];
-            neighbors[i][d]=fast_idx.find({p.x+v.x,p.y+v.y,p.z+v.z},none);
+            const Vec3 q{p.x+v.x,p.y+v.y,p.z+v.z};
+            auto j=fast_idx.find(q,none);
+            if(j!=none && !body.broken_bonds().empty() && body.broken_bonds().contains(*make_body_bond(p,q)))j=none;
+            neighbors[i][d]=j;
         }
-        if(neighbors[i][3]==none) {
+        // A broken internal bottom face is not an external support surface.
+        if(neighbors[i][3]==none && fast_idx.find({p.x,p.y-1,p.z},none)==none) {
             Vec3 below{origin.x+p.x,origin.y+p.y-1,origin.z+p.z};
             if(!valid_voxel_position(below) || blocked(below)){distance[i]=0;order.push_back(i);}
         }
     }
-    if(order.empty())return {LoadStatus::unsupported,{}};
+    if(order.empty())return {LoadStatus::unsupported,{},{}};
     for(std::size_t at=0;at<order.size();++at) {
         auto i=order[at];for(auto j:neighbors[i])if(j!=none && distance[j]<0) {
             distance[j]=distance[i]+1;order.push_back(j);
@@ -199,6 +203,7 @@ LoadPlan plan_static_load(const VoxelBody& body,const VoxelBody::Blocked& blocke
     }
     if(order.size()!=n)return {}; // body geometry should always be connected
     std::vector<unsigned char> broken(n,0);bool has_failure=false;
+    std::vector<VoxelBond> failed_bonds;
     for(std::size_t at=order.size();at>0;--at) {
         auto i=order[at-1];if(distance[i]==0)continue;
         std::array<std::size_t,6> parents{};std::size_t count=0;
@@ -210,14 +215,15 @@ LoadPlan plan_static_load(const VoxelBody& body,const VoxelBody::Blocked& blocke
             auto d=parents[k],j=neighbors[i][d];auto load=share+(k<remainder?1:0);
             const auto cap=d==2 || d==3 ? std::min(strengths[i].vertical_grams,strengths[j].vertical_grams)
                                        : std::min(strengths[i].horizontal_grams,strengths[j].horizontal_grams);
-            if(load>cap) {broken[i]|=static_cast<unsigned char>(1u<<d);broken[j]|=static_cast<unsigned char>(1u<<(d^1));has_failure=true;}
+            if(load>cap) {
+                broken[i]|=static_cast<unsigned char>(1u<<d);broken[j]|=static_cast<unsigned char>(1u<<(d^1));has_failure=true;
+                failed_bonds.push_back(*make_body_bond(cells[i].position,cells[j].position));
+            }
             if(load>std::numeric_limits<std::uint64_t>::max()-loads[j])return {};
             loads[j]+=load;
         }
     }
-    if(!has_failure)return {LoadStatus::stable,{}};
-    // A disconnected result is encoded as separate bodies, so no new on-disk
-    // bond format is needed. Still-connected damage is not yet persisted.
+    if(!has_failure)return {LoadStatus::stable,{},{}};
     std::vector<unsigned char> visited(n,0);std::vector<std::vector<BodyCell>> parts;
     for(std::size_t seed=0;seed<n;++seed)if(!visited[seed]) {
         parts.emplace_back();std::vector<std::size_t> queue{seed};visited[seed]=1;
@@ -230,8 +236,8 @@ LoadPlan plan_static_load(const VoxelBody& body,const VoxelBody::Blocked& blocke
         }
         std::sort(parts.back().begin(),parts.back().end(),[](const BodyCell& a,const BodyCell& b){return less(a.position,b.position);});
     }
-    if(parts.size()<2)return {LoadStatus::connected_failure,{}};
-    return {LoadStatus::split,std::move(parts)};
+    if(parts.size()<2)return {LoadStatus::connected_failure,{},std::move(failed_bonds)};
+    return {LoadStatus::split,std::move(parts),std::move(failed_bonds)};
 }
 
 AnchoredLoadResult plan_anchored_load(

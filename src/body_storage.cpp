@@ -22,9 +22,10 @@ bool less(Vec3 a,Vec3 b) {if(a.y!=b.y)return a.y<b.y;if(a.z!=b.z)return a.z<b.z;
 }
 std::vector<std::uint8_t> encode_bodies(const std::vector<StoredBody>& bodies) {
     if(bodies.size()>max_stored_bodies)throw std::runtime_error("Too many voxel bodies");
-    std::vector<const StoredBody*> order;order.reserve(bodies.size());std::size_t total=0;
+    std::vector<const StoredBody*> order;order.reserve(bodies.size());std::size_t total=0,total_bonds=0;
     for(const auto& item:bodies) {
-        total+=item.body.cells().size();
+        total+=item.body.cells().size();total_bonds+=item.body.broken_bonds().size();
+        if(total_bonds>max_stored_body_bonds)throw std::runtime_error("Too many broken body bonds");
         if(item.id==0 || total>max_stored_body_voxels)throw std::runtime_error("Invalid body snapshot size or ID");
         if(item.rotation && item.rigid6d)throw std::runtime_error("Mutually exclusive body rotation modes");
         if(item.rigid6d && !item.rigid6d->valid())throw std::runtime_error("Invalid 6-DOF rigid body state");
@@ -39,11 +40,13 @@ std::vector<std::uint8_t> encode_bodies(const std::vector<StoredBody>& bodies) {
         }
         if(has_wide_mat) break;
     }
+    const bool has_body_damage=total_bonds!=0;
+    has_wide_mat |= has_body_damage;
     const bool has_rigid6d=has_wide_mat || std::any_of(order.begin(),order.end(),[](const StoredBody* b){return bool(b->rigid6d);});
     const bool angular=!has_rigid6d && std::any_of(order.begin(),order.end(),[](const StoredBody* b){return bool(b->rotation);});
     std::vector<std::uint8_t> out;
-    out.reserve(5+4+bodies.size()*(has_rigid6d?192:(angular?88:52))+total*(has_wide_mat?26:25)+4);
-    const char* magic=has_wide_mat?"VGO04":(has_rigid6d?"VGO03":(angular?"VGO02":"VGO01"));
+    out.reserve(5+4+bodies.size()*(has_rigid6d?196:(angular?88:52))+total*(has_wide_mat?26:25)+total_bonds*25+4);
+    const char* magic=has_body_damage?"VGO05":has_wide_mat?"VGO04":(has_rigid6d?"VGO03":(angular?"VGO02":"VGO01"));
     for(int k=0;k<5;++k)out.push_back(static_cast<std::uint8_t>(magic[k]));
     put(out,bodies.size(),4);
     std::uint64_t previous=0;
@@ -63,7 +66,7 @@ std::vector<std::uint8_t> encode_bodies(const std::vector<StoredBody>& bodies) {
             put(out,mode,1);
             if(mode==1u) {
                 const auto& rotation=*item->rotation;const auto& b=rotation.body();
-                if(!(b.origin()==origin) || b.offset_y()!=item->body.offset_y() || b.velocity_y()!=item->body.velocity_y() || b.cells()!=item->body.cells())
+                if(!(b.origin()==origin) || b.offset_y()!=item->body.offset_y() || b.velocity_y()!=item->body.velocity_y() || b.cells()!=item->body.cells() || b.broken_bonds()!=item->body.broken_bonds())
                     throw std::runtime_error("Rotation geometry mismatch");
                 auto pivot=rotation.pivot();put(out,pivot.axis,1);put(out,pivot.sign>0?1:255,1);
                 put(out,std::bit_cast<std::uint64_t>(pivot.pivot.x),8);put(out,std::bit_cast<std::uint64_t>(pivot.pivot.y),8);put(out,std::bit_cast<std::uint64_t>(pivot.pivot.z),8);
@@ -83,7 +86,7 @@ std::vector<std::uint8_t> encode_bodies(const std::vector<StoredBody>& bodies) {
             put(out,item->rotation?1:0,1);
             if(item->rotation) {
                 const auto& rotation=*item->rotation;const auto& b=rotation.body();
-                if(!(b.origin()==origin) || b.offset_y()!=item->body.offset_y() || b.velocity_y()!=item->body.velocity_y() || b.cells()!=item->body.cells())
+                if(!(b.origin()==origin) || b.offset_y()!=item->body.offset_y() || b.velocity_y()!=item->body.velocity_y() || b.cells()!=item->body.cells() || b.broken_bonds()!=item->body.broken_bonds())
                     throw std::runtime_error("Rotation geometry mismatch");
                 auto pivot=rotation.pivot();put(out,pivot.axis,1);put(out,pivot.sign>0?1:255,1);
                 put(out,std::bit_cast<std::uint64_t>(pivot.pivot.x),8);put(out,std::bit_cast<std::uint64_t>(pivot.pivot.y),8);put(out,std::bit_cast<std::uint64_t>(pivot.pivot.z),8);
@@ -99,6 +102,20 @@ std::vector<std::uint8_t> encode_bodies(const std::vector<StoredBody>& bodies) {
             if(has_wide_mat) put(out,cell.material,2);
             else out.push_back(static_cast<std::uint8_t>(cell.material));
         }
+        if(has_body_damage) {
+            std::vector<VoxelBond> bonds(item->body.broken_bonds().begin(),item->body.broken_bonds().end());
+            std::sort(bonds.begin(),bonds.end(),[](const VoxelBond& a,const VoxelBond& b){
+                if(a.first==b.first)return a.axis<b.axis;
+                return less(a.first,b.first);
+            });
+            put(out,bonds.size(),4);
+            for(const auto bond:bonds) {
+                put(out,std::bit_cast<std::uint64_t>(bond.first.x),8);
+                put(out,std::bit_cast<std::uint64_t>(bond.first.y),8);
+                put(out,std::bit_cast<std::uint64_t>(bond.first.z),8);
+                put(out,bond.axis,1);
+            }
+        }
     }
     put(out,sum(out,out.size()),4);return out;
 }
@@ -106,13 +123,14 @@ std::vector<StoredBody> decode_bodies(const std::vector<std::uint8_t>& data) {
     if(data.size()<13 || data.size()>max_body_snapshot_bytes)throw std::runtime_error("Invalid body snapshot header or size");
     const auto header=std::string(data.begin(),data.begin()+5);
     const bool angular=(header=="VGO02");
-    const bool v4=(header=="VGO04");
+    const bool v5=(header=="VGO05");
+    const bool v4=(header=="VGO04") || v5;
     const bool v3=(header=="VGO03") || v4;
     if(!v3 && !angular && header!="VGO01")throw std::runtime_error("Invalid body snapshot header or size");
     std::size_t end=data.size()-4;std::size_t sum_at=end;auto stored=read(data,sum_at,4);
     if(stored!=sum(data,end))throw std::runtime_error("Body snapshot checksum mismatch");
     std::size_t at=5;auto count=read(data,at,4);if(count>max_stored_bodies)throw std::runtime_error("Too many voxel bodies");
-    std::vector<StoredBody> result;result.reserve(static_cast<std::size_t>(count));std::unordered_set<std::uint64_t> ids;std::size_t total=0;
+    std::vector<StoredBody> result;result.reserve(static_cast<std::size_t>(count));std::unordered_set<std::uint64_t> ids;std::size_t total=0,total_bonds=0;
     for(std::size_t i=0;i<count;++i) {
         auto id=read(data,at,8);
         Vec3 origin{std::bit_cast<std::int64_t>(read(data,at,8)),std::bit_cast<std::int64_t>(read(data,at,8)),std::bit_cast<std::int64_t>(read(data,at,8))};
@@ -162,6 +180,19 @@ std::vector<StoredBody> decode_bodies(const std::vector<std::uint8_t>& data) {
             auto material=static_cast<Voxel>(read(data,at,v4?2:1));cells.push_back({p,material});
         }
         auto body=VoxelBody::restore(origin,cells,offset,velocity);if(!body)throw std::runtime_error("Invalid voxel body geometry or motion");
+        if(v5) {
+            const auto nb=read(data,at,4);
+            if(nb>max_stored_body_bonds-total_bonds || at>end || nb>(end-at)/25)throw std::runtime_error("Invalid body bond count");
+            total_bonds+=static_cast<std::size_t>(nb);
+            std::vector<VoxelBond> bonds;bonds.reserve(static_cast<std::size_t>(nb));
+            for(std::size_t j=0;j<nb;++j) {
+                Vec3 p{std::bit_cast<std::int64_t>(read(data,at,8)),std::bit_cast<std::int64_t>(read(data,at,8)),std::bit_cast<std::int64_t>(read(data,at,8))};
+                const auto axis=read(data,at,1);if(axis>2)throw std::runtime_error("Invalid body bond axis");
+                bonds.push_back({p,static_cast<std::uint8_t>(axis)});
+            }
+            body=body->with_broken_bonds(bonds);
+            if(!body)throw std::runtime_error("Invalid or disconnected body bonds");
+        }
         std::optional<RotationMotion> rotation;
         if(pivot) {
             rotation=RotationMotion::restore(*body,*pivot,angle,stopped,[](Vec3){return false;},250000);

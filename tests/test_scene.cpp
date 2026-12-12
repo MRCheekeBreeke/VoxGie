@@ -69,6 +69,37 @@ int main() {
         {World w;Storage store(path);store.load(w);Scene scene(w,store);
          CHECK((scene.bodies().size()==1)==damage);}
     }
+    // A crack inside a still-connected terrain loop follows it into a moving
+    // body, survives restart and a later 6-DOF edit away from that face.
+    auto carried=dir/"carried-body-damage";fs::create_directories(carried);
+    {std::ofstream meta(carried/"generator.txt");meta<<"flat-8\n";}
+    const auto terrain_crack=*make_voxel_bond({40,15,0},{41,15,0});
+    {
+        World w;Storage store(carried);store.load(w);std::string error;
+        CHECK(store.set(w,{40,9,0},stone,error));
+        for(int y=10;y<=20;++y)for(int x=40;x<=41;++x)CHECK(store.set(w,{x,y,0},oak_wood,error));
+        CHECK(store.set_chunks(w,{},error,{terrain_crack}));
+        Scene scene(w,store);CHECK(scene.break_blocks({40,10,0},0)=="OK 1\n");
+        CHECK(scene.bodies().size()==1);
+        const auto& body=scene.bodies()[0].body;auto origin=body.origin();
+        const auto local=*make_body_bond({40-origin.x,15-origin.y,-origin.z},{41-origin.x,15-origin.y,-origin.z});
+        CHECK(body.broken_bonds().contains(local) && !store.bond_broken(terrain_crack));
+        CHECK(scene.checkpoint(error));
+    }
+    {
+        World w;Storage store(carried);store.load(w);Scene scene(w,store);
+        CHECK(scene.bodies().size()==1 && scene.bodies()[0].body.broken_bonds().size()==1);
+        scene.set_rigid6d_mode(true);
+        const auto id=scene.bodies()[0].id;const auto origin=scene.bodies()[0].body.origin();
+        const auto local=*make_body_bond({40-origin.x,15-origin.y,-origin.z},{41-origin.x,15-origin.y,-origin.z});
+        CHECK(scene.bodies()[0].body.broken_bonds().contains(local));
+        const auto revision=scene.entity_geometry(id)->revision;
+        CHECK(scene.break_entity(id,revision,{40-origin.x,12-origin.y,-origin.z},0)=="OK 1\n");
+        CHECK(std::any_of(scene.bodies().begin(),scene.bodies().end(),[&](const StoredBody& b){return b.body.broken_bonds().contains(local);}));
+        std::string error;CHECK(scene.checkpoint(error));
+    }
+    {World w;Storage store(carried);store.load(w);Scene scene(w,store);
+     CHECK(std::any_of(scene.bodies().begin(),scene.bodies().end(),[](const StoredBody& b){return !b.body.broken_bonds().empty();}));}
     // Release scene: edits do not activate simulation, and old moving bodies,
     // active grains and partial water from earlier worlds stay in place.
     auto frozen=dir/"frozen";fs::create_directories(frozen);
@@ -178,6 +209,26 @@ int main() {
         for(int i=0;i<100;++i)scene.tick(.05,[](Vec3){return false;},true);
         CHECK(scene.bodies().size()==3);std::size_t total=0;for(const auto& b:scene.bodies())total+=b.body.cells().size();CHECK(total==3);
     }
+    // A load failure in one face of a loop is committed even though an
+    // alternate path still holds the body together. On restart the load solver
+    // sees the same crack rather than silently healing it.
+    auto local_load=dir/"body-connected-damage";fs::create_directories(local_load);
+    {
+        World w;Storage s(local_load);s.load(w);std::string error;
+        CHECK(s.set(w,{700,199,0},stone,error));
+        std::vector<BodyCell> cells={{{0,0,0},stone},{{1,0,0},red_lamp},{{0,1,0},stone}};
+        for(int y=1;y<=42;++y)cells.push_back({{1,y,0},stone});
+        auto body=VoxelBody::create({700,200,0},cells);CHECK(body);
+        auto floor=[](Vec3 p){return p==Vec3{700,199,0};};
+        auto plan=plan_static_load(*body,floor,default_voxel_mass_grams,default_bond_strength);
+        CHECK(plan.status==LoadStatus::connected_failure && !plan.failed_bonds.empty());
+        CHECK(s.set_scene(w,{},{{1,*body}},error));
+        Scene scene(w,s);scene.tick(.05,[](Vec3){return false;},true);
+        CHECK(scene.bodies().size()==1 && !scene.bodies()[0].body.broken_bonds().empty());
+        CHECK(scene.checkpoint(error));
+    }
+    {World w;Storage s(local_load);s.load(w);Scene scene(w,s);
+     CHECK(scene.bodies().size()==1 && !scene.bodies()[0].body.broken_bonds().empty());}
     // A landing fracture uses the same atomic journal as static fracture.
     auto impact_recovery=dir/"impact-recovery";fs::create_directories(impact_recovery);
     {

@@ -8,6 +8,29 @@
 #include <unordered_set>
 
 namespace voxgie {
+std::optional<VoxelBond> make_body_bond(Vec3 a,Vec3 b) noexcept {
+    // Guard additions for callers supplying arbitrary untrusted coordinates.
+    if(a.y==b.y && a.z==b.z) {
+        if(a.x!=std::numeric_limits<std::int64_t>::max() && a.x+1==b.x)return VoxelBond{a,0};
+        if(b.x!=std::numeric_limits<std::int64_t>::max() && b.x+1==a.x)return VoxelBond{b,0};
+    }
+    if(a.x==b.x && a.z==b.z) {
+        if(a.y!=std::numeric_limits<std::int64_t>::max() && a.y+1==b.y)return VoxelBond{a,1};
+        if(b.y!=std::numeric_limits<std::int64_t>::max() && b.y+1==a.y)return VoxelBond{b,1};
+    }
+    if(a.x==b.x && a.y==b.y) {
+        if(a.z!=std::numeric_limits<std::int64_t>::max() && a.z+1==b.z)return VoxelBond{a,2};
+        if(b.z!=std::numeric_limits<std::int64_t>::max() && b.z+1==a.z)return VoxelBond{b,2};
+    }
+    return std::nullopt;
+}
+Vec3 body_bond_other(VoxelBond b) noexcept {
+    Vec3 p=b.first;
+    if(b.axis==0 && p.x!=std::numeric_limits<std::int64_t>::max())++p.x;
+    else if(b.axis==1 && p.y!=std::numeric_limits<std::int64_t>::max())++p.y;
+    else if(b.axis==2 && p.z!=std::numeric_limits<std::int64_t>::max())++p.z;
+    return p;
+}
 namespace {
 std::atomic<std::uint64_t> g_next_body_geom_stamp{1};
 std::uint64_t alloc_geom_stamp() noexcept {
@@ -98,7 +121,7 @@ struct FlatVec3StampTable {
     }
 };
 
-std::vector<VoxelBody::Cells> components(const VoxelBody::Cells& cells) {
+std::vector<VoxelBody::Cells> components(const VoxelBody::Cells& cells,const VoxelBody::BondSet* broken=nullptr) {
     if(cells.empty()) return {};
     std::vector<Vec3> order;
     order.reserve(cells.size());
@@ -124,6 +147,7 @@ std::vector<VoxelBody::Cells> components(const VoxelBody::Cells& cells) {
             result.back().emplace(p, static_cast<Voxel>(ps->payload & 0xFFFFu));
             for(auto d:directions) {
                 const Vec3 nb = add(p,d);
+                if(broken && !broken->empty() && broken->contains(*make_body_bond(p,nb)))continue;
                 if(auto* ns = tbl.find(nb); ns && (ns->payload & 0x10000u)==0u) {
                     ns->payload |= 0x10000u;
                     q.push_back(nb);
@@ -241,6 +265,19 @@ std::optional<VoxelBody> VoxelBody::restore(Vec3 origin,const std::vector<BodyCe
     if(offset_y>0)for(const auto& cell:cells)if(!fits(origin,{cell.position.x,cell.position.y+1,cell.position.z}))return std::nullopt;
     body->offset_y_=offset_y;body->velocity_y_=velocity_y;return body;
 }
+std::optional<VoxelBody> VoxelBody::with_broken_bonds(const std::vector<VoxelBond>& bonds) const {
+    if(bonds.size()>cells_.size()*3)return std::nullopt;
+    VoxelBody result=*this;
+    for(const auto bond:bonds) {
+        if(bond.axis>2)return std::nullopt;
+        const Vec3 other=body_bond_other(bond);
+        const auto canonical=make_body_bond(bond.first,other);
+        if(!canonical || *canonical!=bond || !cells_.contains(bond.first) || !cells_.contains(other))return std::nullopt;
+        if(!result.broken_bonds_.insert(bond).second)return std::nullopt;
+    }
+    if(!result.broken_bonds_.empty() && components(result.cells_,&result.broken_bonds_).size()!=1)return std::nullopt;
+    return result;
+}
 std::optional<std::vector<VoxelBody>> VoxelBody::edited(const std::vector<BodyCell>& edits) const {
     if(edits.size()>max_voxels)return std::nullopt;
     auto copy=cells_;
@@ -252,6 +289,32 @@ std::optional<std::vector<VoxelBody>> VoxelBody::edited(const std::vector<BodyCe
     }
     if(copy.size()>max_voxels)return std::nullopt;
     if(copy.empty()) return std::vector<VoxelBody>{};
+    if(!broken_bonds_.empty()) {
+        BondSet remaining;
+        for(const auto bond:broken_bonds_) {
+            const Vec3 other=body_bond_other(bond);
+            // An actual replacement invalidates damage touching that cell.
+            auto changed=[&](Vec3 p) {
+                auto before=cells_.find(p);auto after=copy.find(p);
+                return before==cells_.end() || after==copy.end() || before->second!=after->second;
+            };
+            if(!changed(bond.first) && !changed(other))remaining.insert(bond);
+        }
+        auto parts=components(copy,&remaining);
+        std::vector<VoxelBody> result;result.reserve(parts.size());
+        std::unordered_map<Vec3,std::size_t,Vec3Hash> membership;membership.reserve(copy.size());
+        for(std::size_t i=0;i<parts.size();++i) {
+            VoxelBody body;body.origin_=origin_;body.offset_y_=offset_y_;body.velocity_y_=velocity_y_;
+            body.geometry_stamp_=alloc_geom_stamp();body.cells_=std::move(parts[i]);
+            for(const auto& [p,v]:body.cells_){(void)v;membership.emplace(p,i);}
+            result.push_back(std::move(body));
+        }
+        for(auto bond:remaining) {
+            auto a=membership.find(bond.first),b=membership.find(body_bond_other(bond));
+            if(a!=membership.end() && b!=membership.end() && a->second==b->second)result[a->second].broken_bonds_.insert(bond);
+        }
+        return result;
+    }
     // Fast path when remaining body stays a single connected component (e.g. shedding outer leaves!)
     {
         thread_local FlatVec3StampTable conn_tbl;
@@ -388,20 +451,28 @@ bool VoxelBody::topple(const Blocked& blocked,const std::function<std::uint64_t(
     if(sweep_rotation(*pivot,0,-pivot->sign*pi/2,blocked,max_checks,output?&checked:nullptr)!=RotationCheck::clear)return false;
     auto axis=pivot->axis,sign=pivot->sign;
     auto edge=axis==0?pivot->pivot.x:pivot->pivot.z;auto pivot_y=pivot->pivot.y;
-    Cells rotated;rotated.reserve(cells_.size());
-    for(const auto& [p,v]:cells_) {
+    auto rotate=[&](Vec3 p) {
         auto h=axis==0?p.x:p.z;
         auto next_h=sign>0?edge+(p.y-pivot_y):edge-(p.y-pivot_y+1);
         auto next_y=sign>0?pivot_y-(h-edge+1):pivot_y+(h-edge);
-        Vec3 q=axis==0?Vec3{next_h,next_y,p.z}:Vec3{p.x,next_y,next_h};
+        return axis==0?Vec3{next_h,next_y,p.z}:Vec3{p.x,next_y,next_h};
+    };
+    Cells rotated;rotated.reserve(cells_.size());
+    for(const auto& [p,v]:cells_) {
+        const Vec3 q=rotate(p);
         if(!fits(origin_,q) || !rotated.emplace(q,v).second)return false;
+    }
+    BondSet rotated_bonds;
+    for(const auto bond:broken_bonds_) {
+        auto rotated_face=make_body_bond(rotate(bond.first),rotate(body_bond_other(bond)));
+        if(!rotated_face || !rotated_bonds.insert(*rotated_face).second)return false;
     }
     if(output) {
         RotationSweep sweep;sweep.axis=axis;sweep.sign=sign;
         sweep.pivot=axis==0?Vec3{edge,pivot_y,0}:Vec3{0,pivot_y,edge};
         sweep.cells=std::move(checked);*output=std::move(sweep);
     }
-    cells_=std::move(rotated);geometry_stamp_=alloc_geom_stamp();return true;
+    cells_=std::move(rotated);broken_bonds_=std::move(rotated_bonds);geometry_stamp_=alloc_geom_stamp();return true;
 }
 bool VoxelBody::fall(double dt,const Blocked& blocked,double* impact_speed) {
     if(impact_speed)*impact_speed=0;

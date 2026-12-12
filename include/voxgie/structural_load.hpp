@@ -26,12 +26,14 @@ struct LoadPlan {
     // Nonempty only on split. Each component is sorted and face-connected
     // without the failed bonds, and together they contain every input cell.
     std::vector<std::vector<BodyCell>> components;
+    // Newly failed body-local faces, including failures that do not split it.
+    std::vector<VoxelBond> failed_bonds;
 };
 // Estimate static gravity load along all shortest face-connected paths to
 // support cells. Integer distribution and ordered coordinates make results
 // deterministic. No changes are applied; unsupported, oversized or invalid
-// inputs never return a partial split. Failed bonds which have an alternate
-// route cannot yet persist as damage; connected_failure reports this case.
+// inputs never return a partial split. Previously failed body-local faces are
+// excluded; connected_failure returns newly damaged faces for persistence.
 // The body must be stationary, aligned and have no rotation.
 LoadPlan plan_static_load(const VoxelBody& body,const VoxelBody::Blocked& blocked,
     const std::function<std::uint64_t(Voxel)>& mass,const MaterialStrength& strength,

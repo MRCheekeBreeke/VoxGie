@@ -58,12 +58,16 @@ int main() {
     auto cap2=[](Voxel){return BondStrength{2,2};};auto cap1=[](Voxel){return BondStrength{1,1};};
     CHECK(plan_static_load(*chain,floor,one,cap2).status==LoadStatus::stable); // equality is safe
     CHECK(plan_static_load(*chain,floor,one,cap1).status==LoadStatus::split);
-    // Failure of a single bond in a cycle is detected but cannot be saved as
-    // a disconnected body; report that limitation without fabricating a cut.
+    // Failure of a single bond in a cycle must be returned and reusable, even
+    // though the alternate path keeps the body connected.
     auto loop=VoxelBody::create({0,200,0},{{{0,0,0},stone},{{1,0,0},red_lamp},{{0,1,0},stone},{{1,1,0},stone}});CHECK(loop);
     auto weak_side=[](Voxel v){return v==red_lamp?BondStrength{100000,1000}:BondStrength{10000000,10000000};};
     auto partial=plan_static_load(*loop,floor,default_voxel_mass_grams,weak_side);
-    CHECK(partial.status==LoadStatus::connected_failure && partial.components.empty());
+    CHECK(partial.status==LoadStatus::connected_failure && partial.components.empty() && !partial.failed_bonds.empty());
+    auto damaged_loop=loop->with_broken_bonds(partial.failed_bonds);CHECK(damaged_loop);
+    auto after_damage=plan_static_load(*damaged_loop,floor,default_voxel_mass_grams,weak_side);
+    CHECK(after_damage.status!=LoadStatus::invalid && after_damage.status!=LoadStatus::unsupported);
+    for(const auto b:after_damage.failed_bonds)CHECK(!damaged_loop->broken_bonds().contains(b));
     std::vector<BodyCell> anchored_cells={{{0,0,0},oak_wood},{{0,1,0},oak_wood}};
     auto constant_mass=[](Vec3,Voxel){return std::uint64_t(10);};
     auto capacity=[](Voxel){return BondStrength{15,15};};

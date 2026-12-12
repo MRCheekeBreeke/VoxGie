@@ -166,6 +166,15 @@ int main() {
     auto tipping=make_beam();CHECK(tipping && tipping->topple(support,mass));CHECK(tipping->cells().size()==6);
     for(int x=0;x<6;++x)CHECK(tipping->cells().at({1,-x,0})==(x==5?oak_leaves:oak_wood));
     std::vector<BodyCell> rotated;for(auto [p,v]:tipping->cells())rotated.push_back({p,v});CHECK(VoxelBody::create(tipping->origin(),rotated));
+    // Quarter turns rotate local damaged faces together with the geometry.
+    std::vector<BodyCell> cracked_beam;
+    for(int x=0;x<6;++x){cracked_beam.push_back({{x,0,0},oak_wood});cracked_beam.push_back({{x,1,0},oak_wood});}
+    auto uncracked=VoxelBody::create({0,200,0},cracked_beam);CHECK(uncracked);
+    auto original_face=*make_body_bond({2,0,0},{3,0,0});
+    auto with_crack=uncracked->with_broken_bonds({original_face});CHECK(with_crack);
+    CHECK(with_crack->topple(support,mass));
+    auto turned_face=*make_body_bond({1,-2,0},{1,-3,0});
+    CHECK(with_crack->broken_bonds().size()==1 && with_crack->broken_bonds().contains(turned_face));
     // A future animated turn can reserve the exact same conservative cells
     // which were collision-checked. Planning on a copy leaves the source intact.
     RotationSweep sweep;auto plan=make_beam();CHECK(plan);

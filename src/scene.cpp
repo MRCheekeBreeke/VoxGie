@@ -81,6 +81,25 @@ auto terrain_damage_query(const Storage& storage,const World& world,const Read& 
         return read(bond.first)==world.get(bond.first) && read(other)==world.get(other);
     };
 }
+// Capture local face damage before the detached terrain cells are removed.
+template<class Query>
+std::optional<VoxelBody> inherit_terrain_damage(const VoxelBody& body,const Query& damaged) {
+    std::vector<VoxelBond> bonds;
+    const Vec3 o=body.origin();
+    constexpr std::array<Vec3,3> positive={Vec3{1,0,0},Vec3{0,1,0},Vec3{0,0,1}};
+    for(const auto& [p,v]:body.cells()) {
+        (void)v;
+        const Vec3 wp{o.x+p.x,o.y+p.y,o.z+p.z};
+        for(const Vec3 d:positive) {
+            const Vec3 q{p.x+d.x,p.y+d.y,p.z+d.z};
+            if(!body.cells().contains(q))continue;
+            const Vec3 wq{o.x+q.x,o.y+q.y,o.z+q.z};
+            const auto face=make_voxel_bond(wp,wq);
+            if(face && damaged(*face))bonds.push_back(*make_body_bond(p,q));
+        }
+    }
+    return body.with_broken_bonds(bonds);
+}
 template<class Query> auto intact_faces(const Query& damaged) {
     return [&damaged](Vec3 a,Vec3 b) {
         const auto bond=make_voxel_bond(a,b);
@@ -293,16 +312,27 @@ std::optional<VoxelBody> try_commit_quarter_turn(const VoxelBody& body,const Rot
     const Vec3 orig=body.origin();
     std::vector<BodyCell> rotated;
     rotated.reserve(body.cells().size());
-    for(const auto& [p,v]:body.cells()) {
+    auto rotate=[&](Vec3 p) {
         const auto h=(axis==0)?p.x:p.z;
         const auto next_h=(sign>0)?(edge+(p.y-pivot_y)):(edge-(p.y-pivot_y+1));
         const auto next_y=(sign>0)?(pivot_y-(h-edge+1)):(pivot_y+(h-edge));
-        const Vec3 q=(axis==0)?Vec3{next_h,next_y,p.z}:Vec3{p.x,next_y,next_h};
+        return (axis==0)?Vec3{next_h,next_y,p.z}:Vec3{p.x,next_y,next_h};
+    };
+    for(const auto& [p,v]:body.cells()) {
+        const Vec3 q=rotate(p);
         const Vec3 w{orig.x+q.x,orig.y+q.y,orig.z+q.z};
         if(!valid_voxel_position(w) || blocked(w))return std::nullopt;
         rotated.push_back({q,v});
     }
-    return VoxelBody::create(orig,rotated);
+    auto result=VoxelBody::create(orig,rotated);
+    if(!result)return std::nullopt;
+    std::vector<VoxelBond> bonds;
+    for(const auto bond:body.broken_bonds()) {
+        const auto transformed=make_body_bond(rotate(bond.first),rotate(body_bond_other(bond)));
+        if(!transformed)return std::nullopt;
+        bonds.push_back(*transformed);
+    }
+    return result->with_broken_bonds(bonds);
 }
 Vec3 world_pos(const VoxelBody& b,Vec3 p,bool display) {
     auto o=b.origin();return {o.x+p.x,o.y+p.y+(display && b.offset_y()>=0.5?1:0),o.z+p.z};
@@ -535,7 +565,12 @@ void Scene::upgrade_bodies_to_rigid6d() {
         // Reset legacy offset/velocity on VoxelBody now that 6-DOF state owns kinematics
         std::vector<BodyCell> raw_cells;raw_cells.reserve(b.body.cells().size());
         for(const auto& [lp,lv]:b.body.cells())raw_cells.push_back({lp,lv});
-        if(auto clean=VoxelBody::create(orig,raw_cells))b.body=std::move(*clean);
+        if(auto clean=VoxelBody::create(orig,raw_cells)) {
+            std::vector<VoxelBond> bonds(b.body.broken_bonds().begin(),b.body.broken_bonds().end());
+            clean=clean->with_broken_bonds(bonds);
+            if(!clean)throw std::runtime_error("Invalid body damage during 6-DOF upgrade");
+            b.body=std::move(*clean);
+        }
         b.rigid6d=st;
         occupancy_cache_.erase(b.id);
         upgraded=true;
@@ -889,6 +924,10 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
             return true;
         }
         if(next.size()>=body_limit || next_id==std::numeric_limits<std::uint64_t>::max())return false;
+        if(storage_.broken_bonds().size() || !pending_bonds.empty()) {
+            body=inherit_terrain_damage(*body,damaged);
+            if(!body)return false;
+        }
         for(auto p:comp_cells)write(p,air);
         if(physics_enabled_ && rigid6d_mode_) {
             RigidState6D st=make_initial_rigid6d(*body,&centre);
@@ -1581,6 +1620,10 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                                 }
                                 return true;
                             }
+                            if(storage_.broken_bonds().size() || !w_pending_bonds.empty()) {
+                                nbody=inherit_terrain_damage(*nbody,w_damaged);
+                                if(!nbody)return false;
+                            }
                             for(auto p:comp_cells)w_write(p,air);
                             RigidState6D nst=make_initial_rigid6d(*nbody,&epicentre);
                             const MassProps6D nmp=MassProps6D::compute(nbody->cells());
@@ -1654,8 +1697,8 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                                 if(comp.status==StructureStatus::detached && !comp.cells.empty()) {
                                     std::vector<Vec3> full=comp.cells;
                                     if(!s_fol)attach_foliage_w(full,extracted_w);
-                                    for(auto p:full)extracted_w.insert(p);
-                                    spawn_struck_component(full);
+                                    if(spawn_struck_component(full))
+                                        for(auto p:full)extracted_w.insert(p);
                                     continue;
                                 }
                                 if(!hit_intact_continent && !exam.empty() && exam.size()<=3072) {
@@ -1704,7 +1747,8 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                                                     const Vec3 wp{seed.x+bc.position.x,seed.y+bc.position.y,seed.z+bc.position.z};
                                                     wc.push_back(wp);extracted_w.insert(wp);
                                                 }
-                                                spawn_struck_component(wc);
+                                                if(!spawn_struck_component(wc))
+                                                    for(auto p:wc)extracted_w.erase(p);
                                             }
                                             continue;
                                         }
@@ -1762,11 +1806,12 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                                     if(wcomp.status==StructureStatus::detached && !wcomp.cells.empty()) {
                                         std::vector<Vec3> full=wcomp.cells;
                                         attach_foliage_w(full,extracted_w);
-                                        for(const Vec3 fp:full)extracted_w.insert(fp);
-                                        // Earlier canopy checks may have used this wood as support.
-                                        ver_leaf_w.clear();
-                                        spawn_struck_component(full);
-                                        for(const Vec3 fp:full)push_nb_w(fp);
+                                        if(spawn_struck_component(full)) {
+                                            for(const Vec3 fp:full)extracted_w.insert(fp);
+                                            // Earlier canopy checks may have used this wood as support.
+                                            ver_leaf_w.clear();
+                                            for(const Vec3 fp:full)push_nb_w(fp);
+                                        }
                                     } else {
                                         ver_wood_w.insert(wex.begin(),wex.end());
                                     }
@@ -2344,6 +2389,7 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                     for(const std::size_t idx:candidates) {
                         if(baked_ids.size()>=max_bake)break;
                         const auto& b=bodies_[idx];
+                        if(!b.body.broken_bonds().empty())continue;
                         auto cells=exact_grid_cells_6d(b.body.cells(),*b.rigid6d);
                         if(!cells)continue;
                         const auto& own_occ=body_occupancy(b);
@@ -2496,6 +2542,10 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                 continue;
             }
             if(next_bodies.size()>=body_limit || next_id==std::numeric_limits<std::uint64_t>::max())continue;
+            if(storage_.broken_bonds().size() || !imp_pending_bonds.empty()) {
+                part_body=inherit_terrain_damage(*part_body,imp_damaged);
+                if(!part_body)continue;
+            }
             for(auto p:component.cells){write_imp(p,air);extracted.insert(p);}
             next_bodies.push_back({next_id++,std::move(*part_body)});
         }
@@ -2708,6 +2758,10 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                     for(const auto& [lp,lv]:b.body.cells())shifted.push_back({lp,lv});
                     const Vec3 new_orig{b.body.origin().x,b.body.origin().y-1,b.body.origin().z};
                     auto moved_body=VoxelBody::create(new_orig,shifted);
+                    if(moved_body && !b.body.broken_bonds().empty()) {
+                        std::vector<VoxelBond> bonds(b.body.broken_bonds().begin(),b.body.broken_bonds().end());
+                        moved_body=moved_body->with_broken_bonds(bonds);
+                    }
                     if(!moved_body) {hit_ground=true;break;}
                     auto moved_rot=RotationMotion::restore(*moved_body,b.rotation->pivot(),b.rotation->angle(),false,[](Vec3){return false;},250000);
                     if(!moved_rot) {hit_ground=true;break;}
@@ -2796,6 +2850,9 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                         std::vector<BodyCell> keep_cells;keep_cells.reserve(bit->body.cells().size());
                         for(auto [lp,lv]:bit->body.cells())keep_cells.push_back({lp,lv});
                         if(auto cont=VoxelBody::restore(bit->body.origin(),keep_cells,bit->body.offset_y(),-imp_v*0.55)) {
+                            std::vector<VoxelBond> bonds(bit->body.broken_bonds().begin(),bit->body.broken_bonds().end());
+                            cont=cont->with_broken_bonds(bonds);
+                            if(!cont)throw std::runtime_error("Invalid body damage after impact");
                             bit->body=std::move(*cont);
                         }
                         pending_impacts_.erase(active_id);
@@ -2836,22 +2893,44 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
         const auto factor=has_impact?impact->second:1000u;
         auto effective_mass=[factor](Voxel v){return default_voxel_mass_grams(v)*factor/1000;};
         auto plan=plan_static_load(b.body,blocked,effective_mass,default_bond_strength);
+        if(plan.status==LoadStatus::connected_failure && !plan.failed_bonds.empty()) {
+            auto damaged=b.body.with_broken_bonds(plan.failed_bonds);
+            if(!damaged)throw std::runtime_error("Invalid connected body damage");
+            auto next=bodies_;
+            next[n].body=std::move(*damaged);
+            std::string error;
+            if(!storage_.set_scene(world_,{},next,error))throw std::runtime_error("Body damage transaction failed: "+error);
+            bodies_=std::move(next);dirty_=false;pending_impacts_.erase(bodies_[n].id);
+            return true;
+        }
         if(plan.status==LoadStatus::split && plan.components.size()<=body_limit-(bodies_.size()-1) &&
            plan.components.size()-1<=std::numeric_limits<std::uint64_t>::max()-next_id_) {
             std::vector<StoredBody> next;next.reserve(bodies_.size()-1+plan.components.size());
             for(const auto& other:bodies_)if(other.id!=b.id)next.push_back(other);
             auto new_id=next_id_;bool first=true;
-            for(const auto& part:plan.components) {
-                auto body=VoxelBody::restore(b.body.origin(),part,b.body.offset_y(),b.body.velocity_y());
+            std::unordered_map<Vec3,std::size_t,Vec3Hash> owner;
+            for(std::size_t i=0;i<plan.components.size();++i)
+                for(const auto& cell:plan.components[i])owner.emplace(cell.position,i);
+            std::vector<std::vector<VoxelBond>> part_bonds(plan.components.size());
+            auto keep_bond=[&](VoxelBond bond) {
+                const auto a=owner.find(bond.first),z=owner.find(body_bond_other(bond));
+                if(a!=owner.end() && z!=owner.end() && a->second==z->second)part_bonds[a->second].push_back(bond);
+            };
+            for(const auto bond:b.body.broken_bonds())keep_bond(bond);
+            for(const auto bond:plan.failed_bonds)keep_bond(bond);
+            for(std::size_t i=0;i<plan.components.size();++i) {
+                auto body=VoxelBody::restore(b.body.origin(),plan.components[i],b.body.offset_y(),b.body.velocity_y());
                 if(!body)throw std::runtime_error("Invalid load fragment");
+                body=body->with_broken_bonds(part_bonds[i]);
+                if(!body)throw std::runtime_error("Invalid load fragment bonds");
                 next.push_back({first?b.id:new_id++,std::move(*body)});first=false;
             }
             std::string error;if(!storage_.set_scene(world_,{},next,error))throw std::runtime_error("Load fracture transaction failed: "+error);
             bodies_=std::move(next);next_id_=new_id;dirty_=false;refresh_entities();refresh_view();
             next_topple_.clear();next_load_check_.clear();return true;
         }
-        // If capacity is exhausted, keep the impact and retry later. Invalid,
-        // over-budget or still-connected plans cannot currently be applied.
+        // If capacity is exhausted, keep the impact and retry later. Invalid
+        // or over-budget plans cannot be applied.
         if(plan.status!=LoadStatus::split)pending_impacts_.erase(b.id);
         break;
     }
@@ -3120,6 +3199,10 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                 }
                 return true;
             }
+            if(storage_.broken_bonds().size() || !st_pending_bonds.empty()) {
+                nbody=inherit_terrain_damage(*nbody,st_damaged);
+                if(!nbody)return false;
+            }
             for(auto p:comp_cells)st_write(p,air);
             RigidState6D st=make_initial_rigid6d(*nbody,&ref_pt);
             next_bodies.push_back({next_id++,std::move(*nbody),std::nullopt,st});
@@ -3200,8 +3283,8 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                         }
                     }
                 }
-                for(auto p:full_st)st_extracted.insert(p);
-                emit_st_comp(full_st,seed);
+                if(emit_st_comp(full_st,seed))
+                    for(auto p:full_st)st_extracted.insert(p);
                 continue;
             }
             // Local cantilever/overhang window around `seed`: massive walls/floors outside the window
@@ -3264,7 +3347,8 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                             const Vec3 wp{seed.x+bc.position.x,seed.y+bc.position.y,seed.z+bc.position.z};
                             wc.push_back(wp);st_extracted.insert(wp);
                         }
-                        emit_st_comp(wc,seed);
+                        if(!emit_st_comp(wc,seed))
+                            for(auto p:wc)st_extracted.erase(p);
                     }
                     continue;
                 }

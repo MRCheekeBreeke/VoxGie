@@ -5,6 +5,7 @@
 #include <functional>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace voxgie {
@@ -27,6 +28,10 @@ StructureComponent find_structure(Vec3 seed,const StructureQuery& query,std::siz
 // Prototype separate voxel object, with body-local coordinates and translation.
 // The scene supplies body/body collisions and network views.
 struct BodyCell { Vec3 position; Voxel material; };
+// Canonical face key in body-local coordinates. Unlike terrain bonds, local
+// coordinates can lie outside the world's absolute coordinate bounds.
+std::optional<VoxelBond> make_body_bond(Vec3 a,Vec3 b) noexcept;
+Vec3 body_bond_other(VoxelBond bond) noexcept;
 // Conservative grid cells touched by the entire 90-degree turn, in world
 // coordinates. Axis is 0 for X/Y or 2 for Z/Y; sign is the horizontal fall
 // direction. Pivot uses body-local coordinates on the selected plane. This is
@@ -48,12 +53,17 @@ public:
     static constexpr std::size_t max_rotating_voxels=32768;
     static constexpr double fall_gravity=98.0,fall_terminal_speed=100.0; // voxels / s² and voxels / s
     using Cells=std::unordered_map<Vec3,Voxel,Vec3Hash>;
+    using BondSet=std::unordered_set<VoxelBond,VoxelBondHash>;
     using Blocked=std::function<bool(Vec3)>;
     // Input must form one face-connected component, without duplicate or air cells.
     static std::optional<VoxelBody> create(Vec3 origin,const std::vector<BodyCell>& cells);
     // Rebuild a previously saved state; rejects invalid positions, offsets and velocities.
     static std::optional<VoxelBody> restore(Vec3 origin,const std::vector<BodyCell>& cells,double offset_y,double velocity_y);
     const Cells& cells() const noexcept {return cells_;}
+    const BondSet& broken_bonds() const noexcept {return broken_bonds_;}
+    // Validate local face keys and keep only a single connected body. Use an
+    // edit/split first if the proposed fractures separate the geometry.
+    std::optional<VoxelBody> with_broken_bonds(const std::vector<VoxelBond>& bonds) const;
     std::uint64_t geometry_stamp() const noexcept {return geometry_stamp_;}
     Vec3 origin() const noexcept {return origin_;}
     double offset_y() const noexcept {return offset_y_;}
@@ -91,5 +101,6 @@ private:
     double offset_y_=0,velocity_y_=0;
     std::uint64_t geometry_stamp_=0;
     Cells cells_;
+    BondSet broken_bonds_;
 };
 }

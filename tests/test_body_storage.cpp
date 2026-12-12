@@ -52,7 +52,68 @@ int main() {
     bool mismatch=false;try{(void)encode_bodies({{3,*second,*motion}});}catch(const std::exception&){mismatch=true;}CHECK(mismatch);
     CHECK(!RotationMotion::restore(*bar,{0,1,{1,0,0}},.5,false,[](Vec3){return false;},100000));
 
+    // Body-local fractures survive serialization, edits and motion. A single
+    // crack in a loop leaves it connected, but removing the other path splits.
+    auto loop=VoxelBody::create({15,180,0},{{{0,0,0},stone},{{1,0,0},oak_wood},{{0,1,0},stone},{{1,1,0},oak_wood}});CHECK(loop);
+    auto crack=*make_body_bond({0,0,0},{1,0,0});
+    auto cracked=loop->with_broken_bonds({crack});CHECK(cracked && cracked->broken_bonds().contains(crack));
+    CHECK(!loop->with_broken_bonds({crack,crack}));
+    CHECK(!loop->with_broken_bonds({VoxelBond{{0,0,0},3}}));
+    CHECK(!loop->with_broken_bonds({VoxelBond{{20,0,0},0}}));
+    CHECK(!loop->with_broken_bonds({crack,*make_body_bond({0,0,0},{0,1,0})}));
+    auto split=cracked->edited({{{0,1,0},air}});CHECK(split && split->size()==2);
+    CHECK((*split)[0].cells().size()+(*split)[1].cells().size()==3);
+    auto kept=cracked->edited({{{1,1,0},stone}});CHECK(kept && kept->size()==1 && (*kept)[0].broken_bonds().contains(crack));
+    auto replaced=cracked->edited({{{1,0,0},stone}});CHECK(replaced && replaced->size()==1 && (*replaced)[0].broken_bonds().empty());
+    RigidState6D st{};st.com_pos={15.7,180.5,0.5};st.local_com={0.5,0.5,0.5};st.orient=Quatd::from_axis_angle({0,0,1},.3);
+    // Body-local coordinates may exceed world limits while origin + local is
+    // valid. Their bonds must not use terrain-coordinate validation.
+    {
+        const std::int64_t base=coordinate_limit+10;
+        auto wide=VoxelBody::create({-coordinate_limit,180,0},{{{base,0,0},stone},{{base+1,0,0},stone},{{base,1,0},stone},{{base+1,1,0},stone}});CHECK(wide);
+        const auto face=*make_body_bond({base,0,0},{base+1,0,0});
+        CHECK(!make_voxel_bond({base,0,0},{base+1,0,0}));
+        auto wide_crack=wide->with_broken_bonds({face});CHECK(wide_crack);
+        auto saved=decode_bodies(encode_bodies({{9,*wide_crack}}));
+        CHECK(saved.size()==1 && saved[0].body.broken_bonds().contains(face));
+    }
+    auto v5=encode_bodies({{5,*cracked,std::nullopt,st},{8,*second}});
+    CHECK(std::string(v5.begin(),v5.begin()+5)=="VGO05");
+    auto v5_round=decode_bodies(v5);CHECK(v5_round.size()==2 && v5_round[0].rigid6d);
+    CHECK(v5_round[0].body.broken_bonds()==cracked->broken_bonds());
+    CHECK(v5_round[0].body.cells()==cracked->cells());
+    CHECK(encode_bodies(v5_round)==v5);
+    auto corrupt_bond=v5; // first body's last face axis follows its 4 cell records
+    constexpr std::size_t v5_first_axis=9+8+24+16+4+1+137+4*26+4+24;
+    CHECK(v5_first_axis<v5.size()-4);corrupt_bond[v5_first_axis]=3;checksum(corrupt_bond);CHECK(rejected(corrupt_bond));
+
     auto dir=fs::temp_directory_path()/("voxgie-bodies-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));fs::create_directories(dir);
+    auto damage_dir=dir/"local-damage";fs::create_directories(damage_dir);
+    {
+        World w;Storage store(damage_dir);store.load(w);std::string error;
+        CHECK(store.set_scene(w,{},{{5,*cracked,std::nullopt,st}},error));
+        std::ifstream in(damage_dir/"generator.txt");std::string marker;in>>marker;
+        CHECK(marker.ends_with("+bodybonds-1"));
+    }
+    {World w;Storage store(damage_dir);store.load(w);auto saved=store.load_bodies();
+     CHECK(saved.size()==1 && saved[0].rigid6d && saved[0].body.broken_bonds().contains(crack));}
+    // A missing damage format marker is never silently accepted.
+    {std::ofstream meta(damage_dir/"generator.txt",std::ios::trunc);meta<<"biomes-7+objects-1+rigid6d-1+voxels16-1\n";}
+    bool marker_rejected=false;try {World w;Storage store(damage_dir);store.load(w);}catch(const std::exception&){marker_rejected=true;}
+    CHECK(marker_rejected);
+    // VGO05 is part of the same crash-recoverable transaction as terrain.
+    auto damage_recovery=dir/"damage-recovery";fs::create_directories(damage_recovery);
+    {
+        World w;Storage store(damage_recovery);store.load(w);std::string error;
+        CHECK(store.set_scene(w,{},{{5,*loop}},error));
+        fs::remove(damage_recovery/"bodies.vgo");fs::create_directory(damage_recovery/"bodies.vgo");
+        auto a=address_of({100,190,0});auto ch=w.chunk(a.chunk);ch[index(a.x,a.y,a.z)]=stone;
+        CHECK(!store.set_scene(w,{{a.chunk,ch}},{{5,*cracked,std::nullopt,st}},error));
+        CHECK(store.poisoned() && fs::exists(damage_recovery/".transaction.vgj"));
+    }
+    fs::remove(damage_recovery/"bodies.vgo");
+    {World w;Storage store(damage_recovery);store.load(w);auto saved=store.load_bodies();
+     CHECK(w.get({100,190,0})==stone && saved.size()==1 && saved[0].rigid6d && saved[0].body.broken_bonds().contains(crack));}
     const Vec3 a{0,10,0},b{1,10,0};
     auto initial=VoxelBody::create({15,160,0},{{{0,0,0},oak_bark},{{1,0,0},oak_wood}});CHECK(initial);
     {

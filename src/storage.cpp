@@ -330,12 +330,14 @@ void Storage::load(World& world) {
     if(poisoned_)throw std::runtime_error("Storage recovery requires a new Storage instance");
     deferred_disk_chunks_.clear();
     deferred_body_snapshot_.reset();deferred_bond_snapshot_.reset();broken_bonds_=BrokenBonds{};
-    body_format_=false;grain_format_=false;water_format_=false;rotation_format_=false;rigid6d_format_=false;voxels16_format_=false;bond_format_=false;
+    body_format_=false;grain_format_=false;water_format_=false;rotation_format_=false;rigid6d_format_=false;voxels16_format_=false;bond_format_=false;body_bond_format_=false;
     // Pin generator before reading chunks. Worlds predating metadata keep legacy terrain.
     auto metadata=directory_/"generator.txt";
     if(std::filesystem::exists(metadata)) {
         std::ifstream input(metadata); std::string version,extra;
         if(!(input>>version) || (input>>extra)) throw std::runtime_error("Invalid generator metadata");
+        constexpr std::string_view body_bond_suffix="+bodybonds-1";
+        if(version.ends_with(body_bond_suffix)) {body_bond_format_=true;version.resize(version.size()-body_bond_suffix.size());}
         constexpr std::string_view bond_suffix="+bonds-1";
         if(version.ends_with(bond_suffix)) {bond_format_=true;version.resize(version.size()-bond_suffix.size());}
         constexpr std::string_view voxels16_suffix="+voxels16-1";
@@ -351,6 +353,7 @@ void Storage::load(World& world) {
         constexpr std::string_view suffix="+objects-1";
         if(version.ends_with(suffix)) {body_format_=true;version.resize(version.size()-suffix.size());}
         if(water_format_ && !grain_format_)throw std::runtime_error("Water format without grain marker");
+        if(body_bond_format_ && !body_format_)throw std::runtime_error("Body bond format without body marker");
         if((rotation_format_ || rigid6d_format_) && !body_format_)throw std::runtime_error("Rotation format without body marker");
         if(grain_format_ && !body_format_)throw std::runtime_error("Grain format without body marker");
         if(const auto tv = parse_terrain_version_tag(version)) world.set_terrain_version(*tv);
@@ -452,6 +455,7 @@ std::vector<StoredBody> Storage::load_bodies() const {
     if(!rotation_format_ && data.size()>=5 && data[4]=='2')throw std::runtime_error("Rotation snapshot without world format marker");
     if(!rigid6d_format_ && data.size()>=5 && data[4]=='3')throw std::runtime_error("6-DOF snapshot without world format marker");
     if(data.size()>=5 && data[4]=='4' && (!rigid6d_format_ || !voxels16_format_))throw std::runtime_error("Wide body snapshot without world format marker");
+    if(data.size()>=5 && data[4]=='5' && (!body_bond_format_ || !rigid6d_format_ || !voxels16_format_))throw std::runtime_error("Body damage snapshot without world format marker");
     return decode_bodies(data);
 }
 void Storage::recover(World& world) {
@@ -463,6 +467,8 @@ void Storage::recover(World& world) {
     if(!water_format_)for(const auto& [c,chunk]:tx.chunks) { (void)c;if(std::any_of(chunk.begin(),chunk.end(),is_water))throw std::runtime_error("Water transaction without world format marker"); }
     if(!grain_format_)for(const auto& [c,chunk]:tx.chunks) { (void)c;if(std::any_of(chunk.begin(),chunk.end(),is_grain))throw std::runtime_error("Grain transaction without world format marker"); }
     if(tx.bodies && !body_format_)throw std::runtime_error("Body transaction without world format marker");
+    if(tx.bodies && tx.bodies->size()>=5 && (*tx.bodies)[4]=='5' &&
+       (!body_bond_format_ || !rigid6d_format_ || !voxels16_format_))throw std::runtime_error("Body damage transaction without world format marker");
     if(tx.bonds && !bond_format_)throw std::runtime_error("Bond transaction without world format marker");
     // Even a legacy journal without a bond section must not replay chunks
     // that make an existing damage snapshot invalid. A new journal may have
@@ -528,6 +534,7 @@ void Storage::write_format_metadata() {
     if(rigid6d_format_)text+="+rigid6d-1";
     if(voxels16_format_)text+="+voxels16-1";
     if(bond_format_)text+="+bonds-1";
+    if(body_bond_format_)text+="+bodybonds-1";
     text+="\n";
     std::vector<std::uint8_t> bytes(text.begin(),text.end());
     bool published=false;
@@ -579,6 +586,13 @@ void Storage::pin_bond_format() {
     bond_format_=true;
     try {write_format_metadata();}
     catch(...) {bond_format_=false;throw;}
+}
+void Storage::pin_body_bond_format() {
+    if(body_bond_format_)return;
+    pin_body_format();
+    body_bond_format_=true;
+    try {write_format_metadata();}
+    catch(...) {body_bond_format_=false;throw;}
 }
 bool Storage::prepare_bonds(const World& world,const std::vector<std::pair<Vec3,Chunk>>& chunks,
                             const std::vector<VoxelBond>& added,std::optional<BrokenBonds>& candidate,std::string& error) const {
@@ -701,8 +715,9 @@ bool Storage::stage_fast_impl(World& world,const std::vector<std::pair<Vec3,Chun
         if(has_grains)pin_grain_format();
         if(has_water)pin_water_format();
         if(body_snapshot && body_snapshot->size()>=5 && (*body_snapshot)[4]=='2')pin_rotation_format();
-        if(body_snapshot && body_snapshot->size()>=5 && ((*body_snapshot)[4]=='3' || (*body_snapshot)[4]=='4'))pin_rigid6d_format();
-        if(has_wide || (body_snapshot && body_snapshot->size()>=5 && (*body_snapshot)[4]=='4'))pin_voxels16_format();
+        if(body_snapshot && body_snapshot->size()>=5 && (*body_snapshot)[4]=='5')pin_body_bond_format();
+        if(body_snapshot && body_snapshot->size()>=5 && ((*body_snapshot)[4]=='3' || (*body_snapshot)[4]=='4' || (*body_snapshot)[4]=='5'))pin_rigid6d_format();
+        if(has_wide || (body_snapshot && body_snapshot->size()>=5 && ((*body_snapshot)[4]=='4' || (*body_snapshot)[4]=='5')))pin_voxels16_format();
     } catch(const std::exception& e) {
         std::cerr<<"Metadata pin failed: "<<e.what()<<'\n';error="storage";return false;
     }
@@ -789,8 +804,9 @@ bool Storage::commit(World& world,const std::vector<std::pair<Vec3,Chunk>>& inpu
             if(fb_grains)pin_grain_format();
             if(fb_water)pin_water_format();
             if(fb_snap && fb_snap->size()>=5 && (*fb_snap)[4]=='2')pin_rotation_format();
-            if(fb_snap && fb_snap->size()>=5 && ((*fb_snap)[4]=='3' || (*fb_snap)[4]=='4'))pin_rigid6d_format();
-            if(fb_wide || (fb_snap && fb_snap->size()>=5 && (*fb_snap)[4]=='4'))pin_voxels16_format();
+            if(fb_snap && fb_snap->size()>=5 && (*fb_snap)[4]=='5')pin_body_bond_format();
+            if(fb_snap && fb_snap->size()>=5 && ((*fb_snap)[4]=='3' || (*fb_snap)[4]=='4' || (*fb_snap)[4]=='5'))pin_rigid6d_format();
+            if(fb_wide || (fb_snap && fb_snap->size()>=5 && ((*fb_snap)[4]=='4' || (*fb_snap)[4]=='5')))pin_voxels16_format();
             auto journal=encode_transaction(flush_batch,fb_snap,fb_bonds);publish_file(directory_,transaction_name,journal,false,fb_pub,!fast_io_);poisoned_=true;
             for(const auto& [dc,dchunk]:flush_batch) if(!write_chunk(world,dc,dchunk,error,true))throw std::runtime_error("Chunk write failed: "+error);
             if(fb_snap) {bool op=false;publish_file(directory_,bodies_name,*fb_snap,true,op,!fast_io_);}
@@ -837,8 +853,9 @@ bool Storage::commit(World& world,const std::vector<std::pair<Vec3,Chunk>>& inpu
         if(has_grains)pin_grain_format();
         if(has_water)pin_water_format();
         if(eff_body && eff_body->size()>=5 && (*eff_body)[4]=='2')pin_rotation_format();
-        if(eff_body && eff_body->size()>=5 && ((*eff_body)[4]=='3' || (*eff_body)[4]=='4'))pin_rigid6d_format();
-        if(has_wide || (eff_body && eff_body->size()>=5 && (*eff_body)[4]=='4'))pin_voxels16_format();
+        if(eff_body && eff_body->size()>=5 && (*eff_body)[4]=='5')pin_body_bond_format();
+        if(eff_body && eff_body->size()>=5 && ((*eff_body)[4]=='3' || (*eff_body)[4]=='4' || (*eff_body)[4]=='5'))pin_rigid6d_format();
+        if(has_wide || (eff_body && eff_body->size()>=5 && ((*eff_body)[4]=='4' || (*eff_body)[4]=='5')))pin_voxels16_format();
         auto journal=encode_transaction(updates,eff_body,eff_bonds);publish_file(directory_,transaction_name,journal,false,published,!fast_io_);poisoned_=true;
         for(const auto& [c,chunk]:updates) if(!write_chunk(world,c,chunk,error,force_disk_set.contains(c)))throw std::runtime_error("Chunk write failed: "+error);
         if(eff_body) {bool object_published=false;publish_file(directory_,bodies_name,*eff_body,true,object_published,!fast_io_);}

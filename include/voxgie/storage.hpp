@@ -59,6 +59,7 @@ private:
     bool rigid6d_format_=false;
     bool voxels16_format_=false;
     bool bond_format_=false;
+    bool body_bond_format_=false;
     BrokenBonds broken_bonds_;
     std::unordered_map<Vec3,Chunk,Vec3Hash> deferred_disk_chunks_;
     std::optional<std::vector<std::uint8_t>> deferred_body_snapshot_;
@@ -76,6 +77,7 @@ private:
     void pin_rigid6d_format();
     void pin_voxels16_format();
     void pin_bond_format();
+    void pin_body_bond_format();
     bool commit(World& world,const std::vector<std::pair<Vec3,Chunk>>& chunks,const std::vector<std::uint8_t>* body_snapshot,std::string& error,const std::vector<VoxelBond>& new_bonds={});
 #ifdef _WIN32
     void* lock_handle_ = nullptr;
