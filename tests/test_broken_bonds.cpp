@@ -55,6 +55,21 @@ int main() {
     // Two identical records with a valid checksum are still rejected.
     bad=encoded;std::copy_n(bad.begin()+9,25,bad.begin()+34);replace_checksum(bad);CHECK(invalid(bad));
     CHECK(decode_broken_bonds(encode_broken_bonds(BrokenBonds{})).size()==0);
+    // The global bound is enforced without losing the existing set. Duplicate
+    // insertions still succeed at capacity; deleting one face makes room again.
+    {
+        BrokenBonds full;
+        for(std::size_t i=0;i<max_broken_bonds;++i)
+            CHECK(full.insert({{static_cast<std::int64_t>(i),500,0},0}));
+        CHECK(full.size()==max_broken_bonds);
+        const VoxelBond extra{{static_cast<std::int64_t>(max_broken_bonds),500,0},0};
+        CHECK(!full.insert(extra) && full.size()==max_broken_bonds);
+        CHECK(full.insert({{0,500,0},0}));
+        const auto snapshot=encode_broken_bonds(full);
+        CHECK(snapshot.size()==max_bond_snapshot_bytes);
+        {auto copy=decode_broken_bonds(snapshot);CHECK(copy.size()==max_broken_bonds && copy.contains({{0,500,0},0}));}
+        CHECK(full.erase({{0,500,0},0}) && full.insert(extra) && full.size()==max_broken_bonds);
+    }
     namespace fs=std::filesystem;
     const auto base=fs::temp_directory_path()/("voxgie-bonds-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::create_directories(base);
