@@ -6,7 +6,7 @@
 #include <string>
 using namespace voxgie;
 int main(int argc,char** argv) {
-    if(argc!=3 && (argc!=4 || (std::string(argv[3])!="--partial" && std::string(argv[3])!="--write-burst" && std::string(argv[3])!="--read-burst")))return 1;unsigned port=0;std::string raw=argv[1];auto [p,ec]=std::from_chars(raw.data(),raw.data()+raw.size(),port);
+    if(argc!=3 && (argc!=4 || (std::string(argv[3])!="--partial" && std::string(argv[3])!="--write-burst" && std::string(argv[3])!="--read-burst" && std::string(argv[3])!="--break-order")))return 1;unsigned port=0;std::string raw=argv[1];auto [p,ec]=std::from_chars(raw.data(),raw.data()+raw.size(),port);
     if(ec!=std::errc{} || p!=raw.data()+raw.size() || port==0 || port>65535)return 1;
     NetRuntime net;if(!net.ok)return 2;std::string error;auto config=SecureConfig::load(argv[2],false,error);if(!config)return 3;
     Socket fd=socket(AF_INET,SOCK_STREAM,0);if(fd==invalid_socket)return 4;
@@ -24,6 +24,15 @@ int main(int argc,char** argv) {
         auto elapsed=std::chrono::steady_clock::now()-start;
         if(n>0 || elapsed<std::chrono::seconds(14) || elapsed>std::chrono::seconds(25))return 13;
         std::cout<<"TLS incomplete request timed out\n";return 0;
+    }
+    if(argc==4 && std::string(argv[3])=="--break-order") {
+        const std::string request="HELLO\nSET 800 1000000 0 3\nGET 800 1000000 0\nBREAK 800 1000000 0 0\nGET 800 1000000 0\n";
+        std::size_t sent=0;
+        while(sent<request.size()) {int n=operation([&]{return tls.write(request.data()+sent,request.size()-sent);});if(n<=0)return 22;sent+=n;}
+        std::string response;char buf[128];int lines=0;
+        while(lines<5 && response.size()<1024) {int n=operation([&]{return tls.read(buf,sizeof(buf));});if(n<=0)return 23;response.append(buf,n);lines+=std::count(buf,buf+n,'\n');}
+        if(response!="OK VOXGIE 8\nOK\nOK 3\nOK 1\nOK 0\n")return 24;
+        std::cout<<"TLS pipelined edit order verified\n";return 0;
     }
     if(argc==4 && std::string(argv[3])=="--read-burst") {
         std::string burst;for(int i=0;i<1800;++i)burst+="GET 1 1000000 1\n";

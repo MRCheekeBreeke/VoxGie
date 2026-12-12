@@ -122,6 +122,7 @@ with tempfile.TemporaryDirectory() as d:
         assert server.poll() is None and after_fuzz.returncode==0 and after_fuzz.stdout.strip()==b'OK VOXGIE 8',(server.poll(),after_fuzz.stdout,after_fuzz.stderr)
         bad=run_client(port,wrong,b'HELLO\n');assert bad.returncode!=0 and b'handshake' in bad.stderr.lower(),bad.stderr
         pipeline=subprocess.run([probe_bin,str(port),str(key)],env=env,capture_output=True,timeout=15);assert pipeline.returncode==0,(pipeline.returncode,pipeline.stdout,pipeline.stderr)
+        ordered=subprocess.run([probe_bin,str(port),str(key),'--break-order'],env=env,capture_output=True,timeout=20);assert ordered.returncode==0,(ordered.returncode,ordered.stdout,ordered.stderr)
         burst=subprocess.run([probe_bin,str(port),str(key),'--write-burst'],env=env,capture_output=True,timeout=20);assert burst.returncode==0,(burst.returncode,burst.stdout,burst.stderr)
         # Rate pressure is queued, not dropped, and another peer can make progress.
         flood=subprocess.Popen([probe_bin,str(port),str(key),'--read-burst'],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE)

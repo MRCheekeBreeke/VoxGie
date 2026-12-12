@@ -84,7 +84,11 @@ with tempfile.TemporaryDirectory() as directory:
         with socket.create_connection(('127.0.0.1', pn), timeout=2) as editor:
             editor.settimeout(3); f=editor.makefile('rb')
             editor.sendall(b'BREAK 15 -100 15 2\nGET 17 -100 15\nGET 18 -100 15\nBREAK 0 -200 0 10\nBREAK 0 0 0 11\n')
+            # The later radius-10 edit can be slow on busy disks. Its work
+            # must not hold back replies already produced by the earlier edit
+            # and GETs, even though all commands arrived in one packet.
             assert f.readline()==b'OK 33\n'; assert f.readline()==b'OK 0\n'; assert f.readline()==b'OK 3\n'
+            editor.settimeout(20)
             assert f.readline().startswith(b'OK '); assert f.readline()==b'ERR radius\n'
         with socket.create_connection(('127.0.0.1', pn), timeout=2) as bad:
             bad.settimeout(2); bad.sendall(b'x' * 257)

@@ -1289,6 +1289,13 @@ int voxgie::run_server(unsigned port, const std::filesystem::path& world_path,
                         if(!c.input.empty() && c.input.back()=='\r')c.input.pop_back();
                         c.partial_since={};c.pending_command=true;
                     }
+                    // A large edit can take far longer than ordinary requests.
+                    // Drain earlier pipelined replies before executing it, while
+                    // retaining the parsed command and its exact stream order.
+                    if(!c.output.empty()) {
+                        std::array<std::string_view,1> token{};
+                        if(srv_split_tokens(c.input,token) && (token[0]=="BREAK" || token[0]=="ENTITY_BREAK"))break;
+                    }
                     if(c.tls) {
                         const auto now=std::chrono::steady_clock::now();const double cost=request_cost(c.input);
                         if(!c.request_budget.ready(now,cost) || !global_request_budget.ready(now,cost))break;
