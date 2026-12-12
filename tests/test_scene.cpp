@@ -306,6 +306,28 @@ int main() {
         for(int i=0;i<20;++i)scene.tick(.05,[](Vec3){return false;});
         CHECK(w.water_units()==8);
     }
+    // A fully settled volume larger than 32768 eighths must stay finite and
+    // retain exactly the same units through ticking and restart.
+    auto large_wet=dir/"large-finite-water";fs::create_directories(large_wet);
+    {std::ofstream metadata(large_wet/"generator.txt");metadata<<"flat-8\n";}
+    {
+        World w;Storage s(large_wet);s.load(w);std::string error;
+        std::unordered_map<Vec3,Chunk,Vec3Hash> chunks;
+        for(int x=-1;x<=17;++x)for(int y=199;y<=216;++y)for(int z=-1;z<=16;++z) {
+            const Vec3 p{x,y,z};const auto a=address_of(p);
+            auto it=chunks.find(a.chunk);if(it==chunks.end())it=chunks.emplace(a.chunk,w.chunk(a.chunk)).first;
+            const bool interior=x>=0 && x<=16 && y>=200 && y<=215 && z>=0 && z<=15;
+            it->second[index(a.x,a.y,a.z)]=interior?make_water(8):Voxel(stone);
+        }
+        std::vector<std::pair<Vec3,Chunk>> updates;for(auto& e:chunks)updates.push_back(e);
+        CHECK(s.set_scene(w,updates,{},error));
+        constexpr std::uint64_t expected=17*16*16*8;
+        CHECK(w.water_units()==expected);
+        Scene scene(w,s);for(int i=0;i<12;++i)scene.tick(.05,[](Vec3){return false;});
+        CHECK(w.water_units()==expected && w.waters().size()==17*16*16);
+        CHECK(scene.checkpoint(error));
+    }
+    {World w;Storage s(large_wet);s.load(w);CHECK(w.water_units()==17*16*16*8 && w.waters().size()==17*16*16);}
     // Global water budget is enforced before publishing a placement or batch.
     auto wet_limit=dir/"water-limit";fs::create_directories(wet_limit);
     {

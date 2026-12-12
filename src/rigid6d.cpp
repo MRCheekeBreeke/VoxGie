@@ -87,6 +87,45 @@ bool RigidState6D::valid() const noexcept {
     return true;
 }
 
+std::optional<std::vector<BodyCell>> exact_grid_cells_6d(
+    const VoxelBody::Cells& cells,const RigidState6D& state) {
+    if(cells.empty() || !state.valid())return std::nullopt;
+    const Mat3d rot=state.orient.normalized().to_mat3();
+    // Only orthogonal lattice rotations preserve the shape of every cube.
+    constexpr double rot_epsilon=1e-10;
+    for(int r=0;r<3;++r) {
+        int nonzero=0;
+        for(int c=0;c<3;++c) {
+            const double a=std::abs(rot.m[r][c]);
+            if(std::abs(a-1.0)<=rot_epsilon)++nonzero;
+            else if(a>rot_epsilon)return std::nullopt;
+        }
+        if(nonzero!=1)return std::nullopt;
+    }
+    for(int c=0;c<3;++c) {
+        int nonzero=0;
+        for(int r=0;r<3;++r)if(std::abs(rot.m[r][c])>0.5)++nonzero;
+        if(nonzero!=1)return std::nullopt;
+    }
+    std::vector<BodyCell> result;result.reserve(cells.size());
+    std::unordered_set<Vec3,Vec3Hash> seen;seen.reserve(cells.size());
+    for(const auto& [p,v]:cells) {
+        const Vec3d center=state.com_pos+rot.mul(Vec3d{double(p.x)+0.5,double(p.y)+0.5,double(p.z)+0.5}-state.local_com);
+        const Vec3d corner=center-Vec3d{0.5,0.5,0.5};
+        if(!corner.finite())return std::nullopt;
+        const double x=std::round(corner.x),y=std::round(corner.y),z=std::round(corner.z);
+        constexpr double grid_epsilon=1e-7;
+        if(std::abs(x-corner.x)>grid_epsilon || std::abs(y-corner.y)>grid_epsilon || std::abs(z-corner.z)>grid_epsilon ||
+           x<double(-coordinate_limit) || x>=double(coordinate_limit) ||
+           y<double(-vertical_coordinate_limit) || y>=double(vertical_coordinate_limit) ||
+           z<double(-coordinate_limit) || z>=double(coordinate_limit))return std::nullopt;
+        const Vec3 wp{static_cast<std::int64_t>(x),static_cast<std::int64_t>(y),static_cast<std::int64_t>(z)};
+        if(!valid_voxel_position(wp) || !seen.insert(wp).second)return std::nullopt;
+        result.push_back({wp,v});
+    }
+    return result;
+}
+
 void material_surface_props(Voxel m, double& friction, double& restitution) noexcept {
     m = material_of(m);
     if (is_foliage(m)) {

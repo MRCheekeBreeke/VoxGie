@@ -2285,15 +2285,9 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                                 break;
                             }
                         }
-                        if(!placed_aside) {
-                            // Surrounded: crush minor trapped leaf/snow chip cleanly so it never ghosts inside wood
-                            const Voxel gm=material_of(gv);
-                            if(is_foliage(gm) || gm==snow || gm==moss) {
-                                disp_write(q,air);
-                                pushed_from.push_back(q);
-                                ++displaced_cnt;
-                            }
-                        }
+                        // If no cell is available, retain the grain rather
+                        // than silently destroying matter.
+                        (void)placed_aside;
                     }
                     if(!disp_ch.empty()) {
                         std::size_t ncks=0;
@@ -2303,11 +2297,10 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                             up.reserve(disp_ch.size());
                             for(auto& e:disp_ch) up.push_back(e);
                             std::string error;
-                            if(storage_.fast_io()) {
-                                (void)storage_.stage_fast_chunks(world_,up,error);
-                            } else {
-                                (void)storage_.set_scene(world_,up,bodies_,error);
-                            }
+                            const bool ok=storage_.fast_io()
+                                ? storage_.stage_fast_chunks(world_,up,error)
+                                : storage_.set_scene(world_,up,bodies_,error);
+                            if(!ok)throw std::runtime_error("Grain displacement transaction failed: "+error);
                             reset_col_mru();
                             for(auto pf:pushed_from) { active_grains_.erase(pf); grain_kinematics_.erase(pf); }
                             for(auto pt:pushed_to) active_grains_.insert(pt);
@@ -2319,83 +2312,88 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
             dirty_=true;
             refresh_view();
         }
-        // Soft fossilization of ancient sleeping 6-DOF bodies when sleeping count exceeds 256:
-        // prevents unbounded growth of bodies.vgo during massive deforestation while keeping all
-        // recent and nearby fallen logs fully interactive.
+        // Sleeping bodies may be folded back into terrain only when every
+        // material voxel maps one-to-one to an empty grid cell. Conservative
+        // collision occupancy is deliberately NOT a geometry conversion.
         if(grain_tick_%10==0 && bodies_.size()>256) {
             std::size_t sleeping_total=0;
-            for(const auto& b:bodies_) if(b.rigid6d && b.rigid6d->sleeping) ++sleeping_total;
-            if(sleeping_total>256) {
-                std::vector<std::size_t> bake_idx;
-                for(std::size_t bi=0;bi<bodies_.size();++bi) {
-                    if(bodies_[bi].rigid6d && bodies_[bi].rigid6d->sleeping) {
-                        bodies_[bi].rigid6d->sleep_time += clamped_dt * 10.0;
-                        if(bodies_[bi].rigid6d->sleep_time >= 2.5) bake_idx.push_back(bi);
-                    }
+            std::vector<std::size_t> candidates;
+            for(std::size_t i=0;i<bodies_.size();++i) {
+                auto& b=bodies_[i];
+                if(!b.rigid6d || !b.rigid6d->sleeping)continue;
+                ++sleeping_total;
+                b.rigid6d->sleep_time+=clamped_dt*10.0;
+                if(b.rigid6d->sleep_time>=2.5)candidates.push_back(i);
+            }
+            if(sleeping_total>256 && !candidates.empty()) {
+                std::sort(candidates.begin(),candidates.end(),[&](std::size_t a,std::size_t b){return bodies_[a].id<bodies_[b].id;});
+                const std::size_t max_bake=std::min<std::size_t>(sleeping_total-256,4);
+                std::unordered_map<Vec3,std::size_t,Vec3Hash> occupants;
+                constexpr std::size_t occupancy_budget=1048576;
+                std::size_t occupancy_work=0;bool occupancy_complete=true;
+                for(const auto& b:bodies_) {
+                    const auto& occ=body_occupancy(b);
+                    if(occ.size()>occupancy_budget-occupancy_work) {occupancy_complete=false;break;}
+                    occupancy_work+=occ.size();
+                    for(const Vec3 q:occ)++occupants[q];
                 }
-                if(!bake_idx.empty()) {
-                    std::sort(bake_idx.begin(),bake_idx.end(),[&](std::size_t a,std::size_t b){
-                        return bodies_[a].id < bodies_[b].id; // oldest IDs bake first
-                    });
-                    const std::size_t max_bake = std::min<std::size_t>({bake_idx.size(), sleeping_total - 256, 4u});
-                    bake_idx.resize(max_bake);
-                    std::unordered_map<Vec3,Chunk,Vec3Hash> b_ch;
+                // An incomplete occupancy map is unsafe, not an empty scene.
+                if(occupancy_complete) {
+                    std::unordered_map<Vec3,Chunk,Vec3Hash> changed;
                     std::unordered_set<std::uint64_t> baked_ids;
-                    for(std::size_t idx : bake_idx) {
-                        const auto& sb = bodies_[idx];
-                        const auto& occ = body_occupancy(sb);
-                        const Mat3d rot = sb.rigid6d->orient.to_mat3();
-                        const Mat3d r_inv = rot.transpose();
-                        bool any_blocked = false;
-                        for(const Vec3 q : occ) {
-                            if(!valid_voxel_position(q) || external_blocked(q)) { any_blocked = true; break; }
+                    for(const std::size_t idx:candidates) {
+                        if(baked_ids.size()>=max_bake)break;
+                        const auto& b=bodies_[idx];
+                        auto cells=exact_grid_cells_6d(b.body.cells(),*b.rigid6d);
+                        if(!cells)continue;
+                        const auto& own_occ=body_occupancy(b);
+                        std::unordered_set<Vec3,Vec3Hash> own(own_occ.begin(),own_occ.end());
+                        bool clear=true;
+                        for(const auto& cell:*cells) {
+                            const Vec3 q=cell.position;
+                            auto oi=occupants.find(q);
+                            if(external_blocked(q) || (oi!=occupants.end() && oi->second>(own.contains(q)?1u:0u))) {clear=false;break;}
+                            const auto a=address_of(q);
+                            const auto it=changed.find(a.chunk);
+                            const Voxel old=it==changed.end()?world_.get(q):it->second[index(a.x,a.y,a.z)];
+                            // Never discard terrain, finite water, or grains.
+                            if(old!=air) {clear=false;break;}
                         }
-                        if(any_blocked) continue;
-                        for(const Vec3 q : occ) {
-                            const Vec3d wc{double(q.x)+0.5, double(q.y)+0.5, double(q.z)+0.5};
-                            const Vec3d lp = sb.rigid6d->local_com + r_inv.mul(wc - sb.rigid6d->com_pos);
-                            const Vec3 lc{static_cast<std::int64_t>(std::floor(lp.x)),
-                                          static_cast<std::int64_t>(std::floor(lp.y)),
-                                          static_cast<std::int64_t>(std::floor(lp.z))};
-                            Voxel mat = oak_wood;
-                            if(auto cit = sb.body.cells().find(lc); cit != sb.body.cells().end()) mat = material_of(cit->second);
-                            else if(!sb.body.cells().empty()) mat = material_of(sb.body.cells().begin()->second);
-                            const auto a = address_of(q);
-                            auto it = b_ch.find(a.chunk);
-                            if(it == b_ch.end()) it = b_ch.emplace(a.chunk, world_.chunk_ref(a.chunk)).first;
-                            auto& dst = it->second[index(a.x,a.y,a.z)];
-                            if(dst == air || dst == water || is_water(dst)) dst = mat;
+                        if(!clear)continue;
+                        for(const auto& cell:*cells) {
+                            const auto a=address_of(cell.position);
+                            auto it=changed.find(a.chunk);
+                            if(it==changed.end())it=changed.emplace(a.chunk,world_.chunk_ref(a.chunk)).first;
+                            it->second[index(a.x,a.y,a.z)]=cell.material;
                         }
-                        baked_ids.insert(sb.id);
+                        baked_ids.insert(b.id);
                     }
                     if(!baked_ids.empty()) {
-                        std::size_t ncks=0;
-                        for(const auto& [ck,_]:b_ch) if(!world_.has_chunk(ck)) ++ncks;
-                        if(ncks<=world_.remaining_chunks()) {
-                            std::vector<StoredBody> kept;
-                            kept.reserve(bodies_.size()-baked_ids.size());
-                            for(auto& sb:bodies_) {
-                                if(!baked_ids.contains(sb.id)) kept.push_back(std::move(sb));
-                            }
-                            std::vector<std::pair<Vec3,Chunk>> up;
-                            up.reserve(b_ch.size());
-                            for(auto& e:b_ch) up.push_back(e);
+                        std::size_t new_chunks=0;
+                        for(const auto& [ck,_]:changed)if(!world_.has_chunk(ck))++new_chunks;
+                        if(new_chunks<=world_.remaining_chunks()) {
+                            // Keep the live scene untouched until the transaction
+                            // succeeds, including when a storage write fails.
+                            std::vector<StoredBody> kept;kept.reserve(bodies_.size()-baked_ids.size());
+                            for(const auto& b:bodies_)if(!baked_ids.contains(b.id))kept.push_back(b);
+                            std::vector<std::pair<Vec3,Chunk>> updates;updates.reserve(changed.size());
+                            for(auto& e:changed)updates.push_back(e);
                             std::string error;
-                            const bool ok = storage_.fast_io()
-                                ? storage_.stage_fast_chunks_and_mark_bodies(world_,up,true,true,error)
-                                : storage_.set_scene(world_,up,kept,error);
+                            const bool ok=storage_.fast_io()
+                                ? storage_.stage_fast_scene(world_,updates,kept,error)
+                                : storage_.set_scene(world_,updates,kept,error);
                             if(ok) {
                                 bodies_=std::move(kept);
                                 reset_col_mru();
-                                dirty_=true;
+                                dirty_=storage_.fast_io();
                                 ++entity_list_epoch_;
-                                refresh_entities();
-                                refresh_view();
-                                moved=true;
+                                refresh_entities();refresh_view();moved=true;
+                            } else if(storage_.poisoned()) {
+                                throw std::runtime_error("6-DOF bake transaction failed: "+error);
                             }
                         }
                     }
-                }
+                } // occupancy_complete
             }
         }
     } else {
@@ -3923,38 +3921,10 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
             }
         } else {
             finite_water_settled_=true;
-            // When a large water flow (> 32768 units = 4096 full cells) settles completely,
-            // crystallize enclosed full make_water(8) cells back into zero-budget static lake water (25)
-            // so long canals never exhaust max_water_units or waste WaterField ticks.
-            if(world_.water_units()>32768) {
-                std::unordered_map<Vec3,Chunk,Vec3Hash> crys_ch;
-                auto is_sealed_support=[&](Vec3 q)->bool {
-                    if(!valid_voxel_position(q))return true;
-                    const Voxel qv=read_water(q);
-                    return qv==water || qv==make_water(8) || (qv!=air && !is_water(qv));
-                };
-                std::size_t converted=0;
-                for(auto p:world_.waters()) {
-                    if(converted>=4096)break;
-                    if(read_water(p)!=make_water(8))continue;
-                    if(!is_sealed_support({p.x,p.y-1,p.z}))continue;
-                    if(!is_sealed_support({p.x+1,p.y,p.z}) || !is_sealed_support({p.x-1,p.y,p.z}) ||
-                       !is_sealed_support({p.x,p.y,p.z+1}) || !is_sealed_support({p.x,p.y,p.z-1}))continue;
-                    auto a=address_of(p);
-                    auto it=crys_ch.find(a.chunk);
-                    if(it==crys_ch.end())it=crys_ch.emplace(a.chunk,world_.chunk_ref(a.chunk)).first;
-                    it->second[index(a.x,a.y,a.z)]=water;
-                    ++converted;
-                }
-                if(!crys_ch.empty()) {
-                    std::vector<std::pair<Vec3,Chunk>> updates;updates.reserve(crys_ch.size());
-                    for(auto& e:crys_ch)updates.push_back(e);
-                    std::string error;
-                    if(storage_.fast_io()) (void)storage_.stage_fast_chunks(world_,updates,error);
-                    else (void)storage_.set_scene(world_,updates,bodies_,error);
-                    last_water_count_=world_.waters().size();
-                }
-            }
+            // Settled finite water must remain finite: converting it into
+            // unmetered terrain water loses the tracked quantity and can turn
+            // it into an effectively inexhaustible source.
+
         }
     }
     return moved;

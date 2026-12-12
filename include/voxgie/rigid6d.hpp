@@ -266,6 +266,12 @@ struct RigidBodySlot6D {
 // Material surface coefficients (Coulomb friction mu, coefficient of restitution e)
 void material_surface_props(Voxel m, double& friction, double& restitution) noexcept;
 
+// Return the exact world-grid material cells only for a lattice-aligned pose.
+// A rotated or shifted pose which cannot be represented without changing the
+// geometry returns nullopt. This is not the conservative collision projection.
+std::optional<std::vector<BodyCell>> exact_grid_cells_6d(
+    const VoxelBody::Cells& cells,const RigidState6D& state);
+
 // Conservative integer world cells overlapped by a 6-DOF oriented voxel body
 std::vector<Vec3> compute_occupied_cells_6d(
     const VoxelBody::Cells& cells,

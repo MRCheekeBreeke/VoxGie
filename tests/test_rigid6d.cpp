@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -54,6 +55,23 @@ int main() {
                 CHECK(std::abs(ident(r, c) - (r == c ? 1.0 : 0.0)) < 1e-6);
             }
         }
+    }
+
+    // Grid conversion is exact and preserves material, or refuses conversion.
+    {
+        VoxelBody::Cells cells{{{0,0,0},oak_wood},{{1,0,0},stone},{{1,1,0},red_lamp}};
+        RigidState6D st{};st.com_pos={10.5,20.5,30.5};st.local_com={0.5,0.5,0.5};
+        auto projected=exact_grid_cells_6d(cells,st);CHECK(projected && projected->size()==cells.size());
+        std::unordered_map<Vec3,Voxel,Vec3Hash> mapped;
+        for(const auto& c:*projected)CHECK(mapped.emplace(c.position,c.material).second);
+        CHECK(mapped.at({10,20,30})==oak_wood && mapped.at({11,20,30})==stone && mapped.at({11,21,30})==red_lamp);
+        st.orient=Quatd::from_axis_angle({0,0,1},std::acos(-1.0)/2);
+        projected=exact_grid_cells_6d(cells,st);CHECK(projected && projected->size()==cells.size());
+        mapped.clear();for(const auto& c:*projected)CHECK(mapped.emplace(c.position,c.material).second);
+        CHECK(mapped.at({10,20,30})==oak_wood && mapped.at({10,21,30})==stone && mapped.at({9,21,30})==red_lamp);
+        st.orient=Quatd::from_axis_angle({0,0,1},0.2);CHECK(!exact_grid_cells_6d(cells,st));
+        st.orient={1,0,0,0};st.com_pos.x+=0.2;CHECK(!exact_grid_cells_6d(cells,st));
+        st.com_pos.x=double(coordinate_limit)-0.5;CHECK(!exact_grid_cells_6d(cells,st));
     }
 
     // 2. Full 6-DOF Ledge Toppling, Arbitrary-Angle Settling, VGO03 Persistence & Reload
@@ -1215,6 +1233,50 @@ int main() {
             }
         }
         CHECK(floating_static_tree_voxels == 0);
+    }
+
+    // Old sleeping bodies must never be rasterized approximately, overwrite a
+    // solid, or lose material. The eligible exact body survives reload as terrain.
+    for(int mode=0;mode<3;++mode) {
+        const auto path=base_dir/("safe-bake-"+std::to_string(mode));fs::create_directories(path);
+        {std::ofstream meta(path/"generator.txt");meta<<"flat-8\n";}
+        {
+            World w;Storage store(path);store.load(w);std::string err;
+            std::unordered_map<Vec3,Chunk,Vec3Hash> chunks;
+            auto set=[&](Vec3 p,Voxel v){auto a=address_of(p);auto it=chunks.find(a.chunk);if(it==chunks.end())it=chunks.emplace(a.chunk,w.chunk(a.chunk)).first;it->second[index(a.x,a.y,a.z)]=v;};
+            std::vector<StoredBody> bodies;
+            for(int i=0;i<259;++i) {
+                const Vec3 origin{std::int64_t(i)*4,81,0};
+                set({origin.x,80,0},stone);
+                if(i==1)set(origin,stone); // already occupied: refuse conversion
+                auto body=VoxelBody::create(origin,{{{0,0,0},oak_wood}});CHECK(body);
+                RigidState6D st{};st.com_pos={double(origin.x)+0.5,81.5,0.5};st.local_com={0.5,0.5,0.5};
+                st.sleeping=(i!=258);st.sleep_time=3;
+                if(i==0)st.orient=Quatd::from_axis_angle({0,0,1},0.2);
+                bodies.push_back({std::uint64_t(i+1),std::move(*body),std::nullopt,st});
+            }
+            std::vector<std::pair<Vec3,Chunk>> updates;for(auto& c:chunks)updates.push_back(c);
+            CHECK(store.set_scene(w,updates,bodies,err));
+            if(mode==1)store.set_fast_io(true);
+            Scene scene(w,store);scene.set_rigid6d_mode(true);
+            if(mode==2) {fs::remove(path/"bodies.vgo");fs::create_directory(path/"bodies.vgo");}
+            bool failed=false;
+            try {scene.tick(0.05,[](Vec3){return false;});}catch(const std::exception&){failed=true;}
+            auto has=[&](std::uint64_t id){return std::any_of(scene.bodies().begin(),scene.bodies().end(),[&](const StoredBody& b){return b.id==id;});};
+            if(mode==2) {
+                CHECK(failed && store.poisoned() && has(1) && has(2) && has(3));
+                CHECK(fs::exists(path/".transaction.vgj"));
+            } else {
+                CHECK(!failed && has(1) && has(2) && !has(3));
+                CHECK(w.get({4,81,0})==stone && w.get({8,81,0})==oak_wood);
+                CHECK(scene.checkpoint(err));
+            }
+        }
+        if(mode==2)fs::remove(path/"bodies.vgo");
+        {World w;Storage store(path);store.load(w);Scene scene(w,store);CHECK(w.get({4,81,0})==stone && w.get({8,81,0})==oak_wood);
+         CHECK(std::any_of(scene.bodies().begin(),scene.bodies().end(),[](const StoredBody& b){return b.id==1;}));
+         CHECK(std::any_of(scene.bodies().begin(),scene.bodies().end(),[](const StoredBody& b){return b.id==2;}));
+         CHECK(std::none_of(scene.bodies().begin(),scene.bodies().end(),[](const StoredBody& b){return b.id==3;}));}
     }
 
     fs::remove_all(base_dir);
