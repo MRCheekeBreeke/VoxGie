@@ -578,4 +578,3 @@ std::vector<SmoothQuad> mesh_chunk_smooth(const Chunk& chunk,
     return mesh_chunk_smooth(chunk, std::forward<SampleExt>(sample_ext), [](Vec3) { return std::uint32_t{15u}; }, pinned_border_mask);
 }
 }
-

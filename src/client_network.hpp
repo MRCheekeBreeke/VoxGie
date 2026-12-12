@@ -1494,4 +1494,3 @@ public:
     bool connected() const { return connected_; }
     std::uint64_t optimistic_edit_epoch() const noexcept { return optimistic_edit_epoch_.load(std::memory_order_acquire); }
 };
-

@@ -132,4 +132,3 @@ inline void render_scene(std::vector<std::uint32_t>& pixels,int w,int h,const Ca
     for(const auto& pt:player_points)poses.push_back(AvatarPose::from_point(pt));
     render_scene(pixels,w,h,cache,entities,poses,eye,yaw,pitch,maxdist,selected,brush_radius);
 }
-
