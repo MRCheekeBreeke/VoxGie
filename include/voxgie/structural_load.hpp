@@ -52,14 +52,17 @@ struct AnchoredLoadResult {
 };
 // Progressive multi-directional bond-overload solver for terrain cantilevers,
 // undercut trunks, arches, and stressed 6-DOF bodies. Supports bottom, lateral,
-// and ceiling anchors with cantilever bending-moment amplification and up to 4
-// load-redistribution cascade passes. fracture_cells marks newly failed cells.
-// Existing broken faces are excluded before load routing and anchor checks.
+// and ceiling anchors with cantilever bending-moment amplification. Failure
+// cascades run until stable, not for a fixed number of passes. The work budget
+// counts cells per pass; exhaustion returns invalid with no partial result.
+// fracture_cells marks newly failed cells. Existing broken faces are excluded
+// before load routing and anchor checks.
 AnchoredLoadResult plan_anchored_load(
     Vec3 origin,
     const std::vector<BodyCell>& input_cells,
     const std::function<Voxel(Vec3)>& external_anchor_material,
     const std::function<std::uint64_t(Vec3, Voxel)>& cell_load_grams,
     const MaterialStrength& strength,
-    std::size_t max_voxels=8192,const BrokenBondQuery& already_broken={});
+    std::size_t max_voxels=8192,const BrokenBondQuery& already_broken={},
+    std::size_t max_cascade_cell_work=4194304);
 }

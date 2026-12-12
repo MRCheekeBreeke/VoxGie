@@ -1051,7 +1051,9 @@ std::string Scene::break_blocks(Vec3 centre,int radius,bool include_bodies) {
                     in_sub.insert(fp);
                 }
             }
-            if(!in_sub.empty() && in_sub.size()<=sub_tot_cap) {
+            // Reaching the core cap means traversal may be incomplete. Never
+            // reinterpret the omitted part as an external load-bearing anchor.
+            if(!in_sub.empty() && sub_q.size()<sub_core_cap && in_sub.size()<sub_tot_cap) {
                 const Vec3 lorig=seed;
                 std::vector<BodyCell> local_cells;
                 local_cells.reserve(in_sub.size());
@@ -1539,7 +1541,6 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                     if(!smashed_positions.empty()) {
                         std::vector<StoredBody> next_bodies=bodies_;
                         auto next_id=next_id_;
-                        auto att_it=std::find_if(next_bodies.begin(),next_bodies.end(),[&](const StoredBody& sb){return sb.id==imp.body_id;});
 
                         auto attach_foliage_w=[&](std::vector<Vec3>& core_cells,const std::unordered_set<Vec3,Vec3Hash>& taken) {
                             std::unordered_set<Vec3,Vec3Hash> in_c(core_cells.begin(),core_cells.end());
@@ -1788,6 +1789,9 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                             }
                         }
 
+                        // Spawning struck pieces can reallocate next_bodies, so
+                        // acquire the attacker's iterator only after all spawns.
+                        auto att_it=std::find_if(next_bodies.begin(),next_bodies.end(),[&](const StoredBody& sb){return sb.id==imp.body_id;});
                         // Restore the attacker's un-bounced momentum ONLY when the path ahead along pre_st.lin_vel
                         // was actually cleared (never re-inject downward velocity into solid rock right under crushed leaves!).
                         if(att_it!=next_bodies.end() && att_it->rigid6d) {
@@ -3236,7 +3240,10 @@ bool Scene::tick(double dt,const std::function<bool(Vec3)>& external_blocked,boo
                     if(local_sub.size()>=1024)break;
                 }
             }
-            if(!local_sub.empty() && local_sub.size()<=1024) {
+            // A window that hit its cell cap is incomplete. Treating cells
+            // outside it as rigid supports invents forces and can tear apart an
+            // unrelated slab when the convergence solver continues further.
+            if(!local_sub.empty() && local_sub.size()<1024) {
                 std::vector<BodyCell> lcells;lcells.reserve(local_sub.size());
                 for(auto wp:local_sub)lcells.push_back({{wp.x-seed.x,wp.y-seed.y,wp.z-seed.z},material_of(st_read(wp))});
                 auto lres=plan_anchored_load(

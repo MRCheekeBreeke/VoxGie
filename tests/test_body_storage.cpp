@@ -14,6 +14,9 @@ namespace fs=std::filesystem;
 bool rejected(const std::vector<std::uint8_t>& v) {try{(void)decode_bodies(v);return false;}catch(const std::exception&){return true;}}
 void checksum(std::vector<std::uint8_t>& v) {std::uint32_t h=2166136261u;for(std::size_t i=0;i<v.size()-4;++i)h=(h^v[i])*16777619u;for(int i=0;i<4;++i)v[v.size()-4+i]=static_cast<std::uint8_t>(h>>(24-i*8));}
 int main() {
+    // The size guard must accommodate the widest valid VGO04 cell record,
+    // not the shorter legacy record, at the configured maximum voxel count.
+    static_assert(max_body_snapshot_bytes>=5+4+max_stored_body_voxels*26+4);
     auto body=VoxelBody::create({15,160,0},{{{0,0,0},oak_bark},{{1,0,0},oak_wood}});CHECK(body);
     body->fall(.05,[](Vec3){return false;});CHECK(body->offset_y()>0 && body->velocity_y()<0);
     auto second=VoxelBody::create({-400,1234,-1},{{{0,0,0},stone}});CHECK(second);

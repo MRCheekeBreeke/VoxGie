@@ -79,7 +79,14 @@ struct FastCellIndex {
     std::size_t sx = 0, sy = 0, sz = 0;
     bool dense = false;
     Scratch* scratch = nullptr;
+    Scratch nested_scratch;
+    bool* shared_in_use = nullptr;
     const std::vector<BodyCell>* sorted_cells = nullptr;
+
+    FastCellIndex()=default;
+    FastCellIndex(const FastCellIndex&)=delete;
+    FastCellIndex& operator=(const FastCellIndex&)=delete;
+    ~FastCellIndex() {if(shared_in_use)*shared_in_use=false;}
 
     void build(const std::vector<BodyCell>& cells) {
         sorted_cells = &cells;
@@ -98,27 +105,31 @@ struct FastCellIndex {
         if (dx > 0 && dy > 0 && dz > 0 && dx <= 256 && dy <= 256 && dz <= 256) {
             const std::size_t vol = static_cast<std::size_t>(dx) * static_cast<std::size_t>(dy) * static_cast<std::size_t>(dz);
             if (vol <= 524288u) {
-                thread_local Scratch tls{};
-                if (tls.stamp.size() < vol) {
-                    tls.stamp.resize(vol, 0u);
-                    tls.value.resize(vol, 0u);
-                }
-                if (++tls.gen == 0u) {
-                    std::fill(tls.stamp.begin(), tls.stamp.end(), 0u);
-                    tls.gen = 1u;
+                // Callbacks can recursively invoke either load solver. Reuse
+                // thread-local storage only for the outermost active index;
+                // nested invocations get independent scratch until they end.
+                thread_local Scratch shared{};
+                thread_local bool in_use=false;
+                Scratch* table=&nested_scratch;
+                if(!in_use) {in_use=true;shared_in_use=&in_use;table=&shared;}
+                if (table->stamp.size() < vol) table->stamp.resize(vol, 0u);
+                if (table->value.size() < vol) table->value.resize(vol, 0u);
+                if (++table->gen == 0u) {
+                    std::fill(table->stamp.begin(), table->stamp.end(), 0u);
+                    table->gen = 1u;
                 }
                 sx = static_cast<std::size_t>(dx);
                 sy = static_cast<std::size_t>(dy);
                 sz = static_cast<std::size_t>(dz);
-                scratch = &tls;
+                scratch = table;
                 dense = true;
                 for (std::size_t i = 0; i < cells.size(); ++i) {
                     const Vec3 p = cells[i].position;
                     const std::size_t flat = (static_cast<std::size_t>(p.y - min_p.y) * sz +
                                               static_cast<std::size_t>(p.z - min_p.z)) * sx +
                                               static_cast<std::size_t>(p.x - min_p.x);
-                    tls.stamp[flat] = tls.gen;
-                    tls.value[flat] = i;
+                    table->stamp[flat] = table->gen;
+                    table->value[flat] = i;
                 }
             }
         }
@@ -229,7 +240,7 @@ AnchoredLoadResult plan_anchored_load(
     const std::function<Voxel(Vec3)>& external_anchor_material,
     const std::function<std::uint64_t(Vec3, Voxel)>& cell_load_grams,
     const MaterialStrength& strength,
-    std::size_t max_voxels,const BrokenBondQuery& already_broken)
+    std::size_t max_voxels,const BrokenBondQuery& already_broken,std::size_t max_cascade_cell_work)
 {
     AnchoredLoadResult res{};
     const std::size_t n=input_cells.size();
@@ -299,7 +310,13 @@ AnchoredLoadResult plan_anchored_load(
     order.reserve(n);
     std::vector<std::uint64_t> loads(n,0);
 
-    for(int cascade=0;cascade<4;++cascade) {
+    std::size_t cascade_cell_work=0;
+    for(;;) {
+        // Every non-final pass breaks at least one previously intact face;
+        // bounded work prevents pathological inputs from monopolising a tick.
+        // Never publish a partially converged plan if the budget is exceeded.
+        if(n>max_cascade_cell_work-cascade_cell_work)return {};
+        cascade_cell_work+=n;
         std::fill(distance.begin(),distance.end(),-1);
         order.clear();
         for(std::size_t i=0;i<n;++i) {

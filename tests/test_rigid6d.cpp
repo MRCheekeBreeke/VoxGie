@@ -573,6 +573,10 @@ int main() {
         Scene scene(w,s);scene.set_rigid6d_mode(true);scene.notify_voxel_placed({17,190,-2});
         scene.tick(0.025,[](Vec3){return false;});
         CHECK(w.get({2,190,-14})==stone);
+        // No part of this remote strip may be detached merely because the
+        // nearby structural window reached its traversal limit.
+        for(int x=-12;x<=4;++x)for(int z=-14;z<=-10;++z)
+            CHECK(w.get({x,190,z})==stone);
     }
 
     // Slender but substantial wood is a rigid log rather than granular dust.
